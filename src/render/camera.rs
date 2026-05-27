@@ -17,8 +17,8 @@ impl Default for Camera {
             pitch: 0.0,
             distance: 3.0,
             fov_y_rad: 45.0_f64.to_radians(),
-            near: 0.1,  //TODO? smaller?
-            far: 100.0, //TODO? smaller?
+            near: 0.1, //MIN_DISTANCE - 1.0 = 0.15
+            far: 7.0,  //MAX_DISTANCE + 1.0 = 6.0
         }
     }
 }

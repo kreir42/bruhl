@@ -8,8 +8,8 @@ use std::{f64::consts::FRAC_PI_2, sync::Arc};
 
 const PIXELS_PER_RADIAN: f64 = 250.0;
 const ZOOM_SENSITIVITY: f64 = 0.0015;
-const MIN_DISTANCE: f64 = 1.05;
-const MAX_DISTANCE: f64 = 50.0;
+const MIN_DISTANCE: f64 = 1.15;
+const MAX_DISTANCE: f64 = 5.0;
 const PITCH_LIMIT: f64 = FRAC_PI_2 - 0.01; //to avoid gimbal flip
 const GRATICULE_COLOR: [f32; 4] = [0.75, 0.88, 1.0, 0.35];
 
