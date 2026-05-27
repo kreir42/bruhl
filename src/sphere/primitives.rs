@@ -29,6 +29,91 @@ pub fn antipodal(a: DVec3, b: DVec3, eps: f64) -> bool {
     a.dot(b) < -1.0 + eps
 }
 
+//compute the intersection of two shorter great-circle arcs, returns None if there's no unique crossing
+pub fn arc_arc_intersect(a0: DVec3, a1: DVec3, b0: DVec3, b1: DVec3) -> Option<DVec3> {
+    //calculate |n| = sin(arc_length)
+    let na = a0.cross(a1);
+    let nb = b0.cross(b1);
+    let eps_sq = f64::EPSILON * f64::EPSILON;
+    if na.length_squared() <= eps_sq || nb.length_squared() <= eps_sq {
+        //~0 means endpoints coincident or antipodal
+        return None;
+    }
+    let i = na.cross(nb);
+    if i.length_squared() <= eps_sq {
+        //great circles coincide or are anti-parallel->no unique crossing point
+        return None;
+    }
+    let i = i.normalize();
+    //two antipodal candidates: whichever lies in both arc spans is the intersection
+    if point_on_short_arc(i, a0, a1) && point_on_short_arc(i, b0, b1) {
+        return Some(i);
+    }
+    let j = -i;
+    if point_on_short_arc(j, a0, a1) && point_on_short_arc(j, b0, b1) {
+        return Some(j);
+    }
+    None
+}
+
+//assuming p lies on the great circle defined by a0 and a1, returns true if it's on the shorter arc
+fn point_on_short_arc(p: DVec3, a0: DVec3, a1: DVec3) -> bool {
+    let cos_d = a0.dot(a1);
+    p.dot(a0) >= cos_d && p.dot(a1) >= cos_d //p is on the shorter arc iff its angles to both endpoints are <= the arc length (which is < PI)
+}
+
+//returns true if p lies within angular distance eps of the shorter great-circle arc from a0 to a1
+//for ~coincident endpoints, falls back to a distance test
+//for antipodal endpoints the arc is undefined and behavior is unspecified
+pub fn point_on_arc(p: DVec3, a0: DVec3, a1: DVec3, eps: f64) -> bool {
+    let na = a0.cross(a1);
+    let eps_sq = f64::EPSILON * f64::EPSILON;
+    if na.length_squared() <= eps_sq {
+        //degenerate arc, return true if close enough
+        return spherical_distance(p, a0) < eps;
+    }
+    let n_hat = na.normalize();
+    //project p onto the plane of the great circle
+    let p_in_plane = p - n_hat * p.dot(n_hat);
+    if p_in_plane.length_squared() <= eps_sq {
+        //p is a pole of the great circle, equidistant (PI/2) from every point on it
+        return std::f64::consts::FRAC_PI_2 < eps;
+    }
+    let p_proj = p_in_plane.normalize();
+    let closest = if point_on_short_arc(p_proj, a0, a1) {
+        p_proj
+    } else if spherical_distance(p, a0) < spherical_distance(p, a1) {
+        a0
+    } else {
+        a1
+    };
+    spherical_distance(p, closest) < eps
+}
+
+//densify a shorter great-circle arc into a polyline whose every chord's deviation from the true arc is at most max_dev_rad
+//deviation is measured as the 3D sagitta (see https://en.wikipedia.org/wiki/Sagitta_(geometry)) = 1 - cos(d/2) of the chord (treated as a small-angle radian)
+//returns endpoints plus any interior vertices, in order
+pub fn arc_densify(a0: DVec3, a1: DVec3, max_dev_rad: f64) -> Vec<DVec3> {
+    let mut out = vec![a0];
+    densify_recurse(a0, a1, max_dev_rad, &mut out);
+    out.push(a1);
+    out
+}
+fn densify_recurse(a0: DVec3, a1: DVec3, max_dev_rad: f64, out: &mut Vec<DVec3>) {
+    let sum = a0 + a1;
+    let sum_len_sq = sum.length_squared();
+    debug_assert!(sum_len_sq > 1e-20, "arc_densify: endpoints are antipodal or nearly so, midpoint not defined");
+    let d = spherical_distance(a0, a1);
+    let sagitta = 1.0 - (d * 0.5).cos();
+    if sagitta <= max_dev_rad {
+        return;
+    }
+    let mid = sum / sum_len_sq.sqrt();
+    densify_recurse(a0, mid, max_dev_rad, out);
+    out.push(mid);
+    densify_recurse(mid, a1, max_dev_rad, out);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +315,217 @@ mod tests {
         let dot_plus_one = 1.0 + a.dot(b); //≈ θ²/2
         assert!(antipodal(a, b, dot_plus_one * 1.5));
         assert!(!antipodal(a, b, dot_plus_one * 0.5));
+    }
+
+    //arc_arc_intersect
+    #[test]
+    fn perpendicular_arcs_cross_at_expected_point() {
+        //a small equatorial arc centered on (lat=0, lon=0)
+        let a0 = lat_lon_to_unit(0.0, -0.3);
+        let a1 = lat_lon_to_unit(0.0, 0.3);
+        //a small prime-meridian arc centered on (lat=0, lon=0)
+        let b0 = lat_lon_to_unit(-0.3, 0.0);
+        let b1 = lat_lon_to_unit(0.3, 0.0);
+        let p = arc_arc_intersect(a0, a1, b0, b1).expect("perpendicular arcs must cross");
+        let expected = DVec3::new(1.0, 0.0, 0.0);
+        assert!((p - expected).length() < 1e-12, "expected {expected:?}, got {p:?}");
+    }
+
+    #[test]
+    fn perpendicular_arcs_pick_correct_antipodal_candidate() {
+        //the great circles also cross at (-1,0,0), but neither arc spans that side
+        let a0 = lat_lon_to_unit(0.0, -0.3);
+        let a1 = lat_lon_to_unit(0.0, 0.3);
+        let b0 = lat_lon_to_unit(-0.3, 0.0);
+        let b1 = lat_lon_to_unit(0.3, 0.0);
+        let p = arc_arc_intersect(a0, a1, b0, b1).unwrap();
+        assert!(p.x > 0.0, "expected +X-side candidate, got {p:?}");
+    }
+
+    #[test]
+    fn arcs_sharing_endpoint_return_that_endpoint() {
+        //both arcs start at (1,0,0): a goes to +Y, b goes to north pole
+        let shared = DVec3::new(1.0, 0.0, 0.0);
+        let a1 = DVec3::new(0.0, 0.0, -1.0); //east on equator
+        let b1 = DVec3::new(0.0, 1.0, 0.0); //north pole
+        let p = arc_arc_intersect(shared, a1, shared, b1).expect("shared endpoint must register as intersection");
+        assert!((p - shared).length() < 1e-12, "expected {shared:?}, got {p:?}");
+    }
+
+    #[test]
+    fn antipodal_endpoints_in_first_arc_return_none() {
+        let a0 = DVec3::new(1.0, 0.0, 0.0);
+        let a1 = DVec3::new(-1.0, 0.0, 0.0);
+        let b0 = lat_lon_to_unit(-0.3, 0.0);
+        let b1 = lat_lon_to_unit(0.3, 0.0);
+        assert!(arc_arc_intersect(a0, a1, b0, b1).is_none());
+    }
+
+    #[test]
+    fn antipodal_endpoints_in_second_arc_return_none() {
+        let a0 = lat_lon_to_unit(0.0, -0.3);
+        let a1 = lat_lon_to_unit(0.0, 0.3);
+        let b0 = DVec3::new(0.0, 1.0, 0.0);
+        let b1 = DVec3::new(0.0, -1.0, 0.0);
+        assert!(arc_arc_intersect(a0, a1, b0, b1).is_none());
+    }
+
+    #[test]
+    fn coincident_great_circles_return_none() {
+        //two non-overlapping equatorial arcs on the same great circle
+        let a0 = lat_lon_to_unit(0.0, 0.1);
+        let a1 = lat_lon_to_unit(0.0, 0.2);
+        let b0 = lat_lon_to_unit(0.0, 1.0);
+        let b1 = lat_lon_to_unit(0.0, 1.1);
+        assert!(arc_arc_intersect(a0, a1, b0, b1).is_none());
+    }
+
+    #[test]
+    fn great_circles_cross_outside_arc_span_returns_none() {
+        //arc a is a tiny equatorial segment near lon=0; arc b is a tiny meridional segment at lon=1.0.
+        //their great circles meet at (lat=0, lon=1.0), which is outside a's span.
+        let a0 = lat_lon_to_unit(0.0, 0.1);
+        let a1 = lat_lon_to_unit(0.0, 0.2);
+        let b0 = lat_lon_to_unit(0.0, 1.0);
+        let b1 = lat_lon_to_unit(0.5, 1.0);
+        assert!(arc_arc_intersect(a0, a1, b0, b1).is_none());
+    }
+
+    #[test]
+    fn arcs_in_different_hemispheres_return_none() {
+        //two arcs whose great circles cross only at points neither arc spans
+        let a0 = lat_lon_to_unit(0.5, 0.0);
+        let a1 = lat_lon_to_unit(0.5, 0.5);
+        let b0 = lat_lon_to_unit(-0.5, 2.0);
+        let b1 = lat_lon_to_unit(-0.5, 2.5);
+        assert!(arc_arc_intersect(a0, a1, b0, b1).is_none());
+    }
+
+    //point_on_arc
+    #[test]
+    fn point_on_arc_midpoint_inside() {
+        let a0 = lat_lon_to_unit(0.0, -0.3);
+        let a1 = lat_lon_to_unit(0.0, 0.3);
+        let mid = lat_lon_to_unit(0.0, 0.0);
+        assert!(point_on_arc(mid, a0, a1, 1e-9));
+    }
+
+    #[test]
+    fn point_on_arc_endpoints_on_arc() {
+        let a0 = lat_lon_to_unit(0.1, 0.2);
+        let a1 = lat_lon_to_unit(-0.4, 0.5);
+        assert!(point_on_arc(a0, a0, a1, 1e-9));
+        assert!(point_on_arc(a1, a0, a1, 1e-9));
+    }
+
+    #[test]
+    fn point_on_arc_perpendicular_offset_inside_eps() {
+        //a small equatorial arc; p is just north of (1,0,0)
+        let a0 = lat_lon_to_unit(0.0, -0.3);
+        let a1 = lat_lon_to_unit(0.0, 0.3);
+        let p = lat_lon_to_unit(1e-4, 0.0);
+        assert!(point_on_arc(p, a0, a1, 1e-3));
+        assert!(!point_on_arc(p, a0, a1, 1e-5));
+    }
+
+    #[test]
+    fn point_on_arc_past_endpoint_within_eps_of_endpoint() {
+        let a0 = lat_lon_to_unit(0.0, 0.0);
+        let a1 = lat_lon_to_unit(0.0, 0.3);
+        //p is slightly past a0 along the great circle (lon = -1e-4)
+        let p = lat_lon_to_unit(0.0, -1e-4);
+        assert!(point_on_arc(p, a0, a1, 1e-3));
+        assert!(!point_on_arc(p, a0, a1, 1e-5));
+    }
+
+    #[test]
+    fn point_on_arc_far_off_arc_is_false() {
+        let a0 = lat_lon_to_unit(0.0, -0.3);
+        let a1 = lat_lon_to_unit(0.0, 0.3);
+        let p = lat_lon_to_unit(1.0, 0.0); //~57 deg north of the arc
+        assert!(!point_on_arc(p, a0, a1, 0.01));
+    }
+
+    #[test]
+    fn point_on_arc_pole_of_great_circle_is_far() {
+        //arc on the equator; its pole is the north pole at distance PI/2
+        let a0 = lat_lon_to_unit(0.0, -0.3);
+        let a1 = lat_lon_to_unit(0.0, 0.3);
+        let pole = DVec3::new(0.0, 1.0, 0.0);
+        assert!(!point_on_arc(pole, a0, a1, 0.1));
+        assert!(point_on_arc(pole, a0, a1, FRAC_PI_2 + 0.01)); //eps wider than PI/2
+    }
+
+    //arc_densify
+    #[test]
+    fn arc_densify_short_arc_returns_endpoints_only() {
+        let a0 = lat_lon_to_unit(0.0, 0.0);
+        let a1 = lat_lon_to_unit(0.0, 0.01);
+        let polyline = arc_densify(a0, a1, 1e-3);
+        assert_eq!(polyline.len(), 2);
+        assert!((polyline[0] - a0).length() < 1e-15);
+        assert!((polyline[1] - a1).length() < 1e-15);
+    }
+
+    #[test]
+    fn arc_densify_long_arc_subdivides() {
+        let a0 = DVec3::new(1.0, 0.0, 0.0);
+        let a1 = DVec3::new(0.0, 1.0, 0.0); //PI/2 arc
+        let polyline = arc_densify(a0, a1, 1e-3);
+        assert!(polyline.len() > 2, "expected subdivision, got {} points", polyline.len());
+    }
+
+    #[test]
+    fn arc_densify_endpoints_preserved() {
+        let a0 = lat_lon_to_unit(0.2, -1.0);
+        let a1 = lat_lon_to_unit(-0.5, 1.5);
+        let polyline = arc_densify(a0, a1, 1e-3);
+        assert!((polyline[0] - a0).length() < 1e-15);
+        assert!((polyline[polyline.len() - 1] - a1).length() < 1e-15);
+    }
+
+    #[test]
+    fn arc_densify_each_segment_within_max_dev() {
+        let a0 = DVec3::new(1.0, 0.0, 0.0);
+        let a1 = DVec3::new(0.0, 1.0, 0.0);
+        let max_dev = 1e-3;
+        let polyline = arc_densify(a0, a1, max_dev);
+        for w in polyline.windows(2) {
+            let d = spherical_distance(w[0], w[1]);
+            let sagitta = 1.0 - (d * 0.5).cos();
+            assert!(sagitta <= max_dev, "segment sagitta {sagitta} exceeds {max_dev}");
+        }
+    }
+
+    #[test]
+    fn arc_densify_all_vertices_on_great_circle() {
+        let a0 = lat_lon_to_unit(0.2, -1.0);
+        let a1 = lat_lon_to_unit(-0.5, 1.5);
+        let n_hat = a0.cross(a1).normalize();
+        let polyline = arc_densify(a0, a1, 1e-3);
+        for (idx, &p) in polyline.iter().enumerate() {
+            assert!((p.length() - 1.0).abs() < 1e-12, "vertex {idx} not unit: {p:?}");
+            assert!(p.dot(n_hat).abs() < 1e-12, "vertex {idx} off great circle: {p:?}");
+        }
+    }
+
+    #[test]
+    fn arc_densify_tighter_tolerance_yields_more_vertices() {
+        let a0 = DVec3::new(1.0, 0.0, 0.0);
+        let a1 = DVec3::new(0.0, 1.0, 0.0);
+        let loose = arc_densify(a0, a1, 1e-2).len();
+        let tight = arc_densify(a0, a1, 1e-5).len();
+        assert!(tight > loose, "tighter tolerance should add vertices: loose={loose} tight={tight}");
+    }
+
+    #[test]
+    fn arc_densify_vertices_ordered_along_arc() {
+        let a0 = DVec3::new(1.0, 0.0, 0.0);
+        let a1 = DVec3::new(0.0, 1.0, 0.0);
+        let polyline = arc_densify(a0, a1, 1e-3);
+        //progress from a0 to a1: dot(v, a0) should decrease monotonically as we walk from a0 toward a1
+        for w in polyline.windows(2) {
+            assert!(w[0].dot(a0) > w[1].dot(a0), "out-of-order vertices: {:?} then {:?}", w[0], w[1]);
+        }
     }
 }
