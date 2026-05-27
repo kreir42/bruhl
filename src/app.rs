@@ -42,6 +42,8 @@ impl eframe::App for GlobeTilerApp {
             ui.horizontal(|ui| {
                 ui.label("Globe Tiler");
                 ui.separator();
+                ui.checkbox(&mut self.show_graticule, "Graticule");
+                ui.separator();
                 let readout = match self.last_hit {
                     Some(hit) => {
                         let (lat, lon) = unit_to_lat_lon(hit.point);
@@ -50,8 +52,6 @@ impl eframe::App for GlobeTilerApp {
                     None => "Cursor: off globe".to_owned(),
                 };
                 ui.monospace(readout);
-                ui.separator();
-                ui.checkbox(&mut self.show_graticule, "Graticule");
             });
         });
 
