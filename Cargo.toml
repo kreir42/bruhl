@@ -1,0 +1,24 @@
+[package]
+name = "globe_tiler"
+version = "0.1.0"
+edition = "2024"
+description = "Graphical editor for partitioning a sphere into labeled polyareas, exporting GeoJSON."
+readme = "README.md"
+
+[dependencies]
+anyhow = "1.0.102"
+bytemuck = { version = "1.25.0", features = ["derive"] }
+eframe = { version = "0.34.2", default-features = false, features = ["default_fonts", "wayland", "wgpu", "x11"] }
+egui = "0.34.2"
+geojson = "1.0.0"
+geojson-antimeridian-cut = "0.1.0-alpha.1"
+glam = "0.33.0"
+kiddo = "5.3.1"
+rfd = "0.17.2"
+ron = "0.12.1"
+serde = { version = "1.0.228", features = ["derive"] }
+slotmap = "1.1.1"
+thiserror = "2.0.18"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+wgpu = "29"
