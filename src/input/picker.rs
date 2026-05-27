@@ -12,7 +12,6 @@ pub fn cursor_to_sphere(cursor_in_rect: egui::Pos2, rect: egui::Rect, camera: &C
     let width = rect.width() as f64;
     let height = rect.height() as f64;
     if width <= 0.0 || height <= 0.0 {
-        //TODO? replaceable with debug_assert?
         return None;
     }
     let aspect = width / height;
@@ -40,8 +39,12 @@ pub fn cursor_to_sphere(cursor_in_rect: egui::Pos2, rect: egui::Rect, camera: &C
         return None; //ray misses the sphere
     }
     let t = -b - disc.sqrt(); //minus to get the closest hit
+    debug_assert!(
+        t > 0.0,
+        "Sphere is behind the camera: eye should be outside the unit sphere and aimed at the origin"
+    );
     if t <= 0.0 {
-        return None; //sphere is behind the camera; TODO? replace with debug_assert?
+        return None;
     }
     let point = (origin + dir * t).normalize(); //coordinates of intersection point
     Some(SphereHit { point })
