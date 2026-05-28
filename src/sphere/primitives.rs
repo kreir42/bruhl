@@ -90,6 +90,84 @@ pub fn point_on_arc(p: DVec3, a0: DVec3, a1: DVec3, eps: f64) -> bool {
     spherical_distance(p, closest) < eps
 }
 
+//test if p lies strictly inside the spherical polygon defined by boundary, via parity ray-casting
+//convention: boundary is a closed cycle, traversed with the polygon's interior on the LEFT, implicitely closed
+//algorithm: pick a reference r in the EXTERIOR (a small offset to the RIGHT of the first usable edge's midpoint), then cast the great-circle arc from p toward r and count its crossings with boundary edges. odd number of crossings means p is INSIDE the polygon; even means OUTSIDE
+//behavior is unspecified if p lies on the boundary or if the ray p->r passes exactly through a polygon vertex
+pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
+    let n = boundary.len();
+    if n < 3 {
+        return false; //TODO? debug_assert instead?
+    }
+    let delta = 1e-3_f64; //the reference offset must be far enough from the boundary that f64 cross-product noise can't push the intersection past it, yet small enough not to wrap around to another part of the boundary
+    let eps_sq = f64::EPSILON * f64::EPSILON;
+    //generate reference point r
+    let mut r_opt: Option<DVec3> = None;
+    for i in 0..n {
+        let a = boundary[i];
+        let b = boundary[(i + 1) % n];
+        let cross = a.cross(b);
+        let cross_len_sq = cross.length_squared();
+        let mid_unnorm = a + b;
+        let mid_len_sq = mid_unnorm.length_squared();
+        if cross_len_sq <= eps_sq || mid_len_sq <= eps_sq {
+            //edge endpoints coincident or antipodal: edge ill-defined, skip; TODO? debug_assert to check all edges are well defined instead and skip the loop?
+            continue;
+        }
+        let mid = mid_unnorm / mid_len_sq.sqrt();
+        let right_dir = -cross / cross_len_sq.sqrt();
+        r_opt = Some(mid * delta.cos() + right_dir * delta.sin());
+        break;
+    }
+    let Some(r) = r_opt else { return false };
+    //cast a ray from p to r
+    let n_ray = p.cross(r);
+    if n_ray.length_squared() <= eps_sq {
+        //p coincident with r or its antipode: the arc is undefined; TODO: if the antipode case, not necessarily false->pick another r? use a composite great arc?
+        return false;
+    }
+    //count number of crossings
+    let mut crossings: u32 = 0;
+    for i in 0..n {
+        let a = boundary[i];
+        let b = boundary[(i + 1) % n];
+        let n_edge = a.cross(b); //normal to the edge's great circle
+        if n_edge.length_squared() <= eps_sq {
+            continue; //TODO? debug_assert?
+        }
+        let i_raw = n_ray.cross(n_edge); //intersection of the two great-circle planes
+        if i_raw.length_squared() <= eps_sq {
+            continue; //TODO? debug_assert?
+        }
+        let i_hat = i_raw.normalize(); //+-i_hat are the two intersections
+        let cos_edge = a.dot(b);
+        for candidate in [i_hat, -i_hat] {
+            if candidate.dot(a) < cos_edge || candidate.dot(b) < cos_edge {
+                //not on the short arc of edge a->b (these are not nearly-antipodal so the dot test is fine)
+                continue;
+            }
+            //check if lies on the short arc of p->r via cross-product test (robust for nearly-antipodal p and r)
+            if p.cross(candidate).dot(n_ray) <= 0.0 || candidate.cross(r).dot(n_ray) <= 0.0{
+                continue;
+            }
+            crossings += 1;
+        }
+    }
+    crossings % 2 == 1
+}
+
+//bearing of great circle arc from v to neighbor, in radians, measured clockwise from local north, in range: (-PI, PI]; undefined at the poles
+pub fn azimuth_at_vertex(v: DVec3, neighbor: DVec3) -> f64 {
+    //TODO? check points not antipodes?
+    let north_axis = DVec3::new(0.0, 1.0, 0.0);
+    let east_dir = north_axis.cross(v); //tangent at v in the increasing-longitude direction; |east_dir| = sqrt(1 - v.y^2)
+    let north_dir = north_axis - v.y * v; //tangent at v in the increasing-latitude direction; same magnitude as east_dir
+    let tangent = neighbor - neighbor.dot(v) * v; //projection of neighbor onto the tangent plane at v
+    let t_east = tangent.dot(east_dir);
+    let t_north = tangent.dot(north_dir);
+    t_east.atan2(t_north)
+}
+
 //densify a shorter great-circle arc into a polyline whose every chord's deviation from the true arc is at most max_dev_rad
 //deviation is measured as the 3D sagitta (see https://en.wikipedia.org/wiki/Sagitta_(geometry)) = 1 - cos(d/2) of the chord (treated as a small-angle radian)
 //returns endpoints plus any interior vertices, in order
@@ -102,7 +180,10 @@ pub fn arc_densify(a0: DVec3, a1: DVec3, max_dev_rad: f64) -> Vec<DVec3> {
 fn densify_recurse(a0: DVec3, a1: DVec3, max_dev_rad: f64, out: &mut Vec<DVec3>) {
     let sum = a0 + a1;
     let sum_len_sq = sum.length_squared();
-    debug_assert!(sum_len_sq > 1e-20, "arc_densify: endpoints are antipodal or nearly so, midpoint not defined");
+    debug_assert!(
+        sum_len_sq > 1e-20,
+        "arc_densify: endpoints are antipodal or nearly so, midpoint not defined"
+    );
     let d = spherical_distance(a0, a1);
     let sagitta = 1.0 - (d * 0.5).cos();
     if sagitta <= max_dev_rad {
@@ -516,6 +597,230 @@ mod tests {
         let loose = arc_densify(a0, a1, 1e-2).len();
         let tight = arc_densify(a0, a1, 1e-5).len();
         assert!(tight > loose, "tighter tolerance should add vertices: loose={loose} tight={tight}");
+    }
+
+    //point_in_spherical_polygon (pip)
+
+    //helper: build a small CCW ring around (1,0,0), its interior a small island face at +X
+    fn small_ring_ccw_at_plus_x() -> Vec<DVec3> {
+        //N, W, S, E corners of a diamond; going N->W->S->E
+        vec![
+            lat_lon_to_unit(0.1, 0.0),  //N
+            lat_lon_to_unit(0.0, -0.1), //W
+            lat_lon_to_unit(-0.1, 0.0), //S
+            lat_lon_to_unit(0.0, 0.1),  //E
+        ]
+    }
+    //the same boundary edges traversed in reverse: a big face whose interior contains everything except the small ring
+    fn small_ring_cw_at_plus_x() -> Vec<DVec3> {
+        let mut v = small_ring_ccw_at_plus_x();
+        v.reverse();
+        v
+    }
+
+    #[test]
+    fn pip_center_inside_small_ccw_ring() {
+        let boundary = small_ring_ccw_at_plus_x();
+        let center = DVec3::new(1.0, 0.0, 0.0);
+        assert!(point_in_spherical_polygon(center, &boundary));
+    }
+
+    #[test]
+    fn pip_far_points_outside_small_ccw_ring() {
+        let boundary = small_ring_ccw_at_plus_x();
+        let antipode = DVec3::new(-1.0, 0.0, 0.0);
+        assert!(!point_in_spherical_polygon(antipode, &boundary));
+        let north_pole = DVec3::new(0.0, 1.0, 0.0);
+        assert!(!point_in_spherical_polygon(north_pole, &boundary));
+        let south_pole = DVec3::new(0.0, -1.0, 0.0);
+        assert!(!point_in_spherical_polygon(south_pole, &boundary));
+    }
+
+    #[test]
+    fn pip_just_inside_boundary_is_inside() {
+        let boundary = small_ring_ccw_at_plus_x();
+        //pick an edge midpoint and step slightly to its left
+        let a = boundary[0];
+        let b = boundary[1];
+        let mid = (a + b).normalize();
+        let left = a.cross(b).normalize();
+        let p = (mid * 1e-4_f64.cos() + left * 1e-4_f64.sin()).normalize();
+        assert!(point_in_spherical_polygon(p, &boundary));
+    }
+
+    #[test]
+    fn pip_just_outside_boundary_is_outside() {
+        let boundary = small_ring_ccw_at_plus_x();
+        let a = boundary[1];
+        let b = boundary[2];
+        let mid = (a + b).normalize();
+        let left = a.cross(b).normalize();
+        //step slightly to the RIGHT (= exterior side)
+        let p = (mid * 1e-4_f64.cos() - left * 1e-4_f64.sin()).normalize();
+        assert!(!point_in_spherical_polygon(p, &boundary));
+    }
+
+    //the big ocean/small island case: a boundary near the equator wraps a tiny "island" outside its interior, leaving the rest of the sphere (including both poles) inside. a winding-angle approach would mis-classify a pole here but ray-casting should handle it correctly
+    #[test]
+    fn pip_polygon_covering_most_of_sphere_includes_pole() {
+        let boundary = small_ring_cw_at_plus_x();
+        let north_pole = DVec3::new(0.0, 1.0, 0.0);
+        let south_pole = DVec3::new(0.0, -1.0, 0.0);
+        let antipode = DVec3::new(-1.0, 0.0, 0.0);
+        assert!(
+            point_in_spherical_polygon(north_pole, &boundary),
+            "north pole should be inside the big-ocean polygon"
+        );
+        assert!(
+            point_in_spherical_polygon(south_pole, &boundary),
+            "south pole should be inside the big-ocean polygon"
+        );
+        assert!(
+            point_in_spherical_polygon(antipode, &boundary),
+            "antipode of +X should be inside the big-ocean polygon"
+        );
+        //the small island at +X is the EXTERIOR of this polygon
+        let island = DVec3::new(1.0, 0.0, 0.0);
+        assert!(
+            !point_in_spherical_polygon(island, &boundary),
+            "the small island should be outside the big-ocean polygon"
+        );
+    }
+
+    #[test]
+    fn pip_orientation_reversed_swaps_inside_outside() {
+        //the same edges traversed two ways must agree exactly on which side each test point is on
+        let ccw = small_ring_ccw_at_plus_x();
+        let cw = small_ring_cw_at_plus_x();
+        for &p in &[
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(-1.0, 0.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+            DVec3::new(0.0, -1.0, 0.0),
+            lat_lon_to_unit(0.5, 0.5),
+            lat_lon_to_unit(-0.05, 0.03),
+        ] {
+            assert_ne!(
+                point_in_spherical_polygon(p, &ccw),
+                point_in_spherical_polygon(p, &cw),
+                "point {p:?} classified consistently for both orientations - one should be inside, the other outside"
+            );
+        }
+    }
+
+    #[test]
+    fn pip_handles_non_convex_polygon() {
+        //an L-shape near (1,0,0)
+        let boundary = vec![
+            lat_lon_to_unit(-0.2, -0.2), //SW outer
+            lat_lon_to_unit(-0.2, 0.2),  //SE outer
+            lat_lon_to_unit(0.05, 0.2),  //east side, half-height (start of notch)
+            lat_lon_to_unit(0.05, 0.05), //inner corner of notch
+            lat_lon_to_unit(0.2, 0.05),  //top of arm
+            lat_lon_to_unit(0.2, -0.2),  //NW outer
+        ];
+        //inside the foot of the L
+        assert!(point_in_spherical_polygon(lat_lon_to_unit(-0.1, 0.0), &boundary));
+        //inside the arm of the L
+        assert!(point_in_spherical_polygon(lat_lon_to_unit(0.1, -0.1), &boundary));
+        //inside the notched-out area - exterior
+        assert!(!point_in_spherical_polygon(lat_lon_to_unit(0.15, 0.15), &boundary));
+        //far outside
+        assert!(!point_in_spherical_polygon(DVec3::new(-1.0, 0.0, 0.0), &boundary));
+    }
+
+    #[test]
+    fn pip_rejects_degenerate_boundary() {
+        assert!(!point_in_spherical_polygon(DVec3::new(1.0, 0.0, 0.0), &[]));
+        let one = vec![lat_lon_to_unit(0.0, 0.0)];
+        assert!(!point_in_spherical_polygon(DVec3::new(1.0, 0.0, 0.0), &one));
+        let two = vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.1, 0.0)];
+        assert!(!point_in_spherical_polygon(DVec3::new(1.0, 0.0, 0.0), &two));
+    }
+
+    //azimuth_at_vertex
+    #[test]
+    fn azimuth_north_is_zero() {
+        let v = DVec3::new(1.0, 0.0, 0.0);
+        let n = lat_lon_to_unit(0.01, 0.0);
+        assert!(azimuth_at_vertex(v, n).abs() < 1e-12);
+    }
+
+    #[test]
+    fn azimuth_east_is_half_pi() {
+        let v = DVec3::new(1.0, 0.0, 0.0);
+        let e = lat_lon_to_unit(0.0, 0.01);
+        assert!((azimuth_at_vertex(v, e) - FRAC_PI_2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn azimuth_south_is_pi() {
+        let v = DVec3::new(1.0, 0.0, 0.0);
+        let s = lat_lon_to_unit(-0.01, 0.0);
+        assert!((azimuth_at_vertex(v, s) - PI).abs() < 1e-12);
+    }
+
+    #[test]
+    fn azimuth_west_is_neg_half_pi() {
+        let v = DVec3::new(1.0, 0.0, 0.0);
+        let w = lat_lon_to_unit(0.0, -0.01);
+        assert!((azimuth_at_vertex(v, w) + FRAC_PI_2).abs() < 1e-12);
+    }
+
+    //helper: return point at angular distance delta from v along the geodesic with bearing (clockwise from north)
+    fn neighbor_along_bearing(v: DVec3, bearing: f64, delta: f64) -> DVec3 {
+        let north_axis = DVec3::new(0.0, 1.0, 0.0);
+        let east_unit = north_axis.cross(v).normalize();
+        let north_unit = (north_axis - v.y * v).normalize();
+        let tangent = north_unit * bearing.cos() + east_unit * bearing.sin();
+        v * delta.cos() + tangent * delta.sin()
+    }
+
+    #[test]
+    fn azimuth_regular_polygon_matches_constructed_bearings() {
+        //six neighbors placed exactly along geodesics with bearings 0, PI/3, ..., 5*PI/3 from (1,0,0)
+        //azimuth_at_vertex should recover each bearing in range (-PI, PI]
+        let v = DVec3::new(1.0, 0.0, 0.0);
+        let delta = 0.01_f64;
+        let mut neighbors: Vec<(f64, DVec3)> = (0..6)
+            .map(|k| {
+                let b = k as f64 * std::f64::consts::TAU / 6.0;
+                (b, neighbor_along_bearing(v, b, delta))
+            })
+            .collect();
+        for &(expected, n) in &neighbors {
+            let measured = azimuth_at_vertex(v, n);
+            let wrapped = if expected > PI { expected - std::f64::consts::TAU } else { expected };
+            assert!(
+                (wrapped - measured).abs() < 1e-12,
+                "bearing {expected}: expected {wrapped}, got {measured}"
+            );
+        }
+        //sorting by measured azimuth must preserve the cyclic order around v
+        neighbors.sort_by(|a, b| azimuth_at_vertex(v, a.1).partial_cmp(&azimuth_at_vertex(v, b.1)).unwrap());
+        for w in neighbors.windows(2) {
+            let mut d = w[1].0 - w[0].0;
+            while d < 0.0 {
+                d += std::f64::consts::TAU;
+            }
+            while d >= std::f64::consts::TAU {
+                d -= std::f64::consts::TAU;
+            }
+            assert!(
+                (d - std::f64::consts::TAU / 6.0).abs() < 1e-12,
+                "neighbors not in cyclic order after sorting by azimuth"
+            );
+        }
+    }
+
+    #[test]
+    fn azimuth_consistent_at_arbitrary_vertex() {
+        //at a non-pole vertex, the same bearing-based construction should round-trip exactly
+        let v = lat_lon_to_unit(0.4, -1.2);
+        for bearing in [0.0, FRAC_PI_4, FRAC_PI_2, 1.3, PI - 0.01, -FRAC_PI_2, -2.5] {
+            let n = neighbor_along_bearing(v, bearing, 0.01);
+            assert!((azimuth_at_vertex(v, n) - bearing).abs() < 1e-12, "bearing {bearing}");
+        }
     }
 
     #[test]
