@@ -42,7 +42,7 @@ pub struct Edge {
 
 #[derive(Debug, Clone)]
 pub struct Face {
-    pub boundary_he: Option<HalfEdgeId>, //a half-edge on this face's boundary, or None for a whole-sphere face
+    pub boundaries: Vec<HalfEdgeId>, //one half-edge per boundary cycle; empty for the whole-sphere face
     pub label: Option<LabelId>,
 }
 

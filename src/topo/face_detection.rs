@@ -1,44 +1,78 @@
 use crate::{
-    sphere::primitives::azimuth_at_vertex,
-    topo::graph::{Face, Graph, HalfEdgeId, VertexId},
+    sphere::primitives::{azimuth_at_vertex, point_in_spherical_polygon},
+    topo::graph::{Face, FaceId, Graph, HalfEdgeId, VertexId},
 };
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 
+const INTERIOR_OFFSET: f64 = 1e-3; //angular nudge off a boundary edge into the face on its left; matches the reference-point offset in point_in_spherical_polygon
+
 impl Graph {
     //recompute next pointers and face assignment from scratch after a topology change
-    //at each vertex the outgoing half-edges are ordered by azimuth, clockwise from north. for an incoming half-edge h ending at v, the next boundary half-edge is the outgoing half-edge at v immediately clockwise from twin(h), i.e. the next-greater azimuth, wrapping around. this keeps each face's interior on its left, matching the convention of point_in_spherical_polygon. each next-cycle is one face. an edgeless graph is the single whole-sphere face
-    //current limitation: a face bounded by several disjoint cycles (a disconnected component, or a face with holes) is reported here as one face per cycle. Merging cycles into faces-with-holes is deferred to the containment work in M5.
+    //at each vertex the outgoing half-edges are ordered by azimuth, clockwise from north. for an incoming half-edge h ending at v, the next boundary half-edge is the outgoing half-edge at v immediately clockwise from twin(h), i.e. the next-greater azimuth, wrapping around. this keeps each face's interior on its left, matching the convention of point_in_spherical_polygon. an edgeless graph is the single whole-sphere face
+    //a face may be bounded by several disjoint cycles. cycles are merged into faces by a containment signature: a representative point just inside each cycle is tested against every cycle's ring via point_in_spherical_polygon. the resulting membership vector is constant across a face and distinct between faces, so cycles sharing a signature bound the same face
     pub(crate) fn detect_faces(&mut self) {
         self.recompute_next();
         self.faces.clear();
         if self.half_edges.is_empty() {
             self.faces.insert(Face {
-                boundary_he: None,
+                boundaries: Vec::new(),
                 label: None,
             });
             return;
         }
+        //enumerate the next-cycles. each is a candidate boundary component
+        let mut cycle_starts: Vec<HalfEdgeId> = Vec::new();
+        let mut cycle_rings: Vec<Vec<DVec3>> = Vec::new();
+        let mut cycle_members: Vec<Vec<HalfEdgeId>> = Vec::new();
         let mut visited: HashSet<HalfEdgeId> = HashSet::new();
-        let starts: Vec<HalfEdgeId> = self.half_edges.keys().collect();
-        for start in starts {
+        for start in self.half_edges.keys() {
             if visited.contains(&start) {
                 continue;
             }
-            let face = self.faces.insert(Face {
-                boundary_he: Some(start),
-                label: None,
-            });
+            let mut members = Vec::new();
+            let mut ring = Vec::new();
             let mut h = start;
             loop {
                 visited.insert(h);
-                self.half_edges[h].face = face;
+                members.push(h);
+                ring.push(self.vertex_position(self.half_edges[h].origin));
                 h = self.half_edges[h].next;
                 if h == start {
                     break;
                 }
             }
+            cycle_starts.push(start);
+            cycle_rings.push(ring);
+            cycle_members.push(members);
         }
+        //choose a point just inside each cycle (to the left of its first edge). used to probe containment
+        let reps: Vec<DVec3> = cycle_starts.iter().map(|&start| self.interior_point(start)).collect();
+        //group cycles by their containment signature. cycles bounding the same face share a representative-membership vector
+        let mut by_signature: HashMap<Vec<bool>, FaceId> = HashMap::new();
+        for (i, &start) in cycle_starts.iter().enumerate() {
+            let signature: Vec<bool> = cycle_rings.iter().map(|ring| point_in_spherical_polygon(reps[i], ring)).collect();
+            let face = *by_signature.entry(signature).or_insert_with(|| {
+                self.faces.insert(Face {
+                    boundaries: Vec::new(),
+                    label: None,
+                })
+            });
+            self.faces[face].boundaries.push(start);
+            for &h in &cycle_members[i] {
+                self.half_edges[h].face = face;
+            }
+        }
+    }
+
+    //a unit vector INTERIOR_OFFSET to the left of half-edge h's arc, i.e. just inside the face h bounds
+    fn interior_point(&self, h: HalfEdgeId) -> DVec3 {
+        //TODO? debug_assert h edgepoints are well-defined?
+        let a = self.vertex_position(self.half_edges[h].origin);
+        let b = self.vertex_position(self.half_edges[self.half_edges[h].twin].origin);
+        let left_dir = a.cross(b).normalize(); //a x b points to the left of the directed arc a->b
+        let mid = (a + b).normalize();
+        mid * INTERIOR_OFFSET.cos() + left_dir * INTERIOR_OFFSET.sin()
     }
 
     fn recompute_next(&mut self) {
@@ -90,6 +124,16 @@ mod tests {
         g
     }
 
+    //add a small triangle of angular half-extent size centered on (clat, clon). the three edges close one cycle
+    fn add_triangle(g: &mut Graph, clat: f64, clon: f64, size: f64) {
+        let a = g.add_vertex(lat_lon_to_unit(clat + size, clon));
+        let b = g.add_vertex(lat_lon_to_unit(clat - 0.5 * size, clon - 0.9 * size));
+        let c = g.add_vertex(lat_lon_to_unit(clat - 0.5 * size, clon + 0.9 * size));
+        g.add_edge(a, b).unwrap();
+        g.add_edge(b, c).unwrap();
+        g.add_edge(c, a).unwrap();
+    }
+
     #[test]
     fn triangle_yields_two_faces() {
         let g = triangle();
@@ -124,7 +168,8 @@ mod tests {
     fn every_face_cycle_closes() {
         let g = triangle();
         for (fid, face) in g.faces.iter() {
-            let start = face.boundary_he.expect("a triangle's faces have boundaries");
+            assert_eq!(face.boundaries.len(), 1, "a triangle's faces are each a single cycle");
+            let start = face.boundaries[0];
             let mut h = start;
             let mut steps = 0;
             loop {
@@ -148,7 +193,7 @@ mod tests {
         g.add_edge(a, b).unwrap();
         assert_eq!(g.face_count(), 1);
         //the single face's boundary walks both half-edges and returns
-        let start = g.faces.values().next().unwrap().boundary_he.unwrap();
+        let start = g.faces.values().next().unwrap().boundaries[0];
         let mut h = start;
         let mut steps = 0;
         loop {
@@ -186,5 +231,63 @@ mod tests {
         assert_eq!(g.face_count(), 2);
         g.remove_edge(closing).unwrap();
         assert_eq!(g.face_count(), 1, "reopening the triangle merges the two faces back into one");
+    }
+
+    #[test]
+    fn nested_triangles_yield_a_face_with_a_hole() {
+        //a big triangle with a small one strictly inside it
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        add_triangle(&mut g, 0.0, 0.0, 0.05);
+        assert_eq!(g.half_edges.len(), 12);
+        assert_eq!(
+            g.face_count(),
+            3,
+            "two nested rings split the sphere into inner disk, annulus, and outer region"
+        );
+        //exactly one face is bounded by two cycles (the outer ring and the hole); the other two are bounded by single cycles
+        let mut two_cycle_faces = 0;
+        for face in g.faces.values() {
+            assert!(matches!(face.boundaries.len(), 1 | 2), "a face here is bounded by one or two cycles");
+            if face.boundaries.len() == 2 {
+                two_cycle_faces += 1;
+            }
+        }
+        assert_eq!(two_cycle_faces, 1, "the annulus is the single face bounded by two cycles");
+    }
+
+    #[test]
+    fn disconnected_triangles_share_one_exterior_face() {
+        //two triangles far apart (near +X and near -X): two interior facess plus the single shared exterior
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.1);
+        add_triangle(&mut g, 0.0, std::f64::consts::PI, 0.1);
+        assert_eq!(g.face_count(), 3, "two disconnected triangles share one exterior face");
+        let mut two_cycle_faces = 0;
+        for face in g.faces.values() {
+            if face.boundaries.len() == 2 {
+                two_cycle_faces += 1;
+            }
+        }
+        assert_eq!(two_cycle_faces, 1, "the shared exterior is bounded by one cycle around each triangle");
+    }
+
+    #[test]
+    fn merged_faces_keep_consistent_half_edge_pointers() {
+        //every half-edge of a multi-cycle face must point at a live face, and next must stay within it
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        add_triangle(&mut g, 0.0, 0.0, 0.05);
+        for (id, he) in g.half_edges.iter() {
+            assert!(g.faces.contains_key(he.face));
+            assert_eq!(g.half_edges[he.next].face, he.face, "next stays on the same face");
+            assert_eq!(g.half_edges[he.twin].twin, id, "twin involution");
+        }
+        //each cycle listed in a face's boundaries actually belongs to that face
+        for (fid, face) in g.faces.iter() {
+            for &start in &face.boundaries {
+                assert_eq!(g.half_edges[start].face, fid);
+            }
+        }
     }
 }
