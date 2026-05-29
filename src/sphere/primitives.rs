@@ -147,7 +147,7 @@ pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
                 continue;
             }
             //check if lies on the short arc of p->r via cross-product test (robust for nearly-antipodal p and r)
-            if p.cross(candidate).dot(n_ray) <= 0.0 || candidate.cross(r).dot(n_ray) <= 0.0{
+            if p.cross(candidate).dot(n_ray) <= 0.0 || candidate.cross(r).dot(n_ray) <= 0.0 {
                 continue;
             }
             crossings += 1;

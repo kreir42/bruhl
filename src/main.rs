@@ -2,6 +2,7 @@ pub mod app;
 pub mod input;
 pub mod render;
 pub mod sphere;
+pub mod topo;
 
 use crate::app::GlobeTilerApp;
 use anyhow::Result;
