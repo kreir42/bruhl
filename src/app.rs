@@ -56,8 +56,11 @@ impl GlobeTilerApp {
     }
 
     //resolve what the cursor is currently snapped to, given the latest sphere hit
-    fn current_snap(&self) -> Option<SnapTarget> {
+    fn current_snap(&self, disable_snap: bool) -> Option<SnapTarget> {
         let hit = self.last_hit?;
+        if disable_snap {
+            return Some(SnapTarget::Empty(hit.point));
+        }
         Some(resolve_snap(
             &self.editor.graph,
             &self.editor.vertex_index,
@@ -112,13 +115,15 @@ impl eframe::App for GlobeTilerApp {
                 }
             }
             self.last_hit = response.hover_pos().and_then(|p| cursor_to_sphere(p, rect, &self.camera));
+            //holding Ctrl while adding suppresses snapping, so a click lands exactly under the cursor
+            let disable_snap = self.editor.tool == Tool::Add && ui.input(|i| i.modifiers.ctrl);
             //a clean left-click drives the active tool; re-resolve afterwards so hover/preview reflect any edit
-            let mut snap = self.current_snap();
+            let mut snap = self.current_snap(disable_snap);
             if response.clicked()
                 && let Some(target) = snap
             {
                 self.editor.on_click(target);
-                snap = self.current_snap();
+                snap = self.current_snap(disable_snap);
             }
             //hover highlight and add tool preview from the current snap target
             let (hovered_vertex, hovered_edge) = match snap {
