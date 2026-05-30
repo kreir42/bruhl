@@ -1,7 +1,32 @@
+pub mod arcs;
 pub mod camera;
 pub mod globe;
 pub mod graticule;
+pub mod vertices;
 
+pub use arcs::{ArcRenderResources, ArcRendererCallback};
 pub use camera::Camera;
 pub use globe::{GlobeRenderResources, GlobeRendererCallback};
 pub use graticule::{GraticuleRenderResources, GraticuleRendererCallback};
+pub use vertices::{VertexRenderResources, VertexRendererCallback};
+
+//validation of every WGSL shader: parse + type-check with the same naga that wgpu 29 uses, so syntax and type errors are caught on cargo test
+#[cfg(test)]
+mod shader_tests {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    fn validate(name: &str, src: &str) {
+        let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name} failed to parse:\n{}", e.emit_to_string(src)));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} failed validation: {e:?}"));
+    }
+
+    #[test]
+    fn all_wgsl_shaders_parse_and_validate() {
+        validate("globe.wgsl", include_str!("globe.wgsl"));
+        validate("graticule.wgsl", include_str!("graticule.wgsl"));
+        validate("arcs.wgsl", include_str!("arcs.wgsl"));
+        validate("vertices.wgsl", include_str!("vertices.wgsl"));
+    }
+}

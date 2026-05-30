@@ -1,7 +1,12 @@
 use crate::{
-    input::{SphereHit, cursor_to_sphere},
-    render::{Camera, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources, GraticuleRendererCallback, globe::default_light_dir},
+    editor::{Editor, Tool},
+    input::{DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, cursor_to_sphere, resolve_snap},
+    render::{
+        ArcRenderResources, ArcRendererCallback, Camera, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources,
+        GraticuleRendererCallback, VertexRenderResources, VertexRendererCallback, arcs, globe::default_light_dir, vertices,
+    },
     sphere::primitives::unit_to_lat_lon,
+    ui,
 };
 use eframe::{egui, egui_wgpu};
 use std::{f64::consts::FRAC_PI_2, sync::Arc};
@@ -14,30 +19,59 @@ const PITCH_LIMIT: f64 = FRAC_PI_2 - 0.01; //to avoid gimbal flip
 const GRATICULE_COLOR: [f32; 4] = [0.75, 0.88, 1.0, 0.35];
 
 pub struct GlobeTilerApp {
+    editor: Editor,
     camera: Camera,
     last_hit: Option<SphereHit>,
     show_graticule: bool,
+    //numbers of valid vertices currently uploaded to each static buffer
+    arc_static_count: u32,
+    vertex_static_count: u32,
 }
 
 impl GlobeTilerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let wgpu = cc.wgpu_render_state.as_ref().expect("eframe was started without the wgpu backend");
-        let globe = Arc::new(GlobeRenderResources::new(&wgpu.device, wgpu.target_format));
-        let graticule = Arc::new(GraticuleRenderResources::new(&wgpu.device, wgpu.target_format));
         let mut renderer = wgpu.renderer.write();
-        renderer.callback_resources.insert(globe);
-        renderer.callback_resources.insert(graticule);
+        renderer
+            .callback_resources
+            .insert(Arc::new(GlobeRenderResources::new(&wgpu.device, wgpu.target_format)));
+        renderer
+            .callback_resources
+            .insert(Arc::new(GraticuleRenderResources::new(&wgpu.device, wgpu.target_format)));
+        renderer
+            .callback_resources
+            .insert(Arc::new(ArcRenderResources::new(&wgpu.device, wgpu.target_format)));
+        renderer
+            .callback_resources
+            .insert(Arc::new(VertexRenderResources::new(&wgpu.device, wgpu.target_format)));
         drop(renderer);
         Self {
+            editor: Editor::new(),
             camera: Camera::default(),
             last_hit: None,
             show_graticule: true,
+            arc_static_count: 0,
+            vertex_static_count: 0,
         }
+    }
+
+    //resolve what the cursor is currently snapped to, given the latest sphere hit
+    fn current_snap(&self) -> Option<SnapTarget> {
+        let hit = self.last_hit?;
+        Some(resolve_snap(
+            &self.editor.graph,
+            &self.editor.vertex_index,
+            &self.editor.edge_index,
+            hit.point,
+            DEFAULT_SNAP_RADIUS_RAD,
+        ))
     }
 }
 
 impl eframe::App for GlobeTilerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui::handle_tool_shortcuts(ui.ctx(), &mut self.editor);
+        ui::show_toolbar(ui, &mut self.editor);
         egui::Panel::bottom("status_bar").resizable(false).show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Globe Tiler");
@@ -52,6 +86,10 @@ impl eframe::App for GlobeTilerApp {
                     None => "Cursor: off globe".to_owned(),
                 };
                 ui.monospace(readout);
+                if self.editor.tool == Tool::Add && self.editor.add_previous().is_some() {
+                    ui.separator();
+                    ui.label("chaining: click to extend, Esc to end");
+                }
             });
         });
 
@@ -59,7 +97,7 @@ impl eframe::App for GlobeTilerApp {
             let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
             let rect = response.rect;
             painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(8, 10, 16)); //dark background
-            //panning with dragging
+            //left-drag rotates the camera
             if response.dragged_by(egui::PointerButton::Primary) {
                 let delta = response.drag_delta();
                 self.camera.yaw += delta.x as f64 / PIXELS_PER_RADIAN;
@@ -67,21 +105,55 @@ impl eframe::App for GlobeTilerApp {
                 self.camera.pitch = self.camera.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
             }
             if response.hovered() {
-                //zooming with scroll
                 let scroll_y = ui.input(|i| i.smooth_scroll_delta.y) as f64;
                 if scroll_y != 0.0 {
                     let factor = (-scroll_y * ZOOM_SENSITIVITY).exp();
                     self.camera.distance = (self.camera.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
                 }
             }
-            self.last_hit = response.hover_pos().and_then(|p| cursor_to_sphere(p, rect, &self.camera)); //ray-cast mouse over sphere for later display
-
+            self.last_hit = response.hover_pos().and_then(|p| cursor_to_sphere(p, rect, &self.camera));
+            //a clean left-click drives the active tool; re-resolve afterwards so hover/preview reflect any edit
+            let mut snap = self.current_snap();
+            if response.clicked()
+                && let Some(target) = snap
+            {
+                self.editor.on_click(target);
+                snap = self.current_snap();
+            }
+            //hover highlight and add tool preview from the current snap target
+            let (hovered_vertex, hovered_edge) = match snap {
+                Some(SnapTarget::Vertex(v)) => (Some(v), None),
+                Some(SnapTarget::Edge { id, .. }) => (None, Some(id)),
+                _ => (None, None),
+            };
+            let preview = snap.and_then(|s| self.editor.preview(s));
+            let ghost_vertex = preview.and_then(|p| p.ghost_vertex);
+            let ghost_arc = preview.and_then(|p| p.ghost_arc);
+            //rebuild the static geometry buffers only when the graph changed
+            let dirty = self.editor.take_geometry_dirty();
+            let arc_static_upload = dirty.then(|| arcs::build_static(&self.editor.graph));
+            let vertex_static_upload = dirty.then(|| vertices::build_static(&self.editor.graph));
+            if let Some(v) = &arc_static_upload {
+                self.arc_static_count = v.len() as u32;
+            }
+            if let Some(v) = &vertex_static_upload {
+                self.vertex_static_count = v.len() as u32;
+            }
+            let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, ghost_arc);
+            let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, self.editor.selected, ghost_vertex);
+            //camera-derived shared uniforms
             let aspect = if rect.height() > 0.0 {
                 (rect.width() / rect.height()) as f64
             } else {
                 1.0
             };
-            let view_proj = self.camera.view_proj_f32(aspect); //projection matrix
+            let view_proj = self.camera.view_proj_f32(aspect);
+            let eye = self.camera.eye_f32();
+            let eye_dir = eye.normalize();
+            let horizon = 1.0 / eye.length().max(1.001);
+            let ppp = ui.ctx().pixels_per_point();
+            let viewport = glam::Vec2::new(rect.width() * ppp, rect.height() * ppp);
+            //globe first, then graticule, edges, and vertex sprites on top
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 GlobeRendererCallback {
@@ -90,17 +162,39 @@ impl eframe::App for GlobeTilerApp {
                 },
             ));
             if self.show_graticule {
-                let eye = self.camera.eye_f32(); //camera position
                 painter.add(egui_wgpu::Callback::new_paint_callback(
                     rect,
                     GraticuleRendererCallback {
                         view_proj,
-                        eye_dir: eye.normalize(),
+                        eye_dir,
                         eye_distance: eye.length(),
                         color: GRATICULE_COLOR,
                     },
                 ));
             }
+            painter.add(egui_wgpu::Callback::new_paint_callback(
+                rect,
+                ArcRendererCallback {
+                    view_proj,
+                    eye_dir,
+                    horizon,
+                    static_upload: arc_static_upload,
+                    static_count: self.arc_static_count,
+                    dynamic: arc_overlay,
+                },
+            ));
+            painter.add(egui_wgpu::Callback::new_paint_callback(
+                rect,
+                VertexRendererCallback {
+                    view_proj,
+                    eye_dir,
+                    horizon,
+                    viewport,
+                    static_upload: vertex_static_upload,
+                    static_count: self.vertex_static_count,
+                    dynamic: vertex_overlay,
+                },
+            ));
         });
     }
 }

@@ -62,32 +62,34 @@ fn point_on_short_arc(p: DVec3, a0: DVec3, a1: DVec3) -> bool {
     p.dot(a0) >= cos_d && p.dot(a1) >= cos_d //p is on the shorter arc iff its angles to both endpoints are <= the arc length (which is < PI)
 }
 
-//returns true if p lies within angular distance eps of the shorter great-circle arc from a0 to a1
-//for ~coincident endpoints, falls back to a distance test
-//for antipodal endpoints the arc is undefined and behavior is unspecified
-pub fn point_on_arc(p: DVec3, a0: DVec3, a1: DVec3, eps: f64) -> bool {
+//returns the nearest point of the shorter great-circle arc a0->a1 to point p
+pub fn nearest_point_on_arc(p: DVec3, a0: DVec3, a1: DVec3) -> DVec3 {
     let na = a0.cross(a1);
     let eps_sq = f64::EPSILON * f64::EPSILON;
     if na.length_squared() <= eps_sq {
-        //degenerate arc, return true if close enough
-        return spherical_distance(p, a0) < eps;
+        return a0; //arc ill-defined (endpoints coincident or antipodal); TODO? debug_assert?
     }
     let n_hat = na.normalize();
     //project p onto the plane of the great circle
     let p_in_plane = p - n_hat * p.dot(n_hat);
     if p_in_plane.length_squared() <= eps_sq {
-        //p is a pole of the great circle, equidistant (PI/2) from every point on it
-        return std::f64::consts::FRAC_PI_2 < eps;
+        return a0; //p is a pole of the great circle, equidistant (PI/2) from every point on it
     }
     let p_proj = p_in_plane.normalize();
-    let closest = if point_on_short_arc(p_proj, a0, a1) {
+    if point_on_short_arc(p_proj, a0, a1) {
         p_proj
-    } else if spherical_distance(p, a0) < spherical_distance(p, a1) {
+    } else if spherical_distance(p, a0) <= spherical_distance(p, a1) {
         a0
     } else {
         a1
-    };
-    spherical_distance(p, closest) < eps
+    }
+}
+
+//returns true if p lies within angular distance eps of the shorter great-circle arc from a0 to a1
+//for ~coincident endpoints, falls back to a distance test
+//for antipodal endpoints the arc is undefined and behavior is unspecified
+pub fn point_on_arc(p: DVec3, a0: DVec3, a1: DVec3, eps: f64) -> bool {
+    spherical_distance(p, nearest_point_on_arc(p, a0, a1)) < eps
 }
 
 //test if p lies strictly inside the spherical polygon defined by boundary, via parity ray-casting
@@ -517,6 +519,28 @@ mod tests {
         let p = lat_lon_to_unit(0.0, -1e-4);
         assert!(point_on_arc(p, a0, a1, 1e-3));
         assert!(!point_on_arc(p, a0, a1, 1e-5));
+    }
+
+    #[test]
+    fn nearest_point_on_arc_projects_interior_point() {
+        //a small equatorial arc; a point just north of its midpoint projects back to the midpoint
+        let a0 = lat_lon_to_unit(0.0, -0.3);
+        let a1 = lat_lon_to_unit(0.0, 0.3);
+        let p = lat_lon_to_unit(0.05, 0.0);
+        let got = nearest_point_on_arc(p, a0, a1);
+        let mid = lat_lon_to_unit(0.0, 0.0);
+        assert!((got - mid).length() < 1e-9, "expected midpoint {mid:?}, got {got:?}");
+        assert!((got.length() - 1.0).abs() < 1e-12, "result must be a unit vector");
+    }
+
+    #[test]
+    fn nearest_point_on_arc_clamps_past_endpoint() {
+        //a point beyond a1 along the great circle clamps to a1
+        let a0 = lat_lon_to_unit(0.0, 0.0);
+        let a1 = lat_lon_to_unit(0.0, 0.3);
+        let p = lat_lon_to_unit(0.0, 0.5);
+        let got = nearest_point_on_arc(p, a0, a1);
+        assert!((got - a1).length() < 1e-9, "expected endpoint {a1:?}, got {got:?}");
     }
 
     #[test]

@@ -2,7 +2,7 @@ use crate::sphere::primitives::{antipodal, arc_arc_intersect};
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
 
-const ANTIPODAL_EPS: f64 = 1e-9; //two endpoints closer than this in dot-space are treated as antipodal, and the great-circle arc between them is undefined
+pub const ANTIPODAL_EPS: f64 = 1e-9; //two endpoints closer than this in dot-space are treated as antipodal, and the great-circle arc between them is undefined
 
 new_key_type! {
     pub struct VertexId;
@@ -234,6 +234,44 @@ impl Graph {
         face.label = label;
         Ok(())
     }
+
+    //return number of edges incident to a vertex
+    pub fn vertex_degree(&self, v: VertexId) -> usize {
+        self.half_edges.values().filter(|he| he.origin == v).count()
+    }
+
+    //return edges incident to a vertex, in arbitrary but deterministic order
+    pub fn incident_edges(&self, v: VertexId) -> Vec<EdgeId> {
+        let mut edges: Vec<EdgeId> = self.half_edges.values().filter(|he| he.origin == v).map(|he| he.edge).collect();
+        edges.sort_unstable();
+        edges
+    }
+
+    //return the two endpoint vertices of an edge
+    pub fn edge_vertices(&self, e: EdgeId) -> (VertexId, VertexId) {
+        let [h0, h1] = self.edges[e].half_edges;
+        (self.half_edges[h0].origin, self.half_edges[h1].origin)
+    }
+
+    //return the neighbor of v across edge e
+    pub fn edge_other_end(&self, e: EdgeId, v: VertexId) -> VertexId {
+        let (a, b) = self.edge_vertices(e);
+        if a == v { b } else { a }
+    }
+
+    //split edge e with a new regular vertex at pos (which should lie on the arc), returning the new vertex. topology is preserved
+    pub fn split_edge(&mut self, e: EdgeId, pos: DVec3) -> Result<VertexId, TopoError> {
+        if !self.edges.contains_key(e) {
+            return Err(TopoError::EdgeNotFound);
+        }
+        let (v0, v1) = self.edge_vertices(e);
+        self.remove_edge(e)?; //TODO unnecessarily recomputes topology, but only face edges need to be updated
+        let mid = self.add_vertex(pos);
+        //the split point lies on the short arc v0->v1, so each half is shorter than the original and well-defined
+        self.add_edge(v0, mid)?; //TODO unnecessarily recomputes topology, but only face edges need to be updated
+        self.add_edge(mid, v1)?; //TODO unnecessarily recomputes topology, but only face edges need to be updated
+        Ok(mid)
+    }
 }
 
 //deterministic RGB from a label name via FNV-1a hash into the hue wheel
@@ -380,6 +418,51 @@ mod tests {
         let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
         g.remove_vertex(a).unwrap();
         assert_eq!(g.remove_vertex(a), Err(TopoError::VertexNotFound));
+    }
+
+    #[test]
+    fn vertex_degree_and_incident_edges_count_correctly() {
+        let mut g = Graph::new();
+        let c = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let n = g.add_vertex(lat_lon_to_unit(0.1, 0.0));
+        let s = g.add_vertex(lat_lon_to_unit(-0.1, 0.0));
+        let e = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
+        assert_eq!(g.vertex_degree(c), 0);
+        let e1 = g.add_edge(c, n).unwrap();
+        g.add_edge(c, s).unwrap();
+        g.add_edge(c, e).unwrap();
+        assert_eq!(g.vertex_degree(c), 3);
+        assert_eq!(g.vertex_degree(n), 1);
+        assert_eq!(g.incident_edges(c).len(), 3);
+        assert_eq!(g.edge_other_end(e1, c), n);
+        assert_eq!(g.edge_other_end(e1, n), c);
+    }
+
+    #[test]
+    fn split_edge_yields_two_collinear_edges() {
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        let e = g.add_edge(a, b).unwrap();
+        let mid_pos = lat_lon_to_unit(0.0, 0.0);
+        let mid = g.split_edge(e, mid_pos).unwrap();
+        assert_eq!(g.edges.len(), 2, "one edge becomes two");
+        assert_eq!(g.vertex_degree(mid), 2, "the split vertex joins both halves");
+        assert_eq!(g.vertex_degree(a), 1);
+        assert_eq!(g.vertex_degree(b), 1);
+        assert!(matches!(g.vertices[mid].kind, VertexKind::Regular(_)));
+        //the original edge id is gone
+        assert!(!g.edges.contains_key(e));
+    }
+
+    #[test]
+    fn split_edge_refuses_missing_edge() {
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
+        let e = g.add_edge(a, b).unwrap();
+        g.remove_edge(e).unwrap();
+        assert_eq!(g.split_edge(e, lat_lon_to_unit(0.0, 0.05)), Err(TopoError::EdgeNotFound));
     }
 
     #[test]

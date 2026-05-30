@@ -22,3 +22,7 @@ thiserror = "2.0.18"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wgpu = "29"
+
+[dev-dependencies]
+# matches the naga that wgpu 29 uses; lets us validate the WGSL shaders headless in tests
+naga = { version = "29", features = ["wgsl-in"] }

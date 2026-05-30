@@ -1,0 +1,317 @@
+use crate::{
+    sphere::primitives::{nearest_point_on_arc, spherical_distance},
+    topo::graph::{EdgeId, Graph, VertexId},
+};
+use glam::DVec3;
+use kiddo::{KdTree, SquaredEuclidean};
+use slotmap::{Key, KeyData};
+use std::{
+    collections::{HashMap, HashSet},
+    f64::consts::PI,
+};
+
+//3D k-d tree over vertex positions, kept in sync with the graph's set of vertices
+//euclidean distance on unit vectors is monotonic with angular distance, so nearest-neighbour and radius queries correspond to the spherical ones
+#[derive(Default)]
+pub struct VertexIndex {
+    tree: KdTree<f64, 3>,
+    positions: HashMap<VertexId, [f64; 3]>, //duplicated positions so removals don't need the caller to supply the position
+}
+
+//return the euclidean distance squared between two unit vectors separated by angle radians
+fn chord_sq_for_angle(angle: f64) -> f64 {
+    2.0 - 2.0 * angle.cos()
+}
+
+impl VertexIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.tree = KdTree::new();
+        self.positions.clear();
+    }
+
+    //index a vertex at pos
+    pub fn insert(&mut self, id: VertexId, pos: DVec3) {
+        //TODO? debug_assert pos unit vector?
+        let arr = [pos.x, pos.y, pos.z];
+        debug_assert!(!self.positions.contains_key(&id), "vertex already indexed");
+        self.tree.add(&arr, id.data().as_ffi());
+        self.positions.insert(id, arr);
+    }
+
+    //drop a vertex from the index
+    pub fn remove(&mut self, id: VertexId) {
+        if let Some(arr) = self.positions.remove(&id) {
+            self.tree.remove(&arr, id.data().as_ffi());
+        }
+    }
+
+    //move an already-indexed vertex to a new position
+    pub fn update(&mut self, id: VertexId, pos: DVec3) {
+        self.remove(id);
+        self.insert(id, pos);
+    }
+
+    //return nearest indexed vertex to p, with its angular distance in radians
+    pub fn nearest(&self, p: DVec3) -> Option<(VertexId, f64)> {
+        if self.tree.size() == 0 {
+            return None;
+        }
+        let nn = self.tree.nearest_one::<SquaredEuclidean>(&[p.x, p.y, p.z]);
+        let id = VertexId::from(KeyData::from_ffi(nn.item));
+        Some((id, self.angular_to(p, id)))
+    }
+
+    //return all indexed vertices within radius_rad of p, paired with their angular distances, nearest first
+    pub fn within_angular(&self, p: DVec3, radius_rad: f64) -> Vec<(VertexId, f64)> {
+        if self.tree.size() == 0 {
+            return Vec::new();
+        }
+        let chord_sq = chord_sq_for_angle(radius_rad.clamp(0.0, std::f64::consts::PI));
+        self.tree
+            .within::<SquaredEuclidean>(&[p.x, p.y, p.z], chord_sq)
+            .into_iter()
+            .map(|nn| {
+                let id = VertexId::from(KeyData::from_ffi(nn.item));
+                (id, self.angular_to(p, id))
+            })
+            .collect()
+    }
+
+    //return angular distance between p and id
+    fn angular_to(&self, p: DVec3, id: VertexId) -> f64 {
+        let arr = self.positions[&id];
+        spherical_distance(p, DVec3::new(arr[0], arr[1], arr[2]))
+    }
+}
+
+const EDGE_LONG_ARC_RAD: f64 = 0.3; //arcs longer than this also index quarter points
+const EDGE_QUERY_MARGIN_RAD: f64 = 0.2; //candidate-search radius beyond the snap radius
+
+//k-d tree over edge sample points (midpoint, plus quarter points for long arcs), used to narrow edge picks to a few candidates that are then refined exactly against the arc
+//TODO fully rebuilt on any topology change
+#[derive(Default)]
+pub struct EdgeIndex {
+    tree: KdTree<f64, 3>,
+}
+
+impl EdgeIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn rebuild(&mut self, graph: &Graph) {
+        let mut tree = KdTree::new();
+        for e in graph.edges.keys() {
+            let (v0, v1) = graph.edge_vertices(e);
+            let a = graph.vertex_position(v0);
+            let b = graph.vertex_position(v1);
+            let ffi = e.data().as_ffi();
+            let mid = (a + b).normalize();
+            tree.add(&[mid.x, mid.y, mid.z], ffi);
+            if spherical_distance(a, b) > EDGE_LONG_ARC_RAD {
+                for q in [(a + mid).normalize(), (mid + b).normalize()] {
+                    tree.add(&[q.x, q.y, q.z], ffi);
+                }
+            }
+        }
+        self.tree = tree;
+    }
+
+    //return nearest edge to point within snap_radius radians, with the exact nearest point on its arc
+    pub fn pick(&self, graph: &Graph, point: DVec3, snap_radius: f64) -> Option<(EdgeId, DVec3)> {
+        if self.tree.size() == 0 {
+            return None;
+        }
+        let chord_sq = chord_sq_for_angle((snap_radius + EDGE_QUERY_MARGIN_RAD).min(PI));
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut best: Option<(EdgeId, DVec3, f64)> = None;
+        for nn in self.tree.within::<SquaredEuclidean>(&[point.x, point.y, point.z], chord_sq) {
+            if !seen.insert(nn.item) {
+                continue; //several samples may point at the same edge
+            }
+            let e = EdgeId::from(KeyData::from_ffi(nn.item));
+            let Some((v0, v1)) = graph.edges.contains_key(e).then(|| graph.edge_vertices(e)) else {
+                continue;
+            };
+            let np = nearest_point_on_arc(point, graph.vertex_position(v0), graph.vertex_position(v1));
+            let d = spherical_distance(point, np);
+            if d <= snap_radius && best.is_none_or(|(_, _, bd)| d < bd) {
+                best = Some((e, np, d));
+            }
+        }
+        best.map(|(e, np, _)| (e, np))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{sphere::primitives::lat_lon_to_unit, topo::graph::Graph};
+
+    #[test]
+    fn nearest_on_empty_index_is_none() {
+        let index = VertexIndex::new();
+        assert!(index.nearest(DVec3::X).is_none());
+        assert!(index.within_angular(DVec3::X, 1.0).is_empty());
+    }
+
+    #[test]
+    fn nearest_returns_closest_vertex() {
+        let mut g = Graph::new();
+        let mut index = VertexIndex::new();
+        let here = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let near = g.add_vertex(lat_lon_to_unit(0.01, 0.0));
+        let far = g.add_vertex(lat_lon_to_unit(0.0, 1.0));
+        for id in [here, near, far] {
+            index.insert(id, g.vertex_position(id));
+        }
+        let query = lat_lon_to_unit(0.001, 0.0);
+        let (id, dist) = index.nearest(query).unwrap();
+        assert_eq!(id, here);
+        assert!(dist < 0.01, "angular distance should be small, got {dist}");
+    }
+
+    #[test]
+    fn within_radius_filters_by_angle_and_sorts() {
+        let mut g = Graph::new();
+        let mut index = VertexIndex::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(0.05, 0.0)); //~0.05 rad away
+        let c = g.add_vertex(lat_lon_to_unit(0.0, 0.5)); //~0.5 rad away
+        for id in [a, b, c] {
+            index.insert(id, g.vertex_position(id));
+        }
+        let hits = index.within_angular(lat_lon_to_unit(0.0, 0.0), 0.1);
+        assert_eq!(hits.len(), 2, "only a and b are within 0.1 rad");
+        assert_eq!(hits[0].0, a, "nearest first");
+        assert_eq!(hits[1].0, b);
+        assert!(hits.iter().all(|&(_, d)| d <= 0.1 + 1e-9));
+    }
+
+    #[test]
+    fn removed_vertices_drop_out_of_queries() {
+        let mut g = Graph::new();
+        let mut index = VertexIndex::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(0.01, 0.0));
+        index.insert(a, g.vertex_position(a));
+        index.insert(b, g.vertex_position(b));
+        index.remove(a);
+        let (id, _) = index.nearest(lat_lon_to_unit(0.0, 0.0)).unwrap();
+        assert_eq!(id, b, "after removing a, b is nearest");
+        assert_eq!(index.len(), 1);
+    }
+
+    #[test]
+    fn edge_index_picks_short_arc_near_midpoint() {
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.1));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
+        let e = g.add_edge(a, b).unwrap();
+        let mut index = EdgeIndex::new();
+        index.rebuild(&g);
+        //just north of the midpoint -> picks the edge, snapping to the midpoint
+        let (got, np) = index.pick(&g, lat_lon_to_unit(0.01, 0.0), 0.05).unwrap();
+        assert_eq!(got, e);
+        assert!((np - lat_lon_to_unit(0.0, 0.0)).length() < 1e-6, "snaps onto the arc midpoint");
+        //far away -> no pick
+        assert!(index.pick(&g, lat_lon_to_unit(0.5, 0.0), 0.05).is_none());
+    }
+
+    #[test]
+    fn edge_index_picks_long_arc_away_from_midpoint() {
+        //a ~1.4 rad arc: a query near its three-quarter point must still find it (quarter-point sampling)
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.7));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.7));
+        let e = g.add_edge(a, b).unwrap();
+        let mut index = EdgeIndex::new();
+        index.rebuild(&g);
+        let near_three_quarter = lat_lon_to_unit(0.01, 0.35); //on the equatorial arc, between midpoint and b
+        let (got, np) = index.pick(&g, near_three_quarter, 0.05).unwrap();
+        assert_eq!(got, e);
+        assert!(np.y.abs() < 1e-6, "snapped point lies on the equatorial arc");
+    }
+
+    #[test]
+    fn edge_index_empty_graph_picks_nothing() {
+        let g = Graph::new();
+        let mut index = EdgeIndex::new();
+        index.rebuild(&g);
+        assert!(index.pick(&g, DVec3::X, 0.1).is_none());
+    }
+
+    //a deterministic linear congruential generator so we don't need to pull in an rng crate
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            //linear congruential step with the MMIX constants
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn unit_f64(&mut self) -> f64 {
+            //keep the high 53 bits (the most well-distributed ones) and scale into [0, 1)
+            (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    //insert/remove vertices at random and assert the index agrees with a brute-force scan over the live set
+    #[test]
+    fn randomized_add_remove_stays_in_sync() {
+        let mut rng = Lcg(0x1234_5678_9abc_def0); //fixed seed: a failure reproduces on rerun
+        let mut g = Graph::new();
+        let mut index = VertexIndex::new();
+        let mut live: Vec<VertexId> = Vec::new(); //ground truth: the ids we expect the index to hold
+        for _ in 0..4000 {
+            //bias toward adding (0.6) so the live set grows over time; always add when empty so remove has a target
+            let add = live.is_empty() || rng.unit_f64() < 0.6;
+            if add {
+                //a uniformly random lat/lon, covering the whole sphere
+                let lat = (rng.unit_f64() - 0.5) * std::f64::consts::PI;
+                let lon = (rng.unit_f64() - 0.5) * 2.0 * std::f64::consts::PI;
+                let id = g.add_vertex(lat_lon_to_unit(lat, lon));
+                index.insert(id, g.vertex_position(id));
+                live.push(id);
+            } else {
+                //drop a random live vertex from both the graph and the index
+                let i = (rng.next_u64() as usize) % live.len();
+                let id = live.swap_remove(i);
+                index.remove(id);
+                g.remove_vertex(id).unwrap();
+            }
+            assert_eq!(index.len(), live.len()); //no entry leaked or double-counted
+            //every 10% of steps, cross-check the nearest-neighbour answer against a brute-force scan
+            if !live.is_empty() && rng.unit_f64() < 0.1 {
+                let q = lat_lon_to_unit(
+                    (rng.unit_f64() - 0.5) * std::f64::consts::PI,
+                    (rng.unit_f64() - 0.5) * 2.0 * std::f64::consts::PI,
+                );
+                let (got_id, got_dist) = index.nearest(q).unwrap();
+                //scan every live vertex and keep the closest
+                let best = live
+                    .iter()
+                    .map(|&id| (id, spherical_distance(q, g.vertex_position(id))))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap();
+                assert!(
+                    (got_dist - best.1).abs() < 1e-9,
+                    "nearest distance mismatch: index {got_dist}, brute force {}",
+                    best.1
+                );
+                assert!(spherical_distance(q, g.vertex_position(got_id)) <= best.1 + 1e-9);
+            }
+        }
+    }
+}
