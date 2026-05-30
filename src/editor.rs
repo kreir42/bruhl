@@ -147,11 +147,26 @@ impl Editor {
         }
     }
 
-    //remove tool: branch on the clicked vertex's degree
+    //remove tool: vertices delete their incident edges (optionally bridging); edges delete just themselves
     fn remove_click(&mut self, snap: SnapTarget) {
-        let SnapTarget::Vertex(v) = snap else {
-            return; //remove only acts on vertices for now; TODO
-        };
+        match snap {
+            SnapTarget::Vertex(v) => self.remove_vertex_click(v),
+            SnapTarget::Edge { id, .. } => self.remove_edge_click(id),
+            SnapTarget::Empty(_) => {} //nothing under the cursor
+        }
+    }
+
+    //remove an edge but leave its endpoint vertices in place
+    fn remove_edge_click(&mut self, e: EdgeId) {
+        if self.graph.remove_edge(e).is_err() {
+            return;
+        }
+        self.edge_index.rebuild(&self.graph);
+        self.geometry_dirty = true;
+    }
+
+    //remove a vertex: branch on its degree
+    fn remove_vertex_click(&mut self, v: VertexId) {
         let degree = self.graph.vertex_degree(v);
         let incident = self.graph.incident_edges(v);
         if degree == 2 && !self.always_cascade {
@@ -374,6 +389,28 @@ mod tests {
         ed.on_click(SnapTarget::Vertex(center_id));
         assert_eq!(ed.graph.edges.len(), 0, "all incident edges cascaded");
         assert_eq!(ed.graph.vertices.len(), 3, "the three arm vertices remain (dangling)");
+    }
+
+    #[test]
+    fn remove_tool_clicking_edge_removes_edge_but_keeps_endpoints() {
+        //path a-b-c: clicking the a-b edge deletes only that edge, leaving both endpoints
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let a = lat_lon_to_unit(0.0, -0.2);
+        let b = lat_lon_to_unit(0.0, 0.0);
+        let c = lat_lon_to_unit(0.0, 0.2);
+        ed.on_click(snap_at(&ed, a));
+        ed.on_click(snap_at(&ed, b));
+        ed.on_click(snap_at(&ed, c));
+        ed.escape();
+        assert_eq!(ed.graph.edges.len(), 2);
+        ed.set_tool(Tool::Remove);
+        let snap = snap_at(&ed, lat_lon_to_unit(0.0, -0.1)); //midpoint of the a-b arc
+        assert!(matches!(snap, SnapTarget::Edge { .. }), "the click resolves to the a-b edge");
+        ed.on_click(snap);
+        assert_eq!(ed.graph.edges.len(), 1, "only the clicked edge removed");
+        assert_eq!(ed.graph.vertices.len(), 3, "endpoint vertices remain");
+        assert_eq!(ed.vertex_index.len(), 3);
     }
 
     #[test]
