@@ -94,6 +94,30 @@ fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
     return (crossings & 1u) == 1u;
 }
 
+//true if the cycle retraces itself: a dangling chain (or tree of edges) that encloses no area, so every directed edge has its reverse also present in the cycle. mirrors sphere::primitives / Graph::cycle_is_filament
+fn is_filament(start: u32, count: u32) -> bool {
+    if count < 2u {
+        return false;
+    }
+    for (var i = 0u; i < count; i = i + 1u) {
+        let a = u.points[start + i].xyz;
+        let b = u.points[start + (i + 1u) % count].xyz;
+        var has_reverse = false;
+        for (var j = 0u; j < count; j = j + 1u) {
+            let c = u.points[start + j].xyz;
+            let d = u.points[start + (j + 1u) % count].xyz;
+            if all(c == b) && all(d == a) {
+                has_reverse = true;
+                break;
+            }
+        }
+        if !has_reverse {
+            return false;
+        }
+    }
+    return true;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = normalize(in.world_pos);
@@ -107,6 +131,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var inside = true;
     for (var c = 0u; c < u.counts.x; c = c + 1u) {
         let rng = u.cycles[c];
+        if is_filament(rng.x, rng.y) {
+            continue; //dangling chain encloses no area: skip it, just as Graph::face_at does on the CPU
+        }
         if !pip(p, rng.x, rng.y) {
             inside = false;
             break;

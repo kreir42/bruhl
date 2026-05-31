@@ -84,7 +84,7 @@ impl Graph {
         self.faces[f].boundaries.iter().map(|&start| self.cycle_ring(start)).collect()
     }
 
-    //return the id of the face containing point p. each boundary cycle is oriented with its face's interior on the left, so p is in a face iff it lies inside every one of that face's cycles. faces partition the sphere, so exactly one matches (behavior is unspecified for p exactly on a boundary)
+    //return the id of the face containing point p. each (area-enclosing) boundary cycle is oriented with its face's interior on the left, so p is in a face iff it lies inside every such cycle. faces partition the sphere, so exactly one matches (behavior is unspecified for p exactly on a boundary)
     pub fn face_at(&self, p: DVec3) -> FaceId {
         if self.half_edges.is_empty() {
             return self.faces.keys().next().expect("graph always has at least the whole-sphere face");
@@ -94,12 +94,26 @@ impl Graph {
                 && face
                     .boundaries
                     .iter()
-                    .all(|&start| point_in_spherical_polygon(p, &self.cycle_ring(start)))
+                    .all(|&start| self.cycle_is_filament(start) || point_in_spherical_polygon(p, &self.cycle_ring(start)))
             {
                 return fid;
             }
         }
         panic!("face_at found no containing face; p may lie on a boundary");
+    }
+
+    //returns true if the boundary cycle starting at start is a filament: a dangling chain (or tree of edges) that encloses no area. such a cycle traverses each of its edges in both directions, so every member half-edge's twin is also a member
+    fn cycle_is_filament(&self, start: HalfEdgeId) -> bool {
+        let mut members = HashSet::new();
+        let mut h = start;
+        loop {
+            members.insert(h);
+            h = self.half_edges[h].next;
+            if h == start {
+                break;
+            }
+        }
+        members.iter().all(|&h| members.contains(&self.half_edges[h].twin))
     }
 
     //a unit vector INTERIOR_OFFSET to the left of half-edge h's arc, i.e. just inside the face h bounds
@@ -367,5 +381,83 @@ mod tests {
                 assert_eq!(g.half_edges[start].face, fid);
             }
         }
+    }
+
+    //add a dangling chain v0-v1-...-vk along a meridian segment near (clat, clon)
+    fn add_chain(g: &mut Graph, clat: f64, clon: f64, segments: usize) {
+        let mut prev = g.add_vertex(lat_lon_to_unit(clat, clon));
+        for i in 1..=segments {
+            let next = g.add_vertex(lat_lon_to_unit(clat + 0.02 * i as f64, clon));
+            g.add_edge(prev, next).unwrap();
+            prev = next;
+        }
+    }
+
+    #[test]
+    fn face_at_picks_the_only_face_around_a_dangling_chain() {
+        //a single dangling edge encloses no area: the whole sphere is one face, and every point picks it without panicking
+        let mut g = Graph::new();
+        add_chain(&mut g, 0.0, 0.0, 1);
+        assert_eq!(g.face_count(), 1);
+        let f1 = g.face_at(lat_lon_to_unit(0.5, 0.5));
+        let f2 = g.face_at(DVec3::new(-1.0, 0.0, 0.0));
+        assert_eq!(f1, f2, "a dangling edge leaves a single whole-sphere face");
+    }
+
+    #[test]
+    fn face_at_picks_the_face_surrounding_a_dangling_chain_outside_a_triangle() {
+        //a triangle near +X plus a disconnected chain in its exterior. the exterior face is bounded by the triangle's outer ring and the dangling filament; picking a point in that exterior must not panic
+        let mut g = triangle();
+        add_chain(&mut g, 0.5, 0.0, 1);
+        assert_eq!(g.face_count(), 2);
+        let inside = g.face_at(lat_lon_to_unit(0.0, 0.0));
+        let exterior = g.face_at(DVec3::new(-1.0, 0.0, 0.0));
+        assert_ne!(
+            inside, exterior,
+            "the cap interior and the chain-surrounding exterior are different faces"
+        );
+    }
+
+    #[test]
+    fn face_at_picks_a_triangle_interior_containing_a_dangling_chain() {
+        //a disconnected chain strictly inside the triangle. the interior face is bounded by the inner ring and the filament; picking a point inside (off the chain) must not panic
+        let mut g = triangle();
+        let a = g.add_vertex(lat_lon_to_unit(-0.02, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(0.02, 0.0));
+        g.add_edge(a, b).unwrap();
+        assert_eq!(g.face_count(), 2);
+        let interior = g.face_at(lat_lon_to_unit(0.0, 0.02)); //inside the triangle, beside the chain
+        let exterior = g.face_at(DVec3::new(-1.0, 0.0, 0.0));
+        assert_ne!(interior, exterior);
+    }
+
+    #[test]
+    fn face_at_handles_a_multi_edge_dangling_chain() {
+        //a longer chain a-b-c-d in the exterior of a triangle; still a single zero-area filament cycle
+        let mut g = triangle();
+        add_chain(&mut g, 0.5, 0.0, 3);
+        assert_eq!(g.face_count(), 2);
+        let interior = g.face_at(lat_lon_to_unit(0.0, 0.0));
+        let exterior = g.face_at(DVec3::new(-1.0, 0.0, 0.0));
+        assert_ne!(interior, exterior);
+    }
+
+    #[test]
+    fn face_at_handles_a_tree_of_dangling_edges() {
+        //a star a-b, a-c, a-d, a-e in the exterior of a triangle: a tree of edges, one filament cycle
+        let mut g = triangle();
+        let a = g.add_vertex(lat_lon_to_unit(0.5, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(0.55, 0.0));
+        let c = g.add_vertex(lat_lon_to_unit(0.45, 0.0));
+        let d = g.add_vertex(lat_lon_to_unit(0.5, 0.05));
+        let e = g.add_vertex(lat_lon_to_unit(0.5, -0.05));
+        g.add_edge(a, b).unwrap();
+        g.add_edge(a, c).unwrap();
+        g.add_edge(a, d).unwrap();
+        g.add_edge(a, e).unwrap();
+        assert_eq!(g.face_count(), 2);
+        let interior = g.face_at(lat_lon_to_unit(0.0, 0.0));
+        let exterior = g.face_at(DVec3::new(-1.0, 0.0, 0.0));
+        assert_ne!(interior, exterior);
     }
 }
