@@ -12,7 +12,6 @@ use crate::{
 use eframe::{egui, egui_wgpu};
 use std::{f64::consts::FRAC_PI_2, sync::Arc};
 
-const PIXELS_PER_RADIAN: f64 = 250.0;
 const ZOOM_SENSITIVITY: f64 = 0.0015;
 const MIN_DISTANCE: f64 = 1.15;
 const MAX_DISTANCE: f64 = 5.0;
@@ -105,11 +104,13 @@ impl eframe::App for GlobeTilerApp {
             let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
             let rect = response.rect;
             painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(8, 10, 16)); //dark background
-            //left-drag rotates the camera
+            //left-drag rotates the camera. scale so the surface point under the cursor roughly tracks it
             if response.dragged_by(egui::PointerButton::Primary) {
                 let delta = response.drag_delta();
-                self.camera.yaw += delta.x as f64 / PIXELS_PER_RADIAN;
-                self.camera.pitch += delta.y as f64 / PIXELS_PER_RADIAN;
+                let surface_dist = (self.camera.distance - 1.0).max(0.0);
+                let rad_per_pixel = 2.0 * surface_dist * (self.camera.fov_y_rad * 0.5).tan() / rect.height() as f64;
+                self.camera.yaw += delta.x as f64 * rad_per_pixel;
+                self.camera.pitch += delta.y as f64 * rad_per_pixel;
                 self.camera.pitch = self.camera.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
             }
             if response.hovered() {
