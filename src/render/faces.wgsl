@@ -11,7 +11,7 @@ struct Uniforms {
     eye_dir: vec3<f32>,
     horizon: f32,
     highlight: vec4<f32>,
-    counts: vec4<u32>, //.x = number of cycles; rest is padding to 16 bytes
+    counts: vec4<u32>, //.x = number of cycles; .y = 1 if a face is selected (else 0); rest is padding to 16 bytes
     cycles: array<vec4<u32>, MAX_CYCLES>, //.x = start index into points, .y = vertex count
     points: array<vec4<f32>, MAX_POINTS>, //.xyz = unit boundary vertex
 };
@@ -125,8 +125,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if dot(p, u.eye_dir) - u.horizon <= 0.0 {
         discard;
     }
-    if u.counts.x == 0u {
-        discard;
+    if u.counts.y == 0u {
+        discard; //no face selected
     }
     var inside = true;
     for (var c = 0u; c < u.counts.x; c = c + 1u) {

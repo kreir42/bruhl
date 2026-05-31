@@ -149,7 +149,7 @@ impl eframe::App for GlobeTilerApp {
             if let Some(v) = &vertex_static_upload {
                 self.vertex_static_count = v.len() as u32;
             }
-            let (face_points, face_cycles) = faces::build_highlight(&self.editor.graph, self.editor.selected_face);
+            let (face_points, face_cycles, face_selected) = faces::build_highlight(&self.editor.graph, self.editor.selected_face);
             let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, ghost_arc);
             let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, self.editor.selected, ghost_vertex);
             //camera-derived shared uniforms
@@ -179,6 +179,7 @@ impl eframe::App for GlobeTilerApp {
                     eye_dir,
                     horizon,
                     highlight: FACE_HIGHLIGHT_COLOR,
+                    selected: face_selected,
                     points: face_points,
                     cycles: face_cycles,
                 },
