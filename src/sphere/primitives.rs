@@ -96,6 +96,7 @@ pub fn point_on_arc(p: DVec3, a0: DVec3, a1: DVec3, eps: f64) -> bool {
 //convention: boundary is a closed cycle, traversed with the polygon's interior on the LEFT, implicitely closed
 //algorithm: pick a reference r in the EXTERIOR (a small offset to the RIGHT of the first usable edge's midpoint), then cast the great-circle arc from p toward r and count its crossings with boundary edges. odd number of crossings means p is INSIDE the polygon; even means OUTSIDE
 //behavior is unspecified if p lies on the boundary or if the ray p->r passes exactly through a polygon vertex
+//f32 version in src/render/faces.wgsl
 pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
     let n = boundary.len();
     if n < 3 {

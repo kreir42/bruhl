@@ -1,11 +1,13 @@
 pub mod arcs;
 pub mod camera;
+pub mod faces;
 pub mod globe;
 pub mod graticule;
 pub mod vertices;
 
 pub use arcs::{ArcRenderResources, ArcRendererCallback};
 pub use camera::Camera;
+pub use faces::{FacesRenderResources, FacesRendererCallback};
 pub use globe::{GlobeRenderResources, GlobeRendererCallback};
 pub use graticule::{GraticuleRenderResources, GraticuleRendererCallback};
 pub use vertices::{VertexRenderResources, VertexRendererCallback};
@@ -28,5 +30,6 @@ mod shader_tests {
         validate("graticule.wgsl", include_str!("graticule.wgsl"));
         validate("arcs.wgsl", include_str!("arcs.wgsl"));
         validate("vertices.wgsl", include_str!("vertices.wgsl"));
+        validate("faces.wgsl", include_str!("faces.wgsl"));
     }
 }

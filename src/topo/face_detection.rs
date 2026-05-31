@@ -65,6 +65,43 @@ impl Graph {
         }
     }
 
+    //return the ring of vertex positions of the cycle starting at start, in order
+    fn cycle_ring(&self, start: HalfEdgeId) -> Vec<DVec3> {
+        let mut ring = Vec::new();
+        let mut h = start;
+        loop {
+            ring.push(self.vertex_position(self.half_edges[h].origin));
+            h = self.half_edges[h].next;
+            if h == start {
+                break;
+            }
+        }
+        ring
+    }
+
+    //return the boundary cycles of a face, one ring of vertex positions per cycle
+    pub fn face_rings(&self, f: FaceId) -> Vec<Vec<DVec3>> {
+        self.faces[f].boundaries.iter().map(|&start| self.cycle_ring(start)).collect()
+    }
+
+    //return the id of the face containing point p. each boundary cycle is oriented with its face's interior on the left, so p is in a face iff it lies inside every one of that face's cycles. faces partition the sphere, so exactly one matches (behavior is unspecified for p exactly on a boundary)
+    pub fn face_at(&self, p: DVec3) -> FaceId {
+        if self.half_edges.is_empty() {
+            return self.faces.keys().next().expect("graph always has at least the whole-sphere face");
+        }
+        for (fid, face) in self.faces.iter() {
+            if !face.boundaries.is_empty()
+                && face
+                    .boundaries
+                    .iter()
+                    .all(|&start| point_in_spherical_polygon(p, &self.cycle_ring(start)))
+            {
+                return fid;
+            }
+        }
+        panic!("face_at found no containing face; p may lie on a boundary");
+    }
+
     //a unit vector INTERIOR_OFFSET to the left of half-edge h's arc, i.e. just inside the face h bounds
     fn interior_point(&self, h: HalfEdgeId) -> DVec3 {
         //TODO? debug_assert h edgepoints are well-defined?
@@ -270,6 +307,47 @@ mod tests {
             }
         }
         assert_eq!(two_cycle_faces, 1, "the shared exterior is bounded by one cycle around each triangle");
+    }
+
+    #[test]
+    fn face_at_picks_inside_and_exterior_of_a_triangle() {
+        let g = triangle(); //small triangle around +X
+        let inside = lat_lon_to_unit(0.0, 0.0); //center of the +X cap, inside the triangle
+        let outside = DVec3::new(-1.0, 0.0, 0.0); //antipode, in the exterior face
+        let f_in = g.face_at(inside);
+        let f_out = g.face_at(outside);
+        assert_ne!(f_in, f_out, "the cap interior and the antipode are in different faces");
+        //the inside face is the 3-cycle bounded face; the exterior is the other one
+        assert_eq!(g.faces[f_in].boundaries.len(), 1);
+        assert_eq!(g.faces[f_out].boundaries.len(), 1);
+    }
+
+    #[test]
+    fn face_at_distinguishes_disk_annulus_and_exterior_with_a_hole() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3); //big ring
+        add_triangle(&mut g, 0.0, 0.0, 0.05); //small ring strictly inside
+        let disk = g.face_at(lat_lon_to_unit(0.0, 0.0)); //inside the small triangle
+        let annulus = g.face_at(lat_lon_to_unit(0.1, 0.0)); //between the two rings
+        let exterior = g.face_at(DVec3::new(-1.0, 0.0, 0.0)); //far outside both
+        assert_ne!(disk, annulus);
+        assert_ne!(annulus, exterior);
+        assert_ne!(disk, exterior);
+        assert_eq!(g.faces[annulus].boundaries.len(), 2, "the annulus is the face with a hole");
+    }
+
+    #[test]
+    fn face_at_classifies_a_greater_than_hemisphere_face() {
+        //one small triangle near +X. its exterior face covers most of the sphere, including both poles
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.1);
+        let island = g.face_at(lat_lon_to_unit(0.0, 0.0)); //inside the small triangle
+        let north = g.face_at(DVec3::new(0.0, 1.0, 0.0));
+        let south = g.face_at(DVec3::new(0.0, -1.0, 0.0));
+        let antipode = g.face_at(DVec3::new(-1.0, 0.0, 0.0));
+        assert_eq!(north, south, "both poles lie in the same >hemisphere exterior face");
+        assert_eq!(north, antipode);
+        assert_ne!(island, north, "the island interior is a different face from its exterior");
     }
 
     #[test]

@@ -6,7 +6,7 @@ use glam::{DVec3, Mat4, Vec3};
 use std::{collections::HashMap, sync::Arc};
 use wgpu::util::DeviceExt as _;
 
-const SUBDIVISIONS: u32 = 3;
+pub const SUBDIVISIONS: u32 = 3;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -180,8 +180,21 @@ pub fn default_light_dir(camera: &Camera) -> Vec3 {
     camera.eye_f32().normalize() //light comes from the direction of the camera
 }
 
-//build a sphere by dividing an icosahedron
+//return a sphere by dividing an icosahedron, along with per-vertex normals
 fn build_icosphere(subdivisions: u32) -> (Vec<Vertex>, Vec<u32>) {
+    let (positions, indices) = build_icosphere_positions(subdivisions);
+    let verts: Vec<Vertex> = positions
+        .iter()
+        .map(|p| Vertex {
+            pos: [p.x as f32, p.y as f32, p.z as f32],
+            normal: [p.x as f32, p.y as f32, p.z as f32], //already normalized
+        })
+        .collect();
+    (verts, indices)
+}
+
+//return unit-sphere positions and triangle indices of an icosphere
+pub(crate) fn build_icosphere_positions(subdivisions: u32) -> (Vec<DVec3>, Vec<u32>) {
     //define an icosahedron
     let phi = (1.0 + 5.0_f64.sqrt()) * 0.5; //golden ratio
     let base_verts = [
@@ -224,10 +237,9 @@ fn build_icosphere(subdivisions: u32) -> (Vec<Vertex>, Vec<u32>) {
     ];
     let mut positions: Vec<DVec3> = base_verts.iter().map(|v| v.normalize()).collect(); //normalize so vertices sit on the unit sphere
     let mut faces: Vec<[u32; 3]> = base_faces.to_vec();
-
     //divide each triangle into 4 on a loop by adding midpoints to its sides, then renormalizing
     for _ in 0..subdivisions {
-        let mut midpoints: HashMap<(u32, u32), u32> = HashMap::new(); //cache so we don'tget repeated vertices
+        let mut midpoints: HashMap<(u32, u32), u32> = HashMap::new(); //cache so we don't get repeated vertices
         let mut new_faces: Vec<[u32; 3]> = Vec::with_capacity(faces.len() * 4);
         for &[a, b, c] in &faces {
             let ab = midpoint(a, b, &mut positions, &mut midpoints);
@@ -240,16 +252,8 @@ fn build_icosphere(subdivisions: u32) -> (Vec<Vertex>, Vec<u32>) {
         }
         faces = new_faces;
     }
-
-    let verts: Vec<Vertex> = positions
-        .iter()
-        .map(|p| Vertex {
-            pos: [p.x as f32, p.y as f32, p.z as f32],
-            normal: [p.x as f32, p.y as f32, p.z as f32], //already normalized
-        })
-        .collect();
-    let indices: Vec<u32> = faces.into_iter().flat_map(|f| f.into_iter()).collect();
-    (verts, indices)
+    let indices: Vec<u32> = faces.into_iter().flat_map(|f| f.into_iter()).collect(); //flatten for wgpu
+    (positions, indices)
 }
 
 fn midpoint(a: u32, b: u32, positions: &mut Vec<DVec3>, cache: &mut HashMap<(u32, u32), u32>) -> u32 {

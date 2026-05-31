@@ -2,8 +2,9 @@ use crate::{
     editor::{Editor, Tool},
     input::{DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, cursor_to_sphere, resolve_snap},
     render::{
-        ArcRenderResources, ArcRendererCallback, Camera, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources,
-        GraticuleRendererCallback, VertexRenderResources, VertexRendererCallback, arcs, globe::default_light_dir, vertices,
+        ArcRenderResources, ArcRendererCallback, Camera, FacesRenderResources, FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback,
+        GraticuleRenderResources, GraticuleRendererCallback, VertexRenderResources, VertexRendererCallback, arcs, faces, globe::default_light_dir,
+        vertices,
     },
     sphere::primitives::unit_to_lat_lon,
     ui,
@@ -17,6 +18,7 @@ const MIN_DISTANCE: f64 = 1.15;
 const MAX_DISTANCE: f64 = 5.0;
 const PITCH_LIMIT: f64 = FRAC_PI_2 - 0.01; //to avoid gimbal flip
 const GRATICULE_COLOR: [f32; 4] = [0.75, 0.88, 1.0, 0.35];
+const FACE_HIGHLIGHT_COLOR: [f32; 4] = [1.0, 0.9, 0.45, 0.28]; //translucent tint over the picked face
 
 pub struct GlobeTilerApp {
     editor: Editor,
@@ -35,6 +37,9 @@ impl GlobeTilerApp {
         renderer
             .callback_resources
             .insert(Arc::new(GlobeRenderResources::new(&wgpu.device, wgpu.target_format)));
+        renderer
+            .callback_resources
+            .insert(Arc::new(FacesRenderResources::new(&wgpu.device, wgpu.target_format)));
         renderer
             .callback_resources
             .insert(Arc::new(GraticuleRenderResources::new(&wgpu.device, wgpu.target_format)));
@@ -115,8 +120,8 @@ impl eframe::App for GlobeTilerApp {
                 }
             }
             self.last_hit = response.hover_pos().and_then(|p| cursor_to_sphere(p, rect, &self.camera));
-            //holding Ctrl while adding suppresses snapping, so a click lands exactly under the cursor
-            let disable_snap = self.editor.tool == Tool::Add && ui.input(|i| i.modifiers.ctrl);
+            //holding Ctrl while adding suppresses snapping, so a click lands exactly under the cursor; the Label tool always picks the raw point
+            let disable_snap = (self.editor.tool == Tool::Add && ui.input(|i| i.modifiers.ctrl)) || self.editor.tool == Tool::Label;
             //a clean left-click drives the active tool; re-resolve afterwards so hover/preview reflect any edit
             let mut snap = self.current_snap(disable_snap);
             if response.clicked()
@@ -144,6 +149,7 @@ impl eframe::App for GlobeTilerApp {
             if let Some(v) = &vertex_static_upload {
                 self.vertex_static_count = v.len() as u32;
             }
+            let (face_points, face_cycles) = faces::build_highlight(&self.editor.graph, self.editor.selected_face);
             let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, ghost_arc);
             let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, self.editor.selected, ghost_vertex);
             //camera-derived shared uniforms
@@ -158,12 +164,23 @@ impl eframe::App for GlobeTilerApp {
             let horizon = 1.0 / eye.length().max(1.001);
             let ppp = ui.ctx().pixels_per_point();
             let viewport = glam::Vec2::new(rect.width() * ppp, rect.height() * ppp);
-            //globe first, then graticule, edges, and vertex sprites on top
+            //globe first, then the face highlight, then graticule, edges, and vertex sprites on top
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 GlobeRendererCallback {
                     view_proj,
                     light_dir: default_light_dir(&self.camera),
+                },
+            ));
+            painter.add(egui_wgpu::Callback::new_paint_callback(
+                rect,
+                FacesRendererCallback {
+                    view_proj,
+                    eye_dir,
+                    horizon,
+                    highlight: FACE_HIGHLIGHT_COLOR,
+                    points: face_points,
+                    cycles: face_cycles,
                 },
             ));
             if self.show_graticule {

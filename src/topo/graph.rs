@@ -49,7 +49,6 @@ pub struct Face {
 #[derive(Debug, Clone)]
 pub struct Label {
     pub name: String,
-    pub color: [f32; 3],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -216,11 +215,9 @@ impl Graph {
         }
     }
 
-    //register a label with an associated deterministic color
+    //register a label
     pub fn add_label(&mut self, name: impl Into<String>) -> LabelId {
-        let name = name.into();
-        let color = auto_color(&name);
-        self.labels.insert(Label { name, color })
+        self.labels.insert(Label { name: name.into() })
     }
 
     //assign or clear a face's label
@@ -272,31 +269,6 @@ impl Graph {
         self.add_edge(mid, v1)?; //TODO unnecessarily recomputes topology, but only face edges need to be updated
         Ok(mid)
     }
-}
-
-//deterministic RGB from a label name via FNV-1a hash into the hue wheel
-fn auto_color(name: &str) -> [f32; 3] {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in name.bytes() {
-        h ^= byte as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hsv_to_rgb((h % 360) as f32, 0.55, 0.85)
-}
-fn hsv_to_rgb(hue_deg: f32, s: f32, v: f32) -> [f32; 3] {
-    let c = v * s;
-    let hp = (hue_deg / 60.0) % 6.0;
-    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
-    let (r, g, b) = match hp as i32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    let m = v - c;
-    [r + m, g + m, b + m]
 }
 
 #[cfg(test)]
@@ -463,17 +435,5 @@ mod tests {
         let e = g.add_edge(a, b).unwrap();
         g.remove_edge(e).unwrap();
         assert_eq!(g.split_edge(e, lat_lon_to_unit(0.0, 0.05)), Err(TopoError::EdgeNotFound));
-    }
-
-    #[test]
-    fn auto_color_is_deterministic_and_distinct() {
-        let c1 = auto_color("France");
-        let c2 = auto_color("France");
-        let c3 = auto_color("Spain");
-        assert_eq!(c1, c2);
-        assert_ne!(c1, c3);
-        for ch in c1 {
-            assert!((0.0..=1.0).contains(&ch));
-        }
     }
 }
