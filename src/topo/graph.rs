@@ -1,8 +1,9 @@
-use crate::sphere::primitives::{antipodal, arc_arc_intersect};
+use crate::sphere::primitives::{antipodal, arc_arc_intersect, spherical_distance};
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
 
 pub const ANTIPODAL_EPS: f64 = 1e-9; //two endpoints closer than this in dot-space are treated as antipodal, and the great-circle arc between them is undefined
+const CROSSING_EPS: f64 = 1e-9; //a crossing this close (radians) to an arc endpoint is treated as a shared vertex / tangency, not an interior crossing
 
 new_key_type! {
     pub struct VertexId;
@@ -15,7 +16,7 @@ new_key_type! {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VertexKind {
     Regular(DVec3),
-    Derived { parents: [EdgeId; 2] }, //vertex derives its position from the intersection of two parent edges
+    Derived { parents: [[VertexId; 2]; 2] }, //its position is the intersection of two great circles
 }
 
 #[derive(Debug, Clone)]
@@ -37,7 +38,6 @@ pub struct HalfEdge {
 #[derive(Debug, Clone)]
 pub struct Edge {
     pub half_edges: [HalfEdgeId; 2],
-    pub derived: Vec<VertexId>, //derived vertices whose positions depend on this edge
 }
 
 #[derive(Debug, Clone)]
@@ -105,24 +105,46 @@ impl Graph {
         self.faces.len()
     }
 
-    //return a vertex's unit-vector position; Derived vertices intersect their parent edges' arcs
+    //return a vertex's unit-vector position
     pub fn vertex_position(&self, v: VertexId) -> DVec3 {
         match self.vertices[v].kind {
             VertexKind::Regular(p) => p,
             VertexKind::Derived { parents } => {
-                let (a0, a1) = self.edge_endpoints(parents[0]);
-                let (b0, b1) = self.edge_endpoints(parents[1]);
-                arc_arc_intersect(a0, a1, b0, b1).unwrap_or(DVec3::X) //None branch should be unreachable from here
+                let [a0, a1] = parents[0];
+                let [b0, b1] = parents[1];
+                let crossing = arc_arc_intersect(
+                    self.vertex_position(a0),
+                    self.vertex_position(a1),
+                    self.vertex_position(b0),
+                    self.vertex_position(b1),
+                );
+                debug_assert!(crossing.is_some(), "derived vertex anchors no longer cross"); //currently unreachable as vertices cannot move yet; TODO vertex should be collapsed
+                crossing.unwrap_or(DVec3::ZERO) //arbitrary placeholder
             }
         }
     }
 
-    //return an edge's endpoints
-    fn edge_endpoints(&self, e: EdgeId) -> (DVec3, DVec3) {
-        let h0 = self.edges[e].half_edges[0];
-        let origin = self.half_edges[h0].origin;
-        let target = self.half_edges[self.half_edges[h0].twin].origin;
-        (self.vertex_position(origin), self.vertex_position(target))
+    //freeze a derived vertex into a regular one at its current position. no-op for a regular or missing vertex. returns whether anything changed
+    pub fn promote_vertex(&mut self, v: VertexId) -> bool {
+        if !matches!(self.vertices.get(v).map(|vt| vt.kind), Some(VertexKind::Derived { .. })) {
+            return false;
+        }
+        let pos = self.vertex_position(v); //anchors are still live here, so the position is well-defined
+        self.vertices[v].kind = VertexKind::Regular(pos);
+        true
+    }
+
+    //promote every derived vertex anchored to v
+    fn promote_dependents(&mut self, v: VertexId) {
+        let dependents: Vec<VertexId> = self
+            .vertices
+            .iter()
+            .filter(|(_, vt)| matches!(vt.kind, VertexKind::Derived { parents } if parents.iter().flatten().any(|&p| p == v)))
+            .map(|(id, _)| id)
+            .collect();
+        for d in dependents {
+            self.promote_vertex(d);
+        }
     }
 
     //add an isolated regular vertex, faces are unchanged
@@ -142,11 +164,12 @@ impl Graph {
         if self.half_edges.values().any(|he| he.origin == v) {
             return Err(TopoError::VertexHasEdges);
         }
+        self.promote_dependents(v); //any derived vertex pinned by v must be frozen before v disappears
         self.vertices.remove(v);
         Ok(())
     }
 
-    //connect two distinct, non-antipodal vertices that aren't already connected. recomputes all faces
+    //connect two distinct, non-antipodal vertices that aren't already connected, creating any derived vertices and splitting edges as needed. recomputes all faces. returns the first edge of the chain (the one leaving a)
     pub fn add_edge(&mut self, a: VertexId, b: VertexId) -> Result<EdgeId, TopoError> {
         if !self.vertices.contains_key(a) || !self.vertices.contains_key(b) {
             return Err(TopoError::VertexNotFound);
@@ -160,9 +183,63 @@ impl Graph {
         if self.half_edges.values().any(|he| he.origin == a && self.half_edges[he.twin].origin == b) {
             return Err(TopoError::MultiEdge);
         }
+        //sweep existing edges for crossings; the great circle of the arc a->b is pinned by [a, b] for every derived vertex it creates
+        let crossings = self.arc_crossings(a, b);
+        let new_anchor = [a, b];
+        let mut prev = a;
+        let mut first: Option<EdgeId> = None;
+        for (e, xpos) in crossings {
+            let (c0, c1) = self.edge_vertices(e); //capture the crossed edge's anchors before it is split
+            let x = self.vertices.insert(Vertex {
+                kind: VertexKind::Derived {
+                    parents: [new_anchor, [c0, c1]],
+                },
+                outgoing_he: None,
+            });
+            debug_assert!(
+                (self.vertex_position(x) - xpos).length() < 1e-9,
+                "derived vertex position must reconstruct the swept crossing point"
+            );
+            self.split_edge_raw(e, x);
+            let segment = self.insert_edge_raw(prev, x);
+            first.get_or_insert(segment);
+            prev = x;
+        }
+        let last = self.insert_edge_raw(prev, b);
+        self.detect_faces();
+        Ok(first.unwrap_or(last))
+    }
+
+    //return existing edges whose short arc crosses the short arc a->b at an interior point, paired with that point, ordered by distance from a. edges sharing an endpoint with a or b, and crossings that land on an endpoint (tangency / T-junction), are excluded; TODO brute-force algorithm over all edges
+    fn arc_crossings(&self, a: VertexId, b: VertexId) -> Vec<(EdgeId, DVec3)> {
+        let pa = self.vertex_position(a);
+        let pb = self.vertex_position(b);
+        let mut hits: Vec<(EdgeId, DVec3, f64)> = Vec::new();
+        for e in self.edges.keys() {
+            let (v0, v1) = self.edge_vertices(e);
+            if v0 == a || v0 == b || v1 == a || v1 == b {
+                continue; //shares an endpoint: the arcs meet at that vertex, not at a crossing
+            }
+            let p0 = self.vertex_position(v0);
+            let p1 = self.vertex_position(v1);
+            let Some(x) = arc_arc_intersect(pa, pb, p0, p1) else {
+                continue;
+            };
+            if [pa, pb, p0, p1].iter().any(|&p| spherical_distance(x, p) < CROSSING_EPS) {
+                continue; //the crossing coincides with an endpoint: not an interior crossing
+            }
+            hits.push((e, x, spherical_distance(pa, x)));
+        }
+        hits.sort_by(|l, r| l.2.total_cmp(&r.2));
+        hits.into_iter().map(|(e, x, _)| (e, x)).collect()
+    }
+
+    //create the twin pair for an edge a-b without validation, crossing detection, or face recompute. caller guarantees a and b are distinct and not already connected, and that the short arc a->b is well-defined
+    fn insert_edge_raw(&mut self, a: VertexId, b: VertexId) -> EdgeId {
+        debug_assert!(a != b);
+        //TODO debug_assert for other guarantees
         let edge = self.edges.insert(Edge {
             half_edges: [HalfEdgeId::default(); 2],
-            derived: Vec::new(),
         });
         let h_ab = self.half_edges.insert(HalfEdge {
             origin: a,
@@ -186,8 +263,20 @@ impl Graph {
         if self.vertices[b].outgoing_he.is_none() {
             self.vertices[b].outgoing_he = Some(h_ba);
         }
-        self.detect_faces();
-        Ok(edge)
+        edge
+    }
+
+    //replace edge e (c0-c1) with the chain c0-mid, mid-c1, where mid already lies on e's arc. no face recompute needed
+    fn split_edge_raw(&mut self, e: EdgeId, mid: VertexId) {
+        let (c0, c1) = self.edge_vertices(e);
+        let [h0, h1] = self.edges[e].half_edges;
+        self.half_edges.remove(h0);
+        self.half_edges.remove(h1);
+        self.edges.remove(e);
+        self.refresh_outgoing(c0);
+        self.refresh_outgoing(c1);
+        self.insert_edge_raw(c0, mid);
+        self.insert_edge_raw(mid, c1);
     }
 
     //remove an edge and its two half-edges. recomputes all faces
@@ -198,6 +287,9 @@ impl Graph {
         let [h0, h1] = edge.half_edges;
         let v0 = self.half_edges[h0].origin;
         let v1 = self.half_edges[h1].origin;
+        //editing an edge at a crossing breaks that crossing: promote the derived endpoints so they survive as regular vertices
+        self.promote_vertex(v0);
+        self.promote_vertex(v1);
         self.half_edges.remove(h0);
         self.half_edges.remove(h1);
         self.edges.remove(e);
@@ -425,6 +517,143 @@ mod tests {
         assert!(matches!(g.vertices[mid].kind, VertexKind::Regular(_)));
         //the original edge id is gone
         assert!(!g.edges.contains_key(e));
+    }
+
+    //count the derived vertices in a graph
+    fn derived_count(g: &Graph) -> usize {
+        g.vertices.values().filter(|v| matches!(v.kind, VertexKind::Derived { .. })).count()
+    }
+
+    #[test]
+    fn crossing_edges_auto_split_into_a_derived_vertex() {
+        //a short equatorial arc and a short meridional arc crossing at (1,0,0)
+        let mut g = Graph::new();
+        let a0 = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        let a1 = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        let b0 = g.add_vertex(lat_lon_to_unit(-0.2, 0.0));
+        let b1 = g.add_vertex(lat_lon_to_unit(0.2, 0.0));
+        g.add_edge(a0, a1).unwrap();
+        g.add_edge(b0, b1).unwrap(); //crosses the first arc
+        assert_eq!(derived_count(&g), 1, "one crossing derives one vertex");
+        assert_eq!(g.vertices.len(), 5, "four regular endpoints plus the crossing");
+        assert_eq!(g.edges.len(), 4, "both arcs split into two at the crossing");
+        //the crossing sits where the two arcs meet
+        let x = g
+            .vertices
+            .keys()
+            .find(|&v| matches!(g.vertices[v].kind, VertexKind::Derived { .. }))
+            .unwrap();
+        assert!((g.vertex_position(x) - DVec3::new(1.0, 0.0, 0.0)).length() < 1e-9);
+        //the crossing has degree 4 and the X-shape leaves a single face
+        assert_eq!(g.vertex_degree(x), 4);
+        assert_eq!(g.face_count(), 1);
+    }
+
+    #[test]
+    fn crossing_vertex_is_woven_into_faces() {
+        //a triangle plus a chord across it: the chord crosses two sides, deriving two vertices and splitting the interior
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.15, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(-0.1, -0.15));
+        let c = g.add_vertex(lat_lon_to_unit(-0.1, 0.15));
+        g.add_edge(a, b).unwrap();
+        g.add_edge(b, c).unwrap();
+        g.add_edge(c, a).unwrap();
+        assert_eq!(g.face_count(), 2);
+        //a chord from outside-left to outside-right that slices through the triangle, crossing sides a-b and c-a
+        let l = g.add_vertex(lat_lon_to_unit(0.05, -0.3));
+        let r = g.add_vertex(lat_lon_to_unit(0.05, 0.3));
+        g.add_edge(l, r).unwrap();
+        assert_eq!(derived_count(&g), 2, "the chord crosses two triangle sides");
+        assert_eq!(g.face_count(), 3, "the chord splits the triangle interior, adding one face");
+    }
+
+    //helper: build equatorial/meridional crossing, returning (graph, derived vertex, its four anchors a0,a1,b0,b1)
+    fn crossing_graph() -> (Graph, VertexId, [VertexId; 4]) {
+        let mut g = Graph::new();
+        let a0 = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        let a1 = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        let b0 = g.add_vertex(lat_lon_to_unit(-0.2, 0.0));
+        let b1 = g.add_vertex(lat_lon_to_unit(0.2, 0.0));
+        g.add_edge(a0, a1).unwrap();
+        g.add_edge(b0, b1).unwrap();
+        let x = g
+            .vertices
+            .keys()
+            .find(|&v| matches!(g.vertices[v].kind, VertexKind::Derived { .. }))
+            .unwrap();
+        (g, x, [a0, a1, b0, b1])
+    }
+
+    #[test]
+    fn removing_a_sub_edge_promotes_the_crossing() {
+        let (mut g, x, _) = crossing_graph();
+        let xpos = g.vertex_position(x);
+        //remove one of the four sub-edges incident to the crossing
+        let sub = g.incident_edges(x)[0];
+        g.remove_edge(sub).unwrap();
+        assert!(
+            matches!(g.vertices[x].kind, VertexKind::Regular(_)),
+            "the crossing is frozen into a regular vertex"
+        );
+        assert!((g.vertex_position(x) - xpos).length() < 1e-12, "promotion keeps the position");
+        assert_eq!(g.vertex_degree(x), 3, "one of the four sub-edges is gone");
+    }
+
+    #[test]
+    fn removing_an_anchor_vertex_promotes_the_crossing() {
+        let (mut g, x, anchors) = crossing_graph();
+        let xpos = g.vertex_position(x);
+        let a0 = anchors[0];
+        //tear down a0 the way the Remove tool does: drop its incident edge, then the now-isolated vertex
+        for e in g.incident_edges(a0) {
+            g.remove_edge(e).unwrap();
+        }
+        g.remove_vertex(a0).unwrap();
+        assert!(
+            matches!(g.vertices[x].kind, VertexKind::Regular(_)),
+            "the crossing was promoted, not left dangling"
+        );
+        assert!((g.vertex_position(x) - xpos).length() < 1e-12);
+        //a full face recompute must not touch the removed key
+        assert_eq!(g.face_count(), 1);
+    }
+
+    #[test]
+    fn removing_a_non_adjacent_anchor_promotes_the_crossing() {
+        //a chained crossing: both derived vertices are anchored to the new edge's far endpoints, one of which is not adjacent to them
+        let mut g = Graph::new();
+        //two short meridional arcs to be crossed
+        let p0 = g.add_vertex(lat_lon_to_unit(-0.2, -0.1));
+        let p1 = g.add_vertex(lat_lon_to_unit(0.2, -0.1));
+        let q0 = g.add_vertex(lat_lon_to_unit(-0.2, 0.1));
+        let q1 = g.add_vertex(lat_lon_to_unit(0.2, 0.1));
+        g.add_edge(p0, p1).unwrap();
+        g.add_edge(q0, q1).unwrap();
+        //one equatorial arc crossing both, deriving two vertices both anchored to [l, r]
+        let l = g.add_vertex(lat_lon_to_unit(0.0, -0.3));
+        let r = g.add_vertex(lat_lon_to_unit(0.0, 0.3));
+        g.add_edge(l, r).unwrap();
+        assert_eq!(derived_count(&g), 2);
+        //r is an anchor of both derived vertices but adjacent to only the one nearest to it
+        for e in g.incident_edges(r) {
+            g.remove_edge(e).unwrap();
+        }
+        g.remove_vertex(r).unwrap();
+        assert_eq!(derived_count(&g), 0, "both crossings promoted; none left anchored to the removed vertex");
+    }
+
+    #[test]
+    fn edges_sharing_an_endpoint_do_not_derive_a_vertex() {
+        //two edges fanning out from a shared vertex meet only at that vertex, which is not a crossing
+        let mut g = Graph::new();
+        let center = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let n = g.add_vertex(lat_lon_to_unit(0.2, 0.0));
+        let e = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        g.add_edge(center, n).unwrap();
+        g.add_edge(center, e).unwrap();
+        assert_eq!(derived_count(&g), 0);
+        assert_eq!(g.edges.len(), 2);
     }
 
     #[test]

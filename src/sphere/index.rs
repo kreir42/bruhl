@@ -41,6 +41,14 @@ impl VertexIndex {
         self.positions.clear();
     }
 
+    //rebuild the index from scratch over every graph vertex (including derived ones created by an auto-split)
+    pub fn rebuild(&mut self, graph: &Graph) {
+        self.clear();
+        for v in graph.vertices.keys() {
+            self.insert(v, graph.vertex_position(v));
+        }
+    }
+
     //index a vertex at pos
     pub fn insert(&mut self, id: VertexId, pos: DVec3) {
         //TODO? debug_assert pos unit vector?
