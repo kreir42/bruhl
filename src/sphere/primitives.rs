@@ -93,77 +93,56 @@ pub fn point_on_arc(p: DVec3, a0: DVec3, a1: DVec3, eps: f64) -> bool {
 }
 
 //test if p lies strictly inside the spherical polygon defined by boundary, via parity ray-casting
-//convention: boundary is a closed cycle, traversed with the polygon's interior on the LEFT, implicitely closed
-//algorithm: pick a reference r in the EXTERIOR (a small offset to the RIGHT of the first usable edge's midpoint), then cast the great-circle arc from p toward r and count its crossings with boundary edges. odd number of crossings means p is INSIDE the polygon; even means OUTSIDE
-//behavior is unspecified if p lies on the boundary or if the ray p->r passes exactly through a polygon vertex
+//convention: boundary is a closed cycle, traversed with the polygon's interior on the LEFT, implicitly closed
+//algorithm: pick an exterior reference r (a small offset to the RIGHT of an edge midpoint), cast the great-circle arc p->r, and count how many boundary edges it crosses; odd => p inside
+//crossings use a half-open side rule: a vertex lying on the ray's great circle is assigned to the negative side, so a ray grazing a vertex is counted consistently, a transversal crossing once, a tangential touch twice
+//the reference is chosen as the edge whose ray is most transverse to p (largest |p x r|), to avoid r being near-antipodal to p
+//the "on arc p->r" test uses a cross-product comparison rather than a dot/short-arc test, so it stays correct when p is near the antipode of r; TODO? remove given previous line?
+//behavior is unspecified if p lies exactly on the boundary
 //f32 version in src/render/faces.wgsl
 pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
     let n = boundary.len();
     if n < 3 {
         return false; //TODO? debug_assert instead?
     }
-    let delta = 1e-3_f64; //the reference offset must be far enough from the boundary that f64 cross-product noise can't push the intersection past it, yet small enough not to wrap around to another part of the boundary
     let eps_sq = f64::EPSILON * f64::EPSILON;
-    //pick an exterior reference r, a small right-offset of some edge's midpoint. the result must not depend on which edge: to avoid p->r passing throug a vertex, choose the reference whose ray clears every vertex by the widest margin; TODO? better test?
+    let (sin_delta, cos_delta) = 1e-3_f64.sin_cos(); //reference offset off the edge: large enough that f64 noise can't flip the side, small enough not to wrap to another part of the boundary
+    //pick the exterior reference r whose ray p->r is most transverse to p (largest |p x r|)
     let mut r_opt: Option<DVec3> = None;
-    let mut best_clearance = f64::NEG_INFINITY;
+    let mut best = eps_sq;
     for i in 0..n {
-        let a = boundary[i];
-        let b = boundary[(i + 1) % n];
+        let (a, b) = (boundary[i], boundary[(i + 1) % n]);
         let cross = a.cross(b);
-        let cross_len_sq = cross.length_squared();
-        let mid_unnorm = a + b;
-        let mid_len_sq = mid_unnorm.length_squared();
-        if cross_len_sq <= eps_sq || mid_len_sq <= eps_sq {
-            //edge endpoints coincident or antipodal: edge ill-defined, skip; TODO? debug_assert to check all edges are well defined instead and skip the loop?
-            continue;
+        let mid = a + b;
+        let (cross_sq, mid_sq) = (cross.length_squared(), mid.length_squared());
+        if cross_sq <= eps_sq || mid_sq <= eps_sq {
+            continue; //edge ill-defined (coincident or antipodal endpoints); TODO? debug_assert?
         }
-        let mid = mid_unnorm / mid_len_sq.sqrt();
-        let right_dir = -cross / cross_len_sq.sqrt();
-        let candidate = mid * delta.cos() + right_dir * delta.sin();
-        let n_ray = p.cross(candidate);
-        let n_ray_len_sq = n_ray.length_squared();
-        if n_ray_len_sq <= eps_sq {
-            continue; //p coincident with this candidate or its antipode: the ray is undefined
-        }
-        let n_ray_hat = n_ray / n_ray_len_sq.sqrt();
-        let clearance = boundary.iter().map(|v| v.dot(n_ray_hat).abs()).fold(f64::INFINITY, f64::min);
-        if clearance > best_clearance {
-            best_clearance = clearance;
+        let candidate = mid / mid_sq.sqrt() * cos_delta - cross / cross_sq.sqrt() * sin_delta; //right-offset of the midpoint
+        let transversality = p.cross(candidate).length_squared();
+        if transversality > best {
+            best = transversality;
             r_opt = Some(candidate);
         }
     }
-    let Some(r) = r_opt else { return false };
-    //cast a ray from p to r
-    let n_ray = p.cross(r);
-    if n_ray.length_squared() <= eps_sq {
-        //p coincident with r or its antipode: the arc is undefined; TODO: if the antipode case, not necessarily false->pick another r? use a composite great arc?
-        return false;
-    }
-    //count number of crossings
+    let Some(r) = r_opt else { return false }; //no usable edge, or p coincides with every reference or its antipode; TODO? debug_assert?
+    //count crossings
+    let n_ray = p.cross(r); //normal of the ray's great circle
     let mut crossings: u32 = 0;
     for i in 0..n {
-        let a = boundary[i];
-        let b = boundary[(i + 1) % n];
-        let n_edge = a.cross(b); //normal to the edge's great circle
-        if n_edge.length_squared() <= eps_sq {
-            continue; //TODO? debug_assert?
+        let (a, b) = (boundary[i], boundary[(i + 1) % n]);
+        //half-open side rule: a vertex exactly on the ray's great circle counts as the negative side
+        if (a.dot(n_ray) > 0.0) == (b.dot(n_ray) > 0.0) {
+            continue;
         }
-        let i_raw = n_ray.cross(n_edge); //intersection of the two great-circle planes
+        let i_raw = n_ray.cross(a.cross(b)); //the two great circles meet at +-i_hat
         if i_raw.length_squared() <= eps_sq {
-            continue; //TODO? debug_assert?
+            continue; //edge degenerate or collinear with the ray
         }
-        let i_hat = i_raw.normalize(); //+-i_hat are the two intersections
-        let cos_edge = a.dot(b);
-        for candidate in [i_hat, -i_hat] {
-            if candidate.dot(a) < cos_edge || candidate.dot(b) < cos_edge {
-                //not on the short arc of edge a->b (these are not nearly-antipodal so the dot test is fine)
-                continue;
-            }
-            //check if lies on the short arc of p->r via cross-product test (robust for nearly-antipodal p and r)
-            if p.cross(candidate).dot(n_ray) <= 0.0 || candidate.cross(r).dot(n_ray) <= 0.0 {
-                continue;
-            }
+        let i_hat = i_raw.normalize();
+        let crossing = if i_hat.dot(a + b) >= 0.0 { i_hat } else { -i_hat };
+        //count it only if it lies on the directed short arc p->r (cross-product test: robust when p, r near-antipodal)
+        if p.cross(crossing).dot(n_ray) > 0.0 && crossing.cross(r).dot(n_ray) > 0.0 {
             crossings += 1;
         }
     }
@@ -772,6 +751,63 @@ mod tests {
         assert!(!point_in_spherical_polygon(DVec3::new(1.0, 0.0, 0.0), &one));
         let two = vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.1, 0.0)];
         assert!(!point_in_spherical_polygon(DVec3::new(1.0, 0.0, 0.0), &two));
+    }
+
+    #[test]
+    fn pip_invariant_under_ring_rotation() {
+        //the classification of a point must not depend on which vertex the ring starts at: full and incremental face detection walk cycles from different starting half-edges, yet must agree on the same configuration
+        let l_shape = vec![
+            lat_lon_to_unit(-0.2, -0.2),
+            lat_lon_to_unit(-0.2, 0.2),
+            lat_lon_to_unit(0.05, 0.2),
+            lat_lon_to_unit(0.05, 0.05),
+            lat_lon_to_unit(0.2, 0.05),
+            lat_lon_to_unit(0.2, -0.2),
+        ];
+        //a many-vertex near-circular ring around +X
+        let circle: Vec<DVec3> = (0..32)
+            .map(|k| {
+                let t = k as f64 * std::f64::consts::TAU / 32.0;
+                lat_lon_to_unit(0.15 * t.cos(), 0.15 * t.sin())
+            })
+            .collect();
+        let test_points = [
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(-1.0, 0.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+            DVec3::new(0.0, -1.0, 0.0),
+            lat_lon_to_unit(0.1, -0.1),
+            lat_lon_to_unit(0.15, 0.15),
+            lat_lon_to_unit(-0.1, 0.0),
+            lat_lon_to_unit(0.0, 0.05),
+        ];
+        for ring in [small_ring_ccw_at_plus_x(), small_ring_cw_at_plus_x(), l_shape, circle] {
+            for &p in &test_points {
+                let expected = point_in_spherical_polygon(p, &ring);
+                for k in 1..ring.len() {
+                    let rotated: Vec<DVec3> = (0..ring.len()).map(|i| ring[(i + k) % ring.len()]).collect();
+                    assert_eq!(
+                        point_in_spherical_polygon(p, &rotated),
+                        expected,
+                        "classification of {p:?} changed when the ring start was rotated by {k}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pip_inside_point_near_antipode_of_reference() {
+        //the "big ocean" face: a small CW ring near +X whose interior is the rest of the sphere. every exterior reference sits near +X, so interior points near -X are near-antipodal to it
+        let boundary = small_ring_cw_at_plus_x();
+        for &p in &[
+            DVec3::new(-1.0, 0.0, 0.0),
+            lat_lon_to_unit(0.0, PI - 1e-6),
+            lat_lon_to_unit(1e-5, PI),
+            lat_lon_to_unit(-1e-5, -PI + 1e-6),
+        ] {
+            assert!(point_in_spherical_polygon(p, &boundary), "{p:?} should be inside the big-ocean polygon");
+        }
     }
 
     //azimuth_at_vertex

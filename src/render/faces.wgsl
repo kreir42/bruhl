@@ -32,14 +32,14 @@ fn vs_main(@location(0) pos: vec3<f32>) -> VsOut {
 }
 
 //test whether p lies inside the cycle of count boundary vertices starting at start
-//same as sphere::primitives::point_in_spherical_polygon (parity ray-casting on great circles)
+//f32 version of sphere::primitives::point_in_spherical_polygon (parity ray-casting on great circles with half-open side rule), see rust code for more explanations
 fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
     if count < 3u {
         return false;
     }
-    //exterior reference point r: a small step to the right of the first usable edge's midpoint
+    //pick an exterior reference r
     var r = vec3<f32>(0.0, 0.0, 0.0);
-    var found = false;
+    var best = EPS;
     for (var i = 0u; i < count; i = i + 1u) {
         let a = u.points[start + i].xyz;
         let b = u.points[start + (i + 1u) % count].xyz;
@@ -51,43 +51,34 @@ fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
             //edge endpoints coincident or antipodal: edge ill-defined, skip
             continue;
         }
-        let mid = mid_un / sqrt(mls);
-        let right_dir = -cross_ab / sqrt(cls);
-        r = mid * cos(DELTA) + right_dir * sin(DELTA);
-        found = true;
-        break;
+        let cand_r = mid_un / sqrt(mls) * cos(DELTA) - cross_ab / sqrt(cls) * sin(DELTA);
+        let n_cand = cross(p, cand_r);
+        let transversality = dot(n_cand, n_cand);
+        if transversality > best {
+            best = transversality;
+            r = cand_r;
+        }
     }
-    if !found {
-        return false;
+    if best <= EPS {
+        return false; //no usable edge, or p coincides with every reference or its antipode
     }
-    //cast a ray from p to r
-    let n_ray = cross(p, r);
-    if dot(n_ray, n_ray) <= EPS {
-        return false; //p coincident with r or its antipode: the arc is undefined
-    }
+    let n_ray = cross(p, r); //normal of the ray's great circle; sign tests below are scale-invariant
     //count number of crossings
     var crossings = 0u;
     for (var i = 0u; i < count; i = i + 1u) {
         let a = u.points[start + i].xyz;
         let b = u.points[start + (i + 1u) % count].xyz;
-        let n_edge = cross(a, b); //normal to the edge's great circle
-        if dot(n_edge, n_edge) <= EPS {
+        //half-open side rule: a vertex on the ray's great circle counts as the negative side
+        if (dot(a, n_ray) > 0.0) == (dot(b, n_ray) > 0.0) {
             continue;
         }
-        let i_raw = cross(n_ray, n_edge); //intersection of the two great-circle planes
+        let i_raw = cross(n_ray, cross(a, b)); //the two great circles meet at +-i_hat
         if dot(i_raw, i_raw) <= EPS {
-            continue;
+            continue; //edge degenerate or collinear with the ray
         }
-        let i_hat = normalize(i_raw); //+-i_hat are the two intersections
-        let cos_edge = dot(a, b);
-        for (var s = 0; s < 2; s = s + 1) {
-            let cand = select(i_hat, -i_hat, s == 1);
-            if dot(cand, a) < cos_edge || dot(cand, b) < cos_edge {
-                continue; //not on the short arc of edge a->b
-            }
-            if dot(cross(p, cand), n_ray) <= 0.0 || dot(cross(cand, r), n_ray) <= 0.0 {
-                continue; //not on the short arc of the ray p->r
-            }
+        let i_hat = normalize(i_raw);
+        let cand = select(i_hat, -i_hat, dot(i_hat, a + b) < 0.0);
+        if dot(cross(p, cand), n_ray) > 0.0 && dot(cross(cand, r), n_ray) > 0.0 {
             crossings = crossings + 1u;
         }
     }
