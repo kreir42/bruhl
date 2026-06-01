@@ -177,14 +177,14 @@ impl eframe::App for GlobeTilerApp {
                 GlobeRendererCallback {
                     view_proj,
                     light_dir: default_light_dir(&self.camera),
+                    eye,
                 },
             ));
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 FacesRendererCallback {
                     view_proj,
-                    eye_dir,
-                    horizon,
+                    eye,
                     highlight: FACE_HIGHLIGHT_COLOR,
                     selected: face_selected,
                     points: face_points,

@@ -8,8 +8,8 @@ const DELTA: f32 = 1e-3;  //angular offset of the exterior reference point off a
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
-    eye_dir: vec3<f32>,
-    horizon: f32,
+    eye: vec3<f32>, //camera world position
+    _pad0: f32,
     highlight: vec4<f32>,
     counts: vec4<u32>, //.x = number of cycles; .y = 1 if a face is selected (else 0); rest is padding to 16 bytes
     cycles: array<vec4<u32>, MAX_CYCLES>, //.x = start index into points, .y = vertex count
@@ -111,11 +111,16 @@ fn is_filament(start: u32, count: u32) -> bool {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let p = normalize(in.world_pos);
-    //occlude the far side
-    if dot(p, u.eye_dir) - u.horizon <= 0.0 {
-        discard;
+    //the proxy mesh is faceted (and slightly inflated), so its rasterized position isn't on the true sphere
+    //ray-cast the analytic unit sphere along this pixel's view ray instead, so the highlight boundary lands at radius 1 exactly
+    let rd = normalize(in.world_pos - u.eye);
+    let b = dot(u.eye, rd);
+    let c = dot(u.eye, u.eye) - 1.0;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        discard; //ray misses the sphere
     }
+    let p = u.eye - rd * (b + sqrt(disc)); //nearest intersection: the visible front-facing surface point, already unit length
     if u.counts.y == 0u {
         discard; //no face selected
     }

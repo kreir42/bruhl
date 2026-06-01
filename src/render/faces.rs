@@ -1,5 +1,5 @@
 use crate::{
-    render::globe::{SUBDIVISIONS, build_icosphere_positions},
+    render::globe::{SUBDIVISIONS, build_icosphere_proxy},
     topo::graph::{FaceId, Graph},
 };
 use bytemuck::{Pod, Zeroable};
@@ -17,8 +17,8 @@ const MAX_CYCLES: usize = 64;
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
-    eye_dir: [f32; 3],
-    horizon: f32,
+    eye: [f32; 3], //camera world position
+    _pad0: f32,
     highlight: [f32; 4],
     counts: [u32; 4],               //.0 = number of cycles; .1 = 1 if a face is selected (else 0); rest is padding to 16 bytes
     cycles: [[u32; 4]; MAX_CYCLES], //.0 = start index into points, .1 = vertex count
@@ -36,8 +36,9 @@ pub struct FacesRenderResources {
 
 impl FacesRenderResources {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let (positions, indices) = build_icosphere_positions(SUBDIVISIONS);
-        let verts: Vec<[f32; 3]> = positions.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect();
+        //rasterize the icosphere only as a fragment generator; fs_main ray-casts the true sphere per fragment
+        //the proxy is inflated to cover the true limb
+        let (verts, indices) = build_icosphere_proxy(SUBDIVISIONS);
 
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("faces.vertices"),
@@ -140,8 +141,7 @@ impl FacesRenderResources {
 //per-frame, created in App::ui
 pub struct FacesRendererCallback {
     pub view_proj: Mat4,
-    pub eye_dir: Vec3,
-    pub horizon: f32,
+    pub eye: Vec3, //camera world position
     pub highlight: [f32; 4],
     pub selected: bool,        //whether a face is selected; a whole-sphere selection has no cycles but must still highlight
     pub points: Vec<[f32; 4]>, //flattened boundary vertices of the selected face's cycles
@@ -162,8 +162,8 @@ impl CallbackTrait for FacesRendererCallback {
         };
         let mut uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
-            eye_dir: self.eye_dir.normalize().into(),
-            horizon: self.horizon,
+            eye: self.eye.into(),
+            _pad0: 0.0,
             highlight: self.highlight,
             counts: [0; 4],
             cycles: [[0; 4]; MAX_CYCLES],

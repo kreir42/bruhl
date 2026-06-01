@@ -10,17 +10,12 @@ pub const SUBDIVISIONS: u32 = 3;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct Vertex {
-    pos: [f32; 3],
-    normal: [f32; 3],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     light_dir: [f32; 3],
-    _pad: f32, //wgsl uniform buffers must align to 16 bytes
+    _pad0: f32,    //wgsl uniform buffers must align to 16 bytes
+    eye: [f32; 3], //camera world position
+    _pad1: f32,
 }
 
 pub struct GlobeRenderResources {
@@ -34,7 +29,7 @@ pub struct GlobeRenderResources {
 
 impl GlobeRenderResources {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let (verts, indices) = build_icosphere(SUBDIVISIONS);
+        let (verts, indices) = build_icosphere_proxy(SUBDIVISIONS);
 
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globe.vertices"),
@@ -94,9 +89,9 @@ impl GlobeRenderResources {
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    array_stride: std::mem::size_of::<[f32; 3]>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
                 }],
             },
             primitive: wgpu::PrimitiveState {
@@ -139,6 +134,7 @@ impl GlobeRenderResources {
 pub struct GlobeRendererCallback {
     pub view_proj: Mat4,
     pub light_dir: Vec3,
+    pub eye: Vec3, //camera world position
 }
 
 impl CallbackTrait for GlobeRendererCallback {
@@ -157,7 +153,9 @@ impl CallbackTrait for GlobeRendererCallback {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             light_dir: self.light_dir.normalize().into(),
-            _pad: 0.0,
+            _pad0: 0.0,
+            eye: self.eye.into(),
+            _pad1: 0.0,
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         Vec::new()
@@ -180,14 +178,23 @@ pub fn default_light_dir(camera: &Camera) -> Vec3 {
     camera.eye_f32().normalize() //light comes from the direction of the camera
 }
 
-//return a sphere by dividing an icosahedron, along with per-vertex normals
-fn build_icosphere(subdivisions: u32) -> (Vec<Vertex>, Vec<u32>) {
+//build the icosphere as a fragment-generating proxy hull: positions inflated so the faceted silhouette covers the true unit-sphere. the globe and faces fragment shaders ray-cast the analytic sphere, so only the proxy's screen coverage matters, not its exact surface; inflating until the deepest-dipping facet reaches radius 1 keeps the silhouette a tight circumscription of the true circle (minimal wasted fragments)
+//scale = 1 / (smallest facet-plane distance to the origin)
+//returns f32 positions + triangle indices
+pub(crate) fn build_icosphere_proxy(subdivisions: u32) -> (Vec<[f32; 3]>, Vec<u32>) {
     let (positions, indices) = build_icosphere_positions(subdivisions);
-    let verts: Vec<Vertex> = positions
+    let mut min_plane = f64::INFINITY;
+    for tri in indices.chunks_exact(3) {
+        let (a, b, c) = (positions[tri[0] as usize], positions[tri[1] as usize], positions[tri[2] as usize]);
+        let normal = (b - a).cross(c - a).normalize();
+        min_plane = min_plane.min(a.dot(normal).abs());
+    }
+    let inflate = 1.0 / min_plane;
+    let verts = positions
         .iter()
-        .map(|p| Vertex {
-            pos: [p.x as f32, p.y as f32, p.z as f32],
-            normal: [p.x as f32, p.y as f32, p.z as f32], //already normalized
+        .map(|p| {
+            let q = *p * inflate;
+            [q.x as f32, q.y as f32, q.z as f32]
         })
         .collect();
     (verts, indices)
@@ -274,20 +281,33 @@ mod tests {
 
     #[test]
     fn icosphere_vertices_are_unit_length() {
-        let (verts, _) = build_icosphere(2);
-        for v in &verts {
-            let len = (v.pos[0].powi(2) + v.pos[1].powi(2) + v.pos[2].powi(2)).sqrt();
-            assert!((len - 1.0).abs() < 1e-5, "vertex not unit length: {len}");
+        let (positions, _) = build_icosphere_positions(2);
+        for p in &positions {
+            assert!((p.length() - 1.0).abs() < 1e-12, "vertex not unit length: {}", p.length());
         }
     }
 
     #[test]
     fn icosphere_index_count_matches_subdivisions() {
-        let (_, indices) = build_icosphere(0);
+        let (_, indices) = build_icosphere_positions(0);
         assert_eq!(indices.len(), 20 * 3);
-        let (_, indices) = build_icosphere(1);
+        let (_, indices) = build_icosphere_positions(1);
         assert_eq!(indices.len(), 20 * 4 * 3);
-        let (_, indices) = build_icosphere(2);
+        let (_, indices) = build_icosphere_positions(2);
         assert_eq!(indices.len(), 20 * 16 * 3);
+    }
+
+    #[test]
+    fn proxy_silhouette_covers_the_true_limb() {
+        //every face of the inflated proxy must sit on or outside the unit sphere, so its silhouette covers the true circle
+        let (verts, indices) = build_icosphere_proxy(SUBDIVISIONS);
+        for tri in indices.chunks_exact(3) {
+            let p: Vec<DVec3> = tri
+                .iter()
+                .map(|&i| DVec3::new(verts[i as usize][0] as f64, verts[i as usize][1] as f64, verts[i as usize][2] as f64))
+                .collect();
+            let normal = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+            assert!(p[0].dot(normal).abs() >= 1.0 - 1e-6, "facet plane dips inside the unit sphere");
+        }
     }
 }
