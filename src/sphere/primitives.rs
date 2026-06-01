@@ -97,6 +97,7 @@ pub fn point_on_arc(p: DVec3, a0: DVec3, a1: DVec3, eps: f64) -> bool {
 //algorithm: pick an exterior reference r (a small offset to the RIGHT of an edge midpoint), cast the great-circle arc p->r, and count how many boundary edges it crosses; odd => p inside
 //crossings use a half-open side rule: a vertex lying on the ray's great circle is assigned to the negative side, so a ray grazing a vertex is counted consistently, a transversal crossing once, a tangential touch twice
 //the reference is chosen as the edge whose ray is most transverse to p (largest |p x r|), to avoid r being near-antipodal to p
+//filament edges (a boundary cycle may run out along a dangling spur and back, traversing the spur in both directions) are never chosen as the reference: both sides of such an edge are interior, so its right-offset is not exterior. an edge is a filament edge iff its reverse also appears in the boundary
 //the "on arc p->r" test uses a cross-product comparison rather than a dot/short-arc test, so it stays correct when p is near the antipode of r; TODO? remove given previous line?
 //behavior is unspecified if p lies exactly on the boundary
 //f32 version in src/render/faces.wgsl
@@ -107,11 +108,18 @@ pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
     }
     let eps_sq = f64::EPSILON * f64::EPSILON;
     let (sin_delta, cos_delta) = 1e-3_f64.sin_cos(); //reference offset off the edge: large enough that f64 noise can't flip the side, small enough not to wrap to another part of the boundary
+    //directed edges, keyed on exact endpoint bits (spur endpoints share identical positions). use raw bits for comparison; TODO? ugly?
+    type Bits = (u64, u64, u64);
+    let bits = |v: DVec3| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits());
+    let directed: std::collections::HashSet<(Bits, Bits)> = (0..n).map(|i| (bits(boundary[i]), bits(boundary[(i + 1) % n]))).collect();
     //pick the exterior reference r whose ray p->r is most transverse to p (largest |p x r|)
     let mut r_opt: Option<DVec3> = None;
     let mut best = eps_sq;
     for i in 0..n {
         let (a, b) = (boundary[i], boundary[(i + 1) % n]);
+        if directed.contains(&(bits(b), bits(a))) {
+            continue; //filament edge: its right side is interior, not exterior, so it cannot anchor the reference
+        }
         let cross = a.cross(b);
         let mid = a + b;
         let (cross_sq, mid_sq) = (cross.length_squared(), mid.length_squared());
@@ -807,6 +815,33 @@ mod tests {
             lat_lon_to_unit(-1e-5, -PI + 1e-6),
         ] {
             assert!(point_in_spherical_polygon(p, &boundary), "{p:?} should be inside the big-ocean polygon");
+        }
+    }
+
+    //a boundary cycle may run out along a dangling spur and back (the spur edge appears in both directions)
+    //such a ring must classify points exactly like the same ring without the spur: the spur encloses no area
+    #[test]
+    fn pip_ring_with_filament_spur_matches_plain_ring() {
+        let plain = small_ring_ccw_at_plus_x();
+        //insert a spur out to a far point and back, attached at the first vertex
+        let spur_tip = lat_lon_to_unit(0.0, 1.2); //well outside the small ring, ~90 deg away from much of the sphere
+        let mut spurred = vec![plain[0], spur_tip, plain[0]];
+        spurred.extend_from_slice(&plain[1..]);
+        for &p in &[
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(-1.0, 0.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+            DVec3::new(0.0, -1.0, 0.0),
+            lat_lon_to_unit(0.0, 1.2),  //the spur tip's neighborhood
+            lat_lon_to_unit(0.0, 1.57), //~90 deg east, in the old failure band
+            lat_lon_to_unit(0.5, 0.5),
+            lat_lon_to_unit(-0.05, 0.03),
+        ] {
+            assert_eq!(
+                point_in_spherical_polygon(p, &spurred),
+                point_in_spherical_polygon(p, &plain),
+                "spur changed the classification of {p:?}"
+            );
         }
     }
 

@@ -648,6 +648,51 @@ mod tests {
         assert_ne!(interior, exterior);
     }
 
+    //a filament whose spur shares a vertex with a real area-ring (here: a dangling edge running from inside a rectangle, out through its top edge, to a point outside) makes a single boundary cycle that mixes area edges and a spur traversed both ways. face_at and point_in_spherical_polygon must still partition the sphere: every point lies in exactly one face. (regression: the reference-point heuristic used to pick a spur edge, whose right side is interior, inverting parity in a band ~90 deg away and leaving those points in no face)
+    #[test]
+    fn face_at_partitions_with_a_filament_through_a_ring() {
+        let mut g = Graph::new();
+        //rectangle in the north hemisphere near +X
+        let nw = g.add_vertex(lat_lon_to_unit(0.6, -0.1));
+        let ne = g.add_vertex(lat_lon_to_unit(0.6, 0.1));
+        let se = g.add_vertex(lat_lon_to_unit(0.4, 0.1));
+        let sw = g.add_vertex(lat_lon_to_unit(0.4, -0.1));
+        g.add_edge(nw, ne).unwrap();
+        g.add_edge(ne, se).unwrap();
+        g.add_edge(se, sw).unwrap();
+        g.add_edge(sw, nw).unwrap();
+        assert_eq!(g.face_count(), 2, "rectangle: inside + outside");
+        //a dangling edge from inside the rectangle to outside (north), crossing the top edge nw-ne
+        let inside = g.add_vertex(lat_lon_to_unit(0.5, 0.0));
+        let outside = g.add_vertex(lat_lon_to_unit(0.7, 0.0));
+        g.add_edge(inside, outside).unwrap();
+        assert_eq!(g.face_count(), 2, "a spur through the boundary encloses no new area");
+        //the incremental update must still agree with a from-scratch recompute
+        let mut full = g.clone();
+        full.detect_faces();
+        assert_eq!(partition(&g), partition(&full), "partition diverged from full recompute");
+        //every point of the sphere lies in exactly one face (no panics, no double counting)
+        for i in 0..60 {
+            for j in 0..120 {
+                let lat = -1.5 + 3.0 * (i as f64) / 59.0;
+                let lon = -std::f64::consts::PI + std::f64::consts::TAU * (j as f64) / 120.0;
+                let p = lat_lon_to_unit(lat, lon);
+                let containing = g
+                    .faces
+                    .iter()
+                    .filter(|(_, face)| {
+                        !face.boundaries.is_empty()
+                            && face
+                                .boundaries
+                                .iter()
+                                .all(|&s| g.cycle_is_filament(s) || point_in_spherical_polygon(p, &g.cycle_ring(s)))
+                    })
+                    .count();
+                assert_eq!(containing, 1, "point at lat={lat:.3} lon={lon:.3} lies in {containing} faces, expected 1");
+            }
+        }
+    }
+
     #[test]
     fn face_at_handles_a_tree_of_dangling_edges() {
         //a star a-b, a-c, a-d, a-e in the exterior of a triangle: a tree of edges, one filament cycle
