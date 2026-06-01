@@ -1,5 +1,5 @@
 use crate::{
-    render::globe::{SUBDIVISIONS, build_icosphere_proxy},
+    render::globe::LIMB_VERTEX_COUNT,
     topo::graph::{FaceId, Graph},
 };
 use bytemuck::{Pod, Zeroable};
@@ -7,7 +7,6 @@ use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackTrait, ScreenDescriptor};
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
-use wgpu::util::DeviceExt as _;
 
 //must match the array bounds in faces.wgsl
 const MAX_POINTS: usize = 1024;
@@ -27,29 +26,13 @@ struct Uniforms {
 
 pub struct FacesRenderResources {
     pipeline: wgpu::RenderPipeline,
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-    index_count: u32,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
 impl FacesRenderResources {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        //rasterize the icosphere only as a fragment generator; fs_main ray-casts the true sphere per fragment
-        //the proxy is inflated to cover the true limb
-        let (verts, indices) = build_icosphere_proxy(SUBDIVISIONS);
-
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("faces.vertices"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("faces.indices"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        //the proxy disk is generated in the vertex shader; fs_main ray-casts the true sphere per fragment
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("faces.uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -96,17 +79,13 @@ impl FacesRenderResources {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<[f32; 3]>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                }],
+                buffers: &[], //positions are generated from the vertex index, no vertex buffer
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back), //only the near hemisphere shell; the horizon test trims the rest
+                cull_mode: None, //the proxy is a single flat disk; nothing to cull
                 unclipped_depth: false,
                 polygon_mode: wgpu::PolygonMode::Fill,
                 conservative: false,
@@ -129,9 +108,6 @@ impl FacesRenderResources {
 
         Self {
             pipeline,
-            vertex_buffer,
-            index_buffer,
-            index_count: indices.len() as u32,
             uniform_buffer,
             bind_group,
         }
@@ -187,9 +163,7 @@ impl CallbackTrait for FacesRendererCallback {
         };
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
-        render_pass.set_vertex_buffer(0, res.vertex_buffer.slice(..));
-        render_pass.set_index_buffer(res.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        render_pass.draw_indexed(0..res.index_count, 0, 0..1);
+        render_pass.draw(0..LIMB_VERTEX_COUNT, 0..1);
     }
 }
 
