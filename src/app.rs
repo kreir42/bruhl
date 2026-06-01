@@ -1,6 +1,6 @@
 use crate::{
     editor::{Editor, Tool},
-    input::{DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, cursor_to_sphere, resolve_snap},
+    input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, cursor_to_sphere, pixel_radius_to_rad, resolve_snap},
     render::{
         ArcRenderResources, ArcRendererCallback, Camera, FacesRenderResources, FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback,
         GraticuleRenderResources, GraticuleRendererCallback, VertexRenderResources, VertexRendererCallback, arcs, faces, globe::default_light_dir,
@@ -59,8 +59,8 @@ impl GlobeTilerApp {
         }
     }
 
-    //resolve what the cursor is currently snapped to, given the latest sphere hit
-    fn current_snap(&self, disable_snap: bool) -> Option<SnapTarget> {
+    //resolve what the cursor is currently snapped to, given the latest sphere hit and effective snap radius (radians)
+    fn current_snap(&self, disable_snap: bool, snap_radius: f64) -> Option<SnapTarget> {
         let hit = self.last_hit?;
         if disable_snap {
             return Some(SnapTarget::Empty(hit.point));
@@ -70,7 +70,7 @@ impl GlobeTilerApp {
             &self.editor.vertex_index,
             &self.editor.edge_index,
             hit.point,
-            DEFAULT_SNAP_RADIUS_RAD,
+            snap_radius,
         ))
     }
 }
@@ -120,16 +120,22 @@ impl eframe::App for GlobeTilerApp {
                     self.camera.distance = (self.camera.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
                 }
             }
-            self.last_hit = response.hover_pos().and_then(|p| cursor_to_sphere(p, rect, &self.camera));
+            let cursor = response.hover_pos();
+            self.last_hit = cursor.and_then(|p| cursor_to_sphere(p, rect, &self.camera));
+            //effective snap radius: the larger of the fixed radian tolerance and the pixel radius converted to radians at the cursor.
+            //this snaps when within EITHER, so distant-but-on-screen-close targets snap when zoomed out, while the radian floor holds when zoomed in.
+            let snap_radius = cursor
+                .and_then(|p| pixel_radius_to_rad(p, rect, &self.camera, DEFAULT_SNAP_RADIUS_PX))
+                .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
             //holding Ctrl while adding suppresses snapping, so a click lands exactly under the cursor; the Label tool always picks the raw point
             let disable_snap = (self.editor.tool == Tool::Add && ui.input(|i| i.modifiers.ctrl)) || self.editor.tool == Tool::Label;
             //a clean left-click drives the active tool; re-resolve afterwards so hover/preview reflect any edit
-            let mut snap = self.current_snap(disable_snap);
+            let mut snap = self.current_snap(disable_snap, snap_radius);
             if response.clicked()
                 && let Some(target) = snap
             {
                 self.editor.on_click(target);
-                snap = self.current_snap(disable_snap);
+                snap = self.current_snap(disable_snap, snap_radius);
             }
             //hover highlight and add tool preview from the current snap target
             let (hovered_vertex, hovered_edge) = match snap {

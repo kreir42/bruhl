@@ -6,7 +6,8 @@ use crate::{
 use eframe::egui;
 use glam::{DMat3, DVec3};
 
-pub const DEFAULT_SNAP_RADIUS_RAD: f64 = 0.005; //default snap tolerance
+pub const DEFAULT_SNAP_RADIUS_RAD: f64 = 0.0025; //default snap tolerance
+pub const DEFAULT_SNAP_RADIUS_PX: f64 = 8.0; //pixel-based snap tolerance (egui points); the effective radius is max() of this (converted to radians) and the radian one
 
 #[derive(Clone, Copy, Debug)]
 pub struct SphereHit {
@@ -80,6 +81,21 @@ pub fn cursor_to_sphere(cursor_in_rect: egui::Pos2, rect: egui::Rect, camera: &C
     Some(SphereHit { point })
 }
 
+//angular radius (radians on the sphere) subtended by a screen-space circle of "pixels" points around the cursor
+//returns None when the cursor isn't over the sphere. samples the four axis-aligned offsets and takes the largest angular displacement
+pub fn pixel_radius_to_rad(cursor_in_rect: egui::Pos2, rect: egui::Rect, camera: &Camera, pixels: f64) -> Option<f64> {
+    let center = cursor_to_sphere(cursor_in_rect, rect, camera)?.point;
+    let mut max_ang = 0.0_f64;
+    for (dx, dy) in [(pixels, 0.0), (-pixels, 0.0), (0.0, pixels), (0.0, -pixels)] {
+        let offset = egui::pos2(cursor_in_rect.x + dx as f32, cursor_in_rect.y + dy as f32);
+        if let Some(hit) = cursor_to_sphere(offset, rect, camera) {
+            let ang = center.cross(hit.point).length().atan2(center.dot(hit.point)); //atan2 for precision near 0
+            max_ang = max_ang.max(ang);
+        }
+    }
+    (max_ang > 0.0).then_some(max_ang)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +111,22 @@ mod tests {
         let hit = cursor_to_sphere(egui::pos2(50.0, 50.0), rect_100(), &camera).expect("center should hit");
         let expected = camera.eye().normalize();
         assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
+    }
+
+    #[test]
+    fn pixel_radius_grows_when_zoomed_out() {
+        let mut camera = Camera::default();
+        let near = pixel_radius_to_rad(egui::pos2(50.0, 50.0), rect_100(), &camera, 8.0).expect("center hits the sphere");
+        camera.distance *= 1.6; //zoom out -> a pixel spans more of the sphere
+        let far = pixel_radius_to_rad(egui::pos2(50.0, 50.0), rect_100(), &camera, 8.0).expect("center hits the sphere");
+        assert!(far > near, "zooming out should widen the pixel snap radius ({near} -> {far})");
+        assert!(near > 0.0);
+    }
+
+    #[test]
+    fn pixel_radius_off_globe_is_none() {
+        let camera = Camera::default();
+        assert!(pixel_radius_to_rad(egui::pos2(0.0, 0.0), rect_100(), &camera, 8.0).is_none());
     }
 
     #[test]
