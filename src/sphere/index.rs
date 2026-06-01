@@ -108,10 +108,11 @@ const EDGE_LONG_ARC_RAD: f64 = 0.3; //arcs longer than this also index quarter p
 const EDGE_QUERY_MARGIN_RAD: f64 = 0.2; //candidate-search radius beyond the snap radius
 
 //k-d tree over edge sample points (midpoint, plus quarter points for long arcs), used to narrow edge picks to a few candidates that are then refined exactly against the arc
-//TODO fully rebuilt on any topology change
+//kept in sync with the graph incrementally; each edge's sample points are remembered so a single edge can be removed without a rescan
 #[derive(Default)]
 pub struct EdgeIndex {
     tree: KdTree<f64, 3>,
+    samples: HashMap<EdgeId, Vec<[f64; 3]>>,
 }
 
 impl EdgeIndex {
@@ -119,22 +120,47 @@ impl EdgeIndex {
         Self::default()
     }
 
+    pub fn clear(&mut self) {
+        self.tree = KdTree::new();
+        self.samples.clear();
+    }
+
+    //rebuild the index from scratch over every graph edge
     pub fn rebuild(&mut self, graph: &Graph) {
-        let mut tree = KdTree::new();
+        self.clear();
         for e in graph.edges.keys() {
-            let (v0, v1) = graph.edge_vertices(e);
-            let a = graph.vertex_position(v0);
-            let b = graph.vertex_position(v1);
-            let ffi = e.data().as_ffi();
-            let mid = (a + b).normalize();
-            tree.add(&[mid.x, mid.y, mid.z], ffi);
-            if spherical_distance(a, b) > EDGE_LONG_ARC_RAD {
-                for q in [(a + mid).normalize(), (mid + b).normalize()] {
-                    tree.add(&[q.x, q.y, q.z], ffi);
-                }
+            self.insert(graph, e);
+        }
+    }
+
+    //index edge e: its arc midpoint, plus quarter points for long arcs so a pick away from the midpoint still finds it
+    pub fn insert(&mut self, graph: &Graph, e: EdgeId) {
+        let (v0, v1) = graph.edge_vertices(e);
+        let a = graph.vertex_position(v0);
+        let b = graph.vertex_position(v1);
+        let mid = (a + b).normalize();
+        let mut pts = vec![[mid.x, mid.y, mid.z]];
+        if spherical_distance(a, b) > EDGE_LONG_ARC_RAD {
+            for q in [(a + mid).normalize(), (mid + b).normalize()] {
+                pts.push([q.x, q.y, q.z]);
             }
         }
-        self.tree = tree;
+        debug_assert!(!self.samples.contains_key(&e), "edge already indexed");
+        let ffi = e.data().as_ffi();
+        for p in &pts {
+            self.tree.add(p, ffi);
+        }
+        self.samples.insert(e, pts);
+    }
+
+    //drop an edge from the index
+    pub fn remove(&mut self, e: EdgeId) {
+        if let Some(pts) = self.samples.remove(&e) {
+            let ffi = e.data().as_ffi();
+            for p in &pts {
+                self.tree.remove(p, ffi);
+            }
+        }
     }
 
     //return nearest edge to point within snap_radius radians, with the exact nearest point on its arc
@@ -319,6 +345,68 @@ mod tests {
                     best.1
                 );
                 assert!(spherical_distance(q, g.vertex_position(got_id)) <= best.1 + 1e-9);
+            }
+        }
+    }
+
+    //drive the graph with random edits, applying its reported change set to an incremental EdgeIndex (exactly as the editor does), and assert that index always answers picks identically to a freshly rebuilt one over the live edges
+    #[test]
+    fn edge_index_incremental_matches_rebuild() {
+        let mut rng = Lcg(0xED6E_1DEC_0FFE_E001);
+        let mut g = Graph::new();
+        //edits produce crossings without near-antipodal arcs
+        for _ in 0..8 {
+            let lat = (rng.unit_f64() - 0.5) * 1.0;
+            let lon = (rng.unit_f64() - 0.5) * 1.0;
+            g.add_vertex(lat_lon_to_unit(lat, lon));
+        }
+        let _ = g.take_change();
+        let mut index = EdgeIndex::new();
+        for step in 0..150 {
+            let verts: Vec<_> = g.vertices.keys().collect();
+            let edges: Vec<_> = g.edges.keys().collect();
+            let roll = rng.unit_f64();
+            if roll < 0.5 && verts.len() >= 2 {
+                let a = verts[(rng.next_u64() as usize) % verts.len()];
+                let b = verts[(rng.next_u64() as usize) % verts.len()];
+                let _ = g.add_edge(a, b);
+            } else if roll < 0.65 && !edges.is_empty() {
+                let e = edges[(rng.next_u64() as usize) % edges.len()];
+                let (v0, v1) = g.edge_vertices(e);
+                let mid = (g.vertex_position(v0) + g.vertex_position(v1)).normalize();
+                let _ = g.split_edge(e, mid);
+            } else if !edges.is_empty() {
+                let e = edges[(rng.next_u64() as usize) % edges.len()];
+                g.remove_edge(e).unwrap();
+            } else {
+                continue;
+            }
+            //apply the change set incrementally, the same order the editor uses
+            let change = g.take_change();
+            for e in change.edges_removed {
+                index.remove(e);
+            }
+            for e in change.edges_added {
+                index.insert(&g, e);
+            }
+            //the incremental index must always hold exactly the live edge set
+            let indexed: std::collections::HashSet<EdgeId> = index.samples.keys().copied().collect();
+            let live: std::collections::HashSet<EdgeId> = g.edges.keys().collect();
+            assert_eq!(indexed, live, "incremental edge index drifted from the live edge set");
+            //periodically, confirm picks match a fresh rebuild at the same snapped distance
+            if step % 5 == 0 {
+                let mut fresh = EdgeIndex::new();
+                fresh.rebuild(&g);
+                for _ in 0..5 {
+                    let q = lat_lon_to_unit((rng.unit_f64() - 0.5) * 1.2, (rng.unit_f64() - 0.5) * 1.2);
+                    let di = index.pick(&g, q, 0.1).map(|(_, p)| spherical_distance(q, p));
+                    let df = fresh.pick(&g, q, 0.1).map(|(_, p)| spherical_distance(q, p));
+                    match (di, df) {
+                        (Some(a), Some(b)) => assert!((a - b).abs() < 1e-9, "pick distance mismatch: incremental {a}, rebuilt {b}"),
+                        (None, None) => {}
+                        _ => panic!("incremental and rebuilt edge index disagree on whether anything is picked"),
+                    }
+                }
             }
         }
     }

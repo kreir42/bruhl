@@ -65,6 +65,108 @@ impl Graph {
         }
     }
 
+    //incrementally rebuild only the faces adjacent to a single edit, leaving every other face (and its FaceId) untouched.
+    //"affected" are the vertices whose incident edges changed (edge endpoints, derived crossings, split midpoints, crossed-edge endpoints)
+    //"destroyed" are the faces that bordered the edit, captured *before* the structural mutation
+    pub fn update_faces(&mut self, affected: &[VertexId], destroyed: &HashSet<FaceId>) {
+        if self.half_edges.is_empty() {
+            self.faces.clear();
+            self.faces.insert(Face {
+                boundaries: Vec::new(),
+                label: None,
+            });
+            return;
+        }
+        let affected: HashSet<VertexId> = affected.iter().copied().filter(|&v| self.vertices.contains_key(v)).collect(); //keep only vertices that still exist; TODO? necessary?
+        self.recompute_next_local(&affected); //recompute "next" for affected edges
+        //seed the dirty cycles: every half-edge leaving an affected vertex
+        let mut seeds: Vec<HalfEdgeId> = self
+            .half_edges
+            .iter()
+            .filter(|(_, he)| affected.contains(&he.origin))
+            .map(|(id, _)| id)
+            .collect();
+        //add the surviving boundary starts of the destroyed faces
+        for &f in destroyed {
+            if let Some(face) = self.faces.get(f) {
+                seeds.extend(face.boundaries.iter().copied().filter(|&s| self.half_edges.contains_key(s)));
+            }
+        }
+        //walk the dirty next-cycles
+        let mut visited: HashSet<HalfEdgeId> = HashSet::new();
+        let mut cycle_starts: Vec<HalfEdgeId> = Vec::new();
+        let mut cycle_rings: Vec<Vec<DVec3>> = Vec::new();
+        let mut cycle_members: Vec<Vec<HalfEdgeId>> = Vec::new();
+        for seed in seeds {
+            if visited.contains(&seed) {
+                continue;
+            }
+            let mut members = Vec::new();
+            let mut ring = Vec::new();
+            let mut h = seed;
+            loop {
+                visited.insert(h);
+                members.push(h);
+                ring.push(self.vertex_position(self.half_edges[h].origin));
+                h = self.half_edges[h].next;
+                if h == seed {
+                    break;
+                }
+            }
+            cycle_starts.push(seed);
+            cycle_rings.push(ring);
+            cycle_members.push(members);
+        }
+        //group the dirty cycles into fresh faces by containment signature
+        let reps: Vec<DVec3> = cycle_starts.iter().map(|&start| self.interior_point(start)).collect();
+        let mut by_signature: HashMap<Vec<bool>, FaceId> = HashMap::new();
+        for (i, &start) in cycle_starts.iter().enumerate() {
+            let signature: Vec<bool> = cycle_rings.iter().map(|ring| point_in_spherical_polygon(reps[i], ring)).collect();
+            let face = *by_signature.entry(signature).or_insert_with(|| {
+                self.faces.insert(Face {
+                    boundaries: Vec::new(),
+                    label: None,
+                })
+            });
+            self.faces[face].boundaries.push(start);
+            for &h in &cycle_members[i] {
+                self.half_edges[h].face = face;
+            }
+        }
+        //drop the old faces only after the new ones exist, so a freed FaceId can't be reused mid-rebuild
+        for &f in destroyed {
+            self.faces.remove(f);
+        }
+        debug_assert!(
+            self.half_edges.values().all(|he| self.faces.contains_key(he.face)),
+            "an edit left a half-edge pointing at a removed face"
+        );
+    }
+
+    //recompute "next" only for the half-edges whose target is an affected vertex: next(h) is fixed by the azimuth ordering of the outgoing fan at target(h), which is the only thing an edit at "affected" can change
+    fn recompute_next_local(&mut self, affected: &HashSet<VertexId>) {
+        let mut fans: HashMap<VertexId, Vec<(f64, HalfEdgeId)>> = HashMap::new();
+        for (id, he) in self.half_edges.iter() {
+            if affected.contains(&he.origin) {
+                let target = self.half_edges[he.twin].origin;
+                let az = azimuth_at_vertex(self.vertex_position(he.origin), self.vertex_position(target));
+                fans.entry(he.origin).or_default().push((az, id));
+            }
+        }
+        //sort fans by azimuth
+        for fan in fans.values_mut() {
+            fan.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        for fan in fans.values() {
+            let n = fan.len();
+            for i in 0..n {
+                //the half-edge arriving along twin(fan[i]) continues onto the outgoing half-edge next clockwise
+                let twin = self.half_edges[fan[i].1].twin;
+                self.half_edges[twin].next = fan[(i + 1) % n].1;
+            }
+        }
+    }
+
     //return the ring of vertex positions of the cycle starting at start, in order
     fn cycle_ring(&self, start: HalfEdgeId) -> Vec<DVec3> {
         let mut ring = Vec::new();
@@ -381,6 +483,110 @@ mod tests {
                 assert_eq!(g.half_edges[start].face, fid);
             }
         }
+    }
+
+    //a deterministic linear congruential generator so we don't need an rng crate
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn unit_f64(&mut self) -> f64 {
+            (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    //return set of faces, each a set of HalfEdfeIds
+    fn partition(g: &Graph) -> std::collections::BTreeSet<std::collections::BTreeSet<HalfEdgeId>> {
+        let mut by_face: HashMap<FaceId, std::collections::BTreeSet<HalfEdgeId>> = HashMap::new();
+        for (id, he) in g.half_edges.iter() {
+            by_face.entry(he.face).or_default().insert(id);
+        }
+        by_face.into_values().collect()
+    }
+
+    //structural invariants the incremental update must preserve regardless of geometry
+    fn assert_structurally_valid(g: &Graph) {
+        for (id, he) in g.half_edges.iter() {
+            assert!(g.faces.contains_key(he.face), "half-edge points at a removed face");
+            assert_eq!(g.half_edges[he.next].face, he.face, "next leaves the face");
+            assert_eq!(g.half_edges[he.twin].twin, id, "twin is not involutive");
+        }
+        let referenced: HashSet<FaceId> = g.half_edges.values().map(|he| he.face).collect();
+        if g.half_edges.is_empty() {
+            assert_eq!(g.face_count(), 1, "an edgeless graph is the single whole-sphere face");
+        } else {
+            assert_eq!(referenced.len(), g.face_count(), "a face was orphaned (left with no half-edges)");
+        }
+        for (fid, face) in g.faces.iter() {
+            for &start in &face.boundaries {
+                assert_eq!(g.half_edges[start].face, fid, "a boundary cycle does not belong to its face");
+            }
+        }
+    }
+
+    //test random edits over a cap-bounded pool
+    #[test]
+    fn incremental_faces_stay_structurally_valid_over_random_edits() {
+        let mut rng = Lcg(0xDEAD_BEEF_1234_5678); //fixed seed: a failure reproduces on rerun
+        let mut g = Graph::new();
+        for _ in 0..7 {
+            let lat = (rng.unit_f64() - 0.5) * 1.0;
+            let lon = (rng.unit_f64() - 0.5) * 1.0;
+            g.add_vertex(lat_lon_to_unit(lat, lon));
+        }
+        for _ in 0..200 {
+            let verts: Vec<_> = g.vertices.keys().collect();
+            let edges: Vec<_> = g.edges.keys().collect();
+            let roll = rng.unit_f64();
+            if roll < 0.5 && verts.len() >= 2 {
+                let a = verts[(rng.next_u64() as usize) % verts.len()];
+                let b = verts[(rng.next_u64() as usize) % verts.len()];
+                let _ = g.add_edge(a, b);
+            } else if roll < 0.7 && !edges.is_empty() {
+                let e = edges[(rng.next_u64() as usize) % edges.len()];
+                let (v0, v1) = g.edge_vertices(e);
+                let mid = (g.vertex_position(v0) + g.vertex_position(v1)).normalize();
+                let _ = g.split_edge(e, mid);
+            } else if !edges.is_empty() {
+                let e = edges[(rng.next_u64() as usize) % edges.len()];
+                g.remove_edge(e).unwrap();
+            }
+            let _ = g.take_change();
+            assert_structurally_valid(&g);
+        }
+    }
+
+    //the incremental update must agree exactly with a detect_faces from scratch
+    #[test]
+    fn incremental_matches_full_recompute_on_curated_scenes() {
+        fn check(g: &Graph, scene: &str) {
+            let mut full = g.clone();
+            full.detect_faces();
+            assert_eq!(g.face_count(), full.face_count(), "face count diverged after {scene}");
+            assert_eq!(partition(g), partition(&full), "partition diverged after {scene}");
+        }
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3); //a triangle: inside + outside
+        check(&g, "outer triangle");
+        //split one of the big triangle's edges at its midpoint (only big-triangle edges exist, so any is clean)
+        let edge = g.edges.keys().next().unwrap();
+        let (v0, v1) = g.edge_vertices(edge);
+        let mid = (g.vertex_position(v0) + g.vertex_position(v1)).normalize();
+        g.split_edge(edge, mid).unwrap();
+        check(&g, "split edge");
+        add_triangle(&mut g, 0.0, 0.0, 0.05); //a smaller one strictly inside: disk + annulus + exterior
+        check(&g, "nested triangle (hole)");
+        add_triangle(&mut g, 0.0, std::f64::consts::PI, 0.1); //a disconnected triangle near -X: shared exterior, two rings
+        check(&g, "disconnected triangle");
+        add_chain(&mut g, 0.5, 0.0, 3); //a dangling chain (filament) in the exterior
+        check(&g, "dangling chain");
+        //a chord clean through the big triangle at lat 0.15 crossing the two upper sides well away from any vertex and deriving two crossing vertices
+        let l = g.add_vertex(lat_lon_to_unit(0.15, -0.5));
+        let r = g.add_vertex(lat_lon_to_unit(0.15, 0.5));
+        g.add_edge(l, r).unwrap();
+        check(&g, "crossing chord");
     }
 
     //add a dangling chain v0-v1-...-vk along a meridian segment near (clat, clon)

@@ -104,8 +104,9 @@ pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
     }
     let delta = 1e-3_f64; //the reference offset must be far enough from the boundary that f64 cross-product noise can't push the intersection past it, yet small enough not to wrap around to another part of the boundary
     let eps_sq = f64::EPSILON * f64::EPSILON;
-    //generate reference point r
+    //pick an exterior reference r, a small right-offset of some edge's midpoint. the result must not depend on which edge: to avoid p->r passing throug a vertex, choose the reference whose ray clears every vertex by the widest margin; TODO? better test?
     let mut r_opt: Option<DVec3> = None;
+    let mut best_clearance = f64::NEG_INFINITY;
     for i in 0..n {
         let a = boundary[i];
         let b = boundary[(i + 1) % n];
@@ -119,8 +120,18 @@ pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
         }
         let mid = mid_unnorm / mid_len_sq.sqrt();
         let right_dir = -cross / cross_len_sq.sqrt();
-        r_opt = Some(mid * delta.cos() + right_dir * delta.sin());
-        break;
+        let candidate = mid * delta.cos() + right_dir * delta.sin();
+        let n_ray = p.cross(candidate);
+        let n_ray_len_sq = n_ray.length_squared();
+        if n_ray_len_sq <= eps_sq {
+            continue; //p coincident with this candidate or its antipode: the ray is undefined
+        }
+        let n_ray_hat = n_ray / n_ray_len_sq.sqrt();
+        let clearance = boundary.iter().map(|v| v.dot(n_ray_hat).abs()).fold(f64::INFINITY, f64::min);
+        if clearance > best_clearance {
+            best_clearance = clearance;
+            r_opt = Some(candidate);
+        }
     }
     let Some(r) = r_opt else { return false };
     //cast a ray from p to r

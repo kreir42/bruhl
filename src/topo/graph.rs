@@ -1,6 +1,7 @@
 use crate::sphere::primitives::{antipodal, arc_arc_intersect, spherical_distance};
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
+use std::collections::HashSet;
 
 pub const ANTIPODAL_EPS: f64 = 1e-9; //two endpoints closer than this in dot-space are treated as antipodal, and the great-circle arc between them is undefined
 const CROSSING_EPS: f64 = 1e-9; //a crossing this close (radians) to an arc endpoint is treated as a shared vertex / tangency, not an interior crossing
@@ -51,6 +52,15 @@ pub struct Label {
     pub name: String,
 }
 
+//the vertices and edges a single mutation created or destroyed, so callers (e.g. the editor's spatial indices) can update incrementally instead of rebuilding. accumulated across one mutation and drained afterwards via take_change
+#[derive(Debug, Default, Clone)]
+pub struct TopoChange {
+    pub vertices_added: Vec<VertexId>,
+    pub vertices_removed: Vec<VertexId>,
+    pub edges_added: Vec<EdgeId>,
+    pub edges_removed: Vec<EdgeId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TopoError {
     #[error("vertex not found")]
@@ -79,6 +89,7 @@ pub struct Graph {
     pub edges: SlotMap<EdgeId, Edge>,
     pub faces: SlotMap<FaceId, Face>,
     pub labels: SlotMap<LabelId, Label>,
+    pending: TopoChange, //adds/removes of the in-progress mutation; drained by take_change
 }
 
 impl Default for Graph {
@@ -96,6 +107,7 @@ impl Graph {
             edges: SlotMap::with_key(),
             faces: SlotMap::with_key(),
             labels: SlotMap::with_key(),
+            pending: TopoChange::default(),
         };
         g.detect_faces();
         g
@@ -103,6 +115,20 @@ impl Graph {
 
     pub fn face_count(&self) -> usize {
         self.faces.len()
+    }
+
+    //return and clear the set of vertices/edges changed since the last call
+    pub fn take_change(&mut self) -> TopoChange {
+        std::mem::take(&mut self.pending)
+    }
+
+    //collect the faces bordering vertex v
+    fn collect_faces_at_vertex(&self, v: VertexId, out: &mut HashSet<FaceId>) {
+        for he in self.half_edges.values() {
+            if he.origin == v && self.faces.contains_key(he.face) {
+                out.insert(he.face);
+            }
+        }
     }
 
     //return a vertex's unit-vector position
@@ -150,10 +176,12 @@ impl Graph {
     //add an isolated regular vertex, faces are unchanged
     pub fn add_vertex(&mut self, pos: DVec3) -> VertexId {
         debug_assert!((pos.length() - 1.0).abs() < 1e-6, "vertex position must be a unit vector");
-        self.vertices.insert(Vertex {
+        let v = self.vertices.insert(Vertex {
             kind: VertexKind::Regular(pos),
             outgoing_he: None,
-        })
+        });
+        self.pending.vertices_added.push(v);
+        v
     }
 
     //remove an isolated vertex, refuses if any edge is still incident
@@ -166,6 +194,7 @@ impl Graph {
         }
         self.promote_dependents(v); //any derived vertex pinned by v must be frozen before v disappears
         self.vertices.remove(v);
+        self.pending.vertices_removed.push(v);
         Ok(())
     }
 
@@ -186,16 +215,30 @@ impl Graph {
         //sweep existing edges for crossings; the great circle of the arc a->b is pinned by [a, b] for every derived vertex it creates
         let crossings = self.arc_crossings(a, b);
         let new_anchor = [a, b];
+        //gather the faces the chain borders and the vertices it disturbs, for the incremental face update
+        let mut destroyed: HashSet<FaceId> = HashSet::new();
+        let mut affected: Vec<VertexId> = vec![a, b];
+        self.collect_faces_at_vertex(a, &mut destroyed);
+        self.collect_faces_at_vertex(b, &mut destroyed);
+        if crossings.is_empty() && destroyed.is_empty() {
+            //both endpoints are isolated and nothing is crossed: the new edge lies inside one face
+            destroyed.insert(self.face_at(self.vertex_position(a)));
+        }
         let mut prev = a;
         let mut first: Option<EdgeId> = None;
         for (e, xpos) in crossings {
             let (c0, c1) = self.edge_vertices(e); //capture the crossed edge's anchors before it is split
+            self.collect_faces_at_vertex(c0, &mut destroyed);
+            self.collect_faces_at_vertex(c1, &mut destroyed);
+            affected.extend([c0, c1]);
             let x = self.vertices.insert(Vertex {
                 kind: VertexKind::Derived {
                     parents: [new_anchor, [c0, c1]],
                 },
                 outgoing_he: None,
             });
+            self.pending.vertices_added.push(x);
+            affected.push(x);
             debug_assert!(
                 (self.vertex_position(x) - xpos).length() < 1e-9,
                 "derived vertex position must reconstruct the swept crossing point"
@@ -206,7 +249,7 @@ impl Graph {
             prev = x;
         }
         let last = self.insert_edge_raw(prev, b);
-        self.detect_faces();
+        self.update_faces(&affected, &destroyed);
         Ok(first.unwrap_or(last))
     }
 
@@ -263,6 +306,7 @@ impl Graph {
         if self.vertices[b].outgoing_he.is_none() {
             self.vertices[b].outgoing_he = Some(h_ba);
         }
+        self.pending.edges_added.push(edge);
         edge
     }
 
@@ -273,6 +317,7 @@ impl Graph {
         self.half_edges.remove(h0);
         self.half_edges.remove(h1);
         self.edges.remove(e);
+        self.pending.edges_removed.push(e);
         self.refresh_outgoing(c0);
         self.refresh_outgoing(c1);
         self.insert_edge_raw(c0, mid);
@@ -287,15 +332,20 @@ impl Graph {
         let [h0, h1] = edge.half_edges;
         let v0 = self.half_edges[h0].origin;
         let v1 = self.half_edges[h1].origin;
+        //every face bordering an endpoint may be re-walked, so all must be in the destroyed set
+        let mut destroyed: HashSet<FaceId> = HashSet::new();
+        self.collect_faces_at_vertex(v0, &mut destroyed);
+        self.collect_faces_at_vertex(v1, &mut destroyed);
         //editing an edge at a crossing breaks that crossing: promote the derived endpoints so they survive as regular vertices
         self.promote_vertex(v0);
         self.promote_vertex(v1);
         self.half_edges.remove(h0);
         self.half_edges.remove(h1);
         self.edges.remove(e);
+        self.pending.edges_removed.push(e);
         self.refresh_outgoing(v0);
         self.refresh_outgoing(v1);
-        self.detect_faces();
+        self.update_faces(&[v0, v1], &destroyed);
         Ok(())
     }
 
@@ -354,11 +404,17 @@ impl Graph {
             return Err(TopoError::EdgeNotFound);
         }
         let (v0, v1) = self.edge_vertices(e);
-        self.remove_edge(e)?; //TODO unnecessarily recomputes topology, but only face edges need to be updated
+        //all faces bordering the endpoints are re-walked by the incremental update, so all must be destroyed
+        let mut destroyed: HashSet<FaceId> = HashSet::new();
+        self.collect_faces_at_vertex(v0, &mut destroyed);
+        self.collect_faces_at_vertex(v1, &mut destroyed);
+        //splitting at a crossing breaks it: promote the derived endpoints, matching remove_edge
+        self.promote_vertex(v0);
+        self.promote_vertex(v1);
         let mid = self.add_vertex(pos);
         //the split point lies on the short arc v0->v1, so each half is shorter than the original and well-defined
-        self.add_edge(v0, mid)?; //TODO unnecessarily recomputes topology, but only face edges need to be updated
-        self.add_edge(mid, v1)?; //TODO unnecessarily recomputes topology, but only face edges need to be updated
+        self.split_edge_raw(e, mid);
+        self.update_faces(&[v0, v1, mid], &destroyed);
         Ok(mid)
     }
 }
