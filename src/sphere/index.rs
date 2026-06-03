@@ -120,6 +120,14 @@ impl EdgeIndex {
         Self::default()
     }
 
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.tree = KdTree::new();
         self.samples.clear();

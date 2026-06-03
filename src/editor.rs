@@ -377,14 +377,19 @@ impl Editor {
         for v in change.vertices_removed {
             self.vertex_index.remove(v);
         }
+        //an item created then destroyed within the same batch lands in both lists; skip re-inserting the dead key
         for v in change.vertices_added {
-            self.vertex_index.insert(v, self.graph.vertex_position(v));
+            if self.graph.vertices.contains_key(v) {
+                self.vertex_index.insert(v, self.graph.vertex_position(v));
+            }
         }
         for e in change.edges_removed {
             self.edge_index.remove(e);
         }
         for e in change.edges_added {
-            self.edge_index.insert(&self.graph, e);
+            if self.graph.edges.contains_key(e) {
+                self.edge_index.insert(&self.graph, e);
+            }
         }
         self.geometry_dirty = true;
     }
@@ -708,6 +713,33 @@ mod tests {
         let mut expected = vec![p_id, q_id, a_id];
         expected.sort_unstable();
         assert_eq!(neighbors_of(&ed, m), expected, "split vertex joins p, q and a");
+    }
+
+    #[test]
+    fn move_that_makes_both_arms_cross_another_edge() {
+        //moving v so both its arms sweep across p-q derives two crossings. the second crossing splits a sub-edge the first one just created. that sub-edge is added and removed in one change batch
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let p = lat_lon_to_unit(0.2, -0.3);
+        let q = lat_lon_to_unit(0.2, 0.3);
+        ed.on_click(snap_at(&ed, p));
+        ed.on_click(snap_at(&ed, q));
+        ed.escape();
+        let n0 = lat_lon_to_unit(0.0, -0.2);
+        let v = lat_lon_to_unit(0.0, 0.0);
+        let n1 = lat_lon_to_unit(0.0, 0.2);
+        ed.on_click(snap_at(&ed, n0));
+        ed.on_click(snap_at(&ed, v));
+        ed.on_click(snap_at(&ed, n1));
+        ed.escape();
+        let v_id = ed.vertex_index.nearest(v).unwrap().0;
+        ed.set_tool(Tool::Move);
+        ed.begin_move(v_id);
+        let dest = lat_lon_to_unit(0.4, 0.0); //above p-q, so both arms cross it
+        ed.commit_move(SnapTarget::Empty(dest), 0.04);
+        assert_eq!(ed.graph.vertices.len(), 7, "p, q, n0, n1, moved target, and two crossings");
+        assert_eq!(ed.graph.edges.len(), 7, "p-q split into three plus two arms split into two each");
+        assert_eq!(ed.edge_index.len(), ed.graph.edges.len(), "edge index matches the live edge set");
     }
 
     #[test]
