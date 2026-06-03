@@ -29,12 +29,19 @@ enum DragKind {
     Cancelled,  //a Move drag cancelled by Esc: neither moves nor orbits until release
 }
 
+//the Label tool's edit dialog: open while Some
+struct LabelDialog {
+    text: String,
+    just_opened: bool, //requests text focus on its first frame only
+}
+
 pub struct GlobeTilerApp {
     editor: Editor,
     camera: Camera,
     last_hit: Option<SphereHit>,
     show_graticule: bool,
     drag: DragKind,
+    label_dialog: Option<LabelDialog>,
     //numbers of valid vertices currently uploaded to each static buffer
     arc_static_count: u32,
     vertex_static_count: u32,
@@ -66,6 +73,7 @@ impl GlobeTilerApp {
             last_hit: None,
             show_graticule: true,
             drag: DragKind::None,
+            label_dialog: None,
             arc_static_count: 0,
             vertex_static_count: 0,
         }
@@ -87,6 +95,39 @@ impl GlobeTilerApp {
             )),
         }
     }
+
+    //the Label tool's centered edit dialog: type a label, Enter/OK confirms, Esc/backdrop/Cancel dismisses
+    fn show_label_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.label_dialog.take() else { return };
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let modal = egui::Modal::new(egui::Id::new("label_dialog")).show(ctx, |ui| {
+            ui.set_width(260.0);
+            ui.label("Face label");
+            let resp = ui.text_edit_singleline(&mut dialog.text);
+            if dialog.just_opened {
+                resp.request_focus();
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                confirmed = true;
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+        if confirmed {
+            self.editor.set_selected_face_label(dialog.text.trim());
+        } else if !cancelled && !modal.should_close() {
+            dialog.just_opened = false;
+            self.label_dialog = Some(dialog); //still open: keep editing
+        }
+    }
 }
 
 impl eframe::App for GlobeTilerApp {
@@ -94,24 +135,42 @@ impl eframe::App for GlobeTilerApp {
         ui::handle_tool_shortcuts(ui.ctx(), &mut self.editor);
         ui::show_toolbar(ui, &mut self.editor);
         egui::Panel::bottom("status_bar").resizable(false).show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Globe Tiler");
-                ui.separator();
-                ui.checkbox(&mut self.show_graticule, "Graticule");
-                ui.separator();
-                let readout = match self.last_hit {
-                    Some(hit) => {
-                        let (lat, lon) = unit_to_lat_lon(hit.point);
-                        format!("Cursor: {:>7.3}°, {:>8.3}°", lat.to_degrees(), lon.to_degrees())
-                    }
-                    None => "Cursor: off globe".to_owned(),
-                };
-                ui.monospace(readout);
-                if self.editor.tool == Tool::Add && self.editor.add_previous().is_some() {
+            let bar = ui.max_rect(); //full panel width, captured before the row consumes it
+            let row = ui
+                .horizontal(|ui| {
+                    ui.label("Globe Tiler");
                     ui.separator();
-                    ui.label("chaining: click to extend, Esc to end");
-                }
-            });
+                    ui.checkbox(&mut self.show_graticule, "Graticule");
+                    ui.separator();
+                    let readout = match self.last_hit {
+                        Some(hit) => {
+                            let (lat, lon) = unit_to_lat_lon(hit.point);
+                            format!("Cursor: {:>7.3}°, {:>8.3}°", lat.to_degrees(), lon.to_degrees())
+                        }
+                        None => "Cursor: off globe".to_owned(),
+                    };
+                    ui.monospace(readout);
+                    if self.editor.tool == Tool::Add && self.editor.add_previous().is_some() {
+                        ui.separator();
+                        ui.label("chaining: click to extend, Esc to end");
+                    }
+                })
+                .response
+                .rect;
+            //Label tool: the picked face's label, centered in the bar
+            if self.editor.tool == Tool::Label && self.editor.selected_face.is_some() {
+                let (text, color) = match self.editor.selected_face_label() {
+                    Some(name) => (name.to_owned(), ui.visuals().text_color()),
+                    None => ("(unlabeled)".to_owned(), ui.visuals().weak_text_color()),
+                };
+                ui.painter().text(
+                    egui::pos2(bar.center().x, row.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    egui::FontId::proportional(14.0),
+                    color,
+                );
+            }
         });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
@@ -174,6 +233,16 @@ impl eframe::App for GlobeTilerApp {
             {
                 self.editor.on_click(target);
                 snap = self.frame_snap(tool, ctrl, snap_radius);
+            }
+            //Label tool: double-click the picked face to edit its label, prefilled with the current one
+            if tool == Tool::Label && response.double_clicked() {
+                if let Some(target) = snap {
+                    self.editor.on_click(target);
+                }
+                if self.editor.selected_face.is_some() {
+                    let text = self.editor.selected_face_label().unwrap_or_default().to_owned();
+                    self.label_dialog = Some(LabelDialog { text, just_opened: true });
+                }
             }
             //on release, a move drag commits at the destination snap (or cancels if released off the globe)
             if response.drag_stopped_by(egui::PointerButton::Primary) {
@@ -279,5 +348,6 @@ impl eframe::App for GlobeTilerApp {
                 },
             ));
         });
+        self.show_label_dialog(ui.ctx());
     }
 }

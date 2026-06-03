@@ -133,6 +133,27 @@ impl Editor {
         self.selected_face = Some(self.graph.face_at(p));
     }
 
+    //the selected face's label name, or None when no face is selected or the selected face is unlabeled
+    pub fn selected_face_label(&self) -> Option<&str> {
+        let lid = self.graph.faces.get(self.selected_face?)?.label?;
+        Some(self.graph.labels[lid].name.as_str())
+    }
+
+    //set the selected face's label to name (trimmed). empty clears it; an existing label is renamed in place, otherwise a new one is created. no-op without a selected face
+    pub fn set_selected_face_label(&mut self, name: &str) {
+        let Some(f) = self.selected_face else { return };
+        let name = name.trim();
+        let existing = self.graph.faces.get(f).and_then(|face| face.label);
+        if name.is_empty() {
+            let _ = self.graph.set_face_label(f, None);
+        } else if let Some(lid) = existing {
+            self.graph.labels[lid].name = name.to_owned();
+        } else {
+            let lid = self.graph.add_label(name);
+            let _ = self.graph.set_face_label(f, Some(lid));
+        }
+    }
+
     //state machine for add tool
     fn add_click(&mut self, snap: SnapTarget) {
         match self.add_prev {
@@ -823,5 +844,30 @@ mod tests {
         assert_eq!(ed.graph.vertices.len(), 3);
         assert_eq!(ed.graph.edges.len(), 2);
         assert!(ed.graph.vertices.contains_key(b), "the vertex stayed put");
+    }
+
+    #[test]
+    fn label_tool_sets_renames_and_clears_a_face_label() {
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let a = lat_lon_to_unit(0.0, 0.0);
+        let b = lat_lon_to_unit(0.2, 0.0);
+        let c = lat_lon_to_unit(0.1, 0.2);
+        ed.on_click(snap_at(&ed, a));
+        ed.on_click(snap_at(&ed, b));
+        ed.on_click(snap_at(&ed, c));
+        ed.on_click(snap_at(&ed, a)); //close the triangle, yielding an interior face
+        ed.set_tool(Tool::Label);
+        ed.on_click(SnapTarget::Empty(lat_lon_to_unit(0.1, 0.05))); //pick the interior face
+        assert!(ed.selected_face.is_some());
+        assert_eq!(ed.selected_face_label(), None, "a fresh face is unlabeled");
+        ed.set_selected_face_label("France");
+        assert_eq!(ed.selected_face_label(), Some("France"));
+        assert_eq!(ed.graph.labels.len(), 1);
+        ed.set_selected_face_label("Spain"); //renames the existing label in place
+        assert_eq!(ed.selected_face_label(), Some("Spain"));
+        assert_eq!(ed.graph.labels.len(), 1, "rename reuses the label, it doesn't create a new one");
+        ed.set_selected_face_label("   "); //trims to empty: clears the label
+        assert_eq!(ed.selected_face_label(), None);
     }
 }
