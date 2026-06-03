@@ -126,10 +126,16 @@ impl eframe::App for GlobeTilerApp {
                 .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
             let tool = self.editor.tool;
             let ctrl = ui.input(|i| i.modifiers.ctrl);
-            //decide the gesture once, at drag start
+            //decide the gesture once, at drag start. grab from where the press began, not the live cursor: egui only recognizes the drag after the pointer leaves the click threshold (~6px)
             if response.drag_started_by(egui::PointerButton::Primary) {
                 let grab = (tool == Tool::Move)
-                    .then(|| self.last_hit.and_then(|h| self.editor.move_hover_candidate(h.point, snap_radius)))
+                    .then(|| {
+                        let p = ui.input(|i| i.pointer.press_origin())?;
+                        let hit = cursor_to_sphere(p, rect, &self.camera)?;
+                        let r = pixel_radius_to_rad(p, rect, &self.camera, DEFAULT_SNAP_RADIUS_PX)
+                            .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
+                        self.editor.move_hover_candidate(hit.point, r)
+                    })
                     .flatten();
                 if let Some(v) = grab {
                     self.editor.begin_move(v);
