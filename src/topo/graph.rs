@@ -1,4 +1,4 @@
-use crate::sphere::primitives::{antipodal, arc_arc_intersect, spherical_distance};
+use crate::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, spherical_distance};
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
 use std::collections::HashSet;
@@ -398,6 +398,49 @@ impl Graph {
         if a == v { b } else { a }
     }
 
+    //walk each real edge incident to v, passing straight through any derived crossing vertices, to its first regular endpoint. returns (real neighbors, every sub-edge traversed, the derived crossings passed through), each deduped
+    pub fn real_edges_of(&self, v: VertexId) -> (Vec<VertexId>, Vec<EdgeId>, Vec<VertexId>) {
+        let mut neighbors = Vec::new();
+        let mut subedges = Vec::new();
+        let mut crossings = Vec::new();
+        for start in self.incident_edges(v) {
+            let mut prev = v;
+            let mut edge = start;
+            for _ in 0..=self.edges.len() {
+                subedges.push(edge);
+                let w = self.edge_other_end(edge, prev);
+                if matches!(self.vertices[w].kind, VertexKind::Regular(_)) {
+                    neighbors.push(w);
+                    break;
+                }
+                crossings.push(w);
+                //continue along the same great circle: the outgoing edge whose bearing is most opposite
+                let wpos = self.vertex_position(w);
+                let target_az = azimuth_at_vertex(wpos, self.vertex_position(prev)) + std::f64::consts::PI;
+                let mut best: Option<(EdgeId, f64)> = None;
+                for e in self.incident_edges(w) {
+                    if e == edge {
+                        continue;
+                    }
+                    let az = azimuth_at_vertex(wpos, self.vertex_position(self.edge_other_end(e, w)));
+                    let diff = azimuth_abs_diff(az, target_az);
+                    if best.is_none_or(|(_, d)| diff < d) {
+                        best = Some((e, diff));
+                    }
+                }
+                prev = w;
+                edge = best.expect("real_edges_of found a dead-end derived vertex").0;
+            }
+        }
+        neighbors.sort_unstable();
+        neighbors.dedup();
+        subedges.sort_unstable();
+        subedges.dedup();
+        crossings.sort_unstable();
+        crossings.dedup();
+        (neighbors, subedges, crossings)
+    }
+
     //split edge e with a new regular vertex at pos (which should lie on the arc), returning the new vertex. topology is preserved
     pub fn split_edge(&mut self, e: EdgeId, pos: DVec3) -> Result<VertexId, TopoError> {
         if !self.edges.contains_key(e) {
@@ -417,6 +460,12 @@ impl Graph {
         self.update_faces(&[v0, v1, mid], &destroyed);
         Ok(mid)
     }
+}
+
+//smallest absolute difference between two bearings in radians
+fn azimuth_abs_diff(a: f64, b: f64) -> f64 {
+    let d = (a - b).rem_euclid(std::f64::consts::TAU);
+    d.min(std::f64::consts::TAU - d)
 }
 
 #[cfg(test)]
@@ -720,5 +769,22 @@ mod tests {
         let e = g.add_edge(a, b).unwrap();
         g.remove_edge(e).unwrap();
         assert_eq!(g.split_edge(e, lat_lon_to_unit(0.0, 0.05)), Err(TopoError::EdgeNotFound));
+    }
+
+    #[test]
+    fn real_edges_of_walks_through_a_crossing() {
+        let (g, x, [a0, a1, b0, b1]) = crossing_graph();
+        //from an arm endpoint, the real neighbor is the far end of its arc, the crossing walked through
+        let (neighbors, subedges, crossings) = g.real_edges_of(a0);
+        assert_eq!(neighbors, vec![a1]);
+        assert_eq!(crossings, vec![x]);
+        assert_eq!(subedges.len(), 2);
+        //from the crossing itself, all four arms are real neighbors and nothing is walked through
+        let (neighbors, subedges, crossings) = g.real_edges_of(x);
+        let mut expected = vec![a0, a1, b0, b1];
+        expected.sort_unstable();
+        assert_eq!(neighbors, expected);
+        assert!(crossings.is_empty());
+        assert_eq!(subedges.len(), 4);
     }
 }

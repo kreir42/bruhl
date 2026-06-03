@@ -230,8 +230,8 @@ pub fn build_static(graph: &Graph) -> Vec<ArcVertex> {
     out
 }
 
-//return the transient the hovered edge highlighted and the Add-tool ghost arc
-pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arc: Option<(DVec3, DVec3)>) -> Vec<ArcVertex> {
+//return the transient overlay: the hovered edge highlighted plus the ghost arcs a click/release would create (one for the Add tool, one per former neighbor for the Move tool)
+pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[(DVec3, DVec3)]) -> Vec<ArcVertex> {
     let mut out = Vec::new();
     if let Some(e) = hovered_edge
         && graph.edges.contains_key(e)
@@ -239,7 +239,7 @@ pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arc: Opt
         let (v0, v1) = graph.edge_vertices(e);
         push_arc(&mut out, graph.vertex_position(v0), graph.vertex_position(v1), EDGE_HOVER_COLOR);
     }
-    if let Some((a, b)) = ghost_arc {
+    for &(a, b) in ghost_arcs {
         push_arc(&mut out, a, b, GHOST_ARC_COLOR);
     }
     out
@@ -273,10 +273,10 @@ mod tests {
         let b = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
         let e = g.add_edge(a, b).unwrap();
         let ghost = (lat_lon_to_unit(0.1, 0.0), lat_lon_to_unit(0.2, 0.0));
-        let verts = build_overlay(&g, Some(e), Some(ghost));
+        let verts = build_overlay(&g, Some(e), &[ghost]);
         assert!(verts.iter().any(|v| v.color == EDGE_HOVER_COLOR), "hovered edge present");
         assert!(verts.iter().any(|v| v.color == GHOST_ARC_COLOR), "ghost arc present");
         //empty overlay when nothing is hovered and no preview
-        assert!(build_overlay(&g, None, None).is_empty());
+        assert!(build_overlay(&g, None, &[]).is_empty());
     }
 }

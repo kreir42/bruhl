@@ -5,17 +5,16 @@ use egui_wgpu::{CallbackTrait, ScreenDescriptor};
 use glam::{DVec3, Mat4, Vec2, Vec3};
 use std::sync::Arc;
 
-//vertex rgbas and sizes. hover/selected/ghost are drawn in the dynamic overlay
+//vertex rgbas and sizes. hover/ghost are drawn in the dynamic overlay
 pub const VERTEX_COLOR: [f32; 4] = [0.92, 0.93, 0.97, 1.0];
 pub const VERTEX_DERIVED_COLOR: [f32; 4] = [0.55, 0.85, 0.95, 1.0];
 pub const VERTEX_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
-pub const VERTEX_SELECTED_COLOR: [f32; 4] = [1.0, 0.55, 0.12, 1.0];
 pub const GHOST_VERTEX_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.65];
 const VERTEX_RADIUS: f32 = 5.0;
 const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
 
 const STATIC_CAPACITY: u64 = 200_000; //all vertices, updated on add/remove
-const DYNAMIC_CAPACITY: u64 = 64; //hover/selected, updated every frame
+const DYNAMIC_CAPACITY: u64 = 64; //hover/ghost, updated every frame
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -231,18 +230,9 @@ pub fn build_static(graph: &Graph) -> Vec<VertexInstance> {
         .collect()
 }
 
-//hovered/selected vertices highlighted, plus the add tool ghost vertex
-pub fn build_overlay(graph: &Graph, hovered: Option<VertexId>, selected: Option<VertexId>, ghost_vertex: Option<DVec3>) -> Vec<VertexInstance> {
+//return the hovered vertex highlighted, plus the add/move tool ghost vertex
+pub fn build_overlay(graph: &Graph, hovered: Option<VertexId>, ghost_vertex: Option<DVec3>) -> Vec<VertexInstance> {
     let mut out = Vec::new();
-    if let Some(v) = selected
-        && graph.vertices.contains_key(v)
-    {
-        out.push(VertexInstance::new(
-            graph.vertex_position(v),
-            VERTEX_SELECTED_COLOR,
-            VERTEX_HIGHLIGHT_RADIUS,
-        ));
-    }
     if let Some(v) = hovered
         && graph.vertices.contains_key(v)
     {
@@ -275,15 +265,13 @@ mod tests {
     }
 
     #[test]
-    fn overlay_styles_hover_selected_and_ghost_distinctly() {
+    fn overlay_styles_hover_and_ghost_distinctly() {
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
-        let b = g.add_vertex(lat_lon_to_unit(0.2, 0.0));
-        let overlay = build_overlay(&g, Some(a), Some(b), Some(lat_lon_to_unit(0.1, 0.1)));
-        assert_eq!(overlay.len(), 3);
+        let overlay = build_overlay(&g, Some(a), Some(lat_lon_to_unit(0.1, 0.1)));
+        assert_eq!(overlay.len(), 2);
         assert!(overlay.iter().any(|i| i.color == VERTEX_HOVER_COLOR));
-        assert!(overlay.iter().any(|i| i.color == VERTEX_SELECTED_COLOR));
         assert!(overlay.iter().any(|i| i.color == GHOST_VERTEX_COLOR));
-        assert!(build_overlay(&g, None, None, None).is_empty());
+        assert!(build_overlay(&g, None, None).is_empty());
     }
 }

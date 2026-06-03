@@ -1,5 +1,5 @@
 use crate::{
-    input::SnapTarget,
+    input::{SnapTarget, pick_vertex, resolve_snap},
     sphere::{
         index::{EdgeIndex, VertexIndex},
         primitives::antipodal,
@@ -11,18 +11,18 @@ use glam::DVec3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tool {
     #[default]
-    Select,
     Add,
     Remove,
+    Move,
     Label, //TODO
 }
 
 impl Tool {
     pub fn name(self) -> &'static str {
         match self {
-            Tool::Select => "Select",
             Tool::Add => "Add",
             Tool::Remove => "Remove",
+            Tool::Move => "Move",
             Tool::Label => "Label",
         }
     }
@@ -35,15 +35,31 @@ pub struct Preview {
     pub ghost_arc: Option<(DVec3, DVec3)>, //the edge a click would create, from the previous vertex to the target
 }
 
+//what the move tool's live preview would draw this frame while a vertex is being dragged
+#[derive(Clone, Debug, PartialEq)]
+pub struct MovePreview {
+    pub ghost_vertex: Option<DVec3>, //the vertex's prospective new position (none when snapping onto an existing vertex)
+    pub ghost_arcs: Vec<(DVec3, DVec3)>, //one ghost edge from the new position to each real former neighbor
+}
+
+//the dragged vertex and the bits of topology a release will rebuild, captured once at drag start so the drag itself mutates nothing
+#[derive(Clone, Debug)]
+struct MoveDrag {
+    vertex: VertexId,
+    neighbors: Vec<VertexId>,     //real far endpoints of the vertex's edges, derived crossings walked through
+    own_subedges: Vec<EdgeId>,    //every sub-edge along those real edges
+    own_crossings: Vec<VertexId>, //derived crossings lying on those real edges
+}
+
 pub struct Editor {
     pub graph: Graph,
     pub vertex_index: VertexIndex,
     pub edge_index: EdgeIndex,
     pub tool: Tool,
-    pub always_cascade: bool, //remove tool option: if true, never bridge a degree-2 vertex, always cascade
-    pub selected: Option<VertexId>,
+    pub always_cascade: bool,          //remove tool option: if true, never bridge a degree-2 vertex, always cascade
     pub selected_face: Option<FaceId>, //label tool: the face the user last picked
     add_prev: Option<VertexId>,        //add tool's previous vertex: None = first-placement, Some = chaining
+    move_drag: Option<MoveDrag>,       //move tool: Some only while a vertex drag is in progress
     geometry_dirty: bool,              //set whenever the rendered geometry changed
 }
 
@@ -62,11 +78,11 @@ impl Editor {
             graph,
             vertex_index: VertexIndex::new(),
             edge_index,
-            tool: Tool::Select,
+            tool: Tool::Add,
             always_cascade: false,
-            selected: None,
             selected_face: None,
             add_prev: None,
+            move_drag: None,
             geometry_dirty: true,
         }
     }
@@ -80,17 +96,21 @@ impl Editor {
         std::mem::take(&mut self.geometry_dirty)
     }
 
-    //switch tools. leaving Add ends any in-progress chain
+    //switch tools. leaving Add ends any in-progress chain; leaving Move cancels any in-progress drag
     pub fn set_tool(&mut self, tool: Tool) {
         if tool != Tool::Add {
             self.add_prev = None;
         }
+        if tool != Tool::Move {
+            self.move_drag = None;
+        }
         self.tool = tool;
     }
 
-    //esc key: end an in-progress add chain without creating anything
+    //esc key: end an in-progress add chain or cancel an in-progress move, without creating anything
     pub fn escape(&mut self) {
         self.add_prev = None;
+        self.move_drag = None;
     }
 
     //a left-click resolved to a snap target, dispatched by the active tool
@@ -98,12 +118,7 @@ impl Editor {
         match self.tool {
             Tool::Add => self.add_click(snap),
             Tool::Remove => self.remove_click(snap),
-            Tool::Select => {
-                self.selected = match snap {
-                    SnapTarget::Vertex(v) => Some(v),
-                    _ => None,
-                };
-            }
+            Tool::Move => {}
             Tool::Label => self.label_click(snap),
         }
     }
@@ -179,28 +194,35 @@ impl Editor {
 
     //remove a vertex: branch on its degree
     fn remove_vertex_click(&mut self, v: VertexId) {
-        let degree = self.graph.vertex_degree(v);
-        let incident = self.graph.incident_edges(v);
-        if degree == 2 && !self.always_cascade {
+        if self.graph.vertex_degree(v) == 2 && !self.always_cascade {
             //bridge the neighbours; add_edge refuses antipodal pairs and multi-edges, falling back to plain removal
-            let n0 = self.graph.edge_other_end(incident[0], v);
-            let n1 = self.graph.edge_other_end(incident[1], v);
-            let _ = self.graph.add_edge(n0, n1);
-        }
-        //remove edges
-        for &e in &incident {
-            let _ = self.graph.remove_edge(e);
-        }
-        //remove vertex
-        let _ = self.graph.remove_vertex(v);
-        if self.selected == Some(v) {
-            self.selected = None;
+            self.bridge_and_remove_degree2(v);
+        } else {
+            for e in self.graph.incident_edges(v) {
+                let _ = self.graph.remove_edge(e);
+            }
+            let _ = self.graph.remove_vertex(v);
         }
         if self.add_prev == Some(v) {
             self.add_prev = None;
         }
         self.apply_change(); //one batch covering the bridge, the removed edges, and the removed vertex
         self.selected_face = None; //face ids bordering the edit are regenerated
+    }
+
+    //bridge a degree-2 vertex's two neighbours with a single edge, then drop the vertex and both its edges; no topology changes
+    fn bridge_and_remove_degree2(&mut self, v: VertexId) {
+        let incident = self.graph.incident_edges(v);
+        if incident.len() != 2 {
+            return;
+        }
+        let n0 = self.graph.edge_other_end(incident[0], v);
+        let n1 = self.graph.edge_other_end(incident[1], v);
+        let _ = self.graph.add_edge(n0, n1); //its own antipodal/multi-edge refusals leave the neighbours unbridged
+        for &e in &incident {
+            let _ = self.graph.remove_edge(e);
+        }
+        let _ = self.graph.remove_vertex(v);
     }
 
     //the add tool preview for the current snap target, or None when not chaining
@@ -226,6 +248,123 @@ impl Editor {
             Some((prev_pos, target_pos))
         };
         Some(Preview { ghost_vertex, ghost_arc })
+    }
+
+    //true while a move-tool vertex drag is in progress
+    pub fn move_active(&self) -> bool {
+        self.move_drag.is_some()
+    }
+
+    //the vertex a move drag starting under the cursor would grab
+    pub fn move_hover_candidate(&self, point: DVec3, snap_radius: f64) -> Option<VertexId> {
+        pick_vertex(&self.vertex_index, point, snap_radius)
+    }
+
+    //begin dragging v: capture its real edges (walking through derived crossings)
+    pub fn begin_move(&mut self, v: VertexId) {
+        let (neighbors, own_subedges, own_crossings) = self.graph.real_edges_of(v);
+        self.move_drag = Some(MoveDrag {
+            vertex: v,
+            neighbors,
+            own_subedges,
+            own_crossings,
+        });
+    }
+
+    //resolve the release target for the dragged vertex. snapping excludes the vertex's own sub-edges and own crossings; snapping onto the vertex itself stays a no-op
+    pub fn move_destination_snap(&self, point: DVec3, disable_snap: bool, snap_radius: f64) -> SnapTarget {
+        if disable_snap {
+            return SnapTarget::Empty(point);
+        }
+        let snap = resolve_snap(&self.graph, &self.vertex_index, &self.edge_index, point, snap_radius);
+        let Some(md) = &self.move_drag else { return snap };
+        match snap {
+            SnapTarget::Vertex(u) if md.own_crossings.contains(&u) => SnapTarget::Empty(point),
+            SnapTarget::Edge { id, .. } if md.own_subedges.contains(&id) => SnapTarget::Empty(point),
+            other => other,
+        }
+    }
+
+    //the move-tool preview for the current destination snap: a ghost vertex at the new position and a ghost arc to each real former neighbor
+    pub fn move_preview(&self, snap: SnapTarget) -> Option<MovePreview> {
+        let md = self.move_drag.as_ref()?;
+        let dest = match snap {
+            SnapTarget::Empty(p) => p,
+            SnapTarget::Edge { point, .. } => point,
+            SnapTarget::Vertex(u) => self.graph.vertex_position(u),
+        };
+        let ghost_vertex = match snap {
+            SnapTarget::Vertex(_) => None, //landing on an existing vertex creates no new vertex
+            _ => Some(dest),
+        };
+        let mut ghost_arcs = Vec::new();
+        for &n in &md.neighbors {
+            if !self.graph.vertices.contains_key(n) {
+                continue;
+            }
+            let npos = self.graph.vertex_position(n);
+            if antipodal(dest, npos, ANTIPODAL_EPS) || (dest - npos).length() < 1e-9 {
+                continue; //undefined arc, or the destination snapped onto this neighbor
+            }
+            ghost_arcs.push((dest, npos));
+        }
+        Some(MovePreview { ghost_vertex, ghost_arcs })
+    }
+
+    //commit the drag on release: detach the dragged vertex's real edges, collapse the crossings they leave behind, place/merge/split at the destination, and reconnect to the former real neighbors, then clears the drag state
+    pub fn commit_move(&mut self, snap: SnapTarget, snap_radius: f64) {
+        let Some(md) = self.move_drag.take() else {
+            return;
+        };
+        let v = md.vertex;
+        if matches!(snap, SnapTarget::Vertex(u) if u == v) {
+            return; //dropped on itself: no-op
+        }
+        //capture the target by position for the edge case, since the collapse below can replace that edge
+        enum Target {
+            NewAt(DVec3),
+            Existing(VertexId),
+            SplitAt(DVec3),
+        }
+        let spec = match snap {
+            SnapTarget::Empty(p) => Target::NewAt(p),
+            SnapTarget::Vertex(u) => Target::Existing(u),
+            SnapTarget::Edge { point, .. } => Target::SplitAt(point),
+        };
+        //detach the dragged vertex's real edges; remove_edge promotes the crossings to regular vertices
+        for &e in &md.own_subedges {
+            let _ = self.graph.remove_edge(e);
+        }
+        let _ = self.graph.remove_vertex(v);
+        //collapse each crossing the move emptied out, so the edge it used to cross rejoins seamlessly
+        for &x in &md.own_crossings {
+            if self.graph.vertices.contains_key(x) && self.graph.vertex_degree(x) == 2 {
+                self.bridge_and_remove_degree2(x);
+            }
+        }
+        self.apply_change(); //so the edge re-pick below sees the clean topology
+        let target = match spec {
+            Target::NewAt(p) => self.graph.add_vertex(p),
+            Target::Existing(u) => {
+                if !self.graph.vertices.contains_key(u) {
+                    self.selected_face = None;
+                    return; //defensive: the merge target is gone
+                }
+                self.graph.promote_vertex(u); //a derived target is promoted first
+                u
+            }
+            Target::SplitAt(pt) => match self.edge_index.pick(&self.graph, pt, snap_radius) {
+                Some((e, on_arc)) => self.graph.split_edge(e, on_arc).unwrap_or_else(|_| self.graph.add_vertex(pt)),
+                None => self.graph.add_vertex(pt), //the edge vanished in the collapse: just drop a vertex
+            },
+        };
+        for &n in &md.neighbors {
+            if n != target && self.graph.vertices.contains_key(n) {
+                let _ = self.graph.add_edge(target, n); //re-runs the crossing sweep; multi-edge/antipodal refused
+            }
+        }
+        self.apply_change();
+        self.selected_face = None; //face ids bordering the edit are regenerated
     }
 
     //drain the graph's pending change set and apply it to both spatial indices, marking geometry dirty if anything changed
@@ -279,11 +418,27 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{input::resolve_snap, sphere::primitives::lat_lon_to_unit};
+    use crate::{input::resolve_snap, sphere::primitives::lat_lon_to_unit, topo::graph::VertexKind};
 
     //helper: resolve a click at a sphere point through the editor's own indices
     fn snap_at(ed: &Editor, p: DVec3) -> SnapTarget {
         resolve_snap(&ed.graph, &ed.vertex_index, &ed.edge_index, p, 0.04)
+    }
+
+    //helper: count the derived vertices currently in the graph
+    fn derived_count(ed: &Editor) -> usize {
+        ed.graph
+            .vertices
+            .values()
+            .filter(|v| matches!(v.kind, VertexKind::Derived { .. }))
+            .count()
+    }
+
+    //helper: return the vertex ids incident to v across its edges, sorted
+    fn neighbors_of(ed: &Editor, v: VertexId) -> Vec<VertexId> {
+        let mut n: Vec<_> = ed.graph.incident_edges(v).iter().map(|&e| ed.graph.edge_other_end(e, v)).collect();
+        n.sort_unstable();
+        n
     }
 
     #[test]
@@ -463,5 +618,183 @@ mod tests {
         let pv = ed.preview(SnapTarget::Empty(DVec3::new(-1.0, 0.0, 0.0))).unwrap();
         assert!(pv.ghost_arc.is_none(), "no ghost arc to an antipodal target");
         assert!(pv.ghost_vertex.is_some());
+    }
+
+    //helper: build a path a-b-c via the Add tool and return the editor plus the three vertex ids
+    fn path_abc() -> (Editor, VertexId, VertexId, VertexId) {
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let a = lat_lon_to_unit(0.0, -0.2);
+        let b = lat_lon_to_unit(0.0, 0.0);
+        let c = lat_lon_to_unit(0.0, 0.2);
+        ed.on_click(snap_at(&ed, a));
+        ed.on_click(snap_at(&ed, b));
+        ed.on_click(snap_at(&ed, c));
+        ed.escape();
+        let a_id = ed.vertex_index.nearest(a).unwrap().0;
+        let b_id = ed.vertex_index.nearest(b).unwrap().0;
+        let c_id = ed.vertex_index.nearest(c).unwrap().0;
+        (ed, a_id, b_id, c_id)
+    }
+
+    #[test]
+    fn move_vertex_to_empty_keeps_edges_to_neighbors() {
+        let (mut ed, a, b_id, c) = path_abc();
+        ed.set_tool(Tool::Move);
+        ed.begin_move(b_id);
+        let dest = lat_lon_to_unit(0.3, 0.0);
+        ed.commit_move(SnapTarget::Empty(dest), 0.04);
+        assert_eq!(ed.graph.vertices.len(), 3);
+        assert_eq!(ed.graph.edges.len(), 2);
+        let moved = ed.vertex_index.nearest(dest).unwrap().0;
+        assert!((ed.graph.vertex_position(moved) - dest).length() < 1e-9, "vertex sits at the drop point");
+        let mut expected = vec![a, c];
+        expected.sort_unstable();
+        assert_eq!(neighbors_of(&ed, moved), expected, "still joined to its former neighbors");
+        assert!(!ed.move_active());
+    }
+
+    #[test]
+    fn move_vertex_onto_existing_vertex_merges() {
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let a = lat_lon_to_unit(0.0, -0.2);
+        let b = lat_lon_to_unit(0.0, 0.0);
+        ed.on_click(snap_at(&ed, a));
+        ed.on_click(snap_at(&ed, b)); //edge a-b
+        ed.escape();
+        let c = lat_lon_to_unit(0.3, 0.3);
+        ed.on_click(snap_at(&ed, c)); //isolated c
+        ed.escape();
+        let a_id = ed.vertex_index.nearest(a).unwrap().0;
+        let b_id = ed.vertex_index.nearest(b).unwrap().0;
+        let c_id = ed.vertex_index.nearest(c).unwrap().0;
+        ed.set_tool(Tool::Move);
+        ed.begin_move(b_id);
+        ed.commit_move(SnapTarget::Vertex(c_id), 0.04);
+        assert_eq!(ed.graph.vertices.len(), 2, "b merged into c");
+        assert_eq!(ed.graph.edges.len(), 1);
+        assert!(!ed.graph.vertices.contains_key(b_id));
+        assert_eq!(neighbors_of(&ed, c_id), vec![a_id], "c gained b's edge to a");
+    }
+
+    #[test]
+    fn move_vertex_onto_edge_splits_and_connects() {
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let p = lat_lon_to_unit(-0.2, 0.3); //target edge p-q
+        let q = lat_lon_to_unit(0.2, 0.3);
+        ed.on_click(snap_at(&ed, p));
+        ed.on_click(snap_at(&ed, q));
+        ed.escape();
+        let a = lat_lon_to_unit(0.0, -0.3); //edge a-b to the west; b will be dragged
+        let b = lat_lon_to_unit(0.0, -0.2);
+        ed.on_click(snap_at(&ed, a));
+        ed.on_click(snap_at(&ed, b));
+        ed.escape();
+        let a_id = ed.vertex_index.nearest(a).unwrap().0;
+        let b_id = ed.vertex_index.nearest(b).unwrap().0;
+        let p_id = ed.vertex_index.nearest(p).unwrap().0;
+        let q_id = ed.vertex_index.nearest(q).unwrap().0;
+        ed.set_tool(Tool::Move);
+        ed.begin_move(b_id);
+        let drop = lat_lon_to_unit(0.0, 0.3); //onto the p-q midpoint
+        let snap = ed.move_destination_snap(drop, false, 0.04);
+        assert!(matches!(snap, SnapTarget::Edge { .. }), "drop resolves to the p-q edge, got {snap:?}");
+        ed.commit_move(snap, 0.04);
+        assert_eq!(ed.graph.vertices.len(), 4, "b removed, the split vertex added");
+        assert_eq!(ed.graph.edges.len(), 3, "p-q split in two, plus the edge to a");
+        let m = ed.vertex_index.nearest(drop).unwrap().0;
+        let mut expected = vec![p_id, q_id, a_id];
+        expected.sort_unstable();
+        assert_eq!(neighbors_of(&ed, m), expected, "split vertex joins p, q and a");
+    }
+
+    #[test]
+    fn move_onto_self_is_a_noop() {
+        let (mut ed, _a, b, _c) = path_abc();
+        ed.set_tool(Tool::Move);
+        ed.begin_move(b);
+        ed.commit_move(SnapTarget::Vertex(b), 0.04);
+        assert_eq!(ed.graph.vertices.len(), 3);
+        assert_eq!(ed.graph.edges.len(), 2);
+        assert!(ed.graph.vertices.contains_key(b), "dropping on itself changes nothing");
+        assert!(!ed.move_active());
+    }
+
+    #[test]
+    fn move_derived_vertex_promotes_and_keeps_its_edges() {
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let a0 = lat_lon_to_unit(0.0, -0.2);
+        let a1 = lat_lon_to_unit(0.0, 0.2);
+        let b0 = lat_lon_to_unit(-0.2, 0.0);
+        let b1 = lat_lon_to_unit(0.2, 0.0);
+        ed.on_click(snap_at(&ed, a0));
+        ed.on_click(snap_at(&ed, a1));
+        ed.escape();
+        ed.on_click(snap_at(&ed, b0));
+        ed.on_click(snap_at(&ed, b1)); //crosses a0-a1, deriving a crossing
+        ed.escape();
+        assert_eq!(derived_count(&ed), 1);
+        let x = ed
+            .graph
+            .vertices
+            .keys()
+            .find(|&v| matches!(ed.graph.vertices[v].kind, VertexKind::Derived { .. }))
+            .unwrap();
+        ed.set_tool(Tool::Move);
+        ed.begin_move(x);
+        let dest = lat_lon_to_unit(0.05, 0.05);
+        ed.commit_move(SnapTarget::Empty(dest), 0.04);
+        assert_eq!(derived_count(&ed), 0, "the dragged crossing is promoted on release");
+        let moved = ed.vertex_index.nearest(dest).unwrap().0;
+        assert!(matches!(ed.graph.vertices[moved].kind, VertexKind::Regular(_)));
+        assert_eq!(ed.graph.vertex_degree(moved), 4, "still joined to all four arms");
+    }
+
+    #[test]
+    fn moving_an_anchor_connects_to_real_neighbor_and_collapses_the_crossing() {
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let a = lat_lon_to_unit(0.0, -0.2); //equator segment a-b
+        let b = lat_lon_to_unit(0.0, 0.2);
+        let c = lat_lon_to_unit(-0.2, 0.0); //meridian segment c-d crossing a-b at +X
+        let d = lat_lon_to_unit(0.2, 0.0);
+        ed.on_click(snap_at(&ed, a));
+        ed.on_click(snap_at(&ed, b));
+        ed.escape();
+        ed.on_click(snap_at(&ed, c));
+        ed.on_click(snap_at(&ed, d));
+        ed.escape();
+        assert_eq!(derived_count(&ed), 1);
+        assert_eq!(ed.graph.vertices.len(), 5);
+        let a_id = ed.vertex_index.nearest(a).unwrap().0;
+        let b_id = ed.vertex_index.nearest(b).unwrap().0;
+        let c_id = ed.vertex_index.nearest(c).unwrap().0;
+        ed.set_tool(Tool::Move);
+        ed.begin_move(a_id);
+        let dest = lat_lon_to_unit(0.0, 0.1); //east of the meridian, so a-b no longer crosses c-d
+        ed.commit_move(SnapTarget::Empty(dest), 0.04);
+        assert_eq!(derived_count(&ed), 0, "the old crossing collapsed");
+        assert_eq!(ed.graph.vertices.len(), 4, "the crossing vertex is gone");
+        assert_eq!(ed.graph.edges.len(), 2, "moved a-b plus a single rejoined c-d");
+        let moved = ed.vertex_index.nearest(dest).unwrap().0;
+        assert_eq!(neighbors_of(&ed, moved), vec![b_id], "connects straight to its real neighbor b");
+        assert_eq!(ed.graph.vertex_degree(c_id), 1, "c rejoined directly to d");
+    }
+
+    #[test]
+    fn escape_cancels_a_move() {
+        let (mut ed, _a, b, _c) = path_abc();
+        ed.set_tool(Tool::Move);
+        ed.begin_move(b);
+        assert!(ed.move_active());
+        ed.escape();
+        assert!(!ed.move_active());
+        ed.commit_move(SnapTarget::Empty(lat_lon_to_unit(0.3, 0.0)), 0.04); //no drag in progress: no-op
+        assert_eq!(ed.graph.vertices.len(), 3);
+        assert_eq!(ed.graph.edges.len(), 2);
+        assert!(ed.graph.vertices.contains_key(b), "the vertex stayed put");
     }
 }

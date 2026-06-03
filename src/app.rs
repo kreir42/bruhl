@@ -19,11 +19,22 @@ const PITCH_LIMIT: f64 = FRAC_PI_2 - 0.01; //to avoid gimbal flip
 const GRATICULE_COLOR: [f32; 4] = [0.75, 0.88, 1.0, 0.35];
 const FACE_HIGHLIGHT_COLOR: [f32; 4] = [1.0, 0.9, 0.45, 0.28]; //translucent tint over the picked face
 
+//what the in-progress left-drag is doing, decided once at drag start
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum DragKind {
+    #[default]
+    None,
+    Orbit,      //rotate the camera
+    MoveVertex, //drag the vertex grabbed at drag start
+    Cancelled,  //a Move drag cancelled by Esc: neither moves nor orbits until release
+}
+
 pub struct GlobeTilerApp {
     editor: Editor,
     camera: Camera,
     last_hit: Option<SphereHit>,
     show_graticule: bool,
+    drag: DragKind,
     //numbers of valid vertices currently uploaded to each static buffer
     arc_static_count: u32,
     vertex_static_count: u32,
@@ -54,24 +65,27 @@ impl GlobeTilerApp {
             camera: Camera::default(),
             last_hit: None,
             show_graticule: true,
+            drag: DragKind::None,
             arc_static_count: 0,
             vertex_static_count: 0,
         }
     }
 
-    //resolve what the cursor is currently snapped to, given the latest sphere hit and effective snap radius (radians)
-    fn current_snap(&self, disable_snap: bool, snap_radius: f64) -> Option<SnapTarget> {
+    //resolve the cursor's snap target for this frame, per tool and gesture phase
+    fn frame_snap(&self, tool: Tool, ctrl: bool, snap_radius: f64) -> Option<SnapTarget> {
         let hit = self.last_hit?;
-        if disable_snap {
-            return Some(SnapTarget::Empty(hit.point));
+        match (tool, self.drag) {
+            (Tool::Move, DragKind::MoveVertex) => Some(self.editor.move_destination_snap(hit.point, ctrl, snap_radius)), //dragging a vertex: snap the destination (vertex > edge), excluding the vertex's own geometry; Ctrl disables
+            (Tool::Move, _) => self.editor.move_hover_candidate(hit.point, snap_radius).map(SnapTarget::Vertex), //hovering in Move mode: only vertices are draggable, so highlight the nearest vertex (if any)
+            _ if (tool == Tool::Add && ctrl) || tool == Tool::Label => Some(SnapTarget::Empty(hit.point)), //Add suppresses snapping while Ctrl is held; Label always picks the raw point
+            _ => Some(resolve_snap(
+                &self.editor.graph,
+                &self.editor.vertex_index,
+                &self.editor.edge_index,
+                hit.point,
+                snap_radius,
+            )),
         }
-        Some(resolve_snap(
-            &self.editor.graph,
-            &self.editor.vertex_index,
-            &self.editor.edge_index,
-            hit.point,
-            snap_radius,
-        ))
     }
 }
 
@@ -104,8 +118,33 @@ impl eframe::App for GlobeTilerApp {
             let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
             let rect = response.rect;
             painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(8, 10, 16)); //dark background
-            //left-drag rotates the camera. scale so the surface point under the cursor roughly tracks it
-            if response.dragged_by(egui::PointerButton::Primary) {
+            let cursor = response.hover_pos();
+            self.last_hit = cursor.and_then(|p| cursor_to_sphere(p, rect, &self.camera));
+            //effective snap radius: the larger of the fixed radian tolerance and the pixel radius converted to radians at the cursor
+            let snap_radius = cursor
+                .and_then(|p| pixel_radius_to_rad(p, rect, &self.camera, DEFAULT_SNAP_RADIUS_PX))
+                .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
+            let tool = self.editor.tool;
+            let ctrl = ui.input(|i| i.modifiers.ctrl);
+            //decide the gesture once, at drag start
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                let grab = (tool == Tool::Move)
+                    .then(|| self.last_hit.and_then(|h| self.editor.move_hover_candidate(h.point, snap_radius)))
+                    .flatten();
+                if let Some(v) = grab {
+                    self.editor.begin_move(v);
+                    self.drag = DragKind::MoveVertex;
+                } else {
+                    self.drag = DragKind::Orbit;
+                }
+            }
+            //Esc cancels an in-progress move; it must not start orbiting for the rest of this drag
+            if self.drag == DragKind::MoveVertex && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.editor.escape();
+                self.drag = DragKind::Cancelled;
+            }
+            //left-drag rotates the camera (orbit gestures only). scale so the surface point under the cursor roughly tracks it
+            if self.drag == DragKind::Orbit && response.dragged_by(egui::PointerButton::Primary) {
                 let delta = response.drag_delta();
                 let surface_dist = (self.camera.distance - 1.0).max(0.0);
                 let rad_per_pixel = 2.0 * surface_dist * (self.camera.fov_y_rad * 0.5).tan() / rect.height() as f64;
@@ -113,39 +152,47 @@ impl eframe::App for GlobeTilerApp {
                 self.camera.pitch += delta.y as f64 * rad_per_pixel;
                 self.camera.pitch = self.camera.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
             }
-            if response.hovered() {
+            //scroll zooms, including mid-drag so the user can zoom while moving a vertex
+            if response.hovered() || self.drag != DragKind::None {
                 let scroll_y = ui.input(|i| i.smooth_scroll_delta.y) as f64;
                 if scroll_y != 0.0 {
                     let factor = (-scroll_y * ZOOM_SENSITIVITY).exp();
                     self.camera.distance = (self.camera.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
                 }
             }
-            let cursor = response.hover_pos();
-            self.last_hit = cursor.and_then(|p| cursor_to_sphere(p, rect, &self.camera));
-            //effective snap radius: the larger of the fixed radian tolerance and the pixel radius converted to radians at the cursor.
-            //this snaps when within EITHER, so distant-but-on-screen-close targets snap when zoomed out, while the radian floor holds when zoomed in.
-            let snap_radius = cursor
-                .and_then(|p| pixel_radius_to_rad(p, rect, &self.camera, DEFAULT_SNAP_RADIUS_PX))
-                .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
-            //holding Ctrl while adding suppresses snapping, so a click lands exactly under the cursor; the Label tool always picks the raw point
-            let disable_snap = (self.editor.tool == Tool::Add && ui.input(|i| i.modifiers.ctrl)) || self.editor.tool == Tool::Label;
-            //a clean left-click drives the active tool; re-resolve afterwards so hover/preview reflect any edit
-            let mut snap = self.current_snap(disable_snap, snap_radius);
+            //resolve what the cursor is snapped to this frame, per tool and gesture phase
+            let mut snap = self.frame_snap(tool, ctrl, snap_radius);
+            //a clean left-click drives click-based tools (Move acts on drags, so its on_click is a no-op); re-resolve afterwards so hover/preview reflect any edit
             if response.clicked()
                 && let Some(target) = snap
             {
                 self.editor.on_click(target);
-                snap = self.current_snap(disable_snap, snap_radius);
+                snap = self.frame_snap(tool, ctrl, snap_radius);
             }
-            //hover highlight and add tool preview from the current snap target
+            //on release, a move drag commits at the destination snap (or cancels if released off the globe)
+            if response.drag_stopped_by(egui::PointerButton::Primary) {
+                if self.drag == DragKind::MoveVertex {
+                    match snap {
+                        Some(s) => self.editor.commit_move(s, snap_radius),
+                        None => self.editor.escape(),
+                    }
+                }
+                self.drag = DragKind::None;
+            }
+            //hover highlight and tool preview from the current snap target
             let (hovered_vertex, hovered_edge) = match snap {
                 Some(SnapTarget::Vertex(v)) => (Some(v), None),
                 Some(SnapTarget::Edge { id, .. }) => (None, Some(id)),
                 _ => (None, None),
             };
-            let preview = snap.and_then(|s| self.editor.preview(s));
-            let ghost_vertex = preview.and_then(|p| p.ghost_vertex);
-            let ghost_arc = preview.and_then(|p| p.ghost_arc);
+            let (ghost_vertex, ghost_arcs) = match snap {
+                Some(s) if tool == Tool::Add => self
+                    .editor
+                    .preview(s)
+                    .map_or((None, Vec::new()), |p| (p.ghost_vertex, p.ghost_arc.into_iter().collect())),
+                Some(s) if self.editor.move_active() => self.editor.move_preview(s).map_or((None, Vec::new()), |p| (p.ghost_vertex, p.ghost_arcs)),
+                _ => (None, Vec::new()),
+            };
             //rebuild the static geometry buffers only when the graph changed
             let dirty = self.editor.take_geometry_dirty();
             let arc_static_upload = dirty.then(|| arcs::build_static(&self.editor.graph));
@@ -157,8 +204,8 @@ impl eframe::App for GlobeTilerApp {
                 self.vertex_static_count = v.len() as u32;
             }
             let (face_points, face_cycles, face_selected) = faces::build_highlight(&self.editor.graph, self.editor.selected_face);
-            let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, ghost_arc);
-            let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, self.editor.selected, ghost_vertex);
+            let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs);
+            let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex);
             //camera-derived shared uniforms
             let aspect = if rect.height() > 0.0 {
                 (rect.width() / rect.height()) as f64

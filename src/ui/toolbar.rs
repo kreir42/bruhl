@@ -1,7 +1,7 @@
 use crate::editor::{Editor, Tool};
 use eframe::egui;
 
-const TOOLS: [Tool; 4] = [Tool::Select, Tool::Add, Tool::Remove, Tool::Label];
+const TOOLS: [Tool; 4] = [Tool::Add, Tool::Remove, Tool::Move, Tool::Label];
 
 //top toolbar: one selectable button per tool, the active one highlighted
 pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) {
@@ -23,20 +23,20 @@ pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) {
     });
 }
 
-//single-key mode switches S/A/R/L and Esc to end an Add chain
+//single-key mode switches A/R/M/L and Esc to end an Add chain or cancel a Move drag
 pub fn handle_tool_shortcuts(ctx: &egui::Context, editor: &mut Editor) {
     if ctx.egui_wants_keyboard_input() {
         return;
     }
     ctx.input(|i| {
-        if i.key_pressed(egui::Key::S) {
-            editor.set_tool(Tool::Select);
-        }
         if i.key_pressed(egui::Key::A) {
             editor.set_tool(Tool::Add);
         }
         if i.key_pressed(egui::Key::R) {
             editor.set_tool(Tool::Remove);
+        }
+        if i.key_pressed(egui::Key::M) {
+            editor.set_tool(Tool::Move);
         }
         if i.key_pressed(egui::Key::L) {
             editor.set_tool(Tool::Label);
