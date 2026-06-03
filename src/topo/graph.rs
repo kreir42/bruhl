@@ -117,9 +117,12 @@ impl Graph {
         self.faces.len()
     }
 
-    //return and clear the set of vertices/edges changed since the last call
+    //return and clear the set of vertices/edges changed since the last call. an item created and destroyed within the same batch nets to nothing, so drop the dead keys from the added lists before handing them out
     pub fn take_change(&mut self) -> TopoChange {
-        std::mem::take(&mut self.pending)
+        let mut change = std::mem::take(&mut self.pending);
+        change.vertices_added.retain(|&v| self.vertices.contains_key(v));
+        change.edges_added.retain(|&e| self.edges.contains_key(e));
+        change
     }
 
     //collect the faces bordering vertex v

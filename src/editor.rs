@@ -377,19 +377,14 @@ impl Editor {
         for v in change.vertices_removed {
             self.vertex_index.remove(v);
         }
-        //an item created then destroyed within the same batch lands in both lists; skip re-inserting the dead key
         for v in change.vertices_added {
-            if self.graph.vertices.contains_key(v) {
-                self.vertex_index.insert(v, self.graph.vertex_position(v));
-            }
+            self.vertex_index.insert(v, self.graph.vertex_position(v));
         }
         for e in change.edges_removed {
             self.edge_index.remove(e);
         }
         for e in change.edges_added {
-            if self.graph.edges.contains_key(e) {
-                self.edge_index.insert(&self.graph, e);
-            }
+            self.edge_index.insert(&self.graph, e);
         }
         self.geometry_dirty = true;
     }
