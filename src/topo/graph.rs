@@ -310,7 +310,7 @@ impl Graph {
             }
             cycles.push(members);
         }
-        //degenerate guard: an arc passing through a vertex can make the new edge span more than one face, breaking the single-face assumption. rebuild from scratch (labels not carried over) in that rare case; TODO
+        //degenerate guard: an arc passing through a vertex can make the new edge span more than one face, breaking the single-face assumption. rebuild from scratch in that case
         if cycles.iter().flatten().any(|&h| h != h_uw && h != h_wu && self.half_edges[h].face != f) {
             self.detect_faces();
             return edge;
@@ -605,6 +605,33 @@ impl Graph {
             }
             let (o0, o1) = self.edge_vertices(other);
             if point_on_arc(pos, self.vertex_position(o0), self.vertex_position(o1), CROSSING_EPS) {
+                return false;
+            }
+        }
+        //nothing may be swept over as v moves: a feature passing from one side of an incident edge to the other silently changes which face contains it, yet the fan-order and final-position checks above never see it. the region edge (v, n) sweeps as v travels old_pos->pos is the spherical triangle (old_pos, pos, n); reject the fast path if any feature lies inside it; TODO? not all features would change faces, exclude degree<3 vertices?
+        for &n in &neighbors {
+            let np = self.vertex_position(n);
+            //no other vertex may sit in a swept triangle. neighbors are excluded because their relation to v is already governed by the fan-order checks below
+            for w in self.vertices.keys() {
+                if w == v || neighbors.contains(&w) {
+                    continue;
+                }
+                if point_strictly_in_spherical_triangle(self.vertex_position(w), old_pos, pos, np) {
+                    return false;
+                }
+            }
+        }
+        //an edge can thread a swept triangle with both endpoints outside it, touching neither the final edge nor a vertex. of the triangle's three sides, the original edge (old_pos->n) is crossing-free by an earlier guard and the final edge (pos->n) is covered by the crossing test above, so it suffices to test v's own path old_pos->pos
+        for e in self.edges.keys() {
+            let (o0, o1) = self.edge_vertices(e);
+            if o0 == v || o1 == v {
+                continue; //incident to v: shares the old_pos endpoint, so no interior crossing
+            }
+            let p0 = self.vertex_position(o0);
+            let p1 = self.vertex_position(o1);
+            if let Some(x) = arc_arc_intersect(old_pos, pos, p0, p1)
+                && [old_pos, pos, p0, p1].iter().all(|&q| spherical_distance(x, q) >= CROSSING_EPS)
+            {
                 return false;
             }
         }
@@ -1232,6 +1259,39 @@ mod tests {
         assert_eq!(g.face_count(), 2);
         assert_eq!(g.face_at(CAP), inside, "the face keeps its id");
         assert_eq!(g.faces[inside].label, Some(lab), "a topology-preserving move keeps the label");
+    }
+
+    #[test]
+    fn try_move_vertex_refuses_sweeping_an_edge_over_an_island() {
+        //a square with a small isolated triangle strictly inside it. dragging a corner inward so an edge sweeps past the island would leave the island geometrically outside the quad while its cycle is still assigned to the inside face, corrupting the partition. the fast path must refuse so the caller rebuilds
+        let (mut g, [_, ne, _, _]) = square();
+        let i0 = g.add_vertex(lat_lon_to_unit(0.06, 0.06)); //near the ne corner, inside the square
+        let i1 = g.add_vertex(lat_lon_to_unit(0.02, 0.06));
+        let i2 = g.add_vertex(lat_lon_to_unit(0.06, 0.02));
+        g.add_edge(i0, i1).unwrap();
+        g.add_edge(i1, i2).unwrap();
+        g.add_edge(i2, i0).unwrap();
+        let before = g.vertex_position(ne);
+        let target = lat_lon_to_unit(-0.04, -0.04); //pull ne deep inside, sweeping its edges over the island
+        assert!(!g.try_move_vertex(ne, target), "sweeping an edge over the island is not topology-neutral");
+        assert!((g.vertex_position(ne) - before).length() < 1e-12, "nothing was mutated");
+    }
+
+    #[test]
+    fn try_move_vertex_refuses_flipping_a_triangle_across_its_base() {
+        //triangle v-n0-n1 with v north of the n0-n1 base. dragging v south across the base flips the triangle inside-out: the next-pointers are unchanged (all three vertices are degree 2, so cyclic fan order can't detect the inversion) but each cycle's interior-on-left now encloses the opposite region. the path old_pos->pos crosses the base edge, which the swept-path edge test catches
+        let mut g = Graph::new();
+        let v = g.add_vertex(lat_lon_to_unit(0.2, 0.0));
+        let n0 = g.add_vertex(lat_lon_to_unit(-0.1, -0.1));
+        let n1 = g.add_vertex(lat_lon_to_unit(-0.1, 0.1));
+        g.add_edge(v, n0).unwrap();
+        g.add_edge(n0, n1).unwrap();
+        g.add_edge(n1, v).unwrap();
+        let target = lat_lon_to_unit(-0.3, 0.0); //south of the n0-n1 base
+        assert!(
+            !g.try_move_vertex(v, target),
+            "flipping the triangle across its base is not topology-neutral"
+        );
     }
 
     //helper: a square around the +X cap, corners in order, returning (graph, [nw, ne, se, sw])
