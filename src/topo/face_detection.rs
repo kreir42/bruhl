@@ -65,86 +65,48 @@ impl Graph {
         }
     }
 
-    //incrementally rebuild only the faces adjacent to a single edit, leaving every other face (and its FaceId) untouched.
-    //"affected" are the vertices whose incident edges changed (edge endpoints, derived crossings, split midpoints, crossed-edge endpoints)
-    //"destroyed" are the faces that bordered the edit, captured *before* the structural mutation
-    pub fn update_faces(&mut self, affected: &[VertexId], destroyed: &HashSet<FaceId>) {
-        if self.half_edges.is_empty() {
-            self.faces.clear();
-            self.faces.insert(Face {
-                boundaries: Vec::new(),
-                label: None,
-            });
-            return;
-        }
-        let affected: HashSet<VertexId> = affected.iter().copied().filter(|&v| self.vertices.contains_key(v)).collect(); //keep only vertices that still exist; TODO? necessary?
-        self.recompute_next_local(&affected); //recompute "next" for affected edges
-        //seed the dirty cycles: every half-edge leaving an affected vertex
-        let mut seeds: Vec<HalfEdgeId> = self
-            .half_edges
-            .iter()
-            .filter(|(_, he)| affected.contains(&he.origin))
-            .map(|(id, _)| id)
-            .collect();
-        //add the surviving boundary starts of the destroyed faces
-        for &f in destroyed {
-            if let Some(face) = self.faces.get(f) {
-                seeds.extend(face.boundaries.iter().copied().filter(|&s| self.half_edges.contains_key(s)));
+    //walk the next-cycle starting at start, returning its member half-edges in order
+    pub(crate) fn collect_cycle(&self, start: HalfEdgeId) -> Vec<HalfEdgeId> {
+        let mut members = Vec::new();
+        let mut h = start;
+        loop {
+            members.push(h);
+            h = self.half_edges[h].next;
+            if h == start {
+                break;
             }
         }
-        //walk the dirty next-cycles
+        members
+    }
+
+    //return the predecessor of h in its next-cycle: the half-edge whose next is h
+    pub(crate) fn cycle_pred(&self, h: HalfEdgeId) -> HalfEdgeId {
+        let mut p = self.half_edges[h].next;
+        while self.half_edges[p].next != h {
+            p = self.half_edges[p].next;
+        }
+        p
+    }
+
+    //assign face to every next-cycle reachable from seeds, walking each once, and set face.boundaries to one representative per distinct cycle. dead or duplicate seeds are skipped. this repairs the boundary list (and reassigns half-edge -> face) of the one or two faces a local edit touches, without re-walking the whole graph
+    pub(crate) fn rebuild_boundaries(&mut self, face: FaceId, seeds: impl IntoIterator<Item = HalfEdgeId>) {
         let mut visited: HashSet<HalfEdgeId> = HashSet::new();
-        let mut cycle_starts: Vec<HalfEdgeId> = Vec::new();
-        let mut cycle_rings: Vec<Vec<DVec3>> = Vec::new();
-        let mut cycle_members: Vec<Vec<HalfEdgeId>> = Vec::new();
-        for seed in seeds {
-            if visited.contains(&seed) {
+        let mut boundaries: Vec<HalfEdgeId> = Vec::new();
+        for s in seeds {
+            if !self.half_edges.contains_key(s) || visited.contains(&s) {
                 continue;
             }
-            let mut members = Vec::new();
-            let mut ring = Vec::new();
-            let mut h = seed;
-            loop {
+            for h in self.collect_cycle(s) {
                 visited.insert(h);
-                members.push(h);
-                ring.push(self.vertex_position(self.half_edges[h].origin));
-                h = self.half_edges[h].next;
-                if h == seed {
-                    break;
-                }
-            }
-            cycle_starts.push(seed);
-            cycle_rings.push(ring);
-            cycle_members.push(members);
-        }
-        //group the dirty cycles into fresh faces by containment signature
-        let reps: Vec<DVec3> = cycle_starts.iter().map(|&start| self.interior_point(start)).collect();
-        let mut by_signature: HashMap<Vec<bool>, FaceId> = HashMap::new();
-        for (i, &start) in cycle_starts.iter().enumerate() {
-            let signature: Vec<bool> = cycle_rings.iter().map(|ring| point_in_spherical_polygon(reps[i], ring)).collect();
-            let face = *by_signature.entry(signature).or_insert_with(|| {
-                self.faces.insert(Face {
-                    boundaries: Vec::new(),
-                    label: None,
-                })
-            });
-            self.faces[face].boundaries.push(start);
-            for &h in &cycle_members[i] {
                 self.half_edges[h].face = face;
             }
+            boundaries.push(s);
         }
-        //drop the old faces only after the new ones exist, so a freed FaceId can't be reused mid-rebuild
-        for &f in destroyed {
-            self.faces.remove(f);
-        }
-        debug_assert!(
-            self.half_edges.values().all(|he| self.faces.contains_key(he.face)),
-            "an edit left a half-edge pointing at a removed face"
-        );
+        self.faces[face].boundaries = boundaries;
     }
 
     //recompute "next" only for the half-edges whose target is an affected vertex: next(h) is fixed by the azimuth ordering of the outgoing fan at target(h), which is the only thing an edit at "affected" can change
-    fn recompute_next_local(&mut self, affected: &HashSet<VertexId>) {
+    pub(crate) fn recompute_next_local(&mut self, affected: &HashSet<VertexId>) {
         let mut fans: HashMap<VertexId, Vec<(f64, HalfEdgeId)>> = HashMap::new();
         for (id, he) in self.half_edges.iter() {
             if affected.contains(&he.origin) {
@@ -168,7 +130,7 @@ impl Graph {
     }
 
     //return the ring of vertex positions of the cycle starting at start, in order
-    fn cycle_ring(&self, start: HalfEdgeId) -> Vec<DVec3> {
+    pub(crate) fn cycle_ring(&self, start: HalfEdgeId) -> Vec<DVec3> {
         let mut ring = Vec::new();
         let mut h = start;
         loop {
@@ -219,7 +181,7 @@ impl Graph {
     }
 
     //a unit vector INTERIOR_OFFSET to the left of half-edge h's arc, i.e. just inside the face h bounds
-    fn interior_point(&self, h: HalfEdgeId) -> DVec3 {
+    pub(crate) fn interior_point(&self, h: HalfEdgeId) -> DVec3 {
         //TODO? debug_assert h edgepoints are well-defined?
         let a = self.vertex_position(self.half_edges[h].origin);
         let b = self.vertex_position(self.half_edges[self.half_edges[h].twin].origin);

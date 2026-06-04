@@ -341,6 +341,19 @@ impl Editor {
         if matches!(snap, SnapTarget::Vertex(u) if u == v) {
             return; //dropped on itself: no-op
         }
+        //fast path: dropping on empty sphere without changing any topology is a pure geometric move, so faces, FaceIds, labels, and the selection are all preserved
+        if let SnapTarget::Empty(p) = snap
+            && self.graph.try_move_vertex(v, p)
+        {
+            self.vertex_index.remove(v);
+            self.vertex_index.insert(v, self.graph.vertex_position(v));
+            for &e in &md.own_subedges {
+                self.edge_index.remove(e);
+                self.edge_index.insert(&self.graph, e);
+            }
+            self.geometry_dirty = true;
+            return;
+        }
         //capture the target by position for the edge case, since the collapse below can replace that edge
         enum Target {
             NewAt(DVec3),

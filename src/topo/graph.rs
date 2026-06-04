@@ -1,4 +1,4 @@
-use crate::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, spherical_distance};
+use crate::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, point_in_spherical_polygon, point_on_arc, spherical_distance};
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
 use std::collections::HashSet;
@@ -125,15 +125,6 @@ impl Graph {
         change
     }
 
-    //collect the faces bordering vertex v
-    fn collect_faces_at_vertex(&self, v: VertexId, out: &mut HashSet<FaceId>) {
-        for he in self.half_edges.values() {
-            if he.origin == v && self.faces.contains_key(he.face) {
-                out.insert(he.face);
-            }
-        }
-    }
-
     //return a vertex's unit-vector position
     pub fn vertex_position(&self, v: VertexId) -> DVec3 {
         match self.vertices[v].kind {
@@ -201,7 +192,7 @@ impl Graph {
         Ok(())
     }
 
-    //connect two distinct, non-antipodal vertices that aren't already connected, creating any derived vertices and splitting edges as needed. recomputes all faces. returns the first edge of the chain (the one leaving a)
+    //connect two distinct, non-antipodal vertices that aren't already connected, creating any derived vertices and splitting edges as needed. each chain segment updates only the face it lands in. returns the first edge of the chain (the one leaving a)
     pub fn add_edge(&mut self, a: VertexId, b: VertexId) -> Result<EdgeId, TopoError> {
         if !self.vertices.contains_key(a) || !self.vertices.contains_key(b) {
             return Err(TopoError::VertexNotFound);
@@ -218,22 +209,10 @@ impl Graph {
         //sweep existing edges for crossings; the great circle of the arc a->b is pinned by [a, b] for every derived vertex it creates
         let crossings = self.arc_crossings(a, b);
         let new_anchor = [a, b];
-        //gather the faces the chain borders and the vertices it disturbs, for the incremental face update
-        let mut destroyed: HashSet<FaceId> = HashSet::new();
-        let mut affected: Vec<VertexId> = vec![a, b];
-        self.collect_faces_at_vertex(a, &mut destroyed);
-        self.collect_faces_at_vertex(b, &mut destroyed);
-        if crossings.is_empty() && destroyed.is_empty() {
-            //both endpoints are isolated and nothing is crossed: the new edge lies inside one face
-            destroyed.insert(self.face_at(self.vertex_position(a)));
-        }
         let mut prev = a;
         let mut first: Option<EdgeId> = None;
         for (e, xpos) in crossings {
             let (c0, c1) = self.edge_vertices(e); //capture the crossed edge's anchors before it is split
-            self.collect_faces_at_vertex(c0, &mut destroyed);
-            self.collect_faces_at_vertex(c1, &mut destroyed);
-            affected.extend([c0, c1]);
             let x = self.vertices.insert(Vertex {
                 kind: VertexKind::Derived {
                     parents: [new_anchor, [c0, c1]],
@@ -241,18 +220,16 @@ impl Graph {
                 outgoing_he: None,
             });
             self.pending.vertices_added.push(x);
-            affected.push(x);
             debug_assert!(
                 (self.vertex_position(x) - xpos).length() < 1e-9,
                 "derived vertex position must reconstruct the swept crossing point"
             );
-            self.split_edge_raw(e, x);
-            let segment = self.insert_edge_raw(prev, x);
+            self.split_edge_raw(e, x); //face-preserving: c0-c1 becomes c0-x-c1, both bordering faces intact
+            let segment = self.insert_edge(prev, x); //weaves the chain segment into the face it lands in
             first.get_or_insert(segment);
             prev = x;
         }
-        let last = self.insert_edge_raw(prev, b);
-        self.update_faces(&affected, &destroyed);
+        let last = self.insert_edge(prev, b);
         Ok(first.unwrap_or(last))
     }
 
@@ -313,21 +290,132 @@ impl Graph {
         edge
     }
 
-    //replace edge e (c0-c1) with the chain c0-mid, mid-c1, where mid already lies on e's arc. no face recompute needed
+    //connect two existing vertices whose short arc crosses no edge. only the face f the arc lands in is touched: its boundary cycles are regrouped by containment signature, reusing f's id. if f stays one face it keeps its label; if it splits in two, f keeps one child and the other is a fresh face. every other face, including the one across f's boundary, is left alone with its label
+    fn insert_edge(&mut self, u: VertexId, w: VertexId) -> EdgeId {
+        let f = self.face_for_insert(u, w); //the face the segment lies in, before it is woven in
+        let old_boundaries = self.faces[f].boundaries.clone();
+        let edge = self.insert_edge_raw(u, w);
+        let [h_uw, h_wu] = self.edges[edge].half_edges;
+        self.recompute_next_local(&HashSet::from([u, w])); //relink "next" at both endpoints
+        //gather f's cycles after the edit: every distinct next-cycle reachable from its surviving old reps plus the two new half-edges
+        let mut visited: HashSet<HalfEdgeId> = HashSet::new();
+        let mut cycles: Vec<Vec<HalfEdgeId>> = Vec::new();
+        for s in old_boundaries.into_iter().chain([h_uw, h_wu]) {
+            if !self.half_edges.contains_key(s) || visited.contains(&s) {
+                continue;
+            }
+            let members = self.collect_cycle(s);
+            for &h in &members {
+                visited.insert(h);
+            }
+            cycles.push(members);
+        }
+        //degenerate guard: an arc passing through a vertex can make the new edge span more than one face, breaking the single-face assumption. rebuild from scratch (labels not carried over) in that rare case; TODO
+        if cycles.iter().flatten().any(|&h| h != h_uw && h != h_wu && self.half_edges[h].face != f) {
+            self.detect_faces();
+            return edge;
+        }
+        //group f's cycles into faces by containment signature, matching detect_faces but scoped to f. a probe just inside each cycle is tested against every cycle's ring; cycles sharing the membership vector bound the same face
+        let rings: Vec<Vec<DVec3>> = cycles
+            .iter()
+            .map(|c| c.iter().map(|&h| self.vertex_position(self.half_edges[h].origin)).collect())
+            .collect();
+        let reps: Vec<DVec3> = cycles.iter().map(|c| self.interior_point(c[0])).collect();
+        let mut groups: Vec<(Vec<bool>, Vec<usize>)> = Vec::new();
+        for (i, &rep) in reps.iter().enumerate() {
+            let signature: Vec<bool> = rings.iter().map(|ring| point_in_spherical_polygon(rep, ring)).collect();
+            match groups.iter_mut().find(|(sig, _)| *sig == signature) {
+                Some((_, idxs)) => idxs.push(i),
+                None => groups.push((signature, vec![i])),
+            }
+        }
+        let split = groups.len() > 1; //a single edge divides one face into at most two
+        for (gi, (_, idxs)) in groups.into_iter().enumerate() {
+            let face = if gi == 0 {
+                self.faces[f].boundaries.clear();
+                if split {
+                    self.faces[f].label = None; //a split un-labels every resulting face
+                }
+                f
+            } else {
+                self.faces.insert(Face {
+                    boundaries: Vec::new(),
+                    label: None,
+                })
+            };
+            for i in idxs {
+                self.faces[face].boundaries.push(cycles[i][0]);
+                for &h in &cycles[i] {
+                    self.half_edges[h].face = face;
+                }
+            }
+        }
+        edge
+    }
+
+    //return the face the arc u->w lies in, determined before inserting it: the face filling the angular wedge at u (or w) where the new edge sits, or, when both endpoints are isolated, the face containing the arc's midpoint
+    fn face_for_insert(&self, u: VertexId, w: VertexId) -> FaceId {
+        if let Some(f) = self.wedge_face(u, w) {
+            return f;
+        }
+        if let Some(f) = self.wedge_face(w, u) {
+            return f;
+        }
+        let mid = (self.vertex_position(u) + self.vertex_position(w)).normalize();
+        self.face_at(mid)
+    }
+
+    //return the face occupying the angular sector at "at" into which an edge toward "toward" would be inserted, or None if "at" has no incident edges
+    fn wedge_face(&self, at: VertexId, toward: VertexId) -> Option<FaceId> {
+        let at_pos = self.vertex_position(at);
+        let mut outs: Vec<(f64, HalfEdgeId)> = self
+            .half_edges
+            .iter()
+            .filter(|(_, he)| he.origin == at)
+            .map(|(id, he)| (azimuth_at_vertex(at_pos, self.vertex_position(self.half_edges[he.twin].origin)), id))
+            .collect();
+        if outs.is_empty() {
+            return None;
+        }
+        outs.sort_by(|l, r| l.0.total_cmp(&r.0));
+        let bearing = azimuth_at_vertex(at_pos, self.vertex_position(toward));
+        let next = outs.iter().find(|(az, _)| *az > bearing).map_or(outs[0].1, |&(_, id)| id);
+        Some(self.half_edges[next].face)
+    }
+
+    //replace edge e (c0-c1) with the chain c0-mid, mid-c1, where mid already lies on e's arc. the two faces e bordered keep their FaceIds and labels, gaining mid on their boundary
     fn split_edge_raw(&mut self, e: EdgeId, mid: VertexId) {
         let (c0, c1) = self.edge_vertices(e);
-        let [h0, h1] = self.edges[e].half_edges;
+        let [h0, h1] = self.edges[e].half_edges; //h0: c0->c1 on fl; h1: c1->c0 on fr
+        let fl = self.half_edges[h0].face; //left
+        let fr = self.half_edges[h1].face; //rigth
         self.half_edges.remove(h0);
         self.half_edges.remove(h1);
         self.edges.remove(e);
         self.pending.edges_removed.push(e);
         self.refresh_outgoing(c0);
         self.refresh_outgoing(c1);
-        self.insert_edge_raw(c0, mid);
-        self.insert_edge_raw(mid, c1);
+        let ea = self.insert_edge_raw(c0, mid); //half_edges [ha0: c0->mid, ha1: mid->c0]
+        let eb = self.insert_edge_raw(mid, c1); //half_edges [hb0: mid->c1, hb1: c1->mid]
+        //the only fans that changed are at c0, c1, and the new mid; relink "next" there
+        self.recompute_next_local(&HashSet::from([c0, c1, mid]));
+        let [ha0, ha1] = self.edges[ea].half_edges;
+        let [hb0, hb1] = self.edges[eb].half_edges;
+        //the c0->mid->c1 side replaces h0 on fl; the c1->mid->c0 side replaces h1 on fr
+        self.half_edges[ha0].face = fl;
+        self.half_edges[hb0].face = fl;
+        self.half_edges[hb1].face = fr;
+        self.half_edges[ha1].face = fr;
+        //a boundary cycle that started at the removed h0/h1 now starts at its replacement on the same side
+        if let Some(slot) = self.faces[fl].boundaries.iter_mut().find(|s| **s == h0) {
+            *slot = ha0;
+        }
+        if let Some(slot) = self.faces[fr].boundaries.iter_mut().find(|s| **s == h1) {
+            *slot = hb1;
+        }
     }
 
-    //remove an edge and its two half-edges. recomputes all faces
+    //remove an edge and its two half-edges. if the edge separated two faces they merge into one (keeping one FaceId, but unlabeled); if both sides were the same face it keeps its label
     pub fn remove_edge(&mut self, e: EdgeId) -> Result<(), TopoError> {
         let Some(edge) = self.edges.get(e) else {
             return Err(TopoError::EdgeNotFound);
@@ -335,20 +423,45 @@ impl Graph {
         let [h0, h1] = edge.half_edges;
         let v0 = self.half_edges[h0].origin;
         let v1 = self.half_edges[h1].origin;
-        //every face bordering an endpoint may be re-walked, so all must be in the destroyed set
-        let mut destroyed: HashSet<FaceId> = HashSet::new();
-        self.collect_faces_at_vertex(v0, &mut destroyed);
-        self.collect_faces_at_vertex(v1, &mut destroyed);
+        let fa = self.half_edges[h0].face;
+        let fb = self.half_edges[h1].face;
         //editing an edge at a crossing breaks that crossing: promote the derived endpoints so they survive as regular vertices
         self.promote_vertex(v0);
         self.promote_vertex(v1);
+        //splice the two half-edges out of their cycles before deleting them
+        let n0 = self.half_edges[h0].next;
+        let n1 = self.half_edges[h1].next;
+        let p0 = self.cycle_pred(h0);
+        let p1 = self.cycle_pred(h1);
+        self.half_edges[p0].next = n1;
+        self.half_edges[p1].next = n0;
         self.half_edges.remove(h0);
         self.half_edges.remove(h1);
         self.edges.remove(e);
         self.pending.edges_removed.push(e);
         self.refresh_outgoing(v0);
         self.refresh_outgoing(v1);
-        self.update_faces(&[v0, v1], &destroyed);
+        if self.half_edges.is_empty() {
+            self.faces.clear();
+            self.faces.insert(Face {
+                boundaries: Vec::new(),
+                label: None,
+            });
+            return Ok(());
+        }
+        if fa == fb {
+            //spur/bridge of one face: the face stays (its cycle may have split in two), keep the label
+            let seeds: Vec<HalfEdgeId> = self.faces[fa].boundaries.iter().copied().chain([n0, n1]).collect();
+            self.rebuild_boundaries(fa, seeds);
+        } else {
+            //the edge separated two faces: merge fb into fa and clear the label
+            let mut seeds: Vec<HalfEdgeId> = self.faces[fa].boundaries.clone();
+            seeds.extend(self.faces[fb].boundaries.iter().copied());
+            seeds.extend([n0, n1]);
+            self.rebuild_boundaries(fa, seeds); //reassigns every reachable half-edge to fa
+            self.faces.remove(fb);
+            self.faces[fa].label = None;
+        }
         Ok(())
     }
 
@@ -444,25 +557,112 @@ impl Graph {
         (neighbors, subedges, crossings)
     }
 
+    //attempt a topology-preserving geometric move of regular vertex v to pos, returning true (and moving it) only when nothing structural changes. otherwise, nothing is mutated and the caller must rebuild. it is a pure geometric move iff none of v's edges cross another, pos lands on no other edge, no edge becomes antipodal, and the rotational order of edges is preserved at v and at each neighbor. faces, FaceIds, and labels are then untouched
+    pub fn try_move_vertex(&mut self, v: VertexId, pos: DVec3) -> bool {
+        //only a regular vertex can be freely moved; a derived vertex's position is pinned by its anchors
+        if !matches!(self.vertices.get(v).map(|vt| vt.kind), Some(VertexKind::Regular(_))) {
+            return false;
+        }
+        //return false if any edge incident to v passes through a derived crossing
+        let (neighbors, _subedges, crossings) = self.real_edges_of(v);
+        if !crossings.is_empty() {
+            return false;
+        }
+        let old_pos = self.vertex_position(v);
+        let incident = self.incident_edges(v);
+        //no incident edge may become antipodal or degenerate at the new position
+        for &n in &neighbors {
+            let np = self.vertex_position(n);
+            if antipodal(pos, np, ANTIPODAL_EPS) || spherical_distance(pos, np) < CROSSING_EPS {
+                return false;
+            }
+        }
+        //no incident edge may cross another edge at the new position
+        for &e in &incident {
+            let n = self.edge_other_end(e, v);
+            let np = self.vertex_position(n);
+            for other in self.edges.keys() {
+                if other == e {
+                    continue;
+                }
+                let (o0, o1) = self.edge_vertices(other);
+                if o0 == v || o1 == v || o0 == n || o1 == n {
+                    continue;
+                }
+                let p0 = self.vertex_position(o0);
+                let p1 = self.vertex_position(o1);
+                if let Some(x) = arc_arc_intersect(pos, np, p0, p1)
+                    && [pos, np, p0, p1].iter().all(|&q| spherical_distance(x, q) >= CROSSING_EPS)
+                {
+                    return false;
+                }
+            }
+        }
+        //pos must not land on a non-incident edge (that would require a split)
+        for other in self.edges.keys() {
+            if incident.contains(&other) {
+                continue;
+            }
+            let (o0, o1) = self.edge_vertices(other);
+            if point_on_arc(pos, self.vertex_position(o0), self.vertex_position(o1), CROSSING_EPS) {
+                return false;
+            }
+        }
+        //the rotational order of edges must be preserved at v and at each neighbor, else faces rewire
+        if !cyclic_eq(&self.fan_order(v, v, pos), &self.fan_order(v, v, old_pos)) {
+            return false;
+        }
+        for &n in &neighbors {
+            if !cyclic_eq(&self.fan_order(n, v, pos), &self.fan_order(n, v, old_pos)) {
+                return false;
+            }
+        }
+        self.vertices[v].kind = VertexKind::Regular(pos);
+        true
+    }
+
+    //return the cyclic order of at's outgoing half-edges by azimuth, using moved_pos for vertex "moved" (so the same vertex's old and new orders are comparable)
+    fn fan_order(&self, at: VertexId, moved: VertexId, moved_pos: DVec3) -> Vec<HalfEdgeId> {
+        let pos_of = |x: VertexId| if x == moved { moved_pos } else { self.vertex_position(x) };
+        let at_pos = pos_of(at);
+        let mut outs: Vec<(f64, HalfEdgeId)> = self
+            .half_edges
+            .iter()
+            .filter(|(_, he)| he.origin == at)
+            .map(|(id, he)| (azimuth_at_vertex(at_pos, pos_of(self.half_edges[he.twin].origin)), id))
+            .collect();
+        outs.sort_by(|l, r| l.0.total_cmp(&r.0));
+        outs.into_iter().map(|(_, id)| id).collect()
+    }
+
     //split edge e with a new regular vertex at pos (which should lie on the arc), returning the new vertex. topology is preserved
     pub fn split_edge(&mut self, e: EdgeId, pos: DVec3) -> Result<VertexId, TopoError> {
         if !self.edges.contains_key(e) {
             return Err(TopoError::EdgeNotFound);
         }
         let (v0, v1) = self.edge_vertices(e);
-        //all faces bordering the endpoints are re-walked by the incremental update, so all must be destroyed
-        let mut destroyed: HashSet<FaceId> = HashSet::new();
-        self.collect_faces_at_vertex(v0, &mut destroyed);
-        self.collect_faces_at_vertex(v1, &mut destroyed);
         //splitting at a crossing breaks it: promote the derived endpoints, matching remove_edge
         self.promote_vertex(v0);
         self.promote_vertex(v1);
         let mid = self.add_vertex(pos);
-        //the split point lies on the short arc v0->v1, so each half is shorter than the original and well-defined
+        //the split point lies on the short arc v0->v1, so each half is shorter than the original and well-defined. split_edge_raw keeps both bordering faces' labels
         self.split_edge_raw(e, mid);
-        self.update_faces(&[v0, v1, mid], &destroyed);
         Ok(mid)
     }
+}
+
+//returns true if two equal-length sequences are the same up to cyclic rotation
+fn cyclic_eq(a: &[HalfEdgeId], b: &[HalfEdgeId]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.is_empty() {
+        return true;
+    }
+    let Some(offset) = b.iter().position(|x| *x == a[0]) else {
+        return false;
+    };
+    (0..a.len()).all(|i| a[i] == b[(offset + i) % b.len()])
 }
 
 //smallest absolute difference between two bearings in radians
@@ -789,5 +989,135 @@ mod tests {
         assert_eq!(neighbors, expected);
         assert!(crossings.is_empty());
         assert_eq!(subedges.len(), 4);
+    }
+
+    //helper: a small triangle around the +X cap, returning (graph, [a, b, c], closing edge c-a)
+    fn triangle() -> (Graph, [VertexId; 3], EdgeId) {
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.1, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(-0.05, -0.05));
+        let c = g.add_vertex(lat_lon_to_unit(-0.05, 0.05));
+        g.add_edge(a, b).unwrap();
+        g.add_edge(b, c).unwrap();
+        let closing = g.add_edge(c, a).unwrap();
+        (g, [a, b, c], closing)
+    }
+
+    const CAP: DVec3 = DVec3::new(1.0, 0.0, 0.0); //inside the +X cap triangle
+    const ANTIPODE: DVec3 = DVec3::new(-1.0, 0.0, 0.0); //in the exterior face
+
+    #[test]
+    fn splitting_an_edge_preserves_both_adjacent_face_labels() {
+        let (mut g, _, closing) = triangle();
+        let inside = g.face_at(CAP);
+        let outside = g.face_at(ANTIPODE);
+        let li = g.add_label("inside");
+        let lo = g.add_label("outside");
+        g.set_face_label(inside, Some(li)).unwrap();
+        g.set_face_label(outside, Some(lo)).unwrap();
+        let (v0, v1) = g.edge_vertices(closing);
+        let mid = (g.vertex_position(v0) + g.vertex_position(v1)).normalize();
+        g.split_edge(closing, mid).unwrap();
+        assert_eq!(g.face_count(), 2, "an edge subdivision changes no face");
+        //both faces keep their FaceId and label: a subdivision is structurally unchanged
+        assert_eq!(g.face_at(CAP), inside, "the inside face keeps its id");
+        assert_eq!(g.face_at(ANTIPODE), outside, "the outside face keeps its id");
+        assert_eq!(g.faces[inside].label, Some(li));
+        assert_eq!(g.faces[outside].label, Some(lo));
+    }
+
+    #[test]
+    fn closing_a_loop_splits_a_face_and_unlabels_both_children() {
+        //an open path a-b-c is one whole-sphere face; label it, then close it into a triangle
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.1, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(-0.05, -0.05));
+        let c = g.add_vertex(lat_lon_to_unit(-0.05, 0.05));
+        g.add_edge(a, b).unwrap();
+        g.add_edge(b, c).unwrap();
+        assert_eq!(g.face_count(), 1);
+        let whole = g.face_at(ANTIPODE);
+        let lab = g.add_label("whole");
+        g.set_face_label(whole, Some(lab)).unwrap();
+        g.add_edge(c, a).unwrap();
+        assert_eq!(g.face_count(), 2, "closing the loop splits the face in two");
+        //a split un-labels every resulting face
+        assert!(g.faces.values().all(|f| f.label.is_none()), "a split un-labels both children");
+        //one child reuses the original FaceId for stability
+        assert!(g.faces.contains_key(whole), "one child keeps the split face's id");
+    }
+
+    #[test]
+    fn removing_a_border_merges_to_one_unlabeled_face_reusing_a_faceid() {
+        let (mut g, _, closing) = triangle();
+        assert_eq!(g.face_count(), 2);
+        let inside = g.face_at(CAP);
+        let outside = g.face_at(ANTIPODE);
+        let lab = g.add_label("country");
+        g.set_face_label(inside, Some(lab)).unwrap();
+        g.remove_edge(closing).unwrap();
+        assert_eq!(g.face_count(), 1, "reopening the triangle merges the two faces");
+        let merged = g.face_at(CAP);
+        assert_eq!(g.faces[merged].label, None, "a merge un-labels the result");
+        //the surviving face reuses one of the two merged FaceIds
+        assert!(g.faces.contains_key(inside) || g.faces.contains_key(outside));
+    }
+
+    #[test]
+    fn an_edit_bordering_an_unchanged_face_keeps_its_label() {
+        //an edit that touches a labeled face's vertex but doesn't restructure that face must keep its label
+        let (mut g, [a, _, _], _) = triangle();
+        let inside = g.face_at(CAP);
+        let lab = g.add_label("inside");
+        g.set_face_label(inside, Some(lab)).unwrap();
+        //a dangling spur from triangle vertex a out into the exterior face; it borders "inside" at a but only restructures the exterior
+        let outer = g.add_vertex(lat_lon_to_unit(0.4, 0.0));
+        g.add_edge(a, outer).unwrap();
+        assert_eq!(g.face_count(), 2, "a spur encloses no new area");
+        assert_eq!(g.face_at(CAP), inside, "the bordering-but-unchanged face keeps its id");
+        assert_eq!(g.faces[inside].label, Some(lab), "and keeps its label");
+    }
+
+    #[test]
+    fn bridging_a_hole_to_its_outer_ring_keeps_the_face_and_its_label() {
+        //a big triangle with a smaller one strictly inside
+        let mut g = Graph::new();
+        let o0 = g.add_vertex(lat_lon_to_unit(0.3, 0.0));
+        let o1 = g.add_vertex(lat_lon_to_unit(-0.15, -0.27));
+        let o2 = g.add_vertex(lat_lon_to_unit(-0.15, 0.27));
+        g.add_edge(o0, o1).unwrap();
+        g.add_edge(o1, o2).unwrap();
+        g.add_edge(o2, o0).unwrap();
+        let i0 = g.add_vertex(lat_lon_to_unit(0.06, 0.0));
+        let i1 = g.add_vertex(lat_lon_to_unit(-0.03, -0.05));
+        let i2 = g.add_vertex(lat_lon_to_unit(-0.03, 0.05));
+        g.add_edge(i0, i1).unwrap();
+        g.add_edge(i1, i2).unwrap();
+        g.add_edge(i2, i0).unwrap();
+        assert_eq!(g.face_count(), 3);
+        let annulus_pt = lat_lon_to_unit(0.18, 0.0);
+        let annulus = g.face_at(annulus_pt);
+        assert_eq!(g.faces[annulus].boundaries.len(), 2, "the annulus has a hole");
+        let lab = g.add_label("annulus");
+        g.set_face_label(annulus, Some(lab)).unwrap();
+        //bridge the outer ring to the inner ring across the annulus
+        g.add_edge(o0, i0).unwrap();
+        assert_eq!(g.face_count(), 3, "a bridge merges two boundary cycles of one face, adding no face");
+        assert_eq!(g.face_at(annulus_pt), annulus, "the annulus keeps its id");
+        assert_eq!(g.faces[annulus].label, Some(lab), "a bridge keeps the face's label");
+    }
+
+    #[test]
+    fn try_move_vertex_preserves_labels_on_a_topology_neutral_nudge() {
+        let (mut g, [a, _, _], _) = triangle();
+        let inside = g.face_at(CAP);
+        let lab = g.add_label("x");
+        g.set_face_label(inside, Some(lab)).unwrap();
+        let target = lat_lon_to_unit(0.13, 0.0); //a small nudge of vertex a
+        assert!(g.try_move_vertex(a, target), "a topology-neutral nudge succeeds");
+        assert!((g.vertex_position(a) - target).length() < 1e-12, "the vertex actually moved");
+        assert_eq!(g.face_count(), 2);
+        assert_eq!(g.face_at(CAP), inside, "the face keeps its id");
+        assert_eq!(g.faces[inside].label, Some(lab), "a topology-preserving move keeps the label");
     }
 }
