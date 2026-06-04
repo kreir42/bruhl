@@ -649,6 +649,119 @@ impl Graph {
         self.split_edge_raw(e, mid);
         Ok(mid)
     }
+
+    //attempt the inverse of split_edge_raw: dissolve a degree-2 regular vertex v, replacing its two edges v-n0, v-n1 with a single edge n0-n1 while keeping both bordering faces' FaceIds and labels. returns true (and mutates) only when the bridge is provably non-structural: nothing currently routed through v gets re-grouped, so the two faces are the same two regions with one fewer boundary vertex. otherwise nothing is mutated and the caller must fall back. this is the degree-2 analogue of try_move_vertex
+    pub fn try_dissolve_vertex(&mut self, v: VertexId) -> bool {
+        //only a regular, exactly-degree-2 vertex can dissolve into a single bridging edge
+        if !matches!(self.vertices.get(v).map(|vt| vt.kind), Some(VertexKind::Regular(_))) {
+            return false;
+        }
+        let incident = self.incident_edges(v);
+        if incident.len() != 2 {
+            return false;
+        }
+        //a crossing on either incident edge means v's neighbor lies beyond a derived vertex; too complex to dissolve cleanly
+        let (_, _, crossings) = self.real_edges_of(v);
+        if !crossings.is_empty() {
+            return false;
+        }
+        let (e0, e1) = (incident[0], incident[1]);
+        let n0 = self.edge_other_end(e0, v);
+        let n1 = self.edge_other_end(e1, v);
+        let p_v = self.vertex_position(v);
+        let p_n0 = self.vertex_position(n0);
+        let p_n1 = self.vertex_position(n1);
+        //the bridge n0-n1 must be a well-defined, non-duplicate edge; //TODO? debug_assert instead?
+        if n0 == n1 || antipodal(p_n0, p_n1, ANTIPODAL_EPS) || spherical_distance(p_n0, p_n1) < CROSSING_EPS {
+            return false;
+        }
+        if self
+            .half_edges
+            .values()
+            .any(|he| he.origin == n0 && self.half_edges[he.twin].origin == n1)
+        {
+            return false; //an edge n0-n1 already exists: dissolving would make a multi-edge
+        }
+        //the bridge must cross no other edge
+        for other in self.edges.keys() {
+            if other == e0 || other == e1 {
+                continue;
+            }
+            let (o0, o1) = self.edge_vertices(other);
+            if o0 == n0 || o1 == n0 || o0 == n1 || o1 == n1 {
+                continue;
+            }
+            let oa = self.vertex_position(o0);
+            let ob = self.vertex_position(o1);
+            if let Some(x) = arc_arc_intersect(p_n0, p_n1, oa, ob)
+                && [p_n0, p_n1, oa, ob].iter().all(|&q| spherical_distance(x, q) >= CROSSING_EPS)
+            {
+                return false;
+            }
+        }
+        //no other vertex may sit on the bridge (a T-junction) or inside the swept corner triangle n0-v-n1
+        for w in self.vertices.keys() {
+            if w == v || w == n0 || w == n1 {
+                continue;
+            }
+            let wp = self.vertex_position(w);
+            if point_on_arc(wp, p_n0, p_n1, CROSSING_EPS) || point_strictly_in_spherical_triangle(wp, p_n0, p_v, p_n1) {
+                return false;
+            }
+        }
+        //the azimuth fan order at each neighbor must be unchanged when its edge to v is rerouted to the other neighbor. fan_order(n, v, p) substitutes p for the half-edge that targets v
+        if !cyclic_eq(&self.fan_order(n0, v, p_n1), &self.fan_order(n0, v, p_v))
+            || !cyclic_eq(&self.fan_order(n1, v, p_n0), &self.fan_order(n1, v, p_v))
+        {
+            return false;
+        }
+        //all guards passed: splice out v and merge its two edges into one, inheriting the two bordering faces
+        let [e0h0, e0h1] = self.edges[e0].half_edges;
+        let [e1h0, e1h1] = self.edges[e1].half_edges;
+        let (h_v0, h_0v) = if self.half_edges[e0h0].origin == v { (e0h0, e0h1) } else { (e0h1, e0h0) };
+        let (h_v1, h_1v) = if self.half_edges[e1h0].origin == v { (e1h0, e1h1) } else { (e1h1, e1h0) };
+        //the n0->v->n1 traversal (h_0v then h_v1) bounds face fl; the n1->v->n0 traversal (h_1v then h_v0) bounds fr
+        let fl = self.half_edges[h_0v].face;
+        let fr = self.half_edges[h_1v].face;
+        self.promote_dependents(v); //any derived vertex pinned by v must be frozen before v disappears
+        for h in [h_v0, h_0v, h_v1, h_1v] {
+            self.half_edges.remove(h);
+        }
+        self.edges.remove(e0);
+        self.edges.remove(e1);
+        self.pending.edges_removed.push(e0);
+        self.pending.edges_removed.push(e1);
+        self.refresh_outgoing(n0);
+        self.refresh_outgoing(n1);
+        let bridge = self.insert_edge_raw(n0, n1);
+        let [g0, g1] = self.edges[bridge].half_edges; //g0: n0->n1 replaces h_0v,h_v1 on fl; g1: n1->n0 replaces h_1v,h_v0 on fr
+        self.recompute_next_local(&HashSet::from([n0, n1]));
+        self.half_edges[g0].face = fl;
+        self.half_edges[g1].face = fr;
+        //a boundary cycle that named a removed half-edge now starts at its replacement on the same side
+        if let Some(slot) = self.faces[fl].boundaries.iter_mut().find(|s| **s == h_0v || **s == h_v1) {
+            *slot = g0;
+        }
+        if let Some(slot) = self.faces[fr].boundaries.iter_mut().find(|s| **s == h_1v || **s == h_v0) {
+            *slot = g1;
+        }
+        self.vertices.remove(v);
+        self.pending.vertices_removed.push(v);
+        true
+    }
+}
+
+//returns true iff p lies strictly inside the spherical triangle a-b-c. false for a degenerate triangle, which encloses no area
+fn point_strictly_in_spherical_triangle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> bool {
+    for (u, w, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
+        let n = u.cross(w);
+        let dp = n.dot(p);
+        let dopp = n.dot(opp);
+        if dopp.abs() < 1e-12 || dp * dopp <= 0.0 {
+            return false; //degenerate edge, or p on/beyond this edge's great circle relative to the interior
+        }
+    }
+    true
 }
 
 //returns true if two equal-length sequences are the same up to cyclic rotation
@@ -1119,5 +1232,103 @@ mod tests {
         assert_eq!(g.face_count(), 2);
         assert_eq!(g.face_at(CAP), inside, "the face keeps its id");
         assert_eq!(g.faces[inside].label, Some(lab), "a topology-preserving move keeps the label");
+    }
+
+    //helper: a square around the +X cap, corners in order, returning (graph, [nw, ne, se, sw])
+    fn square() -> (Graph, [VertexId; 4]) {
+        let mut g = Graph::new();
+        let nw = g.add_vertex(lat_lon_to_unit(0.1, -0.1));
+        let ne = g.add_vertex(lat_lon_to_unit(0.1, 0.1));
+        let se = g.add_vertex(lat_lon_to_unit(-0.1, 0.1));
+        let sw = g.add_vertex(lat_lon_to_unit(-0.1, -0.1));
+        g.add_edge(nw, ne).unwrap();
+        g.add_edge(ne, se).unwrap();
+        g.add_edge(se, sw).unwrap();
+        g.add_edge(sw, nw).unwrap();
+        (g, [nw, ne, se, sw])
+    }
+
+    //helper: a point well inside the square but off the nw-se diagonal, so face_at is unambiguous after a corner dissolve
+    fn square_inside_point() -> DVec3 {
+        lat_lon_to_unit(-0.04, -0.04)
+    }
+
+    #[test]
+    fn dissolving_a_square_corner_keeps_both_face_labels() {
+        //the headline case: deleting a degree-2 corner turns the square into a triangle without disturbing either face
+        let (mut g, [_, ne, _, _]) = square();
+        let inside = g.face_at(square_inside_point());
+        let outside = g.face_at(ANTIPODE);
+        let li = g.add_label("inside");
+        let lo = g.add_label("outside");
+        g.set_face_label(inside, Some(li)).unwrap();
+        g.set_face_label(outside, Some(lo)).unwrap();
+        assert!(g.try_dissolve_vertex(ne), "a square corner dissolves cleanly");
+        assert_eq!(g.face_count(), 2, "square -> triangle is still inside + outside");
+        assert!(!g.vertices.contains_key(ne), "the corner vertex is gone");
+        assert_eq!(g.edges.len(), 3, "four sides became three");
+        assert_eq!(g.face_at(square_inside_point()), inside, "the inside face keeps its id");
+        assert_eq!(g.face_at(ANTIPODE), outside, "the outside face keeps its id");
+        assert_eq!(g.faces[inside].label, Some(li));
+        assert_eq!(g.faces[outside].label, Some(lo));
+    }
+
+    #[test]
+    fn dissolving_a_subdivision_vertex_restores_the_edge_and_keeps_labels() {
+        //dissolving the midpoint of a subdivided edge is the exact inverse of split_edge: labels survive both ways
+        let (mut g, _, closing) = triangle();
+        let inside = g.face_at(CAP);
+        let outside = g.face_at(ANTIPODE);
+        let li = g.add_label("in");
+        let lo = g.add_label("out");
+        g.set_face_label(inside, Some(li)).unwrap();
+        g.set_face_label(outside, Some(lo)).unwrap();
+        let (v0, v1) = g.edge_vertices(closing);
+        let mid_pos = (g.vertex_position(v0) + g.vertex_position(v1)).normalize();
+        let mid = g.split_edge(closing, mid_pos).unwrap();
+        assert!(g.try_dissolve_vertex(mid), "a collinear subdivision vertex dissolves back");
+        assert_eq!(g.face_count(), 2);
+        assert_eq!(g.faces[inside].label, Some(li), "inside label survives the round trip");
+        assert_eq!(g.faces[outside].label, Some(lo), "outside label survives the round trip");
+    }
+
+    #[test]
+    fn dissolve_refuses_when_the_bridge_would_duplicate_an_edge() {
+        let (mut g, [nw, ne, se, _]) = square();
+        g.add_edge(nw, se).unwrap(); //the diagonal already connects ne's two neighbors
+        let edges_before = g.edges.len();
+        let faces_before = g.face_count();
+        assert!(!g.try_dissolve_vertex(ne), "dissolving would duplicate the nw-se edge");
+        assert_eq!(g.edges.len(), edges_before, "nothing was mutated");
+        assert_eq!(g.face_count(), faces_before);
+        assert!(g.vertices.contains_key(ne));
+    }
+
+    #[test]
+    fn dissolve_refuses_when_a_feature_sits_in_the_swept_corner() {
+        //a small isolated triangle in the ne corner: the nw-se cut would sweep it from the inside face to the outside
+        let (mut g, [_, ne, _, _]) = square();
+        let i0 = g.add_vertex(lat_lon_to_unit(0.07, 0.07));
+        let i1 = g.add_vertex(lat_lon_to_unit(0.03, 0.07));
+        let i2 = g.add_vertex(lat_lon_to_unit(0.07, 0.03));
+        g.add_edge(i0, i1).unwrap();
+        g.add_edge(i1, i2).unwrap();
+        g.add_edge(i2, i0).unwrap();
+        let edges_before = g.edges.len();
+        let faces_before = g.face_count();
+        assert!(!g.try_dissolve_vertex(ne), "the cut would move the island between faces");
+        assert_eq!(g.edges.len(), edges_before, "nothing was mutated");
+        assert_eq!(g.face_count(), faces_before);
+        assert!(g.vertices.contains_key(ne));
+    }
+
+    #[test]
+    fn dissolve_refuses_a_high_degree_vertex() {
+        //only a degree-2 vertex can dissolve into a single bridge
+        let (mut g, [_, ne, _, _]) = square();
+        let outer = g.add_vertex(lat_lon_to_unit(0.4, 0.4));
+        g.add_edge(ne, outer).unwrap(); //ne is now degree 3
+        assert!(!g.try_dissolve_vertex(ne));
+        assert!(g.vertices.contains_key(ne));
     }
 }

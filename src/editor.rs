@@ -233,6 +233,10 @@ impl Editor {
 
     //bridge a degree-2 vertex's two neighbours with a single edge, then drop the vertex and both its edges; no topology changes
     fn bridge_and_remove_degree2(&mut self, v: VertexId) {
+        //fast path: a clean dissolve replaces the two edges with one while keeping both bordering faces' labels
+        if self.graph.try_dissolve_vertex(v) {
+            return;
+        }
         let incident = self.graph.incident_edges(v);
         if incident.len() != 2 {
             return;
@@ -571,6 +575,38 @@ mod tests {
         assert_eq!(ed.graph.vertices.len(), 2, "b removed");
         assert_eq!(ed.graph.edges.len(), 1, "a and c bridged by a single edge");
         assert_eq!(ed.vertex_index.len(), 2);
+    }
+
+    #[test]
+    fn remove_tool_dissolving_a_square_corner_keeps_face_labels() {
+        //draw a labeled square, then Remove a corner: the triangle's two faces keep their labels (clean dissolve)
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let nw = lat_lon_to_unit(0.1, -0.1);
+        let ne = lat_lon_to_unit(0.1, 0.1);
+        let se = lat_lon_to_unit(-0.1, 0.1);
+        let sw = lat_lon_to_unit(-0.1, -0.1);
+        ed.on_click(snap_at(&ed, nw));
+        ed.on_click(snap_at(&ed, ne));
+        ed.on_click(snap_at(&ed, se));
+        ed.on_click(snap_at(&ed, sw));
+        ed.on_click(snap_at(&ed, nw)); //close the loop back to nw
+        ed.escape();
+        assert_eq!(ed.graph.face_count(), 2, "the square encloses an inside and outside");
+        let inside_pt = lat_lon_to_unit(-0.04, -0.04); //inside, off the nw-se diagonal
+        let inside = ed.graph.face_at(inside_pt);
+        let outside = ed.graph.face_at(DVec3::new(-1.0, 0.0, 0.0));
+        let li = ed.graph.add_label("inside");
+        let lo = ed.graph.add_label("outside");
+        ed.graph.set_face_label(inside, Some(li)).unwrap();
+        ed.graph.set_face_label(outside, Some(lo)).unwrap();
+        let ne_id = ed.vertex_index.nearest(ne).unwrap().0;
+        ed.set_tool(Tool::Remove);
+        ed.on_click(SnapTarget::Vertex(ne_id));
+        assert_eq!(ed.graph.face_count(), 2, "square -> triangle, still two faces");
+        assert_eq!(ed.graph.face_at(inside_pt), inside, "the inside face id is preserved");
+        assert_eq!(ed.graph.faces[inside].label, Some(li), "the inside face keeps its label");
+        assert_eq!(ed.graph.faces[outside].label, Some(lo), "the outside face keeps its label");
     }
 
     #[test]
