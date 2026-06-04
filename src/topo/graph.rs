@@ -61,6 +61,13 @@ pub struct TopoChange {
     pub edges_removed: Vec<EdgeId>,
 }
 
+//a record of which half-edges bound each labeled face, captured before a composite edit so labels can be reattached structurally afterward
+#[derive(Debug, Default, Clone)]
+pub struct FaceLabelSnapshot {
+    half_edges: HashSet<HalfEdgeId>,              //every half-edge that existed when the snapshot was taken
+    labeled: Vec<(LabelId, HashSet<HalfEdgeId>)>, //per labeled face: its label and the set of half-edges bounding it
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TopoError {
     #[error("vertex not found")]
@@ -488,6 +495,50 @@ impl Graph {
         let face = self.faces.get_mut(f).ok_or(TopoError::FaceNotFound)?;
         face.label = label;
         Ok(())
+    }
+
+    //record, for every labeled face, the set of half-edges bounding it across all its boundary cycles, plus the set of all half-edges currently present. paired with restore_face_labels to carry labels through a composite edit whose intermediate merges the per-operation label tracking can't follow
+    pub fn snapshot_face_labels(&self) -> FaceLabelSnapshot {
+        let half_edges: HashSet<HalfEdgeId> = self.half_edges.keys().collect();
+        let labeled = self
+            .faces
+            .values()
+            .filter_map(|f| {
+                let label = f.label?;
+                let set: HashSet<HalfEdgeId> = f.boundaries.iter().flat_map(|&start| self.collect_cycle(start)).collect();
+                Some((label, set))
+            })
+            .collect();
+        FaceLabelSnapshot { half_edges, labeled }
+    }
+
+    //reattach the snapshot's labels to the faces that still bound the same region. a region is identified by the set of its boundary half-edges that survived the edit: an old labeled face Fo maps to a current unlabeled face Fn iff Fn's surviving half-edges are exactly Fo's surviving half-edges. this keeps a label on a merely reshaped or subdivided face but drops it on a face that genuinely split or merged. each half-edge belongs to one face, so surviving-half-edge sets are disjoint across faces and at most one match exists
+    pub fn restore_face_labels(&mut self, snap: &FaceLabelSnapshot) {
+        //surviving half-edges of each old labeled face; an empty set can't identify a region, so skip it
+        let survivors: Vec<(LabelId, HashSet<HalfEdgeId>)> = snap
+            .labeled
+            .iter()
+            .filter_map(|(label, set)| {
+                let surv: HashSet<HalfEdgeId> = set.iter().copied().filter(|&h| self.half_edges.contains_key(h)).collect();
+                (!surv.is_empty()).then_some((*label, surv))
+            })
+            .collect();
+        let unlabeled: Vec<FaceId> = self.faces.iter().filter(|(_, f)| f.label.is_none()).map(|(id, _)| id).collect();
+        for fid in unlabeled {
+            //the current face's half-edges that already existed when the snapshot was taken
+            let pre: HashSet<HalfEdgeId> = self.faces[fid]
+                .boundaries
+                .iter()
+                .flat_map(|&start| self.collect_cycle(start))
+                .filter(|h| snap.half_edges.contains(h))
+                .collect();
+            if pre.is_empty() {
+                continue;
+            }
+            if let Some((label, _)) = survivors.iter().find(|(_, surv)| *surv == pre) {
+                self.faces[fid].label = Some(*label);
+            }
+        }
     }
 
     //return number of edges incident to a vertex
@@ -1380,6 +1431,86 @@ mod tests {
         assert_eq!(g.edges.len(), edges_before, "nothing was mutated");
         assert_eq!(g.face_count(), faces_before);
         assert!(g.vertices.contains_key(ne));
+    }
+
+    #[test]
+    fn restore_reattaches_labels_to_a_reshaped_face_after_a_merge_and_resplit() {
+        //a border is removed (merging two labeled faces) then re-added (re-splitting). the per-op tracking unlabels both children; restore reattaches each label by its surviving half-edges
+        let (mut g, [a, _, c], closing) = triangle();
+        let inside = g.face_at(CAP);
+        let outside = g.face_at(ANTIPODE);
+        let li = g.add_label("inside");
+        let lo = g.add_label("outside");
+        g.set_face_label(inside, Some(li)).unwrap();
+        g.set_face_label(outside, Some(lo)).unwrap();
+        let snap = g.snapshot_face_labels();
+        g.remove_edge(closing).unwrap(); //merge inside + outside into one unlabeled face
+        assert_eq!(g.face_count(), 1);
+        g.add_edge(c, a).unwrap(); //re-split; insert_edge unlabels both children
+        assert_eq!(g.face_count(), 2);
+        assert!(g.faces.values().all(|f| f.label.is_none()), "the round trip dropped both labels");
+        g.restore_face_labels(&snap);
+        assert_eq!(g.faces[g.face_at(CAP)].label, Some(li), "the reshaped inside face regains its label");
+        assert_eq!(
+            g.faces[g.face_at(ANTIPODE)].label,
+            Some(lo),
+            "the reshaped outside face regains its label"
+        );
+    }
+
+    #[test]
+    fn restore_drops_a_label_on_a_genuine_merge() {
+        //a border removed for good merges two faces into one. restore must not pick one old label for the merged region
+        let (mut g, _, closing) = triangle();
+        let inside = g.face_at(CAP);
+        let outside = g.face_at(ANTIPODE);
+        let li = g.add_label("inside");
+        let lo = g.add_label("outside");
+        g.set_face_label(inside, Some(li)).unwrap();
+        g.set_face_label(outside, Some(lo)).unwrap();
+        let snap = g.snapshot_face_labels();
+        g.remove_edge(closing).unwrap();
+        assert_eq!(g.face_count(), 1);
+        g.restore_face_labels(&snap);
+        assert_eq!(g.faces[g.face_at(CAP)].label, None, "a genuinely merged face stays unlabeled");
+    }
+
+    #[test]
+    fn restore_drops_labels_on_a_genuine_split() {
+        //closing an open path splits one labeled face into two. restore must un-label both children, not carry the parent label into one
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.1, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(-0.05, -0.05));
+        let c = g.add_vertex(lat_lon_to_unit(-0.05, 0.05));
+        g.add_edge(a, b).unwrap();
+        g.add_edge(b, c).unwrap();
+        let whole = g.face_at(ANTIPODE);
+        let lab = g.add_label("whole");
+        g.set_face_label(whole, Some(lab)).unwrap();
+        let snap = g.snapshot_face_labels();
+        g.add_edge(c, a).unwrap(); //close the loop: one face becomes two
+        assert_eq!(g.face_count(), 2);
+        g.restore_face_labels(&snap);
+        assert!(g.faces.values().all(|f| f.label.is_none()), "neither child of a split inherits the label");
+    }
+
+    #[test]
+    fn restore_keeps_an_unrelated_faces_label_through_a_neighboring_resplit() {
+        //a third labeled region untouched by the merge/resplit must keep its label and not be reassigned. two stacked triangles sharing the a-b edge region: dissolve and rebuild near one, leaving the other intact
+        let (mut g, [a, _, c], closing) = triangle();
+        let inside = g.face_at(CAP);
+        let li = g.add_label("inside");
+        g.set_face_label(inside, Some(li)).unwrap();
+        let snap = g.snapshot_face_labels();
+        g.remove_edge(closing).unwrap();
+        g.add_edge(c, a).unwrap();
+        g.restore_face_labels(&snap);
+        assert_eq!(g.faces[g.face_at(CAP)].label, Some(li));
+        assert_eq!(
+            g.faces[g.face_at(ANTIPODE)].label,
+            None,
+            "the never-labeled exterior is not assigned a label"
+        );
     }
 
     #[test]

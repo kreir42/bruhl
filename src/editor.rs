@@ -369,6 +369,8 @@ impl Editor {
             SnapTarget::Vertex(u) => Target::Existing(u),
             SnapTarget::Edge { point, .. } => Target::SplitAt(point),
         };
+        //this fallback composites one user move into several primitives (detach edges -> remove_vertex -> collapse crossings -> re-add -> reconnect), whose intermediate merges drop labels the net edit would keep. snapshot the labeled faces first and reattach the surviving ones afterward: a label carries over by structural half-edge identity, so a face merely reshaped by the move keeps it while one genuinely split or merged loses it
+        let label_snapshot = self.graph.snapshot_face_labels();
         //detach the dragged vertex's real edges; remove_edge promotes the crossings to regular vertices
         for &e in &md.own_subedges {
             let _ = self.graph.remove_edge(e);
@@ -402,6 +404,7 @@ impl Editor {
             }
         }
         self.apply_change();
+        self.graph.restore_face_labels(&label_snapshot); //carry labels onto the faces the rebuild reshaped rather than truly split/merged
         self.selected_face = None; //face ids bordering the edit are regenerated
     }
 
@@ -893,6 +896,60 @@ mod tests {
         assert_eq!(ed.graph.vertices.len(), 3);
         assert_eq!(ed.graph.edges.len(), 2);
         assert!(ed.graph.vertices.contains_key(b), "the vertex stayed put");
+    }
+
+    #[test]
+    fn move_reshaping_a_labeled_face_through_the_fallback_keeps_labels() {
+        //a labeled triangle plus an exterior dangling spur. dragging a corner so a triangle edge sweeps over the spur forces the structural fallback (a new crossing appears), but the triangle stays a triangle: both faces are merely reshaped and must keep their labels
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let a = lat_lon_to_unit(0.0, 0.0);
+        let b = lat_lon_to_unit(0.0, 0.3);
+        let c = lat_lon_to_unit(0.3, 0.15);
+        ed.on_click(snap_at(&ed, a));
+        ed.on_click(snap_at(&ed, b));
+        ed.on_click(snap_at(&ed, c));
+        ed.on_click(snap_at(&ed, a)); //close the triangle
+        ed.escape();
+        //an exterior spur south of edge a-b (inside is north, toward c)
+        let d = lat_lon_to_unit(-0.05, 0.15);
+        let e = lat_lon_to_unit(-0.25, 0.15);
+        ed.on_click(snap_at(&ed, d));
+        ed.on_click(snap_at(&ed, e));
+        ed.escape();
+        assert_eq!(ed.graph.face_count(), 2, "the triangle's inside and outside, the spur encloses nothing");
+        let inside_pt = lat_lon_to_unit(0.12, 0.15);
+        let inside = ed.graph.face_at(inside_pt);
+        let outside = ed.graph.face_at(DVec3::new(-1.0, 0.0, 0.0));
+        let li = ed.graph.add_label("inside");
+        let lo = ed.graph.add_label("outside");
+        ed.graph.set_face_label(inside, Some(li)).unwrap();
+        ed.graph.set_face_label(outside, Some(lo)).unwrap();
+        let a_id = ed.vertex_index.nearest(a).unwrap().0;
+        ed.set_tool(Tool::Move);
+        ed.begin_move(a_id);
+        let dest = lat_lon_to_unit(-0.15, 0.0); //sweep edge a-b south, past the spur endpoint d
+        ed.commit_move(SnapTarget::Empty(dest), 0.04);
+        assert_eq!(
+            derived_count(&ed),
+            1,
+            "the swept edge now crosses the spur: a structural move that took the fallback"
+        );
+        assert_eq!(
+            ed.graph.face_count(),
+            2,
+            "still inside + outside; the spur poked in as a filament, not a chord"
+        );
+        assert_eq!(
+            ed.graph.faces[ed.graph.face_at(inside_pt)].label,
+            Some(li),
+            "the reshaped inside face kept its label"
+        );
+        assert_eq!(
+            ed.graph.faces[ed.graph.face_at(DVec3::new(-1.0, 0.0, 0.0))].label,
+            Some(lo),
+            "the reshaped outside face kept its label"
+        );
     }
 
     #[test]
