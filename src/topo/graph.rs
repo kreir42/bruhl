@@ -213,30 +213,50 @@ impl Graph {
         if self.half_edges.values().any(|he| he.origin == a && self.half_edges[he.twin].origin == b) {
             return Err(TopoError::MultiEdge);
         }
-        //sweep existing edges for crossings; the great circle of the arc a->b is pinned by [a, b] for every derived vertex it creates
-        let crossings = self.arc_crossings(a, b);
+        //list every point the arc a->b must stop at, ordered from a: interior crossings of existing edges, plus existing vertices the arc passes straight through
+        enum Stop {
+            Crossing(EdgeId, DVec3), //an interior crossing of edge e at this point; a derived vertex is created and e is split
+            PassThrough(VertexId),   //an existing vertex lying on the arc; connect straight to it, no split
+        }
+        let pa = self.vertex_position(a);
+        let mut stops: Vec<(f64, Stop)> = Vec::new();
+        for (e, xpos) in self.arc_crossings(a, b) {
+            stops.push((spherical_distance(pa, xpos), Stop::Crossing(e, xpos)));
+        }
+        for (v, vpos) in self.arc_vertices_on(a, b) {
+            stops.push((spherical_distance(pa, vpos), Stop::PassThrough(v)));
+        }
+        stops.sort_by(|l, r| l.0.total_cmp(&r.0));
+        //the great circle of the arc a->b is pinned by [a, b] for every derived vertex it creates
         let new_anchor = [a, b];
         let mut prev = a;
         let mut first: Option<EdgeId> = None;
-        for (e, xpos) in crossings {
-            let (c0, c1) = self.edge_vertices(e); //capture the crossed edge's anchors before it is split
-            let x = self.vertices.insert(Vertex {
-                kind: VertexKind::Derived {
-                    parents: [new_anchor, [c0, c1]],
-                },
-                outgoing_he: None,
-            });
-            self.pending.vertices_added.push(x);
-            debug_assert!(
-                (self.vertex_position(x) - xpos).length() < 1e-9,
-                "derived vertex position must reconstruct the swept crossing point"
-            );
-            self.split_edge_raw(e, x); //face-preserving: c0-c1 becomes c0-x-c1, both bordering faces intact
-            let segment = self.insert_edge(prev, x); //weaves the chain segment into the face it lands in
+        for (_, stop) in stops {
+            let v = match stop {
+                Stop::Crossing(e, xpos) => {
+                    let (c0, c1) = self.edge_vertices(e); //capture the crossed edge's anchors before it is split
+                    let x = self.vertices.insert(Vertex {
+                        kind: VertexKind::Derived {
+                            parents: [new_anchor, [c0, c1]],
+                        },
+                        outgoing_he: None,
+                    });
+                    self.pending.vertices_added.push(x);
+                    debug_assert!(
+                        (self.vertex_position(x) - xpos).length() < 1e-9,
+                        "derived vertex position must reconstruct the swept crossing point"
+                    );
+                    self.split_edge_raw(e, x); //face-preserving: c0-c1 becomes c0-x-c1, both bordering faces intact
+                    x
+                }
+                Stop::PassThrough(v) => v,
+            };
+            //the arc may run along an edge that already exists. reuse it rather than weave a duplicate
+            let segment = self.edge_between(prev, v).unwrap_or_else(|| self.insert_edge(prev, v));
             first.get_or_insert(segment);
-            prev = x;
+            prev = v;
         }
-        let last = self.insert_edge(prev, b);
+        let last = self.edge_between(prev, b).unwrap_or_else(|| self.insert_edge(prev, b));
         Ok(first.unwrap_or(last))
     }
 
@@ -262,6 +282,35 @@ impl Graph {
         }
         hits.sort_by(|l, r| l.2.total_cmp(&r.2));
         hits.into_iter().map(|(e, x, _)| (e, x)).collect()
+    }
+
+    //return the edge directly connecting a and b, if one exists
+    fn edge_between(&self, a: VertexId, b: VertexId) -> Option<EdgeId> {
+        self.half_edges
+            .values()
+            .find(|he| he.origin == a && self.half_edges[he.twin].origin == b)
+            .map(|he| he.edge)
+    }
+
+    //return existing vertices lying in the interior of the short arc a->b, paired with their positions, ordered by distance from a; TODO brute-force algorithm over all vertices
+    fn arc_vertices_on(&self, a: VertexId, b: VertexId) -> Vec<(VertexId, DVec3)> {
+        let pa = self.vertex_position(a);
+        let pb = self.vertex_position(b);
+        let mut hits: Vec<(VertexId, DVec3, f64)> = Vec::new();
+        for v in self.vertices.keys() {
+            if v == a || v == b {
+                continue;
+            }
+            let p = self.vertex_position(v);
+            if spherical_distance(p, pa) < CROSSING_EPS || spherical_distance(p, pb) < CROSSING_EPS {
+                continue; //coincides with an endpoint: a shared vertex, not an interior pass-through
+            }
+            if point_on_arc(p, pa, pb, CROSSING_EPS) {
+                hits.push((v, p, spherical_distance(pa, p)));
+            }
+        }
+        hits.sort_by(|l, r| l.2.total_cmp(&r.2));
+        hits.into_iter().map(|(v, p, _)| (v, p)).collect()
     }
 
     //create the twin pair for an edge a-b without validation, crossing detection, or face recompute. caller guarantees a and b are distinct and not already connected, and that the short arc a->b is well-defined
@@ -317,7 +366,7 @@ impl Graph {
             }
             cycles.push(members);
         }
-        //degenerate guard: an arc passing through a vertex can make the new edge span more than one face, breaking the single-face assumption. rebuild from scratch in that case
+        //degenerate guard: an arc passing through a vertex can make the new edge span more than one face, breaking the single-face assumption. add_edge splits the chain at pass-through vertices so each segment lands in one face and keeps its label. this remains as a safety net for a pass-through the eps test misses, rebuilding from scratch and dropping labels in that rare case; TODO remove this guard
         if cycles.iter().flatten().any(|&h| h != h_uw && h != h_wu && self.half_edges[h].face != f) {
             self.detect_faces();
             return edge;
@@ -1153,6 +1202,60 @@ mod tests {
         g.add_edge(center, e).unwrap();
         assert_eq!(derived_count(&g), 0);
         assert_eq!(g.edges.len(), 2);
+    }
+
+    #[test]
+    fn an_edge_drawn_through_an_existing_vertex_weaves_it_in() {
+        //a new edge whose arc passes straight through an existing vertex must connect to that vertex, not silently overlap it
+        let mut g = Graph::new();
+        let m = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let s = g.add_vertex(lat_lon_to_unit(0.2, 0.0)); //a spur north of m, so m is a real vertex with an incident edge
+        g.add_edge(m, s).unwrap();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.2)); //a, m, b are collinear on the equator
+        g.add_edge(a, b).unwrap();
+        assert_eq!(derived_count(&g), 0, "a pass-through reuses the existing vertex, deriving nothing");
+        assert_eq!(g.vertex_degree(m), 3, "m is woven into the new edge: the spur plus both halves");
+        assert_eq!(g.edges.len(), 3, "the arc a-b is split into a-m and m-b");
+    }
+
+    #[test]
+    fn redrawing_an_edge_over_an_existing_collinear_path_reuses_it() {
+        //an edge whose arc runs along an existing a-m-b path must reuse both sub-edges, not weave duplicates over them
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        let m = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.2)); //a, m, b collinear on the equator
+        let am = g.add_edge(a, m).unwrap();
+        let mb = g.add_edge(m, b).unwrap();
+        let first = g.add_edge(a, b).unwrap(); //redraw straight over the existing path
+        assert_eq!(g.edges.len(), 2, "the redraw adds no edge: both segments already exist");
+        assert_eq!(first, am, "add_edge returns the first existing sub-edge leaving a");
+        assert!(g.edges.contains_key(mb), "the second sub-edge is untouched");
+    }
+
+    #[test]
+    fn an_edge_through_a_vertex_preserves_an_unrelated_faces_label() {
+        let mut g = Graph::new();
+        //a labeled triangle well to the south, untouched by the northern edit
+        let t0 = g.add_vertex(lat_lon_to_unit(-0.5, 0.0));
+        let t1 = g.add_vertex(lat_lon_to_unit(-0.7, -0.1));
+        let t2 = g.add_vertex(lat_lon_to_unit(-0.7, 0.1));
+        g.add_edge(t0, t1).unwrap();
+        g.add_edge(t1, t2).unwrap();
+        g.add_edge(t2, t0).unwrap();
+        let inside = g.face_at(lat_lon_to_unit(-0.63, 0.0));
+        let lab = g.add_label("country");
+        g.set_face_label(inside, Some(lab)).unwrap();
+        //a T-junction up north: a spur, then an edge drawn straight through its base vertex
+        let m = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let spur = g.add_vertex(lat_lon_to_unit(0.2, 0.0));
+        g.add_edge(m, spur).unwrap();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        g.add_edge(a, b).unwrap();
+        assert!(g.faces.contains_key(inside), "the unrelated face keeps its id, not rebuilt from scratch");
+        assert_eq!(g.faces[inside].label, Some(lab), "the unrelated labeled face keeps its label");
     }
 
     #[test]
