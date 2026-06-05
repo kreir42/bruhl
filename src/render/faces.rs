@@ -16,8 +16,8 @@ const MAX_CYCLES: usize = 64;
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
-    eye: [f32; 3], //camera world position
-    _pad0: f32,
+    eye: [f32; 3],         //camera world position
+    reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; equals graph.probe_offset() (epsilon/4)
     highlight: [f32; 4],
     counts: [u32; 4],               //.0 = number of cycles; .1 = 1 if a face is selected (else 0); rest is padding to 16 bytes
     cycles: [[u32; 4]; MAX_CYCLES], //.0 = start index into points, .1 = vertex count
@@ -117,7 +117,8 @@ impl FacesRenderResources {
 //per-frame, created in App::ui
 pub struct FacesRendererCallback {
     pub view_proj: Mat4,
-    pub eye: Vec3, //camera world position
+    pub eye: Vec3,             //camera world position
+    pub reference_offset: f32, //exterior-reference offset off a boundary edge; graph.probe_offset() (epsilon/4), matching CPU picking
     pub highlight: [f32; 4],
     pub selected: bool,        //whether a face is selected; a whole-sphere selection has no cycles but must still highlight
     pub points: Vec<[f32; 4]>, //flattened boundary vertices of the selected face's cycles
@@ -139,7 +140,7 @@ impl CallbackTrait for FacesRendererCallback {
         let mut uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye: self.eye.into(),
-            _pad0: 0.0,
+            reference_offset: self.reference_offset,
             highlight: self.highlight,
             counts: [0; 4],
             cycles: [[0; 4]; MAX_CYCLES],

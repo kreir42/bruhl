@@ -307,6 +307,7 @@ impl eframe::App for GlobeTilerApp {
                 FacesRendererCallback {
                     view_proj,
                     eye,
+                    reference_offset: self.editor.graph.probe_offset() as f32,
                     highlight: FACE_HIGHLIGHT_COLOR,
                     selected: face_selected,
                     points: face_points,

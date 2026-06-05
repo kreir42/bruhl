@@ -3,13 +3,12 @@
 
 const MAX_POINTS: u32 = 1024u;
 const MAX_CYCLES: u32 = 64u;
-const EPS: f32 = 1e-10;   //degeneracy guard (f32-safe): an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
-const DELTA: f32 = 1e-3;  //angular offset of the exterior reference point off a boundary edge. the CPU side derives it from the map's feature size (epsilon/4). keep this below epsilon/2 of the smallest map rendered, or pass epsilon in as a uniform if that ever matters
+const EPS: f32 = 1e-10;   //degeneracy guard: an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
     eye: vec3<f32>, //camera world position
-    _pad0: f32,
+    reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; same as graph.probe_offset() (epsilon/4), so the highlight uses the same reference as the CPU picking test
     highlight: vec4<f32>,
     counts: vec4<u32>, //.x = number of cycles; .y = 1 if a face is selected (else 0); rest is padding to 16 bytes
     cycles: array<vec4<u32>, MAX_CYCLES>, //.x = start index into points, .y = vertex count
@@ -90,7 +89,7 @@ fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
             //edge endpoints coincident or antipodal: edge ill-defined, skip
             continue;
         }
-        let cand_r = mid_un / sqrt(mls) * cos(DELTA) - cross_ab / sqrt(cls) * sin(DELTA);
+        let cand_r = mid_un / sqrt(mls) * cos(u.reference_offset) - cross_ab / sqrt(cls) * sin(u.reference_offset);
         let n_cand = cross(p, cand_r);
         let transversality = dot(n_cand, n_cand);
         if transversality > best {
