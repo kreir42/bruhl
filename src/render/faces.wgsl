@@ -3,7 +3,7 @@
 
 const MAX_POINTS: u32 = 1024u;
 const MAX_CYCLES: u32 = 64u;
-const EPS: f32 = 1e-10;   //degeneracy guard on squared lengths (f32-safe)
+const EPS: f32 = 1e-10;   //degeneracy guard (f32-safe): an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
 const DELTA: f32 = 1e-3;  //angular offset of the exterior reference point off a boundary edge. the CPU side derives it from the map's feature size (epsilon/4). keep this below epsilon/2 of the smallest map rendered, or pass epsilon in as a uniform if that ever matters
 
 struct Uniforms {
@@ -111,8 +111,10 @@ fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
         if (dot(a, n_ray) > 0.0) == (dot(b, n_ray) > 0.0) {
             continue;
         }
-        let i_raw = cross(n_ray, cross(a, b)); //the two great circles meet at +-i_hat
-        if dot(i_raw, i_raw) <= EPS {
+        let n_edge = cross(a, b);
+        let i_raw = cross(n_ray, n_edge); //the two great circles meet at +-i_hat
+        //relative degeneracy guard: |i_raw| = |n_ray|*|n_edge|*sin(angle between the two great circles), so it shrinks with the edge length. an absolute floor (EPS) wrongly discards real crossings of a tiny face's short edges. compare sin^2 of that angle instead, which is scale-invariant
+        if dot(i_raw, i_raw) <= EPS * dot(n_ray, n_ray) * dot(n_edge, n_edge) {
             continue; //edge degenerate or collinear with the ray
         }
         let i_hat = normalize(i_raw);
