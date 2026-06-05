@@ -144,8 +144,10 @@ pub fn point_in_spherical_polygon_eps(p: DVec3, boundary: &[DVec3], offset: f64)
         if (a.dot(n_ray) > 0.0) == (b.dot(n_ray) > 0.0) {
             continue;
         }
-        let i_raw = n_ray.cross(a.cross(b)); //the two great circles meet at +-i_hat
-        if i_raw.length_squared() <= eps_sq {
+        let n_edge = a.cross(b);
+        let i_raw = n_ray.cross(n_edge); //the two great circles meet at +-i_hat
+        //relative degeneracy guard: |i_raw| = |n_ray|*|n_edge|*sin(angle between the two great circles), so it scales with the edge length. compare sin^2 of that angle against eps_sq rather than an absolute length, so a tiny feature's short edges aren't wrongly dropped (mirrors render/faces.wgsl)
+        if i_raw.length_squared() <= eps_sq * n_ray.length_squared() * n_edge.length_squared() {
             continue; //edge degenerate or collinear with the ray
         }
         let i_hat = i_raw.normalize();
