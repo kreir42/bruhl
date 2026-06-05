@@ -1,10 +1,14 @@
-use crate::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, point_in_spherical_polygon, point_on_arc, spherical_distance};
+use crate::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, point_in_spherical_polygon_eps, point_on_arc, spherical_distance};
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
 use std::collections::HashSet;
 
 pub const ANTIPODAL_EPS: f64 = 1e-9; //two endpoints closer than this in dot-space are treated as antipodal, and the great-circle arc between them is undefined
-const CROSSING_EPS: f64 = 1e-9; //a crossing this close (radians) to an arc endpoint is treated as a shared vertex / tangency, not an interior crossing
+
+//the smallest tolerance the geometry can represent reliably: below sqrt(machine eps) ~1.49e-8, products of O(1) unit-vector quantities in the predicates lose their last reliable bit. epsilon is clamped to this floor
+pub const EPSILON_FLOOR: f64 = 1.4901161193847656e-8; //f64::EPSILON.sqrt(), as a const
+//default minimum feature size for a new map. comfortably above the floor, and below the smallest feature the curated tests draw (~0.045 rad)
+pub const DEFAULT_EPSILON: f64 = 1e-3;
 
 new_key_type! {
     pub struct VertexId;
@@ -86,6 +90,8 @@ pub enum TopoError {
     AntipodalEdge,
     #[error("cannot remove a vertex that still has incident edges")]
     VertexHasEdges,
+    #[error("edit would create a feature smaller than the map's minimum feature size")]
+    FeatureTooSmall,
 }
 
 //the half-edge graph (DCEL) over the sphere
@@ -97,6 +103,7 @@ pub struct Graph {
     pub faces: SlotMap<FaceId, Face>,
     pub labels: SlotMap<LabelId, Label>,
     pending: TopoChange, //adds/removes of the in-progress mutation; drained by take_change
+    epsilon: f64,        //minimum feature size for this map: the single tolerance every snap/clearance test derives from. fixed at construction
 }
 
 impl Default for Graph {
@@ -106,8 +113,13 @@ impl Default for Graph {
 }
 
 impl Graph {
-    //an empty graph whose only face is the whole sphere
+    //an empty graph whose only face is the whole sphere, with the default minimum feature size
     pub fn new() -> Self {
+        Self::with_epsilon(DEFAULT_EPSILON)
+    }
+
+    //an empty graph with a chosen minimum feature size, clamped to the numerical-precision floor. epsilon is fixed for the life of the graph
+    pub fn with_epsilon(epsilon: f64) -> Self {
         let mut g = Graph {
             vertices: SlotMap::with_key(),
             half_edges: SlotMap::with_key(),
@@ -115,9 +127,25 @@ impl Graph {
             faces: SlotMap::with_key(),
             labels: SlotMap::with_key(),
             pending: TopoChange::default(),
+            epsilon: epsilon.max(EPSILON_FLOOR),
         };
         g.detect_faces();
         g
+    }
+
+    //the map's minimum feature size: no two distinct features (vertex-vertex, vertex-edge) may come closer than this
+    pub fn epsilon(&self) -> f64 {
+        self.epsilon
+    }
+
+    //snap/coincidence radius: half the feature size, so a query point is within it of at most one feature in an epsilon-valid graph
+    pub(crate) fn snap_radius(&self) -> f64 {
+        self.epsilon * 0.5
+    }
+
+    //probe nudge off a boundary edge for the containment tests (interior_point, point_in_spherical_polygon): a quarter of the feature size, so it can never overshoot the thinnest legal feature
+    pub(crate) fn probe_offset(&self) -> f64 {
+        self.epsilon * 0.25
     }
 
     pub fn face_count(&self) -> usize {
@@ -219,6 +247,8 @@ impl Graph {
             PassThrough(VertexId),   //an existing vertex lying on the arc; connect straight to it, no split
         }
         let pa = self.vertex_position(a);
+        let pb = self.vertex_position(b);
+        let eps = self.epsilon;
         let mut stops: Vec<(f64, Stop)> = Vec::new();
         for (e, xpos) in self.arc_crossings(a, b) {
             stops.push((spherical_distance(pa, xpos), Stop::Crossing(e, xpos)));
@@ -227,6 +257,39 @@ impl Graph {
             stops.push((spherical_distance(pa, vpos), Stop::PassThrough(v)));
         }
         stops.sort_by(|l, r| l.0.total_cmp(&r.0));
+        //validate before mutating, so a refusal leaves the graph untouched. enforce minimum feature size: V-V along the new path, V-V along each split edge, and V-E clearance of every off-path vertex; TODO enforce E-E clearance and remove the insert_edge guard
+        let mut on_path: HashSet<VertexId> = HashSet::from([a, b]);
+        let mut path: Vec<DVec3> = vec![pa];
+        for (_, stop) in &stops {
+            match stop {
+                Stop::Crossing(e, x) => {
+                    let (c0, c1) = self.edge_vertices(*e);
+                    //splitting e at x must not leave a sub-epsilon stub on e (V-V along the split edge)
+                    if spherical_distance(*x, self.vertex_position(c0)) <= eps || spherical_distance(*x, self.vertex_position(c1)) <= eps {
+                        return Err(TopoError::FeatureTooSmall);
+                    }
+                    path.push(*x);
+                }
+                Stop::PassThrough(v) => {
+                    on_path.insert(*v);
+                    path.push(self.vertex_position(*v));
+                }
+            }
+        }
+        path.push(pb);
+        //each new sub-edge must be longer than epsilon (V-V along the path)
+        if path.windows(2).any(|w| spherical_distance(w[0], w[1]) <= eps) {
+            return Err(TopoError::FeatureTooSmall);
+        }
+        //every off-path vertex must clear each new sub-edge by more than epsilon (V-E)
+        if self
+            .vertices
+            .keys()
+            .filter(|v| !on_path.contains(v))
+            .any(|v| path.windows(2).any(|w| point_on_arc(self.vertex_position(v), w[0], w[1], eps)))
+        {
+            return Err(TopoError::FeatureTooSmall);
+        }
         //the great circle of the arc a->b is pinned by [a, b] for every derived vertex it creates
         let new_anchor = [a, b];
         let mut prev = a;
@@ -260,10 +323,11 @@ impl Graph {
         Ok(first.unwrap_or(last))
     }
 
-    //return existing edges whose short arc crosses the short arc a->b at an interior point, paired with that point, ordered by distance from a. edges sharing an endpoint with a or b, and crossings that land on an endpoint (tangency / T-junction), are excluded; TODO brute-force algorithm over all edges
+    //return existing edges whose short arc crosses the short arc a->b at an interior point, paired with that point, ordered by distance from a. edges sharing an endpoint with a or b, and crossings landing within the snap radius of an endpoint, are excluded; TODO brute-force algorithm over all edges
     fn arc_crossings(&self, a: VertexId, b: VertexId) -> Vec<(EdgeId, DVec3)> {
         let pa = self.vertex_position(a);
         let pb = self.vertex_position(b);
+        let r = self.snap_radius();
         let mut hits: Vec<(EdgeId, DVec3, f64)> = Vec::new();
         for e in self.edges.keys() {
             let (v0, v1) = self.edge_vertices(e);
@@ -275,8 +339,8 @@ impl Graph {
             let Some(x) = arc_arc_intersect(pa, pb, p0, p1) else {
                 continue;
             };
-            if [pa, pb, p0, p1].iter().any(|&p| spherical_distance(x, p) < CROSSING_EPS) {
-                continue; //the crossing coincides with an endpoint: not an interior crossing
+            if [pa, pb, p0, p1].iter().any(|&p| spherical_distance(x, p) < r) {
+                continue; //the crossing snaps to an endpoint: not an interior crossing
             }
             hits.push((e, x, spherical_distance(pa, x)));
         }
@@ -292,20 +356,21 @@ impl Graph {
             .map(|he| he.edge)
     }
 
-    //return existing vertices lying in the interior of the short arc a->b, paired with their positions, ordered by distance from a; TODO brute-force algorithm over all vertices
+    //return existing vertices lying within the snap radius of the interior of the short arc a->b, paired with their positions, ordered by distance from a. such a near-collinear vertex is folded in as a pass-through (the arc is snapped through it); TODO brute-force algorithm over all vertices
     fn arc_vertices_on(&self, a: VertexId, b: VertexId) -> Vec<(VertexId, DVec3)> {
         let pa = self.vertex_position(a);
         let pb = self.vertex_position(b);
+        let r = self.snap_radius();
         let mut hits: Vec<(VertexId, DVec3, f64)> = Vec::new();
         for v in self.vertices.keys() {
             if v == a || v == b {
                 continue;
             }
             let p = self.vertex_position(v);
-            if spherical_distance(p, pa) < CROSSING_EPS || spherical_distance(p, pb) < CROSSING_EPS {
-                continue; //coincides with an endpoint: a shared vertex, not an interior pass-through
+            if spherical_distance(p, pa) < r || spherical_distance(p, pb) < r {
+                continue; //snaps to an endpoint: a shared vertex, not an interior pass-through
             }
-            if point_on_arc(p, pa, pb, CROSSING_EPS) {
+            if point_on_arc(p, pa, pb, r) {
                 hits.push((v, p, spherical_distance(pa, p)));
             }
         }
@@ -366,7 +431,7 @@ impl Graph {
             }
             cycles.push(members);
         }
-        //degenerate guard: an arc passing through a vertex can make the new edge span more than one face, breaking the single-face assumption. add_edge splits the chain at pass-through vertices so each segment lands in one face and keeps its label. this remains as a safety net for a pass-through the eps test misses, rebuilding from scratch and dropping labels in that rare case; TODO remove this guard
+        //single-face guard: this regrouping assumes the new edge lies in one face. TODO enforce E-E clearance, then replace guard with debug_assert
         if cycles.iter().flatten().any(|&h| h != h_uw && h != h_wu && self.half_edges[h].face != f) {
             self.detect_faces();
             return edge;
@@ -377,9 +442,10 @@ impl Graph {
             .map(|c| c.iter().map(|&h| self.vertex_position(self.half_edges[h].origin)).collect())
             .collect();
         let reps: Vec<DVec3> = cycles.iter().map(|c| self.interior_point(c[0])).collect();
+        let offset = self.probe_offset();
         let mut groups: Vec<(Vec<bool>, Vec<usize>)> = Vec::new();
         for (i, &rep) in reps.iter().enumerate() {
-            let signature: Vec<bool> = rings.iter().map(|ring| point_in_spherical_polygon(rep, ring)).collect();
+            let signature: Vec<bool> = rings.iter().map(|ring| point_in_spherical_polygon_eps(rep, ring, offset)).collect();
             match groups.iter_mut().find(|(sig, _)| *sig == signature) {
                 Some((_, idxs)) => idxs.push(i),
                 None => groups.push((signature, vec![i])),
@@ -670,10 +736,20 @@ impl Graph {
         }
         let old_pos = self.vertex_position(v);
         let incident = self.incident_edges(v);
-        //no incident edge may become antipodal or degenerate at the new position
+        let eps = self.epsilon;
+        let r = self.snap_radius();
+        //no incident edge may become antipodal at the new position
         for &n in &neighbors {
-            let np = self.vertex_position(n);
-            if antipodal(pos, np, ANTIPODAL_EPS) || spherical_distance(pos, np) < CROSSING_EPS {
+            if antipodal(pos, self.vertex_position(n), ANTIPODAL_EPS) {
+                return false;
+            }
+        }
+        //pos must clear every other vertex by more than epsilon (V-V min feature size)
+        for w in self.vertices.keys() {
+            if w == v {
+                continue;
+            }
+            if spherical_distance(pos, self.vertex_position(w)) <= eps {
                 return false;
             }
         }
@@ -692,19 +768,19 @@ impl Graph {
                 let p0 = self.vertex_position(o0);
                 let p1 = self.vertex_position(o1);
                 if let Some(x) = arc_arc_intersect(pos, np, p0, p1)
-                    && [pos, np, p0, p1].iter().all(|&q| spherical_distance(x, q) >= CROSSING_EPS)
+                    && [pos, np, p0, p1].iter().all(|&q| spherical_distance(x, q) >= r)
                 {
                     return false;
                 }
             }
         }
-        //pos must not land on a non-incident edge (that would require a split)
+        //pos must clear every non-incident edge by more than epsilon (V-E min feature size)
         for other in self.edges.keys() {
             if incident.contains(&other) {
                 continue;
             }
             let (o0, o1) = self.edge_vertices(other);
-            if point_on_arc(pos, self.vertex_position(o0), self.vertex_position(o1), CROSSING_EPS) {
+            if point_on_arc(pos, self.vertex_position(o0), self.vertex_position(o1), eps) {
                 return false;
             }
         }
@@ -730,7 +806,7 @@ impl Graph {
             let p0 = self.vertex_position(o0);
             let p1 = self.vertex_position(o1);
             if let Some(x) = arc_arc_intersect(old_pos, pos, p0, p1)
-                && [old_pos, pos, p0, p1].iter().all(|&q| spherical_distance(x, q) >= CROSSING_EPS)
+                && [old_pos, pos, p0, p1].iter().all(|&q| spherical_distance(x, q) >= r)
             {
                 return false;
             }
@@ -768,6 +844,18 @@ impl Graph {
             return Err(TopoError::EdgeNotFound);
         }
         let (v0, v1) = self.edge_vertices(e);
+        let eps = self.epsilon;
+        //refuse a split that would leave a sub-epsilon stub on either side (V-V min feature size)
+        if spherical_distance(pos, self.vertex_position(v0)) <= eps || spherical_distance(pos, self.vertex_position(v1)) <= eps {
+            return Err(TopoError::FeatureTooSmall);
+        }
+        //the new vertex must clear every other edge by more than epsilon (V-E min feature size): splitting near where another edge passes would create a sub-epsilon sliver
+        if self.edges.keys().filter(|&other| other != e).any(|other| {
+            let (o0, o1) = self.edge_vertices(other);
+            point_on_arc(pos, self.vertex_position(o0), self.vertex_position(o1), eps)
+        }) {
+            return Err(TopoError::FeatureTooSmall);
+        }
         //splitting at a crossing breaks it: promote the derived endpoints, matching remove_edge
         self.promote_vertex(v0);
         self.promote_vertex(v1);
@@ -798,8 +886,10 @@ impl Graph {
         let p_v = self.vertex_position(v);
         let p_n0 = self.vertex_position(n0);
         let p_n1 = self.vertex_position(n1);
-        //the bridge n0-n1 must be a well-defined, non-duplicate edge; //TODO? debug_assert instead?
-        if n0 == n1 || antipodal(p_n0, p_n1, ANTIPODAL_EPS) || spherical_distance(p_n0, p_n1) < CROSSING_EPS {
+        let eps = self.epsilon;
+        let r = self.snap_radius();
+        //the bridge n0-n1 must be a well-defined, non-duplicate edge longer than the minimum feature size; //TODO? debug_assert instead?
+        if n0 == n1 || antipodal(p_n0, p_n1, ANTIPODAL_EPS) || spherical_distance(p_n0, p_n1) < eps {
             return false;
         }
         if self
@@ -821,18 +911,18 @@ impl Graph {
             let oa = self.vertex_position(o0);
             let ob = self.vertex_position(o1);
             if let Some(x) = arc_arc_intersect(p_n0, p_n1, oa, ob)
-                && [p_n0, p_n1, oa, ob].iter().all(|&q| spherical_distance(x, q) >= CROSSING_EPS)
+                && [p_n0, p_n1, oa, ob].iter().all(|&q| spherical_distance(x, q) >= r)
             {
                 return false;
             }
         }
-        //no other vertex may sit on the bridge (a T-junction) or inside the swept corner triangle n0-v-n1
+        //no other vertex may sit within epsilon of the bridge or inside the swept corner triangle n0-v-n1
         for w in self.vertices.keys() {
             if w == v || w == n0 || w == n1 {
                 continue;
             }
             let wp = self.vertex_position(w);
-            if point_on_arc(wp, p_n0, p_n1, CROSSING_EPS) || point_strictly_in_spherical_triangle(wp, p_n0, p_v, p_n1) {
+            if point_on_arc(wp, p_n0, p_n1, eps) || point_strictly_in_spherical_triangle(wp, p_n0, p_v, p_n1) {
                 return false;
             }
         }
@@ -986,6 +1076,45 @@ mod tests {
         let b = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
         g.remove_vertex(b).unwrap();
         assert_eq!(g.add_edge(a, b), Err(TopoError::VertexNotFound));
+    }
+
+    #[test]
+    fn add_edge_snaps_a_near_vertex_crossing_to_a_pass_through() {
+        //epsilon 0.01 -> snap radius 0.005. a new edge that crosses an existing edge within the snap radius of that edge's endpoint routes through the endpoint instead of deriving a crossing vertex
+        let mut g = Graph::with_epsilon(0.01);
+        let c0 = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let c1 = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        g.add_edge(c0, c1).unwrap();
+        let a = g.add_vertex(lat_lon_to_unit(-0.1, 0.001));
+        let b = g.add_vertex(lat_lon_to_unit(0.1, 0.001)); //the arc a->b crosses c0-c1 about 0.001 rad from c0: inside the snap radius
+        g.add_edge(a, b).unwrap();
+        let derived = g.vertices.values().filter(|v| matches!(v.kind, VertexKind::Derived { .. })).count();
+        assert_eq!(derived, 0, "the near-endpoint crossing should snap to c0, not derive a new vertex");
+        assert!(
+            g.edge_between(a, c0).is_some() && g.edge_between(c0, b).is_some(),
+            "the arc should route a -> c0 -> b"
+        );
+    }
+
+    #[test]
+    fn add_edge_refuses_a_vertex_clearance_violation() {
+        //epsilon 0.01: a vertex 0.007 rad off the new arc is too far to snap (>0.005) but too close to clear (<0.01), so the edge is refused
+        let mut g = Graph::with_epsilon(0.01);
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.1));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
+        g.add_vertex(lat_lon_to_unit(0.007, 0.0)); //isolated obstacle 0.007 rad from the equatorial arc a->b
+        assert_eq!(g.add_edge(a, b), Err(TopoError::FeatureTooSmall));
+        assert!(g.edges.is_empty(), "a refused edge leaves the graph unchanged");
+    }
+
+    #[test]
+    fn split_edge_refuses_near_an_endpoint() {
+        let mut g = Graph::with_epsilon(0.01);
+        let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        let e = g.add_edge(a, b).unwrap();
+        let pos = lat_lon_to_unit(0.0, 0.005); //0.005 rad from a, below epsilon
+        assert_eq!(g.split_edge(e, pos), Err(TopoError::FeatureTooSmall));
     }
 
     #[test]

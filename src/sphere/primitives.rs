@@ -100,14 +100,15 @@ pub fn point_on_arc(p: DVec3, a0: DVec3, a1: DVec3, eps: f64) -> bool {
 //filament edges (a boundary cycle may run out along a dangling spur and back, traversing the spur in both directions) are never chosen as the reference: both sides of such an edge are interior, so its right-offset is not exterior. an edge is a filament edge iff its reverse also appears in the boundary
 //the "on arc p->r" test uses a cross-product comparison rather than a dot/short-arc test, so it stays correct when p is near the antipode of r; TODO? remove given previous line?
 //behavior is unspecified if p lies exactly on the boundary
+//the offset must be large enough that f64 noise can't flip the side, yet smaller than the thinnest feature so it can't wrap to another part of the boundary
 //f32 version in src/render/faces.wgsl
-pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
+pub fn point_in_spherical_polygon_eps(p: DVec3, boundary: &[DVec3], offset: f64) -> bool {
     let n = boundary.len();
     if n < 3 {
         return false; //TODO? debug_assert instead?
     }
     let eps_sq = f64::EPSILON * f64::EPSILON;
-    let (sin_delta, cos_delta) = 1e-3_f64.sin_cos(); //reference offset off the edge: large enough that f64 noise can't flip the side, small enough not to wrap to another part of the boundary
+    let (sin_delta, cos_delta) = offset.sin_cos(); //reference offset off the edge
     //directed edges, keyed on exact endpoint bits (spur endpoints share identical positions). use raw bits for comparison; TODO? ugly?
     type Bits = (u64, u64, u64);
     let bits = |v: DVec3| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits());
@@ -155,6 +156,11 @@ pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
         }
     }
     crossings % 2 == 1
+}
+
+//convenience wrapper using a fixed reference offset; the topology layer calls point_in_spherical_polygon_eps with a feature-size-derived offset instead
+pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
+    point_in_spherical_polygon_eps(p, boundary, 1e-3)
 }
 
 //bearing of great circle arc from v to neighbor, in radians, measured clockwise from local north, in range: (-PI, PI]; undefined at the poles

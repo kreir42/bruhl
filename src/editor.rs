@@ -4,7 +4,7 @@ use crate::{
         index::{EdgeIndex, VertexIndex},
         primitives::antipodal,
     },
-    topo::graph::{ANTIPODAL_EPS, EdgeId, FaceId, Graph, TopoError, VertexId},
+    topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
 use glam::DVec3;
 
@@ -71,7 +71,12 @@ impl Default for Editor {
 
 impl Editor {
     pub fn new() -> Self {
-        let graph = Graph::new();
+        Self::with_epsilon(DEFAULT_EPSILON)
+    }
+
+    //construct an editor over a fresh map with a chosen minimum feature size
+    pub fn with_epsilon(epsilon: f64) -> Self {
+        let graph = Graph::with_epsilon(epsilon);
         let mut edge_index = EdgeIndex::new();
         edge_index.rebuild(&graph);
         Self {

@@ -4,7 +4,7 @@
 const MAX_POINTS: u32 = 1024u;
 const MAX_CYCLES: u32 = 64u;
 const EPS: f32 = 1e-10;   //degeneracy guard on squared lengths (f32-safe)
-const DELTA: f32 = 1e-3;  //angular offset of the exterior reference point off a boundary edge
+const DELTA: f32 = 1e-3;  //angular offset of the exterior reference point off a boundary edge. the CPU side derives it from the map's feature size (epsilon/4). keep this below epsilon/2 of the smallest map rendered, or pass epsilon in as a uniform if that ever matters
 
 struct Uniforms {
     view_proj: mat4x4<f32>,

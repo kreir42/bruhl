@@ -1,11 +1,9 @@
 use crate::{
-    sphere::primitives::{azimuth_at_vertex, point_in_spherical_polygon},
+    sphere::primitives::{azimuth_at_vertex, point_in_spherical_polygon_eps},
     topo::graph::{Face, FaceId, Graph, HalfEdgeId, VertexId},
 };
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
-
-const INTERIOR_OFFSET: f64 = 1e-3; //angular nudge off a boundary edge into the face on its left; matches the reference-point offset in point_in_spherical_polygon
 
 impl Graph {
     //recompute next pointers and face assignment from scratch after a topology change
@@ -48,10 +46,14 @@ impl Graph {
         }
         //choose a point just inside each cycle (to the left of its first edge). used to probe containment
         let reps: Vec<DVec3> = cycle_starts.iter().map(|&start| self.interior_point(start)).collect();
+        let offset = self.probe_offset();
         //group cycles by their containment signature. cycles bounding the same face share a representative-membership vector
         let mut by_signature: HashMap<Vec<bool>, FaceId> = HashMap::new();
         for (i, &start) in cycle_starts.iter().enumerate() {
-            let signature: Vec<bool> = cycle_rings.iter().map(|ring| point_in_spherical_polygon(reps[i], ring)).collect();
+            let signature: Vec<bool> = cycle_rings
+                .iter()
+                .map(|ring| point_in_spherical_polygon_eps(reps[i], ring, offset))
+                .collect();
             let face = *by_signature.entry(signature).or_insert_with(|| {
                 self.faces.insert(Face {
                     boundaries: Vec::new(),
@@ -158,7 +160,7 @@ impl Graph {
                 && face
                     .boundaries
                     .iter()
-                    .all(|&start| self.cycle_is_filament(start) || point_in_spherical_polygon(p, &self.cycle_ring(start)))
+                    .all(|&start| self.cycle_is_filament(start) || point_in_spherical_polygon_eps(p, &self.cycle_ring(start), self.probe_offset()))
             {
                 return fid;
             }
@@ -180,14 +182,15 @@ impl Graph {
         members.iter().all(|&h| members.contains(&self.half_edges[h].twin))
     }
 
-    //a unit vector INTERIOR_OFFSET to the left of half-edge h's arc, i.e. just inside the face h bounds
+    //a unit vector probe_offset to the left of half-edge h's arc, just inside the face h bounds. the offset is a quarter of the feature size, so it always lands inside the (>= epsilon wide) face
     pub(crate) fn interior_point(&self, h: HalfEdgeId) -> DVec3 {
         //TODO? debug_assert h edgepoints are well-defined?
         let a = self.vertex_position(self.half_edges[h].origin);
         let b = self.vertex_position(self.half_edges[self.half_edges[h].twin].origin);
         let left_dir = a.cross(b).normalize(); //a x b points to the left of the directed arc a->b
         let mid = (a + b).normalize();
-        mid * INTERIOR_OFFSET.cos() + left_dir * INTERIOR_OFFSET.sin()
+        let (sin_off, cos_off) = self.probe_offset().sin_cos();
+        mid * cos_off + left_dir * sin_off
     }
 
     fn recompute_next(&mut self) {
@@ -488,6 +491,30 @@ mod tests {
         }
     }
 
+    //helper: the incremental face grouping (which cycles share a face id) must equal a from-scratch detect_faces. groups each graph's next-cycles by face id, as a set of sets of cycles
+    fn assert_partition_matches_full(g: &Graph) {
+        type Grouping = std::collections::BTreeSet<std::collections::BTreeSet<Vec<HalfEdgeId>>>;
+        fn grouping(g: &Graph) -> Grouping {
+            let mut by_face: HashMap<FaceId, std::collections::BTreeSet<Vec<HalfEdgeId>>> = HashMap::new();
+            let mut seen: HashSet<HalfEdgeId> = HashSet::new();
+            for start in g.half_edges.keys() {
+                if seen.contains(&start) {
+                    continue;
+                }
+                let mut cyc = g.collect_cycle(start);
+                for &h in &cyc {
+                    seen.insert(h);
+                }
+                cyc.sort();
+                by_face.entry(g.half_edges[start].face).or_default().insert(cyc);
+            }
+            by_face.into_values().collect()
+        }
+        let mut full = g.clone();
+        full.detect_faces();
+        assert_eq!(grouping(g), grouping(&full), "incremental face grouping drifted from a full recompute");
+    }
+
     //test random edits over a cap-bounded pool
     #[test]
     fn incremental_faces_stay_structurally_valid_over_random_edits() {
@@ -517,6 +544,7 @@ mod tests {
             }
             let _ = g.take_change();
             assert_structurally_valid(&g);
+            assert_partition_matches_full(&g); //incremental face grouping must never drift from a from-scratch recompute
         }
     }
 
@@ -647,7 +675,7 @@ mod tests {
                             && face
                                 .boundaries
                                 .iter()
-                                .all(|&s| g.cycle_is_filament(s) || point_in_spherical_polygon(p, &g.cycle_ring(s)))
+                                .all(|&s| g.cycle_is_filament(s) || point_in_spherical_polygon_eps(p, &g.cycle_ring(s), g.probe_offset()))
                     })
                     .count();
                 assert_eq!(containing, 1, "point at lat={lat:.3} lon={lon:.3} lies in {containing} faces, expected 1");
