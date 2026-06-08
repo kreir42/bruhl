@@ -3,10 +3,35 @@ use eframe::egui;
 
 const TOOLS: [Tool; 4] = [Tool::Add, Tool::Remove, Tool::Move, Tool::Label];
 
-//top toolbar: one selectable button per tool, the active one highlighted
-pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) {
+//a File-menu entry the user picked this frame, handled by the app
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    Load,
+    Save,
+    Exit,
+}
+
+//top toolbar: a File drop-down on the left, then one selectable button per tool, the active one highlighted
+pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) -> Option<MenuAction> {
+    let mut action = None;
     egui::Panel::top("toolbar").resizable(false).show_inside(ui, |ui| {
         ui.horizontal(|ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Load…").clicked() {
+                    action = Some(MenuAction::Load);
+                    ui.close();
+                }
+                if ui.button("Save…").clicked() {
+                    action = Some(MenuAction::Save);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Exit").clicked() {
+                    action = Some(MenuAction::Exit);
+                    ui.close();
+                }
+            });
+            ui.separator();
             for tool in TOOLS {
                 let shortcut = tool.name().chars().next().unwrap_or(' ');
                 let label = format!("{} ({shortcut})", tool.name());
@@ -21,6 +46,7 @@ pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) {
             }
         });
     });
+    action
 }
 
 //single-key mode switches A/R/M/L and Esc to end an Add chain or cancel a Move drag

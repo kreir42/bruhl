@@ -92,6 +92,25 @@ impl Editor {
         }
     }
 
+    //construct an editor over a graph loaded from a project file: rebuild both spatial indices, reset tool/selection state, and mark geometry dirty so the renderer rebuilds
+    pub fn from_project(graph: Graph) -> Self {
+        let mut vertex_index = VertexIndex::new();
+        vertex_index.rebuild(&graph);
+        let mut edge_index = EdgeIndex::new();
+        edge_index.rebuild(&graph);
+        Self {
+            graph,
+            vertex_index,
+            edge_index,
+            tool: Tool::Add,
+            always_cascade: false,
+            selected_face: None,
+            add_prev: None,
+            move_drag: None,
+            geometry_dirty: true,
+        }
+    }
+
     pub fn add_previous(&self) -> Option<VertexId> {
         self.add_prev
     }

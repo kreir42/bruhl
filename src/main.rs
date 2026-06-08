@@ -1,6 +1,7 @@
 pub mod app;
 pub mod editor;
 pub mod input;
+pub mod io;
 pub mod render;
 pub mod sphere;
 pub mod topo;

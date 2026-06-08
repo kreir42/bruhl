@@ -1,5 +1,6 @@
 use crate::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, point_in_spherical_polygon_eps, point_on_arc, spherical_distance};
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 use slotmap::{SlotMap, new_key_type};
 use std::collections::HashSet;
 
@@ -18,19 +19,19 @@ new_key_type! {
     pub struct LabelId;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum VertexKind {
     Regular(DVec3),
     Derived { parents: [[VertexId; 2]; 2] }, //its position is the intersection of two great circles
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vertex {
     pub kind: VertexKind,
     pub outgoing_he: Option<HalfEdgeId>, //any half-edge leaving this vertex
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct HalfEdge {
     pub origin: VertexId,
     pub twin: HalfEdgeId,
@@ -40,18 +41,18 @@ pub struct HalfEdge {
 }
 
 //an edge is a twin pair of half-edges plus per-edge metadata
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Edge {
     pub half_edges: [HalfEdgeId; 2],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Face {
     pub boundaries: Vec<HalfEdgeId>, //one half-edge per boundary cycle; empty for the whole-sphere face
     pub label: Option<LabelId>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Label {
     pub name: String,
 }
@@ -95,15 +96,16 @@ pub enum TopoError {
 }
 
 //the half-edge graph (DCEL) over the sphere
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Graph {
     pub vertices: SlotMap<VertexId, Vertex>,
     pub half_edges: SlotMap<HalfEdgeId, HalfEdge>,
     pub edges: SlotMap<EdgeId, Edge>,
     pub faces: SlotMap<FaceId, Face>,
     pub labels: SlotMap<LabelId, Label>,
+    #[serde(skip)]
     pending: TopoChange, //adds/removes of the in-progress mutation; drained by take_change
-    epsilon: f64,        //minimum feature size for this map: the single tolerance every snap/clearance test derives from. fixed at construction
+    epsilon: f64, //minimum feature size for this map: the single tolerance every snap/clearance test derives from. fixed at construction
 }
 
 impl Default for Graph {

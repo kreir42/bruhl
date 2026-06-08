@@ -1,6 +1,7 @@
 use crate::{
     editor::{Editor, Tool},
     input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, cursor_to_sphere, pixel_radius_to_rad, resolve_snap},
+    io::project,
     render::{
         ArcRenderResources, ArcRendererCallback, Camera, FacesRenderResources, FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback,
         GraticuleRenderResources, GraticuleRendererCallback, VertexRenderResources, VertexRendererCallback, arcs, faces, globe::default_light_dir,
@@ -8,6 +9,7 @@ use crate::{
     },
     sphere::primitives::unit_to_lat_lon,
     ui,
+    ui::MenuAction,
 };
 use eframe::{egui, egui_wgpu};
 use std::{f64::consts::FRAC_PI_2, sync::Arc};
@@ -42,6 +44,7 @@ pub struct GlobeTilerApp {
     show_graticule: bool,
     drag: DragKind,
     label_dialog: Option<LabelDialog>,
+    confirm_load: bool, //whether the File>Load: "discard current map?"
     //numbers of valid vertices currently uploaded to each static buffer
     arc_static_count: u32,
     vertex_static_count: u32,
@@ -74,6 +77,7 @@ impl GlobeTilerApp {
             show_graticule: true,
             drag: DragKind::None,
             label_dialog: None,
+            confirm_load: false,
             arc_static_count: 0,
             vertex_static_count: 0,
         }
@@ -128,12 +132,61 @@ impl GlobeTilerApp {
             self.label_dialog = Some(dialog); //still open: keep editing
         }
     }
+
+    fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        match action {
+            MenuAction::Save => {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Globe Tiler", &["ron"]).save_file()
+                    && let Err(e) = project::save(&path, &self.editor.graph)
+                {
+                    tracing::error!("failed to save project: {e:#}");
+                }
+            }
+            MenuAction::Load => self.confirm_load = true,
+            MenuAction::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    //File>Load guard: confirm before discarding the current map, then pick and load a file
+    fn show_load_confirm(&mut self, ctx: &egui::Context) {
+        if !self.confirm_load {
+            return;
+        }
+        let mut load = false;
+        let modal = egui::Modal::new(egui::Id::new("load_confirm")).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.label("Discard the current map and load a file?");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Load").clicked() {
+                    load = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm_load = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.confirm_load = false;
+        }
+        if load {
+            self.confirm_load = false;
+            if let Some(path) = rfd::FileDialog::new().add_filter("Globe Tiler", &["ron"]).pick_file() {
+                match project::load(&path) {
+                    Ok(pf) => self.editor = Editor::from_project(pf.graph),
+                    Err(e) => tracing::error!("failed to load project: {e:#}"),
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for GlobeTilerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui::handle_tool_shortcuts(ui.ctx(), &mut self.editor);
-        ui::show_toolbar(ui, &mut self.editor);
+        if let Some(action) = ui::show_toolbar(ui, &mut self.editor) {
+            self.handle_menu_action(ui.ctx(), action);
+        }
         egui::Panel::bottom("status_bar").resizable(false).show_inside(ui, |ui| {
             let bar = ui.max_rect(); //full panel width, captured before the row consumes it
             let row = ui
@@ -350,5 +403,6 @@ impl eframe::App for GlobeTilerApp {
             ));
         });
         self.show_label_dialog(ui.ctx());
+        self.show_load_confirm(ui.ctx());
     }
 }
