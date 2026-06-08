@@ -136,7 +136,10 @@ impl GlobeTilerApp {
     fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
         match action {
             MenuAction::Save => {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Globe Tiler", &["ron"]).save_file()
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Globe Tiler (.ron)", &["ron"])
+                    .set_can_create_directories(true)
+                    .save_file()
                     && let Err(e) = project::save(&path, &self.editor.graph)
                 {
                     tracing::error!("failed to save project: {e:#}");
@@ -171,7 +174,11 @@ impl GlobeTilerApp {
         }
         if load {
             self.confirm_load = false;
-            if let Some(path) = rfd::FileDialog::new().add_filter("Globe Tiler", &["ron"]).pick_file() {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Globe Tiler (.ron)", &["ron"])
+                .set_can_create_directories(false)
+                .pick_file()
+            {
                 match project::load(&path) {
                     Ok(pf) => self.editor = Editor::from_project(pf.graph),
                     Err(e) => tracing::error!("failed to load project: {e:#}"),
