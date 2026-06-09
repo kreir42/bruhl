@@ -1,0 +1,72 @@
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    eye: vec3<f32>, //camera world position
+    _pad0: f32,
+    top_lat: f32,    //latitude of the image's top row in radians
+    bottom_lat: f32, //latitude of the image's bottom row in radians
+    lon_offset: f32, //central-meridian shift in radians
+    _pad1: f32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var bg_tex: texture_2d<f32>;
+@group(0) @binding(2) var bg_samp: sampler;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+};
+
+const SEGMENTS: u32 = 64u; //fan resolution; must match LIMB_SEGMENTS in globe.rs
+const SAFETY: f32 = 1.01;  //enlarge the disk so its straight edges still cover the limb circle; must match LIMB_SAFETY in globe.rs
+const TAU: f32 = 6.2831853;
+
+//emit the same camera-facing fan disk as the globe pass, so the rasterizer generates fragments exactly over the sphere's screen footprint (see globe.wgsl)
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    let d = length(u.eye);
+    let dir = u.eye / d; //unit, center -> eye; the disk's normal
+    let center = dir * (1.0 / d);
+    let radius = sqrt(max(0.0, 1.0 - 1.0 / (d * d))) * SAFETY;
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9);
+    let su = normalize(cross(up, dir));
+    let sv = cross(dir, su);
+
+    let tri = vi / 3u;
+    let corner = vi % 3u;
+    var pos = center; //corner 0 is the fan hub
+    if corner != 0u {
+        let k = tri + corner - 1u;
+        let ang = f32(k) / f32(SEGMENTS) * TAU;
+        pos = center + (su * cos(ang) + sv * sin(ang)) * radius;
+    }
+
+    var out: VsOut;
+    out.clip_pos = u.view_proj * vec4<f32>(pos, 1.0);
+    out.world_pos = pos;
+    return out;
+}
+
+//ray-cast the analytic unit sphere, then map the surface point through the equirectangular wrap and sample the reference image
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let rd = normalize(in.world_pos - u.eye);
+    let b = dot(u.eye, rd);
+    let c = dot(u.eye, u.eye) - 1.0;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        discard; //ray misses the sphere
+    }
+    let p = u.eye - rd * (b + sqrt(disc)); //nearest intersection: visible front-facing surface point, unit length
+
+    //coordinate convention (sphere/primitives.rs): +Y north, (lat=0,lon=0) at +X, east is -Z
+    let lat = asin(clamp(p.y, -1.0, 1.0));
+    if lat > u.top_lat || lat < u.bottom_lat {
+        discard; //outside the image's latitude band: show the globe drawn underneath instead
+    }
+    let lon = atan2(-p.z, p.x);
+    let uu = fract((lon - u.lon_offset) / TAU + 0.5); //longitude wraps fully; sampler repeats in U
+    let vv = (u.top_lat - lat) / (u.top_lat - u.bottom_lat); //within the band by the test above, so vv is in [0,1]
+    let color = textureSample(bg_tex, bg_samp, vec2<f32>(uu, vv));
+    return vec4<f32>(color.rgb, 1.0); //unlit: show the reference image in true colors
+}

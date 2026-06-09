@@ -1,11 +1,11 @@
 use crate::{
     editor::{Editor, Tool},
     input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, cursor_to_sphere, pixel_radius_to_rad, resolve_snap},
-    io::project,
+    io::project::{self, BackgroundConfig, BackgroundImage, Projection},
     render::{
-        ArcRenderResources, ArcRendererCallback, Camera, FacesRenderResources, FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback,
-        GraticuleRenderResources, GraticuleRendererCallback, VertexRenderResources, VertexRendererCallback, arcs, faces, globe::default_light_dir,
-        vertices,
+        ArcRenderResources, ArcRendererCallback, BackgroundRenderResources, BackgroundRendererCallback, Camera, DecodedImage, FacesRenderResources,
+        FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources, GraticuleRendererCallback,
+        VertexRenderResources, VertexRendererCallback, arcs, faces, globe::default_light_dir, vertices,
     },
     sphere::primitives::unit_to_lat_lon,
     ui,
@@ -37,6 +37,12 @@ struct LabelDialog {
     just_opened: bool, //requests text focus on its first frame only
 }
 
+//a loaded background reference image: the saved form (bytes + wrap config) plus the decoded pixels handed to the GPU pass
+struct BackgroundState {
+    source: BackgroundImage, //bytes + config, what gets written to the savefile
+    rgba: Arc<DecodedImage>, //decoded once, re-uploaded only when bg_generation changes
+}
+
 pub struct GlobeTilerApp {
     editor: Editor,
     camera: Camera,
@@ -45,9 +51,34 @@ pub struct GlobeTilerApp {
     drag: DragKind,
     label_dialog: Option<LabelDialog>,
     confirm_load: bool, //whether the File>Load: "discard current map?"
+    background: Option<BackgroundState>,
+    show_background: bool,        //when false (or no image), only the plain shaded globe is drawn
+    max_texture_size: u32,        //device's max 2D texture dimension; images larger than this are rejected
+    error_dialog: Option<String>, //a message shown in an error modal
     //numbers of valid vertices currently uploaded to each static buffer
     arc_static_count: u32,
     vertex_static_count: u32,
+}
+
+//decode an embedded image file into RGBA8 for upload. reads the header first and rejects anything larger than max_texture_size on either axis
+fn decode_background(data: &[u8], max_texture_size: u32) -> anyhow::Result<DecodedImage> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()?
+        .into_dimensions()?; //header only: no pixel allocation yet
+    if w > max_texture_size || h > max_texture_size {
+        anyhow::bail!(
+            "Image is too large: {w}×{h} px. The maximum supported size is {max_texture_size}×{max_texture_size} px (your GPU's texture limit). Please downscale the image and try again."
+        );
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    reader.no_limits(); //dimensions are bounded above, so the decode allocation is bounded
+    let img = reader.decode()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba: img.into_raw(),
+    })
 }
 
 impl GlobeTilerApp {
@@ -69,6 +100,10 @@ impl GlobeTilerApp {
         renderer
             .callback_resources
             .insert(Arc::new(VertexRenderResources::new(&wgpu.device, wgpu.target_format)));
+        renderer
+            .callback_resources
+            .insert(Arc::new(BackgroundRenderResources::new(&wgpu.device, wgpu.target_format)));
+        let max_texture_size = wgpu.device.limits().max_texture_dimension_2d;
         drop(renderer);
         Self {
             editor: Editor::new(),
@@ -78,8 +113,30 @@ impl GlobeTilerApp {
             drag: DragKind::None,
             label_dialog: None,
             confirm_load: false,
+            background: None,
+            show_background: true,
+            max_texture_size,
+            error_dialog: None,
             arc_static_count: 0,
             vertex_static_count: 0,
+        }
+    }
+
+    //decode picked/loaded image bytes into a BackgroundState and make it the current background, bumping the upload generation
+    fn set_background(&mut self, source: BackgroundImage) {
+        match decode_background(&source.data, self.max_texture_size) {
+            Ok(rgba) => {
+                self.background = Some(BackgroundState {
+                    source,
+                    rgba: Arc::new(rgba),
+                });
+                self.show_background = true;
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                tracing::error!("failed to load background image: {msg}");
+                self.error_dialog = Some(msg);
+            }
         }
     }
 
@@ -136,16 +193,32 @@ impl GlobeTilerApp {
     fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
         match action {
             MenuAction::Save => {
+                let background = self.background.as_ref().map(|b| &b.source);
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Globe Tiler (.ron)", &["ron"])
                     .set_can_create_directories(true)
                     .save_file()
-                    && let Err(e) = project::save(&path, &self.editor.graph)
+                    && let Err(e) = project::save(&path, &self.editor.graph, background)
                 {
                     tracing::error!("failed to save project: {e:#}");
                 }
             }
             MenuAction::Load => self.confirm_load = true,
+            MenuAction::SetBackground => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Images (PNG, JPEG)", &["png", "jpg", "jpeg"])
+                    .set_can_create_directories(false)
+                    .pick_file()
+                {
+                    match std::fs::read(&path) {
+                        Ok(data) => self.set_background(BackgroundImage {
+                            data,
+                            config: BackgroundConfig::default(),
+                        }),
+                        Err(e) => tracing::error!("failed to read image {}: {e:#}", path.display()),
+                    }
+                }
+            }
             MenuAction::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
@@ -180,10 +253,66 @@ impl GlobeTilerApp {
                 .pick_file()
             {
                 match project::load(&path) {
-                    Ok(pf) => self.editor = Editor::from_project(pf.graph),
+                    Ok(pf) => {
+                        self.editor = Editor::from_project(pf.graph);
+                        match pf.background {
+                            Some(bg) => self.set_background(bg),
+                            None => self.background = None,
+                        }
+                    }
                     Err(e) => tracing::error!("failed to load project: {e:#}"),
                 }
             }
+        }
+    }
+
+    //right-side panel for the background reference image: visibility toggle, wrap config, and removal. shown only while an image is loaded
+    fn show_background_panel(&mut self, ui: &mut egui::Ui) {
+        if self.background.is_none() {
+            return;
+        }
+        let mut remove = false;
+        egui::Panel::right("background_panel").resizable(false).show_inside(ui, |ui| {
+            ui.heading("Background");
+            ui.checkbox(&mut self.show_background, "Show background");
+            ui.separator();
+            if let Some(bg) = &mut self.background {
+                let cfg = &mut bg.source.config;
+                let Projection::Equirectangular = cfg.projection;
+                egui::ComboBox::from_label("Projection")
+                    .selected_text("Equirectangular")
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut cfg.projection, Projection::Equirectangular, "Equirectangular");
+                    });
+                ui.add(egui::Slider::new(&mut cfg.top_lat_deg, -90.0..=90.0).text("Top latitude °"));
+                ui.add(egui::Slider::new(&mut cfg.bottom_lat_deg, -90.0..=90.0).text("Bottom latitude °"));
+                ui.add(egui::Slider::new(&mut cfg.lon_offset_deg, -180.0..=180.0).text("Longitude offset °"));
+            }
+            ui.separator();
+            if ui.button("Remove background").clicked() {
+                remove = true;
+            }
+        });
+        if remove {
+            self.background = None;
+            self.show_background = false;
+        }
+    }
+
+    //centered modal surfacing a user-facing error; dismissed with OK / Esc / backdrop
+    fn show_error_dialog(&mut self, ctx: &egui::Context) {
+        let Some(message) = self.error_dialog.clone() else { return };
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("error_dialog")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label(message);
+            ui.add_space(8.0);
+            if ui.button("OK").clicked() {
+                close = true;
+            }
+        });
+        if close || modal.should_close() {
+            self.error_dialog = None;
         }
     }
 }
@@ -232,6 +361,9 @@ impl eframe::App for GlobeTilerApp {
                 );
             }
         });
+
+        //background image panel on the right
+        self.show_background_panel(ui);
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
@@ -359,7 +491,7 @@ impl eframe::App for GlobeTilerApp {
             let horizon = 1.0 / eye.length().max(1.001);
             let ppp = ui.ctx().pixels_per_point();
             let viewport = glam::Vec2::new(rect.width() * ppp, rect.height() * ppp);
-            //globe first, then the face highlight, then graticule, edges, and vertex sprites on top
+            //the shaded globe always draws first; then the face highlight, graticule, edges, and vertex sprites on top
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 GlobeRendererCallback {
@@ -368,6 +500,24 @@ impl eframe::App for GlobeTilerApp {
                     eye,
                 },
             ));
+            //the wrapped reference image, when enabled, composites over the globe; fragments outside its latitude band are discarded so the globe shows there
+            if let (true, Some(bg)) = (self.show_background, &self.background) {
+                let cfg = &bg.source.config;
+                let top_lat = cfg.top_lat_deg.to_radians() as f32;
+                //guard a degenerate band (top == bottom) so the shader's v denominator stays non-zero; TODO? debug_assert instead?
+                let bottom_lat = (cfg.bottom_lat_deg.to_radians() as f32).min(top_lat - 1e-4);
+                painter.add(egui_wgpu::Callback::new_paint_callback(
+                    rect,
+                    BackgroundRendererCallback {
+                        view_proj,
+                        eye,
+                        top_lat,
+                        bottom_lat,
+                        lon_offset: cfg.lon_offset_deg.to_radians() as f32,
+                        image: bg.rgba.clone(),
+                    },
+                ));
+            }
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 FacesRendererCallback {
@@ -417,5 +567,6 @@ impl eframe::App for GlobeTilerApp {
         });
         self.show_label_dialog(ui.ctx());
         self.show_load_confirm(ui.ctx());
+        self.show_error_dialog(ui.ctx());
     }
 }

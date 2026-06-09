@@ -1,4 +1,5 @@
 pub mod arcs;
+pub mod background;
 pub mod camera;
 pub mod faces;
 pub mod globe;
@@ -6,6 +7,7 @@ pub mod graticule;
 pub mod vertices;
 
 pub use arcs::{ArcRenderResources, ArcRendererCallback};
+pub use background::{BackgroundRenderResources, BackgroundRendererCallback, DecodedImage};
 pub use camera::Camera;
 pub use faces::{FacesRenderResources, FacesRendererCallback};
 pub use globe::{GlobeRenderResources, GlobeRendererCallback};
@@ -27,6 +29,7 @@ mod shader_tests {
     #[test]
     fn all_wgsl_shaders_parse_and_validate() {
         validate("globe.wgsl", include_str!("globe.wgsl"));
+        validate("background.wgsl", include_str!("background.wgsl"));
         validate("graticule.wgsl", include_str!("graticule.wgsl"));
         validate("arcs.wgsl", include_str!("arcs.wgsl"));
         validate("vertices.wgsl", include_str!("vertices.wgsl"));

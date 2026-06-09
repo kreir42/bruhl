@@ -8,6 +8,7 @@ const TOOLS: [Tool; 4] = [Tool::Add, Tool::Remove, Tool::Move, Tool::Label];
 pub enum MenuAction {
     Load,
     Save,
+    SetBackground,
     Exit,
 }
 
@@ -23,6 +24,11 @@ pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) -> Option<MenuAction
                 }
                 if ui.button("Save…").clicked() {
                     action = Some(MenuAction::Save);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Set Background Image…").clicked() {
+                    action = Some(MenuAction::SetBackground);
                     ui.close();
                 }
                 ui.separator();

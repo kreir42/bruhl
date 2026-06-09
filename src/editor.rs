@@ -33,7 +33,7 @@ impl Tool {
 pub struct Preview {
     pub ghost_vertex: Option<DVec3>,       //the vertex a click would create (none when snapped to an existing vertex)
     pub ghost_arc: Option<(DVec3, DVec3)>, //the edge a click would create, from the previous vertex to the target
-    pub valid: bool, //false when a click would be refused
+    pub valid: bool,                       //false when a click would be refused
 }
 
 //what the move tool's live preview would draw this frame while a vertex is being dragged
@@ -41,7 +41,7 @@ pub struct Preview {
 pub struct MovePreview {
     pub ghost_vertex: Option<DVec3>, //the vertex's prospective new position (none when snapping onto an existing vertex)
     pub ghost_arcs: Vec<(DVec3, DVec3, bool)>, //one ghost edge from the new position to each real former neighbor, with whether reconnecting it would be allowed
-    pub vertex_valid: bool, //false when any neighbor edge is antipodal or would break the minimum feature size
+    pub vertex_valid: bool,                    //false when any neighbor edge is antipodal or would break the minimum feature size
 }
 
 //the dragged vertex and the bits of topology a release will rebuild, captured once at drag start so the drag itself mutates nothing
