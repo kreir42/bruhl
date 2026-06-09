@@ -320,12 +320,18 @@ impl eframe::App for GlobeTilerApp {
                 Some(SnapTarget::Edge { id, .. }) => (None, Some(id)),
                 _ => (None, None),
             };
+            //ghost geometry plus its validity, so refused edits render red. for Add the whole click stands or falls together; for Move each reconnection is judged on its own
             let (ghost_vertex, ghost_arcs) = match snap {
-                Some(s) if tool == Tool::Add => self
+                Some(s) if tool == Tool::Add => self.editor.preview(s).map_or((None, Vec::new()), |p| {
+                    (
+                        p.ghost_vertex.map(|v| (v, p.valid)),
+                        p.ghost_arc.map(|(a, b)| (a, b, p.valid)).into_iter().collect(),
+                    )
+                }),
+                Some(s) if self.editor.move_active() => self
                     .editor
-                    .preview(s)
-                    .map_or((None, Vec::new()), |p| (p.ghost_vertex, p.ghost_arc.into_iter().collect())),
-                Some(s) if self.editor.move_active() => self.editor.move_preview(s).map_or((None, Vec::new()), |p| (p.ghost_vertex, p.ghost_arcs)),
+                    .move_preview(s)
+                    .map_or((None, Vec::new()), |p| (p.ghost_vertex.map(|v| (v, p.vertex_valid)), p.ghost_arcs)),
                 _ => (None, Vec::new()),
             };
             //rebuild the static geometry buffers only when the graph changed

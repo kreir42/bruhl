@@ -114,6 +114,12 @@ impl Default for Graph {
     }
 }
 
+//a point the arc a->b must stop at, ordered from a: an interior crossing of an existing edge, or an existing vertex the arc passes straight through
+enum ArcStop {
+    Crossing(EdgeId, DVec3),
+    PassThrough(VertexId),
+}
+
 impl Graph {
     //an empty graph whose only face is the whole sphere, with the default minimum feature size
     pub fn new() -> Self {
@@ -229,42 +235,27 @@ impl Graph {
         Ok(())
     }
 
-    //connect two distinct, non-antipodal vertices that aren't already connected, creating any derived vertices and splitting edges as needed. each chain segment updates only the face it lands in. returns the first edge of the chain (the one leaving a)
-    pub fn add_edge(&mut self, a: VertexId, b: VertexId) -> Result<EdgeId, TopoError> {
-        if !self.vertices.contains_key(a) || !self.vertices.contains_key(b) {
-            return Err(TopoError::VertexNotFound);
+    //return the ordered stop list for an arc pa->pb, sorted by distance from pa. exclude_v/exclude_e keep the arc's own endpoints and edges out of the tests
+    fn arc_stops(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId], exclude_e: &[EdgeId]) -> Vec<(f64, ArcStop)> {
+        let mut stops: Vec<(f64, ArcStop)> = Vec::new();
+        for (e, xpos) in self.arc_crossings_at(pa, pb, exclude_v, exclude_e) {
+            stops.push((spherical_distance(pa, xpos), ArcStop::Crossing(e, xpos)));
         }
-        if a == b {
-            return Err(TopoError::SelfLoop);
-        }
-        if antipodal(self.vertex_position(a), self.vertex_position(b), ANTIPODAL_EPS) {
-            return Err(TopoError::AntipodalEdge);
-        }
-        if self.half_edges.values().any(|he| he.origin == a && self.half_edges[he.twin].origin == b) {
-            return Err(TopoError::MultiEdge);
-        }
-        //list every point the arc a->b must stop at, ordered from a: interior crossings of existing edges, plus existing vertices the arc passes straight through
-        enum Stop {
-            Crossing(EdgeId, DVec3), //an interior crossing of edge e at this point; a derived vertex is created and e is split
-            PassThrough(VertexId),   //an existing vertex lying on the arc; connect straight to it, no split
-        }
-        let pa = self.vertex_position(a);
-        let pb = self.vertex_position(b);
-        let eps = self.epsilon;
-        let mut stops: Vec<(f64, Stop)> = Vec::new();
-        for (e, xpos) in self.arc_crossings(a, b) {
-            stops.push((spherical_distance(pa, xpos), Stop::Crossing(e, xpos)));
-        }
-        for (v, vpos) in self.arc_vertices_on(a, b) {
-            stops.push((spherical_distance(pa, vpos), Stop::PassThrough(v)));
+        for (v, vpos) in self.arc_vertices_on_at(pa, pb, exclude_v) {
+            stops.push((spherical_distance(pa, vpos), ArcStop::PassThrough(v)));
         }
         stops.sort_by(|l, r| l.0.total_cmp(&r.0));
-        //validate before mutating, so a refusal leaves the graph untouched. enforce minimum feature size: V-V along the new path, V-V along each split edge, and V-E clearance of every off-path vertex; TODO enforce E-E clearance and remove the insert_edge guard
-        let mut on_path: HashSet<VertexId> = HashSet::from([a, b]);
+        stops
+    }
+
+    //enforce minimum feature size for the arc pa->pb broken at "stops", non-mutating: V-V along each new sub-edge, V-V along each split edge, and V-E clearance of every off-path vertex. on_path is seeded from exclude_v (the arc's own endpoints); TODO enforce E-E clearance
+    fn check_feature_size(&self, pa: DVec3, pb: DVec3, stops: &[(f64, ArcStop)], exclude_v: &[VertexId]) -> Result<(), TopoError> {
+        let eps = self.epsilon;
+        let mut on_path: HashSet<VertexId> = exclude_v.iter().copied().collect();
         let mut path: Vec<DVec3> = vec![pa];
-        for (_, stop) in &stops {
+        for (_, stop) in stops {
             match stop {
-                Stop::Crossing(e, x) => {
+                ArcStop::Crossing(e, x) => {
                     let (c0, c1) = self.edge_vertices(*e);
                     //splitting e at x must not leave a sub-epsilon stub on e (V-V along the split edge)
                     if spherical_distance(*x, self.vertex_position(c0)) <= eps || spherical_distance(*x, self.vertex_position(c1)) <= eps {
@@ -272,7 +263,7 @@ impl Graph {
                     }
                     path.push(*x);
                 }
-                Stop::PassThrough(v) => {
+                ArcStop::PassThrough(v) => {
                     on_path.insert(*v);
                     path.push(self.vertex_position(*v));
                 }
@@ -292,13 +283,41 @@ impl Graph {
         {
             return Err(TopoError::FeatureTooSmall);
         }
+        Ok(())
+    }
+
+    //return whether weaving an arc between positions pa and pb satisfies the map's minimum feature size. exclude_v/exclude_e name the arc's own endpoints and edges
+    pub fn arc_feature_ok(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId], exclude_e: &[EdgeId]) -> bool {
+        let stops = self.arc_stops(pa, pb, exclude_v, exclude_e);
+        self.check_feature_size(pa, pb, &stops, exclude_v).is_ok()
+    }
+
+    //connect two distinct, non-antipodal vertices that aren't already connected, creating any derived vertices and splitting edges as needed. each chain segment updates only the face it lands in. returns the first edge of the chain
+    pub fn add_edge(&mut self, a: VertexId, b: VertexId) -> Result<EdgeId, TopoError> {
+        if !self.vertices.contains_key(a) || !self.vertices.contains_key(b) {
+            return Err(TopoError::VertexNotFound);
+        }
+        if a == b {
+            return Err(TopoError::SelfLoop);
+        }
+        if antipodal(self.vertex_position(a), self.vertex_position(b), ANTIPODAL_EPS) {
+            return Err(TopoError::AntipodalEdge);
+        }
+        if self.half_edges.values().any(|he| he.origin == a && self.half_edges[he.twin].origin == b) {
+            return Err(TopoError::MultiEdge);
+        }
+        //list every point the arc a->b must stop at, ordered from a, then validate minimum feature size before mutating
+        let pa = self.vertex_position(a);
+        let pb = self.vertex_position(b);
+        let stops = self.arc_stops(pa, pb, &[a, b], &[]);
+        self.check_feature_size(pa, pb, &stops, &[a, b])?;
         //the great circle of the arc a->b is pinned by [a, b] for every derived vertex it creates
         let new_anchor = [a, b];
         let mut prev = a;
         let mut first: Option<EdgeId> = None;
         for (_, stop) in stops {
             let v = match stop {
-                Stop::Crossing(e, xpos) => {
+                ArcStop::Crossing(e, xpos) => {
                     let (c0, c1) = self.edge_vertices(e); //capture the crossed edge's anchors before it is split
                     let x = self.vertices.insert(Vertex {
                         kind: VertexKind::Derived {
@@ -314,7 +333,7 @@ impl Graph {
                     self.split_edge_raw(e, x); //face-preserving: c0-c1 becomes c0-x-c1, both bordering faces intact
                     x
                 }
-                Stop::PassThrough(v) => v,
+                ArcStop::PassThrough(v) => v,
             };
             //the arc may run along an edge that already exists. reuse it rather than weave a duplicate
             let segment = self.edge_between(prev, v).unwrap_or_else(|| self.insert_edge(prev, v));
@@ -325,15 +344,16 @@ impl Graph {
         Ok(first.unwrap_or(last))
     }
 
-    //return existing edges whose short arc crosses the short arc a->b at an interior point, paired with that point, ordered by distance from a. edges sharing an endpoint with a or b, and crossings landing within the snap radius of an endpoint, are excluded; TODO brute-force algorithm over all edges
-    fn arc_crossings(&self, a: VertexId, b: VertexId) -> Vec<(EdgeId, DVec3)> {
-        let pa = self.vertex_position(a);
-        let pb = self.vertex_position(b);
+    //return existing edges whose short arc crosses the short arc pa->pb at an interior point, paired with that point, ordered by distance from pa. an edge naming an exclude_v vertex or itself in exclude_e is skipped, as is a crossing landing within the snap radius of an endpoint; TODO brute-force algorithm over all edges
+    fn arc_crossings_at(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId], exclude_e: &[EdgeId]) -> Vec<(EdgeId, DVec3)> {
         let r = self.snap_radius();
         let mut hits: Vec<(EdgeId, DVec3, f64)> = Vec::new();
         for e in self.edges.keys() {
+            if exclude_e.contains(&e) {
+                continue;
+            }
             let (v0, v1) = self.edge_vertices(e);
-            if v0 == a || v0 == b || v1 == a || v1 == b {
+            if exclude_v.contains(&v0) || exclude_v.contains(&v1) {
                 continue; //shares an endpoint: the arcs meet at that vertex, not at a crossing
             }
             let p0 = self.vertex_position(v0);
@@ -358,14 +378,12 @@ impl Graph {
             .map(|he| he.edge)
     }
 
-    //return existing vertices lying within the snap radius of the interior of the short arc a->b, paired with their positions, ordered by distance from a. such a near-collinear vertex is folded in as a pass-through (the arc is snapped through it); TODO brute-force algorithm over all vertices
-    fn arc_vertices_on(&self, a: VertexId, b: VertexId) -> Vec<(VertexId, DVec3)> {
-        let pa = self.vertex_position(a);
-        let pb = self.vertex_position(b);
+    //return existing vertices lying within the snap radius of the interior of the short arc pa->pb, paired with their positions, ordered by distance from pa. such a near-collinear vertex is folded in as a pass-through (the arc is snapped through it). exclude_v names the arc's own endpoints; TODO brute-force algorithm over all vertices
+    fn arc_vertices_on_at(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId]) -> Vec<(VertexId, DVec3)> {
         let r = self.snap_radius();
         let mut hits: Vec<(VertexId, DVec3, f64)> = Vec::new();
         for v in self.vertices.keys() {
-            if v == a || v == b {
+            if exclude_v.contains(&v) {
                 continue;
             }
             let p = self.vertex_position(v);
@@ -1107,6 +1125,25 @@ mod tests {
         g.add_vertex(lat_lon_to_unit(0.007, 0.0)); //isolated obstacle 0.007 rad from the equatorial arc a->b
         assert_eq!(g.add_edge(a, b), Err(TopoError::FeatureTooSmall));
         assert!(g.edges.is_empty(), "a refused edge leaves the graph unchanged");
+    }
+
+    #[test]
+    fn arc_feature_ok_agrees_with_add_edge() {
+        //same clearance scene as above: the predicate the live preview reads must match the committer's verdict, without mutating
+        let mut g = Graph::with_epsilon(0.01);
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.1));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
+        g.add_vertex(lat_lon_to_unit(0.007, 0.0)); //0.007 rad off the equatorial arc a->b: too close to clear
+        let (pa, pb) = (g.vertex_position(a), g.vertex_position(b));
+        assert!(!g.arc_feature_ok(pa, pb, &[a, b], &[]), "predicate agrees the edge is refused");
+        assert!(g.edges.is_empty(), "the predicate did not mutate the graph");
+        assert_eq!(g.add_edge(a, b), Err(TopoError::FeatureTooSmall), "and so does the committer");
+        //the same arc without the obstacle is allowed by both
+        let mut g2 = Graph::with_epsilon(0.01);
+        let a2 = g2.add_vertex(lat_lon_to_unit(0.0, -0.1));
+        let b2 = g2.add_vertex(lat_lon_to_unit(0.0, 0.1));
+        assert!(g2.arc_feature_ok(g2.vertex_position(a2), g2.vertex_position(b2), &[a2, b2], &[]));
+        assert!(g2.add_edge(a2, b2).is_ok(), "an unobstructed arc is accepted by both");
     }
 
     #[test]

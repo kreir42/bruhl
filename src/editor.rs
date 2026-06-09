@@ -33,13 +33,15 @@ impl Tool {
 pub struct Preview {
     pub ghost_vertex: Option<DVec3>,       //the vertex a click would create (none when snapped to an existing vertex)
     pub ghost_arc: Option<(DVec3, DVec3)>, //the edge a click would create, from the previous vertex to the target
+    pub valid: bool, //false when a click would be refused
 }
 
 //what the move tool's live preview would draw this frame while a vertex is being dragged
 #[derive(Clone, Debug, PartialEq)]
 pub struct MovePreview {
     pub ghost_vertex: Option<DVec3>, //the vertex's prospective new position (none when snapping onto an existing vertex)
-    pub ghost_arcs: Vec<(DVec3, DVec3)>, //one ghost edge from the new position to each real former neighbor
+    pub ghost_arcs: Vec<(DVec3, DVec3, bool)>, //one ghost edge from the new position to each real former neighbor, with whether reconnecting it would be allowed
+    pub vertex_valid: bool, //false when any neighbor edge is antipodal or would break the minimum feature size
 }
 
 //the dragged vertex and the bits of topology a release will rebuild, captured once at drag start so the drag itself mutates nothing
@@ -291,12 +293,31 @@ impl Editor {
             _ => Some(target_pos),
         };
         let snapped_to_prev = matches!(snap, SnapTarget::Vertex(v) if v == prev);
-        let ghost_arc = if snapped_to_prev || antipodal(prev_pos, target_pos, ANTIPODAL_EPS) {
-            None
-        } else {
-            Some((prev_pos, target_pos))
+        if snapped_to_prev {
+            return Some(Preview {
+                ghost_vertex,
+                ghost_arc: None,
+                valid: true,
+            }); //coincident with the previous vertex: no-op
+        }
+        if antipodal(prev_pos, target_pos, ANTIPODAL_EPS) {
+            return Some(Preview {
+                ghost_vertex,
+                ghost_arc: None,
+                valid: false,
+            }); //undefined great-circle arc
+        }
+        //the click places a new vertex unless it lands on an existing one; the new edge's own endpoints are excluded from the feature-size tests
+        let exclude_v: Vec<VertexId> = match snap {
+            SnapTarget::Vertex(v) => vec![prev, v],
+            _ => vec![prev],
         };
-        Some(Preview { ghost_vertex, ghost_arc })
+        let valid = self.graph.arc_feature_ok(prev_pos, target_pos, &exclude_v, &[]);
+        Some(Preview {
+            ghost_vertex,
+            ghost_arc: Some((prev_pos, target_pos)),
+            valid,
+        })
     }
 
     //true while a move-tool vertex drag is in progress
@@ -347,17 +368,32 @@ impl Editor {
             _ => Some(dest),
         };
         let mut ghost_arcs = Vec::new();
+        let mut vertex_valid = true;
         for &n in &md.neighbors {
             if !self.graph.vertices.contains_key(n) {
                 continue;
             }
             let npos = self.graph.vertex_position(n);
-            if antipodal(dest, npos, ANTIPODAL_EPS) || (dest - npos).length() < 1e-9 {
-                continue; //undefined arc, or the destination snapped onto this neighbor
+            if (dest - npos).length() < 1e-9 {
+                continue; //the destination snapped onto this neighbor: no edge to draw
             }
-            ghost_arcs.push((dest, npos));
+            if antipodal(dest, npos, ANTIPODAL_EPS) {
+                vertex_valid = false; //undefined great-circle arc: undrawable, flag the move as refusing this edge
+                continue;
+            }
+            //the dragged vertex's own edges, derived crossings, and the far neighbor are excluded
+            let mut exclude_v = md.own_crossings.clone();
+            exclude_v.push(md.vertex);
+            exclude_v.push(n);
+            let ok = self.graph.arc_feature_ok(dest, npos, &exclude_v, &md.own_subedges);
+            vertex_valid &= ok;
+            ghost_arcs.push((dest, npos, ok));
         }
-        Some(MovePreview { ghost_vertex, ghost_arcs })
+        Some(MovePreview {
+            ghost_vertex,
+            ghost_arcs,
+            vertex_valid,
+        })
     }
 
     //commit the drag on release: detach the dragged vertex's real edges, collapse the crossings they leave behind, place/merge/split at the destination, and reconnect to the former real neighbors, then clears the drag state
@@ -705,6 +741,7 @@ mod tests {
         let pv = ed.preview(target).expect("preview while chaining");
         assert!(pv.ghost_vertex.is_some());
         assert!(pv.ghost_arc.is_some());
+        assert!(pv.valid, "a roomy target is an allowed click");
     }
 
     #[test]
@@ -715,6 +752,19 @@ mod tests {
         let pv = ed.preview(SnapTarget::Empty(DVec3::new(-1.0, 0.0, 0.0))).unwrap();
         assert!(pv.ghost_arc.is_none(), "no ghost arc to an antipodal target");
         assert!(pv.ghost_vertex.is_some());
+        assert!(!pv.valid, "an antipodal click is refused: the ghost vertex is drawn red");
+    }
+
+    #[test]
+    fn preview_flags_a_feature_too_small_edge_as_invalid() {
+        let mut ed = Editor::with_epsilon(0.1);
+        ed.set_tool(Tool::Add);
+        ed.on_click(snap_at(&ed, lat_lon_to_unit(0.0, 0.0))); //prev at +X
+        //a target past the snap radius but within the feature size: the arc is drawable, but a click would place a sub-epsilon edge the committer refuses
+        let pv = ed.preview(SnapTarget::Empty(lat_lon_to_unit(0.0, 0.07))).unwrap();
+        assert!(pv.ghost_arc.is_some(), "the arc is well-defined and drawable");
+        assert!(pv.ghost_vertex.is_some());
+        assert!(!pv.valid, "shorter than the minimum feature size: the ghost arc and vertex are drawn red");
     }
 
     //helper: build a path a-b-c via the Add tool and return the editor plus the three vertex ids

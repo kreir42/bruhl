@@ -14,6 +14,7 @@ const RENDER_MAX_DEV: f64 = 5e-4; //max sagitta deviation when tessellating an a
 pub const EDGE_COLOR: [f32; 4] = [0.78, 0.84, 0.92, 1.0];
 pub const EDGE_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
 pub const GHOST_ARC_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.55];
+pub const GHOST_ARC_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.65]; //a click/release that the committer would refuse
 
 //fixed capacities so buffers never reallocate
 const STATIC_CAPACITY: u64 = 400_000; //all edges, updated on topology change
@@ -231,7 +232,7 @@ pub fn build_static(graph: &Graph) -> Vec<ArcVertex> {
 }
 
 //return the transient overlay: the hovered edge highlighted plus the ghost arcs a click/release would create (one for the Add tool, one per former neighbor for the Move tool)
-pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[(DVec3, DVec3)]) -> Vec<ArcVertex> {
+pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[(DVec3, DVec3, bool)]) -> Vec<ArcVertex> {
     let mut out = Vec::new();
     if let Some(e) = hovered_edge
         && graph.edges.contains_key(e)
@@ -239,8 +240,9 @@ pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[
         let (v0, v1) = graph.edge_vertices(e);
         push_arc(&mut out, graph.vertex_position(v0), graph.vertex_position(v1), EDGE_HOVER_COLOR);
     }
-    for &(a, b) in ghost_arcs {
-        push_arc(&mut out, a, b, GHOST_ARC_COLOR);
+    for &(a, b, valid) in ghost_arcs {
+        let color = if valid { GHOST_ARC_COLOR } else { GHOST_ARC_INVALID_COLOR };
+        push_arc(&mut out, a, b, color);
     }
     out
 }
@@ -272,10 +274,12 @@ mod tests {
         let a = g.add_vertex(lat_lon_to_unit(0.0, -0.1));
         let b = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
         let e = g.add_edge(a, b).unwrap();
-        let ghost = (lat_lon_to_unit(0.1, 0.0), lat_lon_to_unit(0.2, 0.0));
-        let verts = build_overlay(&g, Some(e), &[ghost]);
+        let ghost = (lat_lon_to_unit(0.1, 0.0), lat_lon_to_unit(0.2, 0.0), true);
+        let invalid = (lat_lon_to_unit(0.3, 0.0), lat_lon_to_unit(0.4, 0.0), false);
+        let verts = build_overlay(&g, Some(e), &[ghost, invalid]);
         assert!(verts.iter().any(|v| v.color == EDGE_HOVER_COLOR), "hovered edge present");
-        assert!(verts.iter().any(|v| v.color == GHOST_ARC_COLOR), "ghost arc present");
+        assert!(verts.iter().any(|v| v.color == GHOST_ARC_COLOR), "valid ghost arc present");
+        assert!(verts.iter().any(|v| v.color == GHOST_ARC_INVALID_COLOR), "refused ghost arc drawn red");
         //empty overlay when nothing is hovered and no preview
         assert!(build_overlay(&g, None, &[]).is_empty());
     }

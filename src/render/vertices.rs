@@ -10,6 +10,7 @@ pub const VERTEX_COLOR: [f32; 4] = [0.92, 0.93, 0.97, 1.0];
 pub const VERTEX_DERIVED_COLOR: [f32; 4] = [0.55, 0.85, 0.95, 1.0];
 pub const VERTEX_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
 pub const GHOST_VERTEX_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.65];
+pub const GHOST_VERTEX_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.8]; //a click/release that the committer would refuse
 const VERTEX_RADIUS: f32 = 5.0;
 const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
 
@@ -231,15 +232,16 @@ pub fn build_static(graph: &Graph) -> Vec<VertexInstance> {
 }
 
 //return the hovered vertex highlighted, plus the add/move tool ghost vertex
-pub fn build_overlay(graph: &Graph, hovered: Option<VertexId>, ghost_vertex: Option<DVec3>) -> Vec<VertexInstance> {
+pub fn build_overlay(graph: &Graph, hovered: Option<VertexId>, ghost_vertex: Option<(DVec3, bool)>) -> Vec<VertexInstance> {
     let mut out = Vec::new();
     if let Some(v) = hovered
         && graph.vertices.contains_key(v)
     {
         out.push(VertexInstance::new(graph.vertex_position(v), VERTEX_HOVER_COLOR, VERTEX_HIGHLIGHT_RADIUS));
     }
-    if let Some(p) = ghost_vertex {
-        out.push(VertexInstance::new(p, GHOST_VERTEX_COLOR, VERTEX_RADIUS));
+    if let Some((p, valid)) = ghost_vertex {
+        let color = if valid { GHOST_VERTEX_COLOR } else { GHOST_VERTEX_INVALID_COLOR };
+        out.push(VertexInstance::new(p, color, VERTEX_RADIUS));
     }
     out
 }
@@ -268,10 +270,13 @@ mod tests {
     fn overlay_styles_hover_and_ghost_distinctly() {
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
-        let overlay = build_overlay(&g, Some(a), Some(lat_lon_to_unit(0.1, 0.1)));
+        let overlay = build_overlay(&g, Some(a), Some((lat_lon_to_unit(0.1, 0.1), true)));
         assert_eq!(overlay.len(), 2);
         assert!(overlay.iter().any(|i| i.color == VERTEX_HOVER_COLOR));
         assert!(overlay.iter().any(|i| i.color == GHOST_VERTEX_COLOR));
+        //a refused click draws the ghost vertex red
+        let refused = build_overlay(&g, None, Some((lat_lon_to_unit(0.1, 0.1), false)));
+        assert!(refused.iter().any(|i| i.color == GHOST_VERTEX_INVALID_COLOR));
         assert!(build_overlay(&g, None, None).is_empty());
     }
 }
