@@ -10,7 +10,8 @@ impl Graph {
     //at each vertex the outgoing half-edges are ordered by azimuth, clockwise from north. for an incoming half-edge h ending at v, the next boundary half-edge is the outgoing half-edge at v immediately clockwise from twin(h), i.e. the next-greater azimuth, wrapping around. this keeps each face's interior on its left, matching the convention of point_in_spherical_polygon. an edgeless graph is the single whole-sphere face
     //a face may be bounded by several disjoint cycles. cycles are merged into faces by a containment signature: a representative point just inside each cycle is tested against every cycle's ring via point_in_spherical_polygon. the resulting membership vector is constant across a face and distinct between faces, so cycles sharing a signature bound the same face
     pub(crate) fn detect_faces(&mut self) {
-        self.recompute_next();
+        let all: HashSet<VertexId> = self.vertices.keys().collect();
+        self.recompute_next_local(&all);
         self.faces.clear();
         if self.half_edges.is_empty() {
             self.faces.insert(Face {
@@ -20,51 +21,39 @@ impl Graph {
             return;
         }
         //enumerate the next-cycles. each is a candidate boundary component
-        let mut cycle_starts: Vec<HalfEdgeId> = Vec::new();
-        let mut cycle_rings: Vec<Vec<DVec3>> = Vec::new();
-        let mut cycle_members: Vec<Vec<HalfEdgeId>> = Vec::new();
-        let mut visited: HashSet<HalfEdgeId> = HashSet::new();
-        for start in self.half_edges.keys() {
-            if visited.contains(&start) {
-                continue;
-            }
-            let mut members = Vec::new();
-            let mut ring = Vec::new();
-            let mut h = start;
-            loop {
-                visited.insert(h);
-                members.push(h);
-                ring.push(self.vertex_position(self.half_edges[h].origin));
-                h = self.half_edges[h].next;
-                if h == start {
-                    break;
+        let cycles = self.distinct_cycles(self.half_edges.keys().collect::<Vec<_>>());
+        //each group of cycles sharing a containment signature bounds one face
+        for group in self.group_cycles_by_signature(&cycles) {
+            let face = self.faces.insert(Face {
+                boundaries: Vec::new(),
+                label: None,
+            });
+            for i in group {
+                self.faces[face].boundaries.push(cycles[i][0]);
+                for &h in &cycles[i] {
+                    self.half_edges[h].face = face;
                 }
             }
-            cycle_starts.push(start);
-            cycle_rings.push(ring);
-            cycle_members.push(members);
         }
-        //choose a point just inside each cycle (to the left of its first edge). used to probe containment
-        let reps: Vec<DVec3> = cycle_starts.iter().map(|&start| self.interior_point(start)).collect();
+    }
+
+    //group cycles by containment signature: a probe just inside each cycle is tested against every cycle's ring; the resulting membership vector is constant across a face and distinct between faces, so cycles sharing a signature bound the same face. returns groups of indices into cycles, in first-seen order
+    pub(crate) fn group_cycles_by_signature(&self, cycles: &[Vec<HalfEdgeId>]) -> Vec<Vec<usize>> {
+        let rings: Vec<Vec<DVec3>> = cycles
+            .iter()
+            .map(|c| c.iter().map(|&h| self.vertex_position(self.half_edges[h].origin)).collect())
+            .collect();
+        let reps: Vec<DVec3> = cycles.iter().map(|c| self.interior_probe(c[0])).collect();
         let offset = self.probe_offset();
-        //group cycles by their containment signature. cycles bounding the same face share a representative-membership vector
-        let mut by_signature: HashMap<Vec<bool>, FaceId> = HashMap::new();
-        for (i, &start) in cycle_starts.iter().enumerate() {
-            let signature: Vec<bool> = cycle_rings
-                .iter()
-                .map(|ring| point_in_spherical_polygon_eps(reps[i], ring, offset))
-                .collect();
-            let face = *by_signature.entry(signature).or_insert_with(|| {
-                self.faces.insert(Face {
-                    boundaries: Vec::new(),
-                    label: None,
-                })
-            });
-            self.faces[face].boundaries.push(start);
-            for &h in &cycle_members[i] {
-                self.half_edges[h].face = face;
+        let mut groups: Vec<(Vec<bool>, Vec<usize>)> = Vec::new();
+        for (i, &rep) in reps.iter().enumerate() {
+            let signature: Vec<bool> = rings.iter().map(|ring| point_in_spherical_polygon_eps(rep, ring, offset)).collect();
+            match groups.iter_mut().find(|(sig, _)| *sig == signature) {
+                Some((_, idxs)) => idxs.push(i),
+                None => groups.push((signature, vec![i])),
             }
         }
+        groups.into_iter().map(|(_, idxs)| idxs).collect()
     }
 
     //walk the next-cycle starting at start, returning its member half-edges in order
@@ -81,6 +70,21 @@ impl Graph {
         members
     }
 
+    //walk every distinct next-cycle reachable from seeds, in seed order, skipping dead or already-visited seeds. each cycle's members start at its seed
+    pub(crate) fn distinct_cycles(&self, seeds: impl IntoIterator<Item = HalfEdgeId>) -> Vec<Vec<HalfEdgeId>> {
+        let mut visited: HashSet<HalfEdgeId> = HashSet::new();
+        let mut cycles: Vec<Vec<HalfEdgeId>> = Vec::new();
+        for s in seeds {
+            if !self.half_edges.contains_key(s) || visited.contains(&s) {
+                continue;
+            }
+            let members = self.collect_cycle(s);
+            visited.extend(&members);
+            cycles.push(members);
+        }
+        cycles
+    }
+
     //return the predecessor of h in its next-cycle: the half-edge whose next is h
     pub(crate) fn cycle_pred(&self, h: HalfEdgeId) -> HalfEdgeId {
         let mut p = self.half_edges[h].next;
@@ -92,19 +96,13 @@ impl Graph {
 
     //assign face to every next-cycle reachable from seeds, walking each once, and set face.boundaries to one representative per distinct cycle. dead or duplicate seeds are skipped. this repairs the boundary list (and reassigns half-edge -> face) of the one or two faces a local edit touches, without re-walking the whole graph
     pub(crate) fn rebuild_boundaries(&mut self, face: FaceId, seeds: impl IntoIterator<Item = HalfEdgeId>) {
-        let mut visited: HashSet<HalfEdgeId> = HashSet::new();
-        let mut boundaries: Vec<HalfEdgeId> = Vec::new();
-        for s in seeds {
-            if !self.half_edges.contains_key(s) || visited.contains(&s) {
-                continue;
-            }
-            for h in self.collect_cycle(s) {
-                visited.insert(h);
+        let cycles = self.distinct_cycles(seeds);
+        for cycle in &cycles {
+            for &h in cycle {
                 self.half_edges[h].face = face;
             }
-            boundaries.push(s);
         }
-        self.faces[face].boundaries = boundaries;
+        self.faces[face].boundaries = cycles.into_iter().map(|c| c[0]).collect();
     }
 
     //recompute "next" only for the half-edges whose target is an affected vertex: next(h) is fixed by the azimuth ordering of the outgoing fan at target(h), which is the only thing an edit at "affected" can change
@@ -170,20 +168,12 @@ impl Graph {
 
     //returns true if the boundary cycle starting at start is a filament: a dangling chain (or tree of edges) that encloses no area. such a cycle traverses each of its edges in both directions, so every member half-edge's twin is also a member
     fn cycle_is_filament(&self, start: HalfEdgeId) -> bool {
-        let mut members = HashSet::new();
-        let mut h = start;
-        loop {
-            members.insert(h);
-            h = self.half_edges[h].next;
-            if h == start {
-                break;
-            }
-        }
+        let members: HashSet<HalfEdgeId> = self.collect_cycle(start).into_iter().collect();
         members.iter().all(|&h| members.contains(&self.half_edges[h].twin))
     }
 
     //a unit vector probe_offset to the left of half-edge h's arc, just inside the face h bounds. the offset is a quarter of the feature size, so it always lands inside the (>= epsilon wide) face
-    pub(crate) fn interior_point(&self, h: HalfEdgeId) -> DVec3 {
+    pub(crate) fn interior_probe(&self, h: HalfEdgeId) -> DVec3 {
         //TODO? debug_assert h edgepoints are well-defined?
         let a = self.vertex_position(self.half_edges[h].origin);
         let b = self.vertex_position(self.half_edges[self.half_edges[h].twin].origin);
@@ -191,36 +181,6 @@ impl Graph {
         let mid = (a + b).normalize();
         let (sin_off, cos_off) = self.probe_offset().sin_cos();
         mid * cos_off + left_dir * sin_off
-    }
-
-    fn recompute_next(&mut self) {
-        //cache positions up front so the azimuth pass borrows nothing from self
-        let positions: HashMap<VertexId, DVec3> = self.vertices.keys().map(|v| (v, self.vertex_position(v))).collect();
-        //outgoing half-edges per vertex, "fans", sorted by azimuth ascending
-        let mut outgoing: HashMap<VertexId, Vec<(f64, HalfEdgeId)>> = HashMap::new();
-        for (id, he) in self.half_edges.iter() {
-            let target = self.half_edges[he.twin].origin;
-            let az = azimuth_at_vertex(positions[&he.origin], positions[&target]);
-            outgoing.entry(he.origin).or_default().push((az, id));
-        }
-        for fan in outgoing.values_mut() {
-            fan.sort_by(|a, b| a.0.total_cmp(&b.0));
-        }
-        let mut next_of: HashMap<HalfEdgeId, HalfEdgeId> = HashMap::new();
-        for (id, he) in self.half_edges.iter() {
-            //the boundary continues from the target of h (origin of twin(h)) by turning to the outgoing half-edge immediately clockwise from twin(h)
-            let twin = he.twin;
-            let v = self.half_edges[twin].origin;
-            let fan = &outgoing[&v];
-            let idx = fan
-                .iter()
-                .position(|&(_, hid)| hid == twin)
-                .expect("twin must be an outgoing half-edge of its origin");
-            next_of.insert(id, fan[(idx + 1) % fan.len()].1);
-        }
-        for (id, next) in next_of {
-            self.half_edges[id].next = next;
-        }
     }
 }
 

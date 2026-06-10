@@ -1,4 +1,4 @@
-use crate::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, point_in_spherical_polygon_eps, point_on_arc, spherical_distance};
+use crate::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, point_on_arc, spherical_distance};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use slotmap::{SlotMap, new_key_type};
@@ -151,7 +151,7 @@ impl Graph {
         self.epsilon * 0.5
     }
 
-    //probe nudge off a boundary edge for the containment tests (interior_point, point_in_spherical_polygon): a quarter of the feature size, so it can never overshoot the thinnest legal feature
+    //probe nudge off a boundary edge for the containment tests (interior_probe, point_in_spherical_polygon): a quarter of the feature size, so it can never overshoot the thinnest legal feature
     pub(crate) fn probe_offset(&self) -> f64 {
         self.epsilon * 0.25
     }
@@ -275,12 +275,7 @@ impl Graph {
             return Err(TopoError::FeatureTooSmall);
         }
         //every off-path vertex must clear each new sub-edge by more than epsilon (V-E)
-        if self
-            .vertices
-            .keys()
-            .filter(|v| !on_path.contains(v))
-            .any(|v| path.windows(2).any(|w| point_on_arc(self.vertex_position(v), w[0], w[1], eps)))
-        {
+        if path.windows(2).any(|w| self.any_vertex_on_arc_within_eps(w[0], w[1], &on_path)) {
             return Err(TopoError::FeatureTooSmall);
         }
         Ok(())
@@ -344,28 +339,44 @@ impl Graph {
         Ok(first.unwrap_or(last))
     }
 
-    //return existing edges whose short arc crosses the short arc pa->pb at an interior point, paired with that point, ordered by distance from pa. an edge naming an exclude_v vertex or itself in exclude_e is skipped, as is a crossing landing within the snap radius of an endpoint; TODO brute-force algorithm over all edges
-    fn arc_crossings_at(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId], exclude_e: &[EdgeId]) -> Vec<(EdgeId, DVec3)> {
+    //return existing edges whose short arc crosses the short arc pa->pb at an interior point, paired with that point, in edge-storage order. an edge naming an exclude_v vertex or itself in exclude_e is skipped, as is a crossing landing within the snap radius of an endpoint; TODO brute-force algorithm over all edges
+    fn arc_crossing_candidates<'a>(
+        &'a self,
+        pa: DVec3,
+        pb: DVec3,
+        exclude_v: &'a [VertexId],
+        exclude_e: &'a [EdgeId],
+    ) -> impl Iterator<Item = (EdgeId, DVec3)> + 'a {
         let r = self.snap_radius();
-        let mut hits: Vec<(EdgeId, DVec3, f64)> = Vec::new();
-        for e in self.edges.keys() {
+        self.edges.keys().filter_map(move |e| {
             if exclude_e.contains(&e) {
-                continue;
+                return None;
             }
             let (v0, v1) = self.edge_vertices(e);
             if exclude_v.contains(&v0) || exclude_v.contains(&v1) {
-                continue; //shares an endpoint: the arcs meet at that vertex, not at a crossing
+                return None; //shares an endpoint: the arcs meet at that vertex, not at a crossing
             }
             let p0 = self.vertex_position(v0);
             let p1 = self.vertex_position(v1);
-            let Some(x) = arc_arc_intersect(pa, pb, p0, p1) else {
-                continue;
-            };
+            let x = arc_arc_intersect(pa, pb, p0, p1)?;
             if [pa, pb, p0, p1].iter().any(|&p| spherical_distance(x, p) < r) {
-                continue; //the crossing snaps to an endpoint: not an interior crossing
+                return None; //the crossing snaps to an endpoint: not an interior crossing
             }
-            hits.push((e, x, spherical_distance(pa, x)));
-        }
+            Some((e, x))
+        })
+    }
+
+    //return true if the short arc pa->pb has at least one interior crossing, under the same exclusions as arc_crossing_candidates
+    fn arc_has_crossing(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId], exclude_e: &[EdgeId]) -> bool {
+        self.arc_crossing_candidates(pa, pb, exclude_v, exclude_e).next().is_some()
+    }
+
+    //return arc_crossing_candidates ordered by distance from pa
+    fn arc_crossings_at(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId], exclude_e: &[EdgeId]) -> Vec<(EdgeId, DVec3)> {
+        let mut hits: Vec<(EdgeId, DVec3, f64)> = self
+            .arc_crossing_candidates(pa, pb, exclude_v, exclude_e)
+            .map(|(e, x)| (e, x, spherical_distance(pa, x)))
+            .collect();
         hits.sort_by(|l, r| l.2.total_cmp(&r.2));
         hits.into_iter().map(|(e, x, _)| (e, x)).collect()
     }
@@ -439,40 +450,16 @@ impl Graph {
         let [h_uw, h_wu] = self.edges[edge].half_edges;
         self.recompute_next_local(&HashSet::from([u, w])); //relink "next" at both endpoints
         //gather f's cycles after the edit: every distinct next-cycle reachable from its surviving old reps plus the two new half-edges
-        let mut visited: HashSet<HalfEdgeId> = HashSet::new();
-        let mut cycles: Vec<Vec<HalfEdgeId>> = Vec::new();
-        for s in old_boundaries.into_iter().chain([h_uw, h_wu]) {
-            if !self.half_edges.contains_key(s) || visited.contains(&s) {
-                continue;
-            }
-            let members = self.collect_cycle(s);
-            for &h in &members {
-                visited.insert(h);
-            }
-            cycles.push(members);
-        }
+        let cycles = self.distinct_cycles(old_boundaries.into_iter().chain([h_uw, h_wu]));
         //single-face guard: this regrouping assumes the new edge lies in one face. TODO enforce E-E clearance, then replace guard with debug_assert
         if cycles.iter().flatten().any(|&h| h != h_uw && h != h_wu && self.half_edges[h].face != f) {
             self.detect_faces();
             return edge;
         }
-        //group f's cycles into faces by containment signature, matching detect_faces but scoped to f. a probe just inside each cycle is tested against every cycle's ring; cycles sharing the membership vector bound the same face
-        let rings: Vec<Vec<DVec3>> = cycles
-            .iter()
-            .map(|c| c.iter().map(|&h| self.vertex_position(self.half_edges[h].origin)).collect())
-            .collect();
-        let reps: Vec<DVec3> = cycles.iter().map(|c| self.interior_point(c[0])).collect();
-        let offset = self.probe_offset();
-        let mut groups: Vec<(Vec<bool>, Vec<usize>)> = Vec::new();
-        for (i, &rep) in reps.iter().enumerate() {
-            let signature: Vec<bool> = rings.iter().map(|ring| point_in_spherical_polygon_eps(rep, ring, offset)).collect();
-            match groups.iter_mut().find(|(sig, _)| *sig == signature) {
-                Some((_, idxs)) => idxs.push(i),
-                None => groups.push((signature, vec![i])),
-            }
-        }
+        //group f's cycles into faces by containment signature, sharing group_cycles_by_signature with detect_faces but scoped to f
+        let groups = self.group_cycles_by_signature(&cycles);
         let split = groups.len() > 1; //a single edge divides one face into at most two
-        for (gi, (_, idxs)) in groups.into_iter().enumerate() {
+        for (gi, idxs) in groups.into_iter().enumerate() {
             let face = if gi == 0 {
                 self.faces[f].boundaries.clear();
                 if split {
@@ -757,7 +744,6 @@ impl Graph {
         let old_pos = self.vertex_position(v);
         let incident = self.incident_edges(v);
         let eps = self.epsilon;
-        let r = self.snap_radius();
         //no incident edge may become antipodal at the new position
         for &n in &neighbors {
             if antipodal(pos, self.vertex_position(n), ANTIPODAL_EPS) {
@@ -777,66 +763,32 @@ impl Graph {
         for &e in &incident {
             let n = self.edge_other_end(e, v);
             let np = self.vertex_position(n);
-            for other in self.edges.keys() {
-                if other == e {
-                    continue;
-                }
-                let (o0, o1) = self.edge_vertices(other);
-                if o0 == v || o1 == v || o0 == n || o1 == n {
-                    continue;
-                }
-                let p0 = self.vertex_position(o0);
-                let p1 = self.vertex_position(o1);
-                if let Some(x) = arc_arc_intersect(pos, np, p0, p1)
-                    && [pos, np, p0, p1].iter().all(|&q| spherical_distance(x, q) >= r)
-                {
-                    return false;
-                }
+            if self.arc_has_crossing(pos, np, &[v, n], &[e]) {
+                return false;
             }
         }
         //pos must clear every non-incident edge by more than epsilon (V-E min feature size)
-        for other in self.edges.keys() {
-            if incident.contains(&other) {
-                continue;
-            }
-            let (o0, o1) = self.edge_vertices(other);
-            if point_on_arc(pos, self.vertex_position(o0), self.vertex_position(o1), eps) {
-                return false;
-            }
+        if self.pos_within_eps_of_any_edge(pos, &incident) {
+            return false;
         }
-        //nothing may be swept over as v moves: a feature passing from one side of an incident edge to the other silently changes which face contains it, yet the fan-order and final-position checks above never see it. the region edge (v, n) sweeps as v travels old_pos->pos is the spherical triangle (old_pos, pos, n); reject the fast path if any feature lies inside it; TODO? not all features would change faces, exclude degree<3 vertices?
+        //nothing may be swept over as v moves: a feature passing from one side of an incident edge to the other silently changes which face contains it, yet the fan-order and final-position checks above never see it. the region edge (v, n) sweeps as v travels old_pos->pos is the spherical triangle (old_pos, pos, n); reject the fast path if any feature lies inside it. neighbors are excluded because their relation to v is already governed by the fan-order checks below; TODO? not all features would change faces, exclude degree<3 vertices?
+        let swept_excl: Vec<VertexId> = neighbors.iter().copied().chain([v]).collect();
         for &n in &neighbors {
             let np = self.vertex_position(n);
-            //no other vertex may sit in a swept triangle. neighbors are excluded because their relation to v is already governed by the fan-order checks below
-            for w in self.vertices.keys() {
-                if w == v || neighbors.contains(&w) {
-                    continue;
-                }
-                if point_strictly_in_spherical_triangle(self.vertex_position(w), old_pos, pos, np) {
-                    return false;
-                }
-            }
-        }
-        //an edge can thread a swept triangle with both endpoints outside it, touching neither the final edge nor a vertex. of the triangle's three sides, the original edge (old_pos->n) is crossing-free by an earlier guard and the final edge (pos->n) is covered by the crossing test above, so it suffices to test v's own path old_pos->pos
-        for e in self.edges.keys() {
-            let (o0, o1) = self.edge_vertices(e);
-            if o0 == v || o1 == v {
-                continue; //incident to v: shares the old_pos endpoint, so no interior crossing
-            }
-            let p0 = self.vertex_position(o0);
-            let p1 = self.vertex_position(o1);
-            if let Some(x) = arc_arc_intersect(old_pos, pos, p0, p1)
-                && [old_pos, pos, p0, p1].iter().all(|&q| spherical_distance(x, q) >= r)
-            {
+            if self.any_vertex_in_swept_triangle(old_pos, pos, np, &swept_excl) {
                 return false;
             }
         }
+        //an edge can thread a swept triangle with both endpoints outside it, touching neither the final edge nor a vertex. of the triangle's three sides, the original edge (old_pos->n) is crossing-free by an earlier guard and the final edge (pos->n) is covered by the crossing test above, so it suffices to test v's own path old_pos->pos. edges incident to v share the old_pos endpoint, so they cannot cross at an interior point
+        if self.arc_has_crossing(old_pos, pos, &[v], &[]) {
+            return false;
+        }
         //the rotational order of edges must be preserved at v and at each neighbor, else faces rewire
-        if !cyclic_eq(&self.fan_order(v, v, pos), &self.fan_order(v, v, old_pos)) {
+        if !self.fan_order_preserved(v, v, old_pos, pos) {
             return false;
         }
         for &n in &neighbors {
-            if !cyclic_eq(&self.fan_order(n, v, pos), &self.fan_order(n, v, old_pos)) {
+            if !self.fan_order_preserved(n, v, old_pos, pos) {
                 return false;
             }
         }
@@ -858,6 +810,37 @@ impl Graph {
         outs.into_iter().map(|(_, id)| id).collect()
     }
 
+    //return true if the azimuth fan order at "at" changes when vertex "moved" is taken at new_pos instead of old_pos (faces would rewire)
+    fn fan_order_preserved(&self, at: VertexId, moved: VertexId, old_pos: DVec3, new_pos: DVec3) -> bool {
+        cyclic_eq(&self.fan_order(at, moved, new_pos), &self.fan_order(at, moved, old_pos))
+    }
+
+    //return true if some vertex outside "exclude" lies within epsilon of the arc a->b (V-E min feature size, seen from the arc)
+    fn any_vertex_on_arc_within_eps(&self, a: DVec3, b: DVec3, exclude: &HashSet<VertexId>) -> bool {
+        let eps = self.epsilon;
+        self.vertices
+            .keys()
+            .filter(|v| !exclude.contains(v))
+            .any(|v| point_on_arc(self.vertex_position(v), a, b, eps))
+    }
+
+    //return true if pos lies within epsilon of any edge not in exclude_e (V-E min feature size, seen from the point)
+    fn pos_within_eps_of_any_edge(&self, pos: DVec3, exclude_e: &[EdgeId]) -> bool {
+        let eps = self.epsilon;
+        self.edges.keys().filter(|e| !exclude_e.contains(e)).any(|e| {
+            let (o0, o1) = self.edge_vertices(e);
+            point_on_arc(pos, self.vertex_position(o0), self.vertex_position(o1), eps)
+        })
+    }
+
+    //return true if some vertex outside "exclude" lies strictly inside the spherical triangle a-b-c (a feature swept over would silently change faces)
+    fn any_vertex_in_swept_triangle(&self, a: DVec3, b: DVec3, c: DVec3, exclude: &[VertexId]) -> bool {
+        self.vertices
+            .keys()
+            .filter(|v| !exclude.contains(v))
+            .any(|v| point_strictly_in_spherical_triangle(self.vertex_position(v), a, b, c))
+    }
+
     //split edge e with a new regular vertex at pos (which should lie on the arc), returning the new vertex. topology is preserved
     pub fn split_edge(&mut self, e: EdgeId, pos: DVec3) -> Result<VertexId, TopoError> {
         if !self.edges.contains_key(e) {
@@ -870,10 +853,7 @@ impl Graph {
             return Err(TopoError::FeatureTooSmall);
         }
         //the new vertex must clear every other edge by more than epsilon (V-E min feature size): splitting near where another edge passes would create a sub-epsilon sliver
-        if self.edges.keys().filter(|&other| other != e).any(|other| {
-            let (o0, o1) = self.edge_vertices(other);
-            point_on_arc(pos, self.vertex_position(o0), self.vertex_position(o1), eps)
-        }) {
+        if self.pos_within_eps_of_any_edge(pos, &[e]) {
             return Err(TopoError::FeatureTooSmall);
         }
         //splitting at a crossing breaks it: promote the derived endpoints, matching remove_edge
@@ -907,49 +887,25 @@ impl Graph {
         let p_n0 = self.vertex_position(n0);
         let p_n1 = self.vertex_position(n1);
         let eps = self.epsilon;
-        let r = self.snap_radius();
         //the bridge n0-n1 must be a well-defined, non-duplicate edge longer than the minimum feature size; //TODO? debug_assert instead?
         if n0 == n1 || antipodal(p_n0, p_n1, ANTIPODAL_EPS) || spherical_distance(p_n0, p_n1) < eps {
             return false;
         }
-        if self
-            .half_edges
-            .values()
-            .any(|he| he.origin == n0 && self.half_edges[he.twin].origin == n1)
-        {
+        if self.edge_between(n0, n1).is_some() {
             return false; //an edge n0-n1 already exists: dissolving would make a multi-edge
         }
-        //the bridge must cross no other edge
-        for other in self.edges.keys() {
-            if other == e0 || other == e1 {
-                continue;
-            }
-            let (o0, o1) = self.edge_vertices(other);
-            if o0 == n0 || o1 == n0 || o0 == n1 || o1 == n1 {
-                continue;
-            }
-            let oa = self.vertex_position(o0);
-            let ob = self.vertex_position(o1);
-            if let Some(x) = arc_arc_intersect(p_n0, p_n1, oa, ob)
-                && [p_n0, p_n1, oa, ob].iter().all(|&q| spherical_distance(x, q) >= r)
-            {
-                return false;
-            }
+        //the bridge must cross no other edge (v's own edges are e0 and e1, both excluded)
+        if self.arc_has_crossing(p_n0, p_n1, &[n0, n1], &[e0, e1]) {
+            return false;
         }
         //no other vertex may sit within epsilon of the bridge or inside the swept corner triangle n0-v-n1
-        for w in self.vertices.keys() {
-            if w == v || w == n0 || w == n1 {
-                continue;
-            }
-            let wp = self.vertex_position(w);
-            if point_on_arc(wp, p_n0, p_n1, eps) || point_strictly_in_spherical_triangle(wp, p_n0, p_v, p_n1) {
-                return false;
-            }
-        }
-        //the azimuth fan order at each neighbor must be unchanged when its edge to v is rerouted to the other neighbor. fan_order(n, v, p) substitutes p for the half-edge that targets v
-        if !cyclic_eq(&self.fan_order(n0, v, p_n1), &self.fan_order(n0, v, p_v))
-            || !cyclic_eq(&self.fan_order(n1, v, p_n0), &self.fan_order(n1, v, p_v))
+        if self.any_vertex_on_arc_within_eps(p_n0, p_n1, &HashSet::from([v, n0, n1]))
+            || self.any_vertex_in_swept_triangle(p_n0, p_v, p_n1, &[v, n0, n1])
         {
+            return false;
+        }
+        //the azimuth fan order at each neighbor must be unchanged when its edge to v is rerouted to the other neighbor (the fan substitutes the new position for the half-edge that targets v)
+        if !self.fan_order_preserved(n0, v, p_v, p_n1) || !self.fan_order_preserved(n1, v, p_v, p_n0) {
             return false;
         }
         //all guards passed: splice out v and merge its two edges into one, inheriting the two bordering faces
