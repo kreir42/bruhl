@@ -62,13 +62,14 @@ pub fn save(path: &Path, graph: &Graph, background: Option<&BackgroundImage>) ->
 //read and parse a .ron project file, rejecting an unrecognized schema version
 pub fn load(path: &Path) -> Result<ProjectFile> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let project: ProjectFile = ron::from_str(&text).context("parsing project")?;
+    let mut project: ProjectFile = ron::from_str(&text).context("parsing project")?;
     if project.version != SCHEMA_VERSION {
         bail!(
             "unsupported project schema version {} (this build expects {SCHEMA_VERSION})",
             project.version
         );
     }
+    project.graph.rebuild_vertex_index(); //the graph's spatial index is serde-skipped, so it deserializes empty
     Ok(project)
 }
 

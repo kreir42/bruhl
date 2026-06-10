@@ -1,4 +1,7 @@
-use crate::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, point_on_arc, spherical_distance};
+use crate::sphere::{
+    index::VertexIndex,
+    primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, point_on_arc, spherical_distance},
+};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use slotmap::{SlotMap, new_key_type};
@@ -105,6 +108,8 @@ pub struct Graph {
     pub labels: SlotMap<LabelId, Label>,
     #[serde(skip)]
     pending: TopoChange, //adds/removes of the in-progress mutation; drained by take_change
+    #[serde(skip)]
+    vertex_index: VertexIndex, //spatial index over vertex positions, synced by every vertex mutation
     epsilon: f64, //minimum feature size for this map: the single tolerance every snap/clearance test derives from. fixed at construction
 }
 
@@ -135,6 +140,7 @@ impl Graph {
             faces: SlotMap::with_key(),
             labels: SlotMap::with_key(),
             pending: TopoChange::default(),
+            vertex_index: VertexIndex::new(),
             epsilon: epsilon.max(EPSILON_FLOOR),
         };
         g.detect_faces();
@@ -158,6 +164,21 @@ impl Graph {
 
     pub fn face_count(&self) -> usize {
         self.faces.len()
+    }
+
+    //read-only access to the graph-maintained spatial index over vertex positions
+    pub fn vertex_index(&self) -> &VertexIndex {
+        debug_assert_eq!(self.vertex_index.len(), self.vertices.len(), "vertex spatial index out of sync"); //assert that it covers exactly the live vertex set
+        &self.vertex_index
+    }
+
+    //rebuild the vertex spatial index from scratch
+    pub fn rebuild_vertex_index(&mut self) {
+        let entries: Vec<(VertexId, DVec3)> = self.vertices.keys().map(|v| (v, self.vertex_position(v))).collect();
+        self.vertex_index.clear();
+        for (v, p) in entries {
+            self.vertex_index.insert(v, p);
+        }
     }
 
     //return and clear the set of vertices/edges changed since the last call. an item created and destroyed within the same batch nets to nothing, so drop the dead keys from the added lists before handing them out
@@ -217,6 +238,7 @@ impl Graph {
             kind: VertexKind::Regular(pos),
             outgoing_he: None,
         });
+        self.vertex_index.insert(v, pos);
         self.pending.vertices_added.push(v);
         v
     }
@@ -231,6 +253,7 @@ impl Graph {
         }
         self.promote_dependents(v); //any derived vertex pinned by v must be frozen before v disappears
         self.vertices.remove(v);
+        self.vertex_index.remove(v);
         self.pending.vertices_removed.push(v);
         Ok(())
     }
@@ -320,6 +343,7 @@ impl Graph {
                         },
                         outgoing_he: None,
                     });
+                    self.vertex_index.insert(x, self.vertex_position(x));
                     self.pending.vertices_added.push(x);
                     debug_assert!(
                         (self.vertex_position(x) - xpos).length() < 1e-9,
@@ -389,11 +413,11 @@ impl Graph {
             .map(|he| he.edge)
     }
 
-    //return existing vertices lying within the snap radius of the interior of the short arc pa->pb, paired with their positions, ordered by distance from pa. such a near-collinear vertex is folded in as a pass-through (the arc is snapped through it). exclude_v names the arc's own endpoints; TODO brute-force algorithm over all vertices
+    //return existing vertices lying within the snap radius of the interior of the short arc pa->pb, paired with their positions, ordered by distance from pa. such a near-collinear vertex is folded in as a pass-through (the arc is snapped through it). exclude_v names the arc's own endpoints
     fn arc_vertices_on_at(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId]) -> Vec<(VertexId, DVec3)> {
         let r = self.snap_radius();
         let mut hits: Vec<(VertexId, DVec3, f64)> = Vec::new();
-        for v in self.vertices.keys() {
+        for v in self.vertex_index().candidates_near_arc(pa, pb, r) {
             if exclude_v.contains(&v) {
                 continue;
             }
@@ -751,7 +775,7 @@ impl Graph {
             }
         }
         //pos must clear every other vertex by more than epsilon (V-V min feature size)
-        for w in self.vertices.keys() {
+        for w in self.vertex_index().candidates_in_cap(pos, eps) {
             if w == v {
                 continue;
             }
@@ -793,6 +817,7 @@ impl Graph {
             }
         }
         self.vertices[v].kind = VertexKind::Regular(pos);
+        self.vertex_index.update(v, pos);
         true
     }
 
@@ -818,8 +843,9 @@ impl Graph {
     //return true if some vertex outside "exclude" lies within epsilon of the arc a->b (V-E min feature size, seen from the arc)
     fn any_vertex_on_arc_within_eps(&self, a: DVec3, b: DVec3, exclude: &HashSet<VertexId>) -> bool {
         let eps = self.epsilon;
-        self.vertices
-            .keys()
+        self.vertex_index()
+            .candidates_near_arc(a, b, eps)
+            .into_iter()
             .filter(|v| !exclude.contains(v))
             .any(|v| point_on_arc(self.vertex_position(v), a, b, eps))
     }
@@ -835,10 +861,17 @@ impl Graph {
 
     //return true if some vertex outside "exclude" lies strictly inside the spherical triangle a-b-c (a feature swept over would silently change faces)
     fn any_vertex_in_swept_triangle(&self, a: DVec3, b: DVec3, c: DVec3, exclude: &[VertexId]) -> bool {
-        self.vertices
-            .keys()
-            .filter(|v| !exclude.contains(v))
-            .any(|v| point_strictly_in_spherical_triangle(self.vertex_position(v), a, b, c))
+        let inside = |v: &VertexId| !exclude.contains(v) && point_strictly_in_spherical_triangle(self.vertex_position(*v), a, b, c);
+        //narrow to the cap around the corner centroid: the triangle is contained in it while the corners stay within a quarter sphere of the centroid. a larger or degenerate-centroid triangle falls back to a full scan
+        let m = a + b + c;
+        if m.length_squared() > 1e-12 {
+            let m = m.normalize();
+            let r = spherical_distance(m, a).max(spherical_distance(m, b)).max(spherical_distance(m, c));
+            if r < std::f64::consts::FRAC_PI_2 {
+                return self.vertex_index().candidates_in_cap(m, r).iter().any(inside);
+            }
+        }
+        self.vertices.keys().any(|v| inside(&v))
     }
 
     //split edge e with a new regular vertex at pos (which should lie on the arc), returning the new vertex. topology is preserved
@@ -939,6 +972,7 @@ impl Graph {
             *slot = g1;
         }
         self.vertices.remove(v);
+        self.vertex_index.remove(v);
         self.pending.vertices_removed.push(v);
         true
     }
@@ -1748,5 +1782,119 @@ mod tests {
         g.add_edge(ne, outer).unwrap(); //ne is now degree 3
         assert!(!g.try_dissolve_vertex(ne));
         assert!(g.vertices.contains_key(ne));
+    }
+
+    //a deterministic linear congruential generator so we don't need an rng crate
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn unit_f64(&mut self) -> f64 {
+            (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    //the internal vertex index must track every mutation path: drive random edits through all of them and compare against a fresh rebuild
+    #[test]
+    fn vertex_index_stays_in_sync_through_random_edits() {
+        let mut rng = Lcg(0x1DE_AC_CE55_0_F00D);
+        let mut g = Graph::new();
+        for _ in 0..7 {
+            let lat = (rng.unit_f64() - 0.5) * 1.0;
+            let lon = (rng.unit_f64() - 0.5) * 1.0;
+            g.add_vertex(lat_lon_to_unit(lat, lon));
+        }
+        for _ in 0..250 {
+            let verts: Vec<_> = g.vertices.keys().collect();
+            let edges: Vec<_> = g.edges.keys().collect();
+            let roll = rng.unit_f64();
+            if roll < 0.15 {
+                g.add_vertex(lat_lon_to_unit((rng.unit_f64() - 0.5) * 1.0, (rng.unit_f64() - 0.5) * 1.0));
+            } else if roll < 0.45 && verts.len() >= 2 {
+                let a = verts[(rng.next_u64() as usize) % verts.len()];
+                let b = verts[(rng.next_u64() as usize) % verts.len()];
+                let _ = g.add_edge(a, b); //may derive crossing vertices
+            } else if roll < 0.6 && !edges.is_empty() {
+                let e = edges[(rng.next_u64() as usize) % edges.len()];
+                let (v0, v1) = g.edge_vertices(e);
+                let mid = (g.vertex_position(v0) + g.vertex_position(v1)).normalize();
+                let _ = g.split_edge(e, mid);
+            } else if roll < 0.7 && !verts.is_empty() {
+                let v = verts[(rng.next_u64() as usize) % verts.len()];
+                let pos = lat_lon_to_unit((rng.unit_f64() - 0.5) * 1.0, (rng.unit_f64() - 0.5) * 1.0);
+                let _ = g.try_move_vertex(v, pos);
+            } else if roll < 0.8 && !verts.is_empty() {
+                let v = verts[(rng.next_u64() as usize) % verts.len()];
+                if !g.try_dissolve_vertex(v) {
+                    let _ = g.remove_vertex(v); //refuses unless isolated
+                }
+            } else if !edges.is_empty() {
+                let e = edges[(rng.next_u64() as usize) % edges.len()];
+                g.remove_edge(e).unwrap();
+            }
+            let _ = g.take_change();
+            //the incremental index must hold exactly the live vertices, each at its current position
+            assert_eq!(g.vertex_index().len(), g.vertices.len(), "vertex index drifted from the live vertex set");
+            for v in g.vertices.keys() {
+                let hits = g.vertex_index().candidates_in_cap(g.vertex_position(v), 1e-9);
+                assert!(
+                    hits.contains(&v),
+                    "a live vertex is missing from the index or indexed at a stale position"
+                );
+            }
+        }
+    }
+
+    //the index-narrowed arc scans must answer exactly like a brute-force scan over all vertices
+    #[test]
+    fn arc_vertex_scans_match_brute_force() {
+        let mut rng = Lcg(0xA5CA_4B1A_5ED_C0DE);
+        let mut g = Graph::with_epsilon(0.02);
+        for _ in 0..300 {
+            let lat = (rng.unit_f64() - 0.5) * std::f64::consts::PI;
+            let lon = (rng.unit_f64() - 0.5) * 2.0 * std::f64::consts::PI;
+            g.add_vertex(lat_lon_to_unit(lat, lon));
+        }
+        let verts: Vec<_> = g.vertices.keys().collect();
+        let r = g.snap_radius();
+        let eps = g.epsilon();
+        for _ in 0..150 {
+            let pa = lat_lon_to_unit(
+                (rng.unit_f64() - 0.5) * std::f64::consts::PI,
+                (rng.unit_f64() - 0.5) * 2.0 * std::f64::consts::PI,
+            );
+            let pb = lat_lon_to_unit(
+                (rng.unit_f64() - 0.5) * std::f64::consts::PI,
+                (rng.unit_f64() - 0.5) * 2.0 * std::f64::consts::PI,
+            );
+            if antipodal(pa, pb, 1e-6) {
+                continue;
+            }
+            let exclude = [verts[(rng.next_u64() as usize) % verts.len()]];
+            //arc_vertices_on_at: same hits in the same order as a scan over every vertex
+            let got = g.arc_vertices_on_at(pa, pb, &exclude);
+            let mut want: Vec<(VertexId, DVec3, f64)> = g
+                .vertices
+                .keys()
+                .filter(|v| !exclude.contains(v))
+                .map(|v| (v, g.vertex_position(v)))
+                .filter(|&(_, p)| spherical_distance(p, pa) >= r && spherical_distance(p, pb) >= r)
+                .filter(|&(_, p)| point_on_arc(p, pa, pb, r))
+                .map(|(v, p)| (v, p, spherical_distance(pa, p)))
+                .collect();
+            want.sort_by(|l, r| l.2.total_cmp(&r.2));
+            let want: Vec<(VertexId, DVec3)> = want.into_iter().map(|(v, p, _)| (v, p)).collect();
+            assert_eq!(got, want, "arc_vertices_on_at diverged from a brute-force scan");
+            //any_vertex_on_arc_within_eps: same verdict as a scan over every vertex
+            let excl: HashSet<VertexId> = exclude.iter().copied().collect();
+            let brute = g
+                .vertices
+                .keys()
+                .filter(|v| !excl.contains(v))
+                .any(|v| point_on_arc(g.vertex_position(v), pa, pb, eps));
+            assert_eq!(g.any_vertex_on_arc_within_eps(pa, pb, &excl), brute);
+        }
     }
 }

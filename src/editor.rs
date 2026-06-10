@@ -1,9 +1,6 @@
 use crate::{
     input::{SnapTarget, pick_vertex, resolve_snap},
-    sphere::{
-        index::{EdgeIndex, VertexIndex},
-        primitives::antipodal,
-    },
+    sphere::{index::EdgeIndex, primitives::antipodal},
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
 use glam::DVec3;
@@ -55,7 +52,6 @@ struct MoveDrag {
 
 pub struct Editor {
     pub graph: Graph,
-    pub vertex_index: VertexIndex,
     pub edge_index: EdgeIndex,
     pub tool: Tool,
     pub always_cascade: bool,          //remove tool option: if true, never bridge a degree-2 vertex, always cascade
@@ -83,7 +79,6 @@ impl Editor {
         edge_index.rebuild(&graph);
         Self {
             graph,
-            vertex_index: VertexIndex::new(),
             edge_index,
             tool: Tool::Add,
             always_cascade: false,
@@ -94,15 +89,12 @@ impl Editor {
         }
     }
 
-    //construct an editor over a graph loaded from a project file: rebuild both spatial indices, reset tool/selection state, and mark geometry dirty so the renderer rebuilds
+    //construct an editor over a graph loaded from a project file (io::load rebuilds its vertex index): rebuild the edge index, reset tool/selection state, and mark geometry dirty so the renderer rebuilds
     pub fn from_project(graph: Graph) -> Self {
-        let mut vertex_index = VertexIndex::new();
-        vertex_index.rebuild(&graph);
         let mut edge_index = EdgeIndex::new();
         edge_index.rebuild(&graph);
         Self {
             graph,
-            vertex_index,
             edge_index,
             tool: Tool::Add,
             always_cascade: false,
@@ -327,7 +319,7 @@ impl Editor {
 
     //the vertex a move drag starting under the cursor would grab
     pub fn move_hover_candidate(&self, point: DVec3, snap_radius: f64) -> Option<VertexId> {
-        pick_vertex(&self.vertex_index, point, snap_radius)
+        pick_vertex(self.graph.vertex_index(), point, snap_radius)
     }
 
     //begin dragging v: capture its real edges (walking through derived crossings)
@@ -346,7 +338,7 @@ impl Editor {
         if disable_snap {
             return SnapTarget::Empty(point);
         }
-        let snap = resolve_snap(&self.graph, &self.vertex_index, &self.edge_index, point, snap_radius);
+        let snap = resolve_snap(&self.graph, &self.edge_index, point, snap_radius);
         let Some(md) = &self.move_drag else { return snap };
         match snap {
             SnapTarget::Vertex(u) if md.own_crossings.contains(&u) => SnapTarget::Empty(point),
@@ -409,8 +401,6 @@ impl Editor {
         if let SnapTarget::Empty(p) = snap
             && self.graph.try_move_vertex(v, p)
         {
-            self.vertex_index.remove(v);
-            self.vertex_index.insert(v, self.graph.vertex_position(v));
             for &e in &md.own_subedges {
                 self.edge_index.remove(e);
                 self.edge_index.insert(&self.graph, e);
@@ -468,18 +458,12 @@ impl Editor {
         self.selected_face = None; //face ids bordering the edit are regenerated
     }
 
-    //drain the graph's pending change set and apply it to both spatial indices, marking geometry dirty if anything changed
+    //drain the graph's pending change set and apply it to the edge index (the graph keeps its own vertex index in sync), marking geometry dirty if anything changed
     fn apply_change(&mut self) {
         let change = self.graph.take_change();
         if change.vertices_added.is_empty() && change.vertices_removed.is_empty() && change.edges_added.is_empty() && change.edges_removed.is_empty()
         {
             return;
-        }
-        for v in change.vertices_removed {
-            self.vertex_index.remove(v);
-        }
-        for v in change.vertices_added {
-            self.vertex_index.insert(v, self.graph.vertex_position(v));
         }
         for e in change.edges_removed {
             self.edge_index.remove(e);
@@ -523,7 +507,7 @@ mod tests {
 
     //helper: resolve a click at a sphere point through the editor's own indices
     fn snap_at(ed: &Editor, p: DVec3) -> SnapTarget {
-        resolve_snap(&ed.graph, &ed.vertex_index, &ed.edge_index, p, 0.04)
+        resolve_snap(&ed.graph, &ed.edge_index, p, 0.04)
     }
 
     //helper: count the derived vertices currently in the graph
@@ -556,7 +540,7 @@ mod tests {
         ed.on_click(snap_at(&ed, p2)); //new vertex + edge
         assert_eq!(ed.graph.vertices.len(), 3);
         assert_eq!(ed.graph.edges.len(), 2);
-        assert_eq!(ed.vertex_index.len(), 3);
+        assert_eq!(ed.graph.vertex_index().len(), 3);
     }
 
     #[test]
@@ -598,7 +582,7 @@ mod tests {
         ed.on_click(snap_at(&ed, DVec3::new(-1.0, 0.0, 0.0)));
         assert_eq!(ed.graph.vertices.len(), 1, "the antipodal vertex was rolled back");
         assert_eq!(ed.graph.edges.len(), 0);
-        assert_eq!(ed.vertex_index.len(), 1);
+        assert_eq!(ed.graph.vertex_index().len(), 1);
         assert_eq!(ed.add_previous(), prev, "still chaining from the same previous vertex");
     }
 
@@ -637,7 +621,7 @@ mod tests {
         ed.on_click(snap_at(&ed, b));
         assert_eq!(ed.graph.vertices.len(), 2, "b removed");
         assert_eq!(ed.graph.edges.len(), 1, "a and c bridged by a single edge");
-        assert_eq!(ed.vertex_index.len(), 2);
+        assert_eq!(ed.graph.vertex_index().len(), 2);
     }
 
     #[test]
@@ -663,7 +647,7 @@ mod tests {
         let lo = ed.graph.add_label("outside");
         ed.graph.set_face_label(inside, Some(li)).unwrap();
         ed.graph.set_face_label(outside, Some(lo)).unwrap();
-        let ne_id = ed.vertex_index.nearest(ne).unwrap().0;
+        let ne_id = ed.graph.vertex_index().nearest(ne).unwrap().0;
         ed.set_tool(Tool::Remove);
         ed.on_click(SnapTarget::Vertex(ne_id));
         assert_eq!(ed.graph.face_count(), 2, "square -> triangle, still two faces");
@@ -701,7 +685,7 @@ mod tests {
             ed.on_click(snap_at(&ed, arm));
             ed.escape();
         }
-        let center_id = ed.vertex_index.nearest(center).unwrap().0;
+        let center_id = ed.graph.vertex_index().nearest(center).unwrap().0;
         assert_eq!(ed.graph.vertex_degree(center_id), 3);
         ed.set_tool(Tool::Remove);
         ed.on_click(SnapTarget::Vertex(center_id));
@@ -728,7 +712,7 @@ mod tests {
         ed.on_click(snap);
         assert_eq!(ed.graph.edges.len(), 1, "only the clicked edge removed");
         assert_eq!(ed.graph.vertices.len(), 3, "endpoint vertices remain");
-        assert_eq!(ed.vertex_index.len(), 3);
+        assert_eq!(ed.graph.vertex_index().len(), 3);
     }
 
     #[test]
@@ -778,9 +762,9 @@ mod tests {
         ed.on_click(snap_at(&ed, b));
         ed.on_click(snap_at(&ed, c));
         ed.escape();
-        let a_id = ed.vertex_index.nearest(a).unwrap().0;
-        let b_id = ed.vertex_index.nearest(b).unwrap().0;
-        let c_id = ed.vertex_index.nearest(c).unwrap().0;
+        let a_id = ed.graph.vertex_index().nearest(a).unwrap().0;
+        let b_id = ed.graph.vertex_index().nearest(b).unwrap().0;
+        let c_id = ed.graph.vertex_index().nearest(c).unwrap().0;
         (ed, a_id, b_id, c_id)
     }
 
@@ -793,7 +777,7 @@ mod tests {
         ed.commit_move(SnapTarget::Empty(dest), 0.04);
         assert_eq!(ed.graph.vertices.len(), 3);
         assert_eq!(ed.graph.edges.len(), 2);
-        let moved = ed.vertex_index.nearest(dest).unwrap().0;
+        let moved = ed.graph.vertex_index().nearest(dest).unwrap().0;
         assert!((ed.graph.vertex_position(moved) - dest).length() < 1e-9, "vertex sits at the drop point");
         let mut expected = vec![a, c];
         expected.sort_unstable();
@@ -813,9 +797,9 @@ mod tests {
         let c = lat_lon_to_unit(0.3, 0.3);
         ed.on_click(snap_at(&ed, c)); //isolated c
         ed.escape();
-        let a_id = ed.vertex_index.nearest(a).unwrap().0;
-        let b_id = ed.vertex_index.nearest(b).unwrap().0;
-        let c_id = ed.vertex_index.nearest(c).unwrap().0;
+        let a_id = ed.graph.vertex_index().nearest(a).unwrap().0;
+        let b_id = ed.graph.vertex_index().nearest(b).unwrap().0;
+        let c_id = ed.graph.vertex_index().nearest(c).unwrap().0;
         ed.set_tool(Tool::Move);
         ed.begin_move(b_id);
         ed.commit_move(SnapTarget::Vertex(c_id), 0.04);
@@ -839,10 +823,10 @@ mod tests {
         ed.on_click(snap_at(&ed, a));
         ed.on_click(snap_at(&ed, b));
         ed.escape();
-        let a_id = ed.vertex_index.nearest(a).unwrap().0;
-        let b_id = ed.vertex_index.nearest(b).unwrap().0;
-        let p_id = ed.vertex_index.nearest(p).unwrap().0;
-        let q_id = ed.vertex_index.nearest(q).unwrap().0;
+        let a_id = ed.graph.vertex_index().nearest(a).unwrap().0;
+        let b_id = ed.graph.vertex_index().nearest(b).unwrap().0;
+        let p_id = ed.graph.vertex_index().nearest(p).unwrap().0;
+        let q_id = ed.graph.vertex_index().nearest(q).unwrap().0;
         ed.set_tool(Tool::Move);
         ed.begin_move(b_id);
         let drop = lat_lon_to_unit(0.0, 0.3); //onto the p-q midpoint
@@ -851,7 +835,7 @@ mod tests {
         ed.commit_move(snap, 0.04);
         assert_eq!(ed.graph.vertices.len(), 4, "b removed, the split vertex added");
         assert_eq!(ed.graph.edges.len(), 3, "p-q split in two, plus the edge to a");
-        let m = ed.vertex_index.nearest(drop).unwrap().0;
+        let m = ed.graph.vertex_index().nearest(drop).unwrap().0;
         let mut expected = vec![p_id, q_id, a_id];
         expected.sort_unstable();
         assert_eq!(neighbors_of(&ed, m), expected, "split vertex joins p, q and a");
@@ -874,7 +858,7 @@ mod tests {
         ed.on_click(snap_at(&ed, v));
         ed.on_click(snap_at(&ed, n1));
         ed.escape();
-        let v_id = ed.vertex_index.nearest(v).unwrap().0;
+        let v_id = ed.graph.vertex_index().nearest(v).unwrap().0;
         ed.set_tool(Tool::Move);
         ed.begin_move(v_id);
         let dest = lat_lon_to_unit(0.4, 0.0); //above p-q, so both arms cross it
@@ -922,7 +906,7 @@ mod tests {
         let dest = lat_lon_to_unit(0.05, 0.05);
         ed.commit_move(SnapTarget::Empty(dest), 0.04);
         assert_eq!(derived_count(&ed), 0, "the dragged crossing is promoted on release");
-        let moved = ed.vertex_index.nearest(dest).unwrap().0;
+        let moved = ed.graph.vertex_index().nearest(dest).unwrap().0;
         assert!(matches!(ed.graph.vertices[moved].kind, VertexKind::Regular(_)));
         assert_eq!(ed.graph.vertex_degree(moved), 4, "still joined to all four arms");
     }
@@ -943,9 +927,9 @@ mod tests {
         ed.escape();
         assert_eq!(derived_count(&ed), 1);
         assert_eq!(ed.graph.vertices.len(), 5);
-        let a_id = ed.vertex_index.nearest(a).unwrap().0;
-        let b_id = ed.vertex_index.nearest(b).unwrap().0;
-        let c_id = ed.vertex_index.nearest(c).unwrap().0;
+        let a_id = ed.graph.vertex_index().nearest(a).unwrap().0;
+        let b_id = ed.graph.vertex_index().nearest(b).unwrap().0;
+        let c_id = ed.graph.vertex_index().nearest(c).unwrap().0;
         ed.set_tool(Tool::Move);
         ed.begin_move(a_id);
         let dest = lat_lon_to_unit(0.0, 0.1); //east of the meridian, so a-b no longer crosses c-d
@@ -953,7 +937,7 @@ mod tests {
         assert_eq!(derived_count(&ed), 0, "the old crossing collapsed");
         assert_eq!(ed.graph.vertices.len(), 4, "the crossing vertex is gone");
         assert_eq!(ed.graph.edges.len(), 2, "moved a-b plus a single rejoined c-d");
-        let moved = ed.vertex_index.nearest(dest).unwrap().0;
+        let moved = ed.graph.vertex_index().nearest(dest).unwrap().0;
         assert_eq!(neighbors_of(&ed, moved), vec![b_id], "connects straight to its real neighbor b");
         assert_eq!(ed.graph.vertex_degree(c_id), 1, "c rejoined directly to d");
     }
@@ -999,7 +983,7 @@ mod tests {
         let lo = ed.graph.add_label("outside");
         ed.graph.set_face_label(inside, Some(li)).unwrap();
         ed.graph.set_face_label(outside, Some(lo)).unwrap();
-        let a_id = ed.vertex_index.nearest(a).unwrap().0;
+        let a_id = ed.graph.vertex_index().nearest(a).unwrap().0;
         ed.set_tool(Tool::Move);
         ed.begin_move(a_id);
         let dest = lat_lon_to_unit(-0.15, 0.0); //sweep edge a-b south, past the spur endpoint d

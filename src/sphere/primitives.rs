@@ -29,6 +29,18 @@ pub fn antipodal(a: DVec3, b: DVec3, eps: f64) -> bool {
     a.dot(b) < -1.0 + eps
 }
 
+//Spherical Linear intERPolation: interpolate along the shorter great-circle arc a->b: t=0 -> a, t=1 -> b
+//endpoints must not be antipodal; ~coincident endpoints fall back to a normalized linear blend
+pub fn slerp(a: DVec3, b: DVec3, t: f64) -> DVec3 {
+    debug_assert!(!antipodal(a, b, 1e-9), "slerp endpoints must not be antipodal");
+    let l = spherical_distance(a, b);
+    let s = l.sin();
+    if s < 1e-9 {
+        return (a + (b - a) * t).normalize();
+    }
+    (a * ((1.0 - t) * l).sin() + b * (t * l).sin()) / s
+}
+
 //compute the intersection of two shorter great-circle arcs, returns None if there's no unique crossing
 pub fn arc_arc_intersect(a0: DVec3, a1: DVec3, b0: DVec3, b1: DVec3) -> Option<DVec3> {
     //calculate |n| = sin(arc_length)
@@ -57,9 +69,10 @@ pub fn arc_arc_intersect(a0: DVec3, a1: DVec3, b0: DVec3, b1: DVec3) -> Option<D
 }
 
 //assuming p lies on the great circle defined by a0 and a1, returns true if it's on the shorter arc
+//sign test around the great circle's normal: p is on the shorter arc iff it sits angularly at or ahead of a0 AND at or behind a1, both measured in the a0->a1 direction
 fn point_on_short_arc(p: DVec3, a0: DVec3, a1: DVec3) -> bool {
-    let cos_d = a0.dot(a1);
-    p.dot(a0) >= cos_d && p.dot(a1) >= cos_d //p is on the shorter arc iff its angles to both endpoints are <= the arc length (which is < PI)
+    let n = a0.cross(a1);
+    n.dot(a0.cross(p)) >= 0.0 && n.dot(p.cross(a1)) >= 0.0
 }
 
 //returns the nearest point of the shorter great-circle arc a0->a1 to point p
@@ -407,6 +420,31 @@ mod tests {
         assert!(!antipodal(a, b, dot_plus_one * 0.5));
     }
 
+    //slerp tests
+    #[test]
+    fn slerp_hits_endpoints_and_stays_on_arc() {
+        let a = lat_lon_to_unit(0.2, -0.8);
+        let b = lat_lon_to_unit(-0.5, 1.1);
+        assert!((slerp(a, b, 0.0) - a).length() < 1e-12);
+        assert!((slerp(a, b, 1.0) - b).length() < 1e-12);
+        let l = spherical_distance(a, b);
+        for i in 1..8 {
+            let t = i as f64 / 8.0;
+            let p = slerp(a, b, t);
+            assert!((p.length() - 1.0).abs() < 1e-12, "slerp output must stay on the unit sphere");
+            assert!((spherical_distance(a, p) - t * l).abs() < 1e-12, "t must be proportional to arc length");
+            assert!(point_on_arc(p, a, b, 1e-9));
+        }
+    }
+    #[test]
+    fn slerp_near_coincident_endpoints_degrades_gracefully() {
+        let a = lat_lon_to_unit(0.3, 0.4);
+        let b = lat_lon_to_unit(0.3, 0.4 + 1e-12);
+        let p = slerp(a, b, 0.5);
+        assert!((p.length() - 1.0).abs() < 1e-12);
+        assert!(spherical_distance(p, a) < 1e-11);
+    }
+
     //arc_arc_intersect
     #[test]
     fn perpendicular_arcs_cross_at_expected_point() {
@@ -526,6 +564,20 @@ mod tests {
         let p = lat_lon_to_unit(0.0, -1e-4);
         assert!(point_on_arc(p, a0, a1, 1e-3));
         assert!(!point_on_arc(p, a0, a1, 1e-5));
+    }
+
+    #[test]
+    fn point_on_arc_rejects_complement_of_long_arc() {
+        let a0 = lat_lon_to_unit(0.0, 0.0);
+        let a1 = lat_lon_to_unit(0.0, 2.6); //equatorial arc of length 2.6 rad
+        let p = lat_lon_to_unit(0.01, -1.5); //just off the equator on the far side, well outside the short arc
+        assert!(!point_on_arc(p, a0, a1, 0.2));
+        //the nearest point of the short arc to p is the closer endpoint a0
+        let got = nearest_point_on_arc(p, a0, a1);
+        assert!((got - a0).length() < 1e-9, "expected clamp to endpoint {a0:?}, got {got:?}");
+        //points near the short arc itself are still accepted
+        let q = lat_lon_to_unit(0.01, 1.3);
+        assert!(point_on_arc(q, a0, a1, 0.02));
     }
 
     #[test]

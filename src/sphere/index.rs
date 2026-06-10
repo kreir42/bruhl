@@ -1,5 +1,5 @@
 use crate::{
-    sphere::primitives::{nearest_point_on_arc, spherical_distance},
+    sphere::primitives::{antipodal, nearest_point_on_arc, slerp, spherical_distance},
     topo::graph::{EdgeId, Graph, VertexId},
 };
 use glam::DVec3;
@@ -12,7 +12,7 @@ use std::{
 
 //3D k-d tree over vertex positions, kept in sync with the graph's set of vertices
 //euclidean distance on unit vectors is monotonic with angular distance, so nearest-neighbour and radius queries correspond to the spherical ones
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct VertexIndex {
     tree: KdTree<f64, 3>,
     positions: HashMap<VertexId, [f64; 3]>, //duplicated positions so removals don't need the caller to supply the position
@@ -22,6 +22,9 @@ pub struct VertexIndex {
 fn chord_sq_for_angle(angle: f64) -> f64 {
     2.0 - 2.0 * angle.cos()
 }
+
+const TUBE_STEP_RAD: f64 = 0.2; //ball-center spacing when covering an arc with candidate queries (<= ~16 queries for the longest legal arc)
+const QUERY_SAFETY_RAD: f64 = 1e-9; //query-radius inflation so chord-conversion rounding can't drop a boundary hit; callers refine candidates exactly; TODO? depend on general delta?
 
 impl VertexIndex {
     pub fn new() -> Self {
@@ -101,6 +104,43 @@ impl VertexIndex {
     fn angular_to(&self, p: DVec3, id: VertexId) -> f64 {
         let arr = self.positions[&id];
         spherical_distance(p, DVec3::new(arr[0], arr[1], arr[2]))
+    }
+
+    //return a conservative superset of the indexed vertices within radius_rad of p, in no particular order
+    pub fn candidates_in_cap(&self, p: DVec3, radius_rad: f64) -> Vec<VertexId> {
+        if self.tree.size() == 0 {
+            return Vec::new();
+        }
+        let chord_sq = chord_sq_for_angle((radius_rad + QUERY_SAFETY_RAD).clamp(0.0, PI));
+        self.tree
+            .within_unsorted::<SquaredEuclidean>(&[p.x, p.y, p.z], chord_sq)
+            .into_iter()
+            .map(|nn| VertexId::from(KeyData::from_ffi(nn.item)))
+            .collect()
+    }
+
+    //return a conservative superset of the indexed vertices within radius_rad of the shorter arc a->b, deduplicated, in no particular order
+    //the arc is covered with balls of radius step/2 + radius_rad spaced step apart, so any point within radius_rad of the arc is within some ball
+    pub fn candidates_near_arc(&self, a: DVec3, b: DVec3, radius_rad: f64) -> Vec<VertexId> {
+        if self.tree.size() == 0 {
+            return Vec::new();
+        }
+        debug_assert!(!antipodal(a, b, 1e-9), "the arc between antipodal endpoints is undefined");
+        let len = spherical_distance(a, b);
+        let n = (len / TUBE_STEP_RAD).ceil().max(1.0) as usize;
+        let step = len / n as f64;
+        let chord_sq = chord_sq_for_angle((step * 0.5 + radius_rad + QUERY_SAFETY_RAD).min(PI));
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut out = Vec::new();
+        for i in 0..n {
+            let c = slerp(a, b, (i as f64 + 0.5) / n as f64);
+            for nn in self.tree.within_unsorted::<SquaredEuclidean>(&[c.x, c.y, c.z], chord_sq) {
+                if seen.insert(nn.item) {
+                    out.push(VertexId::from(KeyData::from_ffi(nn.item)));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -306,6 +346,51 @@ mod tests {
         fn unit_f64(&mut self) -> f64 {
             //keep the high 53 bits (the most well-distributed ones) and scale into [0, 1)
             (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    //candidate queries must never miss a vertex the exact predicate accepts: assert superset against a brute-force scan over random arcs and caps
+    #[test]
+    fn candidate_queries_are_supersets_of_brute_force() {
+        use crate::sphere::primitives::point_on_arc;
+        let mut rng = Lcg(0xCAFE_F00D_BAAD_5EED);
+        let mut g = Graph::new();
+        let mut index = VertexIndex::new();
+        let mut live: Vec<VertexId> = Vec::new();
+        for _ in 0..600 {
+            let lat = (rng.unit_f64() - 0.5) * std::f64::consts::PI;
+            let lon = (rng.unit_f64() - 0.5) * 2.0 * std::f64::consts::PI;
+            let id = g.add_vertex(lat_lon_to_unit(lat, lon));
+            index.insert(id, g.vertex_position(id));
+            live.push(id);
+        }
+        for _ in 0..200 {
+            let rand_point = |rng: &mut Lcg| {
+                lat_lon_to_unit(
+                    (rng.unit_f64() - 0.5) * std::f64::consts::PI,
+                    (rng.unit_f64() - 0.5) * 2.0 * std::f64::consts::PI,
+                )
+            };
+            let a = rand_point(&mut rng);
+            let radius = 0.001 + rng.unit_f64() * 0.2;
+            //cap query: every vertex within radius of a must be among the candidates
+            let cap: HashSet<VertexId> = index.candidates_in_cap(a, radius).into_iter().collect();
+            for &v in &live {
+                if spherical_distance(a, g.vertex_position(v)) <= radius {
+                    assert!(cap.contains(&v), "cap candidates missed a vertex within the radius");
+                }
+            }
+            //arc query: every vertex within radius of the arc a->b must be among the candidates (skip near-antipodal pairs, the arc is undefined)
+            let b = rand_point(&mut rng);
+            if crate::sphere::primitives::antipodal(a, b, 1e-6) {
+                continue;
+            }
+            let tube: HashSet<VertexId> = index.candidates_near_arc(a, b, radius).into_iter().collect();
+            for &v in &live {
+                if point_on_arc(g.vertex_position(v), a, b, radius) {
+                    assert!(tube.contains(&v), "arc candidates missed a vertex within the tube");
+                }
+            }
         }
     }
 

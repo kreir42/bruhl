@@ -147,13 +147,7 @@ impl GlobeTilerApp {
             (Tool::Move, DragKind::MoveVertex) => Some(self.editor.move_destination_snap(hit.point, ctrl, snap_radius)), //dragging a vertex: snap the destination (vertex > edge), excluding the vertex's own geometry; Ctrl disables
             (Tool::Move, _) => self.editor.move_hover_candidate(hit.point, snap_radius).map(SnapTarget::Vertex), //hovering in Move mode: only vertices are draggable, so highlight the nearest vertex (if any)
             _ if (tool == Tool::Add && ctrl) || tool == Tool::Label => Some(SnapTarget::Empty(hit.point)), //Add suppresses snapping while Ctrl is held; Label always picks the raw point
-            _ => Some(resolve_snap(
-                &self.editor.graph,
-                &self.editor.vertex_index,
-                &self.editor.edge_index,
-                hit.point,
-                snap_radius,
-            )),
+            _ => Some(resolve_snap(&self.editor.graph, &self.editor.edge_index, hit.point, snap_radius)),
         }
     }
 

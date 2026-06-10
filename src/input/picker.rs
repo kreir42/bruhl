@@ -28,8 +28,8 @@ pub fn pick_vertex(index: &VertexIndex, point: DVec3, snap_radius: f64) -> Optio
 }
 
 //return what the cursor at point snaps to, following the vertex > edge > empty priority
-pub fn resolve_snap(graph: &Graph, vertices: &VertexIndex, edges: &EdgeIndex, point: DVec3, snap_radius: f64) -> SnapTarget {
-    if let Some(v) = pick_vertex(vertices, point, snap_radius) {
+pub fn resolve_snap(graph: &Graph, edges: &EdgeIndex, point: DVec3, snap_radius: f64) -> SnapTarget {
+    if let Some(v) = pick_vertex(graph.vertex_index(), point, snap_radius) {
         return SnapTarget::Vertex(v);
     }
     if let Some((id, on_arc)) = edges.pick(graph, point, snap_radius) {
@@ -136,34 +136,31 @@ mod tests {
         assert!(cursor_to_sphere(egui::pos2(99.0, 99.0), rect_100(), &camera).is_none());
     }
 
-    //build a graph + synced indices with a single edge a-b near +X
-    fn graph_with_one_edge() -> (Graph, VertexIndex, EdgeIndex, VertexId, VertexId, EdgeId) {
+    //build a graph + synced edge index with a single edge a-b near +X
+    fn graph_with_one_edge() -> (Graph, EdgeIndex, VertexId, VertexId, EdgeId) {
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.0, -0.1));
         let b = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
         let e = g.add_edge(a, b).unwrap();
-        let mut vi = VertexIndex::new();
-        vi.insert(a, g.vertex_position(a));
-        vi.insert(b, g.vertex_position(b));
         let mut ei = EdgeIndex::new();
         ei.rebuild(&g);
-        (g, vi, ei, a, b, e)
+        (g, ei, a, b, e)
     }
 
     #[test]
     fn pick_vertex_respects_radius() {
-        let (_, vi, _, a, _, _) = graph_with_one_edge();
-        assert_eq!(pick_vertex(&vi, lat_lon_to_unit(0.005, -0.1), 0.05), Some(a));
-        assert_eq!(pick_vertex(&vi, lat_lon_to_unit(0.5, -0.1), 0.05), None);
+        let (g, _, a, _, _) = graph_with_one_edge();
+        assert_eq!(pick_vertex(g.vertex_index(), lat_lon_to_unit(0.005, -0.1), 0.05), Some(a));
+        assert_eq!(pick_vertex(g.vertex_index(), lat_lon_to_unit(0.5, -0.1), 0.05), None);
     }
 
     #[test]
     fn resolve_snap_follows_priority() {
-        let (g, vi, ei, a, _, e) = graph_with_one_edge();
+        let (g, ei, a, _, e) = graph_with_one_edge();
         //right on a vertex -> vertex wins even though the edge is also near
-        assert_eq!(resolve_snap(&g, &vi, &ei, lat_lon_to_unit(0.0, -0.1), 0.05), SnapTarget::Vertex(a));
+        assert_eq!(resolve_snap(&g, &ei, lat_lon_to_unit(0.0, -0.1), 0.05), SnapTarget::Vertex(a));
         //near the edge midpoint but away from both vertices -> edge
-        match resolve_snap(&g, &vi, &ei, lat_lon_to_unit(0.01, 0.0), 0.05) {
+        match resolve_snap(&g, &ei, lat_lon_to_unit(0.01, 0.0), 0.05) {
             SnapTarget::Edge { id, point } => {
                 assert_eq!(id, e);
                 assert!(point.y.abs() < 1e-6, "edge snap point lies on the arc");
@@ -172,6 +169,6 @@ mod tests {
         }
         //far from everything -> empty at the queried point
         let far = lat_lon_to_unit(0.8, 0.0);
-        assert_eq!(resolve_snap(&g, &vi, &ei, far, 0.05), SnapTarget::Empty(far));
+        assert_eq!(resolve_snap(&g, &ei, far, 0.05), SnapTarget::Empty(far));
     }
 }
