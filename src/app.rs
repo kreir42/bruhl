@@ -1,7 +1,10 @@
 use crate::{
     editor::{Editor, Tool},
     input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, cursor_to_sphere, pixel_radius_to_rad, resolve_snap},
-    io::project::{self, BackgroundConfig, BackgroundImage, Projection},
+    io::{
+        export::{GeoJsonExportOptions, export_geojson},
+        project::{self, BackgroundConfig, BackgroundImage, Projection},
+    },
     render::{
         ArcRenderResources, ArcRendererCallback, BackgroundRenderResources, BackgroundRendererCallback, Camera, DecodedImage, FacesRenderResources,
         FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources, GraticuleRendererCallback,
@@ -50,7 +53,8 @@ pub struct GlobeTilerApp {
     show_graticule: bool,
     drag: DragKind,
     label_dialog: Option<LabelDialog>,
-    confirm_load: bool, //whether the File>Load: "discard current map?"
+    export_dialog: Option<ui::ExportDialog>, //the File>Export options dialog
+    confirm_load: bool,                      //File>Load: "discard current map?"
     background: Option<BackgroundState>,
     show_background: bool,        //when false (or no image), only the plain shaded globe is drawn
     max_texture_size: u32,        //device's max 2D texture dimension; images larger than this are rejected
@@ -112,6 +116,7 @@ impl GlobeTilerApp {
             show_graticule: true,
             drag: DragKind::None,
             label_dialog: None,
+            export_dialog: None,
             confirm_load: false,
             background: None,
             show_background: true,
@@ -184,6 +189,34 @@ impl GlobeTilerApp {
         }
     }
 
+    fn show_export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.export_dialog.take() else { return };
+        match ui::show_export_dialog(ctx, &mut dialog) {
+            ui::ExportDialogAction::None => self.export_dialog = Some(dialog), //still open: keep editing
+            ui::ExportDialogAction::Cancel => {}
+            ui::ExportDialogAction::Export => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("GeoJSON (.geojson)", &["geojson", "json"])
+                    .set_file_name("map.geojson")
+                    .set_can_create_directories(true)
+                    .save_file()
+                {
+                    let opts = GeoJsonExportOptions {
+                        densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
+                        label_property: dialog.label_property.trim().to_string(),
+                    };
+                    if let Err(e) = export_geojson(&path, &self.editor.graph, &opts) {
+                        let msg = format!("{e:#}");
+                        tracing::error!("failed to export GeoJSON: {msg}");
+                        self.error_dialog = Some(msg);
+                    }
+                } else {
+                    self.export_dialog = Some(dialog); //save dialog cancelled: back to the options
+                }
+            }
+        }
+    }
+
     fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
         match action {
             MenuAction::Save => {
@@ -197,6 +230,7 @@ impl GlobeTilerApp {
                     tracing::error!("failed to save project: {e:#}");
                 }
             }
+            MenuAction::Export => self.export_dialog = Some(ui::ExportDialog::default()),
             MenuAction::Load => self.confirm_load = true,
             MenuAction::SetBackground => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -560,6 +594,7 @@ impl eframe::App for GlobeTilerApp {
             ));
         });
         self.show_label_dialog(ui.ctx());
+        self.show_export_dialog(ui.ctx());
         self.show_load_confirm(ui.ctx());
         self.show_error_dialog(ui.ctx());
     }

@@ -978,17 +978,6 @@ dependencies = [
 
 [[package]]
 name = "geojson"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22b37e57c7f498be81360116a489ebad0b133557e87d8b4f82d51bebd1c3ef9e"
-dependencies = [
- "num-traits",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "geojson"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "510c094bfc76ea34d02eee00833254945b70491d79a9c0b050abed6eaa799ffb"
@@ -999,15 +988,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tinyvec",
-]
-
-[[package]]
-name = "geojson-antimeridian-cut"
-version = "0.1.0-alpha.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bf3ff221dc2fb84db2545dc5582137a60f03ceb7a9107740ba52ccc652e0926"
-dependencies = [
- "geojson 0.16.0",
 ]
 
 [[package]]
@@ -1061,8 +1041,7 @@ dependencies = [
  "bytemuck",
  "eframe",
  "egui",
- "geojson 1.0.0",
- "geojson-antimeridian-cut",
+ "geojson",
  "glam",
  "image",
  "kiddo",

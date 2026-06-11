@@ -1,0 +1,81 @@
+use eframe::egui;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    GeoJson,
+}
+
+impl ExportFormat {
+    fn name(self) -> &'static str {
+        match self {
+            ExportFormat::GeoJson => "GeoJSON",
+        }
+    }
+}
+
+//the File>Export options dialog
+pub struct ExportDialog {
+    pub format: ExportFormat,
+    pub densify: bool,          //subdivide exported arcs so 2D viewers approximate the great circles
+    pub max_dev_deg: f64,       //max angular deviation when densifying, in degrees
+    pub label_property: String, //the GeoJSON property key carrying the label
+}
+
+impl Default for ExportDialog {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::GeoJson,
+            densify: false,
+            max_dev_deg: 0.5,
+            label_property: "label".to_string(),
+        }
+    }
+}
+
+pub enum ExportDialogAction {
+    None,   //still open
+    Export, //proceed to the OS save dialog
+    Cancel, //dismissed
+}
+
+//centered modal with the export format and its options
+pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> ExportDialogAction {
+    let mut action = ExportDialogAction::None;
+    let modal = egui::Modal::new(egui::Id::new("export_dialog")).show(ctx, |ui| {
+        ui.set_width(280.0);
+        ui.heading("Export");
+        ui.add_space(8.0);
+        egui::ComboBox::from_label("Format")
+            .selected_text(dialog.format.name())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut dialog.format, ExportFormat::GeoJson, ExportFormat::GeoJson.name());
+            });
+        ui.separator();
+        ui.checkbox(&mut dialog.densify, "Densify arcs");
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                dialog.densify,
+                egui::DragValue::new(&mut dialog.max_dev_deg).range(0.01..=10.0).speed(0.01).suffix("°"),
+            );
+            ui.label("Max deviation");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Label property");
+            ui.text_edit_singleline(&mut dialog.label_property);
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let can_export = !dialog.label_property.trim().is_empty();
+            if ui.add_enabled(can_export, egui::Button::new("Export…")).clicked() {
+                action = ExportDialogAction::Export;
+            }
+            if ui.button("Cancel").clicked() {
+                action = ExportDialogAction::Cancel;
+            }
+        });
+    });
+    if modal.should_close() && matches!(action, ExportDialogAction::None) {
+        action = ExportDialogAction::Cancel;
+    }
+    action
+}
