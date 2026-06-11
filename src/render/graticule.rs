@@ -4,7 +4,7 @@ use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackTrait, ScreenDescriptor};
 use glam::{Mat4, Vec3};
 use std::{
-    f64::consts::{FRAC_PI_2, PI, TAU},
+    f64::consts::{PI, TAU},
     sync::Arc,
 };
 use wgpu::util::DeviceExt as _;
@@ -27,8 +27,10 @@ pub struct GraticuleRenderResources {
     pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer, //3D globe lines
     vertex_count: u32,
-    vertex_buffer_flat: wgpu::Buffer, //2D map lines
+    vertex_buffer_flat: wgpu::Buffer, //2D equirectangular map lines
     vertex_count_flat: u32,
+    vertex_buffer_flat_mercator: wgpu::Buffer, //2D Mercator map lines
+    vertex_count_flat_mercator: u32,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -36,7 +38,8 @@ pub struct GraticuleRenderResources {
 impl GraticuleRenderResources {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let verts = build_graticule_vertices();
-        let verts_flat = build_graticule_vertices_flat();
+        let verts_flat = build_graticule_vertices_flat(ViewProjection::Equirectangular);
+        let verts_flat_mercator = build_graticule_vertices_flat(ViewProjection::Mercator);
 
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("graticule.vertices"),
@@ -46,6 +49,11 @@ impl GraticuleRenderResources {
         let vertex_buffer_flat = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("graticule.vertices_flat"),
             contents: bytemuck::cast_slice(&verts_flat),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let vertex_buffer_flat_mercator = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("graticule.vertices_flat_mercator"),
+            contents: bytemuck::cast_slice(&verts_flat_mercator),
             usage: wgpu::BufferUsages::VERTEX,
         });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -132,6 +140,8 @@ impl GraticuleRenderResources {
             vertex_count: verts.len() as u32,
             vertex_buffer_flat,
             vertex_count_flat: verts_flat.len() as u32,
+            vertex_buffer_flat_mercator,
+            vertex_count_flat_mercator: verts_flat_mercator.len() as u32,
             uniform_buffer,
             bind_group,
         }
@@ -161,7 +171,8 @@ impl CallbackTrait for GraticuleRendererCallback {
         };
         let horizon = match self.view {
             ViewProjection::Globe => 1.0 / self.eye_distance.max(1.001), //geometric horizon constant; 1.001 to avoid division by 0
-            ViewProjection::Equirectangular => -1.0, //map positions have z = 0, so against eye_dir = +Z this keeps every line visible
+            //flat maps have z = 0, so against eye_dir = +Z this keeps every line visible
+            ViewProjection::Equirectangular | ViewProjection::Mercator => -1.0,
         };
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
@@ -183,6 +194,7 @@ impl CallbackTrait for GraticuleRendererCallback {
         let (buffer, count) = match self.view {
             ViewProjection::Globe => (&res.vertex_buffer, res.vertex_count),
             ViewProjection::Equirectangular => (&res.vertex_buffer_flat, res.vertex_count_flat),
+            ViewProjection::Mercator => (&res.vertex_buffer_flat_mercator, res.vertex_count_flat_mercator),
         };
         render_pass.set_vertex_buffer(0, buffer.slice(..));
         render_pass.draw(0..count, 0..1);
@@ -208,33 +220,44 @@ fn build_graticule_vertices() -> Vec<[f32; 3]> {
     verts
 }
 
-//2D map graticule: in equirectangular projection parallels and meridians are exact straight lines
-//includes x = +-PI edge meridians and y = +-PI/2 borders
-fn build_graticule_vertices_flat() -> Vec<[f32; 3]> {
+//2D map graticule for the given flat projection: parallels and meridians are exact straight lines (both equirectangular and Mercator keep meridians vertical and parallels horizontal). includes the x = +-PI edge meridians and the y = +-y_limit top/bottom borders
+//parallels sit at y = lat_to_y(lat); the y_limit border replaces the poles, which Mercator pushes to infinity
+fn build_graticule_vertices_flat(proj: ViewProjection) -> Vec<[f32; 3]> {
+    use crate::render::flat::{lat_to_y, map_y_limit, y_to_lat};
+    let y_limit = map_y_limit(proj) as f32;
+    //latitude of the map's top edge: 90 deg for equirectangular, ~85 deg for Mercator (drawn as the y_limit border below)
+    let edge_lat_deg = y_to_lat(map_y_limit(proj), proj).to_degrees().floor() as i32;
     let mut verts: Vec<[f32; 3]> = Vec::new();
     //one copy per wrap offset, so the grid is continuous however the window is centered (panning wraps in longitude)
     for dx in crate::render::flat::WRAP_OFFSETS {
         let dx = dx as f32;
-        //parallels (constant latitude), including the poles as the map's top/bottom border
-        let mut lat_deg = -90;
-        while lat_deg <= 90 {
-            let lat = (lat_deg as f64).to_radians() as f32;
-            verts.push([-PI as f32 + dx, lat, 0.0]);
-            verts.push([PI as f32 + dx, lat, 0.0]);
+        //interior parallels (constant latitude), strictly inside the map; the edge becomes the y_limit border
+        let mut lat_deg = -90 + LAT_STEP_DEG;
+        while lat_deg < 90 {
+            if lat_deg.abs() < edge_lat_deg {
+                let y = lat_to_y((lat_deg as f64).to_radians(), proj) as f32;
+                verts.push([-PI as f32 + dx, y, 0.0]);
+                verts.push([PI as f32 + dx, y, 0.0]);
+            }
             lat_deg += LAT_STEP_DEG;
         }
+        //the map's top/bottom border parallels at y = +-y_limit
+        verts.push([-PI as f32 + dx, -y_limit, 0.0]);
+        verts.push([PI as f32 + dx, -y_limit, 0.0]);
+        verts.push([-PI as f32 + dx, y_limit, 0.0]);
+        verts.push([PI as f32 + dx, y_limit, 0.0]);
         //meridians (constant longitude); the +-180 seam meridian comes from the neighboring copy's -180, so stop short of it
         let mut lon_deg = -180;
         while lon_deg < 180 {
             let lon = (lon_deg as f64).to_radians() as f32;
-            verts.push([lon + dx, -FRAC_PI_2 as f32, 0.0]);
-            verts.push([lon + dx, FRAC_PI_2 as f32, 0.0]);
+            verts.push([lon + dx, -y_limit, 0.0]);
+            verts.push([lon + dx, y_limit, 0.0]);
             lon_deg += LON_STEP_DEG;
         }
     }
     //the +PI edge of the rightmost copy has no neighbor to supply it
-    verts.push([(PI + TAU) as f32, -FRAC_PI_2 as f32, 0.0]);
-    verts.push([(PI + TAU) as f32, FRAC_PI_2 as f32, 0.0]);
+    verts.push([(PI + TAU) as f32, -y_limit, 0.0]);
+    verts.push([(PI + TAU) as f32, y_limit, 0.0]);
     verts
 }
 
@@ -252,6 +275,8 @@ fn push_curve(out: &mut Vec<[f32; 3]>, segments: u32, point: impl Fn(f64) -> gla
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::flat::{MERCATOR_Y_MAX, lat_to_y};
+    use std::f64::consts::FRAC_PI_2;
 
     #[test]
     fn graticule_vertices_are_on_unit_sphere() {
@@ -263,7 +288,7 @@ mod tests {
 
     #[test]
     fn flat_graticule_covers_all_wrap_copies() {
-        let verts = build_graticule_vertices_flat();
+        let verts = build_graticule_vertices_flat(ViewProjection::Equirectangular);
         assert!(verts.len().is_multiple_of(2), "line list comes in segment pairs");
         for v in &verts {
             assert!(v[0].abs() <= (PI + TAU) as f32 + 1e-6, "longitude within the wrapped copies: {}", v[0]);
@@ -276,5 +301,22 @@ mod tests {
         assert!(verts.iter().any(|v| near(v[1], FRAC_PI_2 as f32)) && verts.iter().any(|v| near(v[1], -FRAC_PI_2 as f32)));
         //the parallels are continuous across the whole wrapped range
         assert!(verts.iter().any(|v| near(v[0], (PI + TAU) as f32)) && verts.iter().any(|v| near(v[0], (-PI - TAU) as f32)));
+    }
+
+    #[test]
+    fn mercator_flat_graticule_stretches_parallels() {
+        let verts = build_graticule_vertices_flat(ViewProjection::Mercator);
+        assert!(verts.len().is_multiple_of(2), "line list comes in segment pairs");
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        for v in &verts {
+            assert!(v[1].abs() <= MERCATOR_Y_MAX as f32 + 1e-5, "y within the Mercator map: {}", v[1]);
+            assert_eq!(v[2], 0.0, "flat lines live in the z = 0 map plane");
+        }
+        //the +-y_max borders are present; the poles themselves (lat +-90) are not, since Mercator sends them to infinity
+        assert!(verts.iter().any(|v| near(v[1], MERCATOR_Y_MAX as f32)) && verts.iter().any(|v| near(v[1], -(MERCATOR_Y_MAX as f32))));
+        //a parallel sits at its projected y, above the raw latitude (e.g. 75 deg -> lat_to_y(75 deg) > 75 deg in radians)
+        let y75 = lat_to_y(75.0_f64.to_radians(), ViewProjection::Mercator) as f32;
+        assert!(y75 > 75.0_f32.to_radians(), "Mercator stretches the 75 deg parallel");
+        assert!(verts.iter().any(|v| near(v[1], y75)), "the 75 deg parallel sits at its projected y");
     }
 }

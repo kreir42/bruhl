@@ -1,5 +1,8 @@
 use crate::{
-    render::{Camera, Camera2D},
+    render::{
+        Camera, Camera2D,
+        flat::{map_y_limit, y_to_lat},
+    },
     sphere::{
         index::{EdgeIndex, VertexIndex},
         primitives::lat_lon_to_unit,
@@ -8,7 +11,6 @@ use crate::{
 };
 use eframe::egui;
 use glam::{DMat3, DVec3};
-use std::f64::consts::FRAC_PI_2;
 
 pub const DEFAULT_SNAP_RADIUS_RAD: f64 = 0.0025; //default snap tolerance
 pub const DEFAULT_SNAP_RADIUS_PX: f64 = 8.0; //pixel-based snap tolerance (egui points); the effective radius is max() of this (converted to radians) and the radian one
@@ -56,7 +58,7 @@ pub fn cursor_to_surface(cursor_in_rect: egui::Pos2, rect: egui::Rect, view: &Vi
     }
 }
 
-//invert the orthographic map window: cursor -> (lon, lat) -> unit vector
+//invert the orthographic map window: cursor -> map (lon, y) -> (lon, lat) -> unit vector
 //None above/below the map; longitude wraps, so any horizontal position is on the map
 fn cursor_to_map(cursor_in_rect: egui::Pos2, rect: egui::Rect, camera: &Camera2D) -> Option<SphereHit> {
     let width = rect.width() as f64;
@@ -70,12 +72,12 @@ fn cursor_to_map(cursor_in_rect: egui::Pos2, rect: egui::Rect, camera: &Camera2D
     let ndc_x = 2.0 * cx / width - 1.0; //[0, width] -> [-1, 1]
     let ndc_y = 1.0 - 2.0 * cy / height; //[0, height] -> [1, -1]
     let lon = camera.center_lon + ndc_x * camera.height * aspect / 2.0;
-    let lat = camera.center_lat + ndc_y * camera.height / 2.0;
-    if lat.abs() > FRAC_PI_2 {
+    let y = camera.center_y + ndc_y * camera.height / 2.0;
+    if y.abs() > map_y_limit(camera.projection) {
         return None;
     }
     Some(SphereHit {
-        point: lat_lon_to_unit(lat, lon),
+        point: lat_lon_to_unit(y_to_lat(y, camera.projection), lon),
     })
 }
 
@@ -140,6 +142,7 @@ pub fn pixel_radius_to_rad(cursor_in_rect: egui::Pos2, rect: egui::Rect, view: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::flat::ViewProjection;
     use crate::sphere::primitives::lat_lon_to_unit;
     use std::f64::consts::PI;
 
@@ -182,12 +185,35 @@ mod tests {
     fn flat_center_hits_camera_center() {
         let camera = Camera2D {
             center_lon: 0.4,
-            center_lat: -0.2,
+            center_y: -0.2,
             height: 1.0,
+            ..Camera2D::default()
         };
         let hit = cursor_to_surface(egui::pos2(50.0, 50.0), rect_100(), &ViewRef::Flat(&camera)).expect("center is on the map");
         let expected = lat_lon_to_unit(-0.2, 0.4);
         assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
+    }
+
+    #[test]
+    fn mercator_center_inverts_to_latitude() {
+        //in Mercator the camera's center_y is a projected coordinate, not a latitude
+        let center_y = crate::render::flat::lat_to_y(0.5, ViewProjection::Mercator);
+        let camera = Camera2D {
+            center_lon: 0.4,
+            center_y,
+            height: 0.2,
+            projection: ViewProjection::Mercator,
+        };
+        let hit = cursor_to_surface(egui::pos2(50.0, 50.0), rect_100(), &ViewRef::Flat(&camera)).expect("center is on the map");
+        let expected = lat_lon_to_unit(0.5, 0.4);
+        assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
+        //above the Mercator map edge there is no surface
+        let off = Camera2D {
+            center_y: map_y_limit(ViewProjection::Mercator) + 0.05,
+            height: 0.01,
+            ..camera
+        };
+        assert!(cursor_to_surface(egui::pos2(50.0, 50.0), rect_100(), &ViewRef::Flat(&off)).is_none());
     }
 
     #[test]
@@ -240,7 +266,7 @@ mod tests {
     fn flat_pixel_radius_is_latitude_correct() {
         //near the pole a horizontal pixel offset spans a tiny true angle; the vertical offset must dominate
         let camera = Camera2D {
-            center_lat: 1.48, //~84.8 deg
+            center_y: 1.48, //~84.8 deg
             height: 0.2,
             ..Camera2D::default()
         };

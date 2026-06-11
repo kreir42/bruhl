@@ -10,7 +10,7 @@ struct Uniforms {
     eye: vec3<f32>, //camera world position
     reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; same as graph.probe_offset() (epsilon/4), so the highlight uses the same reference as the CPU picking test
     highlight: vec4<f32>,
-    counts: vec4<u32>, //.x = number of cycles; .y = 1 if a face is selected (else 0); .z = view mode (0 = globe, 1 = flat); .w = bitcast f32 center longitude (flat mode)
+    counts: vec4<u32>, //.x = number of cycles; .y = 1 if a face is selected (else 0); .z = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .w = bitcast f32 center longitude (flat mode)
     cycles: array<vec4<u32>, MAX_CYCLES>, //.x = start index into points, .y = vertex count
     points: array<vec4<f32>, MAX_POINTS>, //.xyz = unit boundary vertex
 };
@@ -26,9 +26,18 @@ const SEGMENTS: u32 = 64u; //fan resolution, must match LIMB_SEGMENTS in globe.r
 const SAFETY: f32 = 1.01;  //enlarge the disk so its straight edges still cover the limb circle, must match LIMB_SAFETY in globe.rs
 const TAU: f32 = 6.2831853;
 const PI: f32 = 3.14159265;
+const MERCATOR_Y_MAX: f32 = PI; //the Mercator map's top/bottom edge in map-y; see flat.rs
+
+//flat map y half-extent for the view mode: PI/2 for equirectangular, MERCATOR_Y_MAX for Mercator
+fn flat_half_height(mode: u32) -> f32 {
+    if mode == 2u {
+        return MERCATOR_Y_MAX;
+    }
+    return PI / 2.0;
+}
 
 //in flat mode the first 6 vertices form a quad covering one full map period centered on the camera; the rest of the fan degenerates to a point (see globe.wgsl)
-fn flat_map_vertex(vi: u32, center_lon: f32) -> vec3<f32> {
+fn flat_map_vertex(vi: u32, center_lon: f32, half_h: f32) -> vec3<f32> {
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
@@ -37,16 +46,16 @@ fn flat_map_vertex(vi: u32, center_lon: f32) -> vec3<f32> {
         return vec3<f32>(center_lon, 0.0, 0.0);
     }
     let c = corners[vi];
-    return vec3<f32>(center_lon + c.x * PI, c.y * PI / 2.0, 0.0);
+    return vec3<f32>(center_lon + c.x * PI, c.y * half_h, 0.0);
 }
 
 //emit a camera-facing fan disk sized to the unit sphere's silhouette, so the rasterizer generates fragments exactly over the sphere's screen footprint. no vertex buffer: positions come from the vertex index. see globe.wgsl for the limb-circle derivation; fs_main ray-casts the analytic sphere, so only this disk's screen coverage matters
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
-    if u.counts.z == 1u {
+    if u.counts.z != 0u {
         var out: VsOut;
-        let pos = flat_map_vertex(vi, bitcast<f32>(u.counts.w));
+        let pos = flat_map_vertex(vi, bitcast<f32>(u.counts.w), flat_half_height(u.counts.z));
         out.clip = u.view_proj * vec4<f32>(pos, 1.0);
         out.world_pos = pos;
         return out;
@@ -164,11 +173,14 @@ fn is_filament(start: u32, count: u32) -> bool {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var p: vec3<f32>;
-    if u.counts.z == 1u {
-        //flat map: the fragment's map-plane position is (lon, lat); rebuild the unit-sphere point the membership test runs on
-        //coordinate convention: +Y north, (lat=0,lon=0) at +X, east is -Z
+    if u.counts.z != 0u {
+        //flat map: the fragment's map-plane position is (lon, y); rebuild the unit-sphere point the membership test runs on
+        //coordinate convention: +Y north, (lat=0,lon=0) at +X, east is -Z. Mercator stores y = asinh(tan(lat)), inverted by the Gudermannian (see https://en.wikipedia.org/wiki/Gudermannian_function)
         let lon = in.world_pos.x;
-        let lat = in.world_pos.y;
+        var lat = in.world_pos.y;
+        if u.counts.z == 2u {
+            lat = atan(sinh(in.world_pos.y));
+        }
         p = vec3<f32>(cos(lat) * cos(lon), sin(lat), -cos(lat) * sin(lon));
     } else {
         //the proxy disk is flat, so its rasterized position isn't on the true sphere

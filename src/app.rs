@@ -8,7 +8,8 @@ use crate::{
     render::{
         ArcRenderResources, ArcRendererCallback, BackgroundRenderResources, BackgroundRendererCallback, Camera, Camera2D, DecodedImage,
         FacesRenderResources, FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources,
-        GraticuleRendererCallback, VertexRenderResources, VertexRendererCallback, ViewProjection, arcs, faces, globe::default_light_dir, vertices,
+        GraticuleRendererCallback, VertexRenderResources, VertexRendererCallback, ViewProjection, arcs, faces, flat, globe::default_light_dir,
+        vertices,
     },
     sphere::primitives::unit_to_lat_lon,
     ui,
@@ -300,6 +301,21 @@ impl GlobeTilerApp {
         }
     }
 
+    //after the projection changes, re-express the 2D camera's vertical center in the new flat projection's map-y units so the same latitude stays centered
+    fn sync_flat_camera_projection(&mut self) {
+        let new_proj = match self.view {
+            ViewProjection::Globe => return,
+            proj => proj,
+        };
+        let old_proj = self.camera_2d.projection;
+        if old_proj == new_proj {
+            return;
+        }
+        let lat = flat::y_to_lat(self.camera_2d.center_y, old_proj);
+        self.camera_2d.center_y = flat::lat_to_y(lat, new_proj);
+        self.camera_2d.projection = new_proj;
+    }
+
     //right-side panel. the Background section shows an "Add image…" button until an image is loaded, then its config controls.
     //scrolls vertically with a scrollbar when its content is taller than the window.
     //returns true when the user asked to add a background image this frame.
@@ -310,13 +326,13 @@ impl GlobeTilerApp {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.heading("Projection");
                 ui.separator();
-                let view_response = ui.radio_value(&mut self.view, ViewProjection::Globe, "3D globe").union(ui.radio_value(
-                    &mut self.view,
-                    ViewProjection::Equirectangular,
-                    "2D equirectangular",
-                ));
+                let view_response = ui
+                    .radio_value(&mut self.view, ViewProjection::Globe, "3D globe")
+                    .union(ui.radio_value(&mut self.view, ViewProjection::Equirectangular, "2D equirectangular"))
+                    .union(ui.radio_value(&mut self.view, ViewProjection::Mercator, "2D Mercator"));
                 if view_response.changed() {
                     self.view_changed = true; //static geometry buffers hold the other projection's positions: rebuild
+                    self.sync_flat_camera_projection();
                 }
                 ui.add_space(12.0);
                 ui.heading("Background");
@@ -437,7 +453,7 @@ impl eframe::App for GlobeTilerApp {
             //the active view's cursor mapping; dropped before the camera mutations below
             let view_ref = match self.view {
                 ViewProjection::Globe => ViewRef::Globe(&self.camera),
-                ViewProjection::Equirectangular => ViewRef::Flat(&self.camera_2d),
+                ViewProjection::Equirectangular | ViewProjection::Mercator => ViewRef::Flat(&self.camera_2d),
             };
             self.last_hit = cursor.and_then(|p| cursor_to_surface(p, rect, &view_ref));
             //effective snap radius: the larger of the fixed radian tolerance and the pixel radius converted to radians at the cursor
@@ -480,11 +496,11 @@ impl eframe::App for GlobeTilerApp {
                         self.camera.pitch += delta.y as f64 * rad_per_pixel;
                         self.camera.pitch = self.camera.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
                     }
-                    ViewProjection::Equirectangular => {
-                        //pan: the map follows the cursor, so the view center moves opposite the horizontal drag and with the vertical one (screen y points down)
-                        let rad_per_pixel = self.camera_2d.height / rect.height() as f64;
-                        self.camera_2d.center_lon -= delta.x as f64 * rad_per_pixel;
-                        self.camera_2d.center_lat += delta.y as f64 * rad_per_pixel;
+                    ViewProjection::Equirectangular | ViewProjection::Mercator => {
+                        //pan: the map follows the cursor, so the view center moves opposite the horizontal drag and with the vertical one (screen y points down). pan is uniform in map-y
+                        let units_per_pixel = self.camera_2d.height / rect.height() as f64;
+                        self.camera_2d.center_lon -= delta.x as f64 * units_per_pixel;
+                        self.camera_2d.center_y += delta.y as f64 * units_per_pixel;
                         self.camera_2d.clamp(aspect);
                     }
                 }
@@ -496,7 +512,7 @@ impl eframe::App for GlobeTilerApp {
                     let factor = (-scroll_y * ZOOM_SENSITIVITY).exp();
                     match self.view {
                         ViewProjection::Globe => self.camera.distance = (self.camera.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE),
-                        ViewProjection::Equirectangular => {
+                        ViewProjection::Equirectangular | ViewProjection::Mercator => {
                             self.camera_2d.height *= factor;
                             self.camera_2d.clamp(aspect);
                         }
@@ -577,7 +593,7 @@ impl eframe::App for GlobeTilerApp {
                         0.0,
                     )
                 }
-                ViewProjection::Equirectangular => (
+                ViewProjection::Equirectangular | ViewProjection::Mercator => (
                     //in the flat view there is no far side: eye_dir = +Z against z = 0 map positions and horizon = -1 keep every visibility test positive
                     self.camera_2d.view_proj_f32(aspect),
                     glam::Vec3::ZERO,

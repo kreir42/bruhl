@@ -19,7 +19,7 @@ struct Uniforms {
     eye: [f32; 3],         //camera world position
     reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; equals graph.probe_offset() (epsilon/4)
     highlight: [f32; 4],
-    counts: [u32; 4], //.0 = number of cycles; .1 = 1 if a face is selected (else 0); .2 = view mode (0 = globe, 1 = flat); .3 = padding
+    counts: [u32; 4], //.0 = number of cycles; .1 = 1 if a face is selected (else 0); .2 = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .3 = padding
     cycles: [[u32; 4]; MAX_CYCLES], //.0 = start index into points, .1 = vertex count
     points: [[f32; 4]; MAX_POINTS], //.012 = unit boundary vertex
 }

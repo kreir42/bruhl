@@ -17,7 +17,7 @@ pub struct DecodedImage {
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     eye: [f32; 3],
-    mode: u32, //0 = 3D globe, 1 = 2D equirectangular map
+    mode: u32, //0 = 3D globe, 1 = equirectangular, 2 = Mercator
     top_lat: f32,
     bottom_lat: f32,
     lon_offset: f32,

@@ -236,7 +236,7 @@ fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32; 4], view:
                     color,
                 });
             }
-            ViewProjection::Equirectangular => match split_chord(seg[0], seg[1]) {
+            ViewProjection::Equirectangular | ViewProjection::Mercator => match split_chord(seg[0], seg[1], view) {
                 FlatChord::One(s) => push_flat_segment(out, s, color),
                 FlatChord::Two(s0, s1) => {
                     push_flat_segment(out, s0, color);

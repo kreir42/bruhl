@@ -15,7 +15,7 @@ pub const LIMB_VERTEX_COUNT: u32 = LIMB_SEGMENTS * 3; //triangle-list fan: one t
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     light_dir: [f32; 3],
-    mode: u32,       //0 = 3D globe, 1 = 2D equirectangular map
+    mode: u32,       //0 = 3D globe, 1 = equirectangular, 2 = Mercator
     eye: [f32; 3],   //camera world position
     center_lon: f32, //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
 }

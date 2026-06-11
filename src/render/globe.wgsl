@@ -1,7 +1,7 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
     light_dir: vec3<f32>,
-    mode: u32,       //0 = 3D globe, 1 = 2D equirectangular map
+    mode: u32,       //0 = 3D globe, 1 = equirectangular, 2 = Mercator
     eye: vec3<f32>,  //camera world position
     center_lon: f32, //flat mode: the 2D camera's center longitude, so the map quad follows the wrapped pan
 };
@@ -17,9 +17,18 @@ const SEGMENTS: u32 = 64u; //fan resolution; must match LIMB_SEGMENTS in globe.r
 const SAFETY: f32 = 1.01;  //enlarge the disk so its straight edges still cover the limb circle; must match LIMB_SAFETY in globe.rs
 const TAU: f32 = 6.2831853;
 const PI: f32 = 3.14159265;
+const MERCATOR_Y_MAX: f32 = PI; //the Mercator map's top/bottom edge in map-y; see flat.rs
+
+//flat map y half-extent for the projection: PI/2 for equirectangular, MERCATOR_Y_MAX for Mercator
+fn flat_half_height(mode: u32) -> f32 {
+    if mode == 2u {
+        return MERCATOR_Y_MAX;
+    }
+    return PI / 2.0;
+}
 
 //in flat mode the first 6 vertices form a quad covering one full map period centered on the camera; the visible width is capped at one period, so this always fills the window horizontally. the rest of the fan degenerates to a point
-fn flat_map_vertex(vi: u32, center_lon: f32) -> vec3<f32> {
+fn flat_map_vertex(vi: u32, center_lon: f32, half_h: f32) -> vec3<f32> {
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
@@ -28,23 +37,15 @@ fn flat_map_vertex(vi: u32, center_lon: f32) -> vec3<f32> {
         return vec3<f32>(center_lon, 0.0, 0.0);
     }
     let c = corners[vi];
-    return vec3<f32>(center_lon + c.x * PI, c.y * PI / 2.0, 0.0);
-}
-
-//recover the surface point of a flat-map fragment: the map plane position is (lon, lat) directly
-fn flat_surface_point(world_pos: vec3<f32>) -> vec3<f32> {
-    let lon = world_pos.x;
-    let lat = world_pos.y;
-    //coordinate convention: +Y north, (lat=0,lon=0) at +X, east is -Z
-    return vec3<f32>(cos(lat) * cos(lon), sin(lat), -cos(lat) * sin(lon));
+    return vec3<f32>(center_lon + c.x * PI, c.y * half_h, 0.0);
 }
 
 //emit a camera-facing fan disk sized to the unit sphere's silhouette, so the rasterizer generates fragments exactly over the sphere's screen footprint. no vertex buffer: positions come from the vertex index. the limb of a unit sphere seen from distance d lies in the plane at distance 1/d from the center with radius sqrt(1 - 1/d^2); fs_main ray-casts the analytic sphere, so only this disk's screen coverage matters
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
-    if u.mode == 1u {
+    if u.mode != 0u {
         var out: VsOut;
-        let pos = flat_map_vertex(vi, u.center_lon);
+        let pos = flat_map_vertex(vi, u.center_lon, flat_half_height(u.mode));
         out.clip_pos = u.view_proj * vec4<f32>(pos, 1.0);
         out.world_pos = pos;
         return out;
@@ -78,7 +79,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ambient = 0.18;
     let base = vec3<f32>(0.22, 0.38, 0.62); //blue
-    if u.mode == 1u {
+    if u.mode != 0u {
         //flat map: an even, fully lit tone
         return vec4<f32>(base * (ambient + 0.85), 1.0);
     }

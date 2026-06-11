@@ -36,8 +36,8 @@ fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4],
             color,
             radius,
         }),
-        ViewProjection::Equirectangular => {
-            let m = unit_to_map(center);
+        ViewProjection::Equirectangular | ViewProjection::Mercator => {
+            let m = unit_to_map(center, view);
             for dx in crate::render::flat::WRAP_OFFSETS {
                 out.push(VertexInstance {
                     center: [(m.x + dx) as f32, m.y as f32, 0.0],
