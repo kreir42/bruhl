@@ -32,11 +32,6 @@ pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) -> Option<MenuAction
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Set Background Image…").clicked() {
-                    action = Some(MenuAction::SetBackground);
-                    ui.close();
-                }
-                ui.separator();
                 if ui.button("Exit").clicked() {
                     action = Some(MenuAction::Exit);
                     ui.close();

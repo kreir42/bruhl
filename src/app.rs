@@ -294,37 +294,51 @@ impl GlobeTilerApp {
         }
     }
 
-    //right-side panel for the background reference image: visibility toggle, wrap config, and removal. shown only while an image is loaded
-    fn show_background_panel(&mut self, ui: &mut egui::Ui) {
-        if self.background.is_none() {
-            return;
-        }
+    //right-side panel. the Background section shows an "Add image…" button until an image is loaded, then its config controls.
+    //scrolls vertically with a scrollbar when its content is taller than the window.
+    //returns true when the user asked to add a background image this frame.
+    fn show_right_panel(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut add_background = false;
         let mut remove = false;
-        egui::Panel::right("background_panel").resizable(false).show_inside(ui, |ui| {
-            ui.heading("Background");
-            ui.checkbox(&mut self.show_background, "Show background");
-            ui.separator();
-            if let Some(bg) = &mut self.background {
-                let cfg = &mut bg.source.config;
-                let Projection::Equirectangular = cfg.projection;
-                egui::ComboBox::from_label("Projection")
-                    .selected_text("Equirectangular")
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut cfg.projection, Projection::Equirectangular, "Equirectangular");
-                    });
-                ui.add(egui::Slider::new(&mut cfg.top_lat_deg, -90.0..=90.0).text("Top latitude °"));
-                ui.add(egui::Slider::new(&mut cfg.bottom_lat_deg, -90.0..=90.0).text("Bottom latitude °"));
-                ui.add(egui::Slider::new(&mut cfg.lon_offset_deg, -180.0..=180.0).text("Longitude offset °"));
-            }
-            ui.separator();
-            if ui.button("Remove background").clicked() {
-                remove = true;
-            }
+        egui::Panel::right("right_panel").resizable(false).show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.heading("Projection");
+                ui.separator();
+
+                ui.add_space(12.0);
+                ui.heading("Background");
+                match &mut self.background {
+                    None => {
+                        if ui.button("Add image…").clicked() {
+                            add_background = true;
+                        }
+                    }
+                    Some(bg) => {
+                        ui.checkbox(&mut self.show_background, "Show background");
+                        ui.separator();
+                        let cfg = &mut bg.source.config;
+                        let Projection::Equirectangular = cfg.projection;
+                        egui::ComboBox::from_label("Projection")
+                            .selected_text("Equirectangular")
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut cfg.projection, Projection::Equirectangular, "Equirectangular");
+                            });
+                        ui.add(egui::Slider::new(&mut cfg.top_lat_deg, -90.0..=90.0).text("Top latitude °"));
+                        ui.add(egui::Slider::new(&mut cfg.bottom_lat_deg, -90.0..=90.0).text("Bottom latitude °"));
+                        ui.add(egui::Slider::new(&mut cfg.lon_offset_deg, -180.0..=180.0).text("Longitude offset °"));
+                        ui.separator();
+                        if ui.button("Remove background").clicked() {
+                            remove = true;
+                        }
+                    }
+                }
+            });
         });
         if remove {
             self.background = None;
             self.show_background = false;
         }
+        add_background
     }
 
     //centered modal surfacing a user-facing error; dismissed with OK / Esc / backdrop
@@ -390,8 +404,10 @@ impl eframe::App for GlobeTilerApp {
             }
         });
 
-        //background image panel on the right
-        self.show_background_panel(ui);
+        //right-side panel
+        if self.show_right_panel(ui) {
+            self.handle_menu_action(ui.ctx(), MenuAction::SetBackground);
+        }
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
