@@ -1,14 +1,14 @@
 use crate::{
     editor::{Editor, Tool},
-    input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, cursor_to_sphere, pixel_radius_to_rad, resolve_snap},
+    input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, ViewRef, cursor_to_surface, pixel_radius_to_rad, resolve_snap},
     io::{
         export::{GeoJsonExportOptions, export_geojson},
         project::{self, BackgroundConfig, BackgroundImage, Projection},
     },
     render::{
-        ArcRenderResources, ArcRendererCallback, BackgroundRenderResources, BackgroundRendererCallback, Camera, DecodedImage, FacesRenderResources,
-        FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources, GraticuleRendererCallback,
-        VertexRenderResources, VertexRendererCallback, arcs, faces, globe::default_light_dir, vertices,
+        ArcRenderResources, ArcRendererCallback, BackgroundRenderResources, BackgroundRendererCallback, Camera, Camera2D, DecodedImage,
+        FacesRenderResources, FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources,
+        GraticuleRendererCallback, VertexRenderResources, VertexRendererCallback, ViewProjection, arcs, faces, globe::default_light_dir, vertices,
     },
     sphere::primitives::unit_to_lat_lon,
     ui,
@@ -49,6 +49,9 @@ struct BackgroundState {
 pub struct GlobeTilerApp {
     editor: Editor,
     camera: Camera,
+    camera_2d: Camera2D,
+    view: ViewProjection, //which projection the viewport uses
+    view_changed: bool,   //the chooser switched this frame: force a static-buffer rebuild
     last_hit: Option<SphereHit>,
     show_graticule: bool,
     drag: DragKind,
@@ -112,6 +115,9 @@ impl GlobeTilerApp {
         Self {
             editor: Editor::new(),
             camera: Camera::default(),
+            camera_2d: Camera2D::default(),
+            view: ViewProjection::default(),
+            view_changed: false,
             last_hit: None,
             show_graticule: true,
             drag: DragKind::None,
@@ -304,7 +310,14 @@ impl GlobeTilerApp {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.heading("Projection");
                 ui.separator();
-
+                let view_response = ui.radio_value(&mut self.view, ViewProjection::Globe, "3D globe").union(ui.radio_value(
+                    &mut self.view,
+                    ViewProjection::Equirectangular,
+                    "2D equirectangular",
+                ));
+                if view_response.changed() {
+                    self.view_changed = true; //static geometry buffers hold the other projection's positions: rebuild
+                }
                 ui.add_space(12.0);
                 ui.heading("Background");
                 match &mut self.background {
@@ -318,7 +331,7 @@ impl GlobeTilerApp {
                         ui.separator();
                         let cfg = &mut bg.source.config;
                         let Projection::Equirectangular = cfg.projection;
-                        egui::ComboBox::from_label("Projection")
+                        egui::ComboBox::from_label("Image projection")
                             .selected_text("Equirectangular")
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut cfg.projection, Projection::Equirectangular, "Equirectangular");
@@ -413,11 +426,23 @@ impl eframe::App for GlobeTilerApp {
             let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
             let rect = response.rect;
             painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(8, 10, 16)); //dark background
+            let aspect = if rect.height() > 0.0 {
+                (rect.width() / rect.height()) as f64
+            } else {
+                1.0
+            };
+            //re-clamp every frame: a viewport resize must not widen the 2D window past one map period; TODO remove this limitation
+            self.camera_2d.clamp(aspect);
             let cursor = response.hover_pos();
-            self.last_hit = cursor.and_then(|p| cursor_to_sphere(p, rect, &self.camera));
+            //the active view's cursor mapping; dropped before the camera mutations below
+            let view_ref = match self.view {
+                ViewProjection::Globe => ViewRef::Globe(&self.camera),
+                ViewProjection::Equirectangular => ViewRef::Flat(&self.camera_2d),
+            };
+            self.last_hit = cursor.and_then(|p| cursor_to_surface(p, rect, &view_ref));
             //effective snap radius: the larger of the fixed radian tolerance and the pixel radius converted to radians at the cursor
             let snap_radius = cursor
-                .and_then(|p| pixel_radius_to_rad(p, rect, &self.camera, DEFAULT_SNAP_RADIUS_PX))
+                .and_then(|p| pixel_radius_to_rad(p, rect, &view_ref, DEFAULT_SNAP_RADIUS_PX))
                 .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
             let tool = self.editor.tool;
             let ctrl = ui.input(|i| i.modifiers.ctrl);
@@ -426,8 +451,8 @@ impl eframe::App for GlobeTilerApp {
                 let grab = (tool == Tool::Move)
                     .then(|| {
                         let p = ui.input(|i| i.pointer.press_origin())?;
-                        let hit = cursor_to_sphere(p, rect, &self.camera)?;
-                        let r = pixel_radius_to_rad(p, rect, &self.camera, DEFAULT_SNAP_RADIUS_PX)
+                        let hit = cursor_to_surface(p, rect, &view_ref)?;
+                        let r = pixel_radius_to_rad(p, rect, &view_ref, DEFAULT_SNAP_RADIUS_PX)
                             .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
                         self.editor.move_hover_candidate(hit.point, r)
                     })
@@ -444,21 +469,38 @@ impl eframe::App for GlobeTilerApp {
                 self.editor.escape();
                 self.drag = DragKind::Cancelled;
             }
-            //left-drag rotates the camera (orbit gestures only). scale so the surface point under the cursor roughly tracks it
+            //left-drag rotates the 3D camera or pans the 2D map. scale so the surface point under the cursor roughly tracks it
             if self.drag == DragKind::Orbit && response.dragged_by(egui::PointerButton::Primary) {
                 let delta = response.drag_delta();
-                let surface_dist = (self.camera.distance - 1.0).max(0.0);
-                let rad_per_pixel = 2.0 * surface_dist * (self.camera.fov_y_rad * 0.5).tan() / rect.height() as f64;
-                self.camera.yaw += delta.x as f64 * rad_per_pixel;
-                self.camera.pitch += delta.y as f64 * rad_per_pixel;
-                self.camera.pitch = self.camera.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+                match self.view {
+                    ViewProjection::Globe => {
+                        let surface_dist = (self.camera.distance - 1.0).max(0.0);
+                        let rad_per_pixel = 2.0 * surface_dist * (self.camera.fov_y_rad * 0.5).tan() / rect.height() as f64;
+                        self.camera.yaw += delta.x as f64 * rad_per_pixel;
+                        self.camera.pitch += delta.y as f64 * rad_per_pixel;
+                        self.camera.pitch = self.camera.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+                    }
+                    ViewProjection::Equirectangular => {
+                        //pan: the map follows the cursor, so the view center moves opposite the horizontal drag and with the vertical one (screen y points down)
+                        let rad_per_pixel = self.camera_2d.height / rect.height() as f64;
+                        self.camera_2d.center_lon -= delta.x as f64 * rad_per_pixel;
+                        self.camera_2d.center_lat += delta.y as f64 * rad_per_pixel;
+                        self.camera_2d.clamp(aspect);
+                    }
+                }
             }
             //scroll zooms, including mid-drag so the user can zoom while moving a vertex
             if response.hovered() || self.drag != DragKind::None {
                 let scroll_y = ui.input(|i| i.smooth_scroll_delta.y) as f64;
                 if scroll_y != 0.0 {
                     let factor = (-scroll_y * ZOOM_SENSITIVITY).exp();
-                    self.camera.distance = (self.camera.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
+                    match self.view {
+                        ViewProjection::Globe => self.camera.distance = (self.camera.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE),
+                        ViewProjection::Equirectangular => {
+                            self.camera_2d.height *= factor;
+                            self.camera_2d.clamp(aspect);
+                        }
+                    }
                 }
             }
             //resolve what the cursor is snapped to this frame, per tool and gesture phase
@@ -510,10 +552,10 @@ impl eframe::App for GlobeTilerApp {
                     .map_or((None, Vec::new()), |p| (p.ghost_vertex.map(|v| (v, p.vertex_valid)), p.ghost_arcs)),
                 _ => (None, Vec::new()),
             };
-            //rebuild the static geometry buffers only when the graph changed
-            let dirty = self.editor.take_geometry_dirty();
-            let arc_static_upload = dirty.then(|| arcs::build_static(&self.editor.graph));
-            let vertex_static_upload = dirty.then(|| vertices::build_static(&self.editor.graph));
+            //rebuild the static geometry buffers only when the graph changed or the projection switched (always consume the editor flag)
+            let dirty = self.editor.take_geometry_dirty() | std::mem::take(&mut self.view_changed);
+            let arc_static_upload = dirty.then(|| arcs::build_static(&self.editor.graph, self.view));
+            let vertex_static_upload = dirty.then(|| vertices::build_static(&self.editor.graph, self.view));
             if let Some(v) = &arc_static_upload {
                 self.arc_static_count = v.len() as u32;
             }
@@ -521,18 +563,29 @@ impl eframe::App for GlobeTilerApp {
                 self.vertex_static_count = v.len() as u32;
             }
             let (face_points, face_cycles, face_selected) = faces::build_highlight(&self.editor.graph, self.editor.selected_face);
-            let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs);
-            let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex);
+            let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs, self.view);
+            let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex, self.view);
             //camera-derived shared uniforms
-            let aspect = if rect.height() > 0.0 {
-                (rect.width() / rect.height()) as f64
-            } else {
-                1.0
+            let (view_proj, eye, eye_dir, horizon, center_lon) = match self.view {
+                ViewProjection::Globe => {
+                    let eye = self.camera.eye_f32();
+                    (
+                        self.camera.view_proj_f32(aspect),
+                        eye,
+                        eye.normalize(),
+                        1.0 / eye.length().max(1.001),
+                        0.0,
+                    )
+                }
+                ViewProjection::Equirectangular => (
+                    //in the flat view there is no far side: eye_dir = +Z against z = 0 map positions and horizon = -1 keep every visibility test positive
+                    self.camera_2d.view_proj_f32(aspect),
+                    glam::Vec3::ZERO,
+                    glam::Vec3::Z,
+                    -1.0,
+                    self.camera_2d.center_lon as f32,
+                ),
             };
-            let view_proj = self.camera.view_proj_f32(aspect);
-            let eye = self.camera.eye_f32();
-            let eye_dir = eye.normalize();
-            let horizon = 1.0 / eye.length().max(1.001);
             let ppp = ui.ctx().pixels_per_point();
             let viewport = glam::Vec2::new(rect.width() * ppp, rect.height() * ppp);
             //the shaded globe always draws first; then the face highlight, graticule, edges, and vertex sprites on top
@@ -542,6 +595,8 @@ impl eframe::App for GlobeTilerApp {
                     view_proj,
                     light_dir: default_light_dir(&self.camera),
                     eye,
+                    view: self.view,
+                    center_lon,
                 },
             ));
             //the wrapped reference image, when enabled, composites over the globe; fragments outside its latitude band are discarded so the globe shows there
@@ -559,6 +614,8 @@ impl eframe::App for GlobeTilerApp {
                         bottom_lat,
                         lon_offset: cfg.lon_offset_deg.to_radians() as f32,
                         image: bg.rgba.clone(),
+                        view: self.view,
+                        center_lon,
                     },
                 ));
             }
@@ -572,6 +629,8 @@ impl eframe::App for GlobeTilerApp {
                     selected: face_selected,
                     points: face_points,
                     cycles: face_cycles,
+                    view: self.view,
+                    center_lon,
                 },
             ));
             if self.show_graticule {
@@ -582,6 +641,7 @@ impl eframe::App for GlobeTilerApp {
                         eye_dir,
                         eye_distance: eye.length(),
                         color: GRATICULE_COLOR,
+                        view: self.view,
                     },
                 ));
             }

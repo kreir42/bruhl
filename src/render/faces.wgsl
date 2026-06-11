@@ -10,7 +10,7 @@ struct Uniforms {
     eye: vec3<f32>, //camera world position
     reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; same as graph.probe_offset() (epsilon/4), so the highlight uses the same reference as the CPU picking test
     highlight: vec4<f32>,
-    counts: vec4<u32>, //.x = number of cycles; .y = 1 if a face is selected (else 0); rest is padding to 16 bytes
+    counts: vec4<u32>, //.x = number of cycles; .y = 1 if a face is selected (else 0); .z = view mode (0 = globe, 1 = flat); .w = bitcast f32 center longitude (flat mode)
     cycles: array<vec4<u32>, MAX_CYCLES>, //.x = start index into points, .y = vertex count
     points: array<vec4<f32>, MAX_POINTS>, //.xyz = unit boundary vertex
 };
@@ -25,11 +25,32 @@ struct VsOut {
 const SEGMENTS: u32 = 64u; //fan resolution, must match LIMB_SEGMENTS in globe.rs
 const SAFETY: f32 = 1.01;  //enlarge the disk so its straight edges still cover the limb circle, must match LIMB_SAFETY in globe.rs
 const TAU: f32 = 6.2831853;
+const PI: f32 = 3.14159265;
+
+//in flat mode the first 6 vertices form a quad covering one full map period centered on the camera; the rest of the fan degenerates to a point (see globe.wgsl)
+fn flat_map_vertex(vi: u32, center_lon: f32) -> vec3<f32> {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    if vi >= 6u {
+        return vec3<f32>(center_lon, 0.0, 0.0);
+    }
+    let c = corners[vi];
+    return vec3<f32>(center_lon + c.x * PI, c.y * PI / 2.0, 0.0);
+}
 
 //emit a camera-facing fan disk sized to the unit sphere's silhouette, so the rasterizer generates fragments exactly over the sphere's screen footprint. no vertex buffer: positions come from the vertex index. see globe.wgsl for the limb-circle derivation; fs_main ray-casts the analytic sphere, so only this disk's screen coverage matters
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    if u.counts.z == 1u {
+        var out: VsOut;
+        let pos = flat_map_vertex(vi, bitcast<f32>(u.counts.w));
+        out.clip = u.view_proj * vec4<f32>(pos, 1.0);
+        out.world_pos = pos;
+        return out;
+    }
     let d = length(u.eye);
     let dir = u.eye / d; //unit, center -> eye; the disk's normal
     let center = dir * (1.0 / d);
@@ -142,16 +163,25 @@ fn is_filament(start: u32, count: u32) -> bool {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    //the proxy disk is flat, so its rasterized position isn't on the true sphere
-    //ray-cast the analytic unit sphere along this pixel's view ray instead, so the highlight boundary lands at radius 1 exactly
-    let rd = normalize(in.world_pos - u.eye);
-    let b = dot(u.eye, rd);
-    let c = dot(u.eye, u.eye) - 1.0;
-    let disc = b * b - c;
-    if disc < 0.0 {
-        discard; //ray misses the sphere
+    var p: vec3<f32>;
+    if u.counts.z == 1u {
+        //flat map: the fragment's map-plane position is (lon, lat); rebuild the unit-sphere point the membership test runs on
+        //coordinate convention: +Y north, (lat=0,lon=0) at +X, east is -Z
+        let lon = in.world_pos.x;
+        let lat = in.world_pos.y;
+        p = vec3<f32>(cos(lat) * cos(lon), sin(lat), -cos(lat) * sin(lon));
+    } else {
+        //the proxy disk is flat, so its rasterized position isn't on the true sphere
+        //ray-cast the analytic unit sphere along this pixel's view ray instead, so the highlight boundary lands at radius 1 exactly
+        let rd = normalize(in.world_pos - u.eye);
+        let b = dot(u.eye, rd);
+        let c = dot(u.eye, u.eye) - 1.0;
+        let disc = b * b - c;
+        if disc < 0.0 {
+            discard; //ray misses the sphere
+        }
+        p = u.eye - rd * (b + sqrt(disc)); //nearest intersection: the visible front-facing surface point, already unit length
     }
-    let p = u.eye - rd * (b + sqrt(disc)); //nearest intersection: the visible front-facing surface point, already unit length
     if u.counts.y == 0u {
         discard; //no face selected
     }

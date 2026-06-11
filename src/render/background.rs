@@ -1,4 +1,4 @@
-use super::globe::LIMB_VERTEX_COUNT;
+use super::{ViewProjection, globe::LIMB_VERTEX_COUNT};
 use bytemuck::{Pod, Zeroable};
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackTrait, ScreenDescriptor};
@@ -17,11 +17,11 @@ pub struct DecodedImage {
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     eye: [f32; 3],
-    _pad0: f32,
+    mode: u32, //0 = 3D globe, 1 = 2D equirectangular map
     top_lat: f32,
     bottom_lat: f32,
     lon_offset: f32,
-    _pad1: f32,
+    center_lon: f32, //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
 }
 
 //the texture currently on the GPU; Arc identity tracks whether re-upload is needed
@@ -209,6 +209,8 @@ pub struct BackgroundRendererCallback {
     pub bottom_lat: f32,
     pub lon_offset: f32,
     pub image: Arc<DecodedImage>,
+    pub view: ViewProjection,
+    pub center_lon: f32, //flat mode only
 }
 
 impl CallbackTrait for BackgroundRendererCallback {
@@ -226,11 +228,11 @@ impl CallbackTrait for BackgroundRendererCallback {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye: self.eye.into(),
-            _pad0: 0.0,
+            mode: self.view as u32,
             top_lat: self.top_lat,
             bottom_lat: self.bottom_lat,
             lon_offset: self.lon_offset,
-            _pad1: 0.0,
+            center_lon: self.center_lon,
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

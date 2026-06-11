@@ -1,5 +1,5 @@
 use crate::{
-    render::globe::LIMB_VERTEX_COUNT,
+    render::{flat::ViewProjection, globe::LIMB_VERTEX_COUNT},
     topo::graph::{FaceId, Graph},
 };
 use bytemuck::{Pod, Zeroable};
@@ -19,7 +19,7 @@ struct Uniforms {
     eye: [f32; 3],         //camera world position
     reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; equals graph.probe_offset() (epsilon/4)
     highlight: [f32; 4],
-    counts: [u32; 4],               //.0 = number of cycles; .1 = 1 if a face is selected (else 0); rest is padding to 16 bytes
+    counts: [u32; 4], //.0 = number of cycles; .1 = 1 if a face is selected (else 0); .2 = view mode (0 = globe, 1 = flat); .3 = padding
     cycles: [[u32; 4]; MAX_CYCLES], //.0 = start index into points, .1 = vertex count
     points: [[f32; 4]; MAX_POINTS], //.012 = unit boundary vertex
 }
@@ -123,6 +123,8 @@ pub struct FacesRendererCallback {
     pub selected: bool,        //whether a face is selected; a whole-sphere selection has no cycles but must still highlight
     pub points: Vec<[f32; 4]>, //flattened boundary vertices of the selected face's cycles
     pub cycles: Vec<[u32; 2]>, //(start, count) per cycle
+    pub view: ViewProjection,
+    pub center_lon: f32, //flat mode only; rides in counts.3 as bits
 }
 
 impl CallbackTrait for FacesRendererCallback {
@@ -149,6 +151,8 @@ impl CallbackTrait for FacesRendererCallback {
         let num_cycles = self.cycles.len().min(MAX_CYCLES);
         uniforms.counts[0] = num_cycles as u32;
         uniforms.counts[1] = self.selected as u32;
+        uniforms.counts[2] = self.view as u32;
+        uniforms.counts[3] = self.center_lon.to_bits();
         for (dst, src) in uniforms.cycles.iter_mut().zip(&self.cycles[..num_cycles]) {
             *dst = [src[0], src[1], 0, 0];
         }

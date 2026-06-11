@@ -1,9 +1,12 @@
-use crate::sphere::primitives::lat_lon_to_unit;
+use crate::{render::flat::ViewProjection, sphere::primitives::lat_lon_to_unit};
 use bytemuck::{Pod, Zeroable};
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackTrait, ScreenDescriptor};
 use glam::{Mat4, Vec3};
-use std::{f64::consts::PI, sync::Arc};
+use std::{
+    f64::consts::{FRAC_PI_2, PI, TAU},
+    sync::Arc,
+};
 use wgpu::util::DeviceExt as _;
 
 const LAT_STEP_DEG: i32 = 15;
@@ -22,8 +25,10 @@ struct Uniforms {
 
 pub struct GraticuleRenderResources {
     pipeline: wgpu::RenderPipeline,
-    vertex_buffer: wgpu::Buffer,
+    vertex_buffer: wgpu::Buffer, //3D globe lines
     vertex_count: u32,
+    vertex_buffer_flat: wgpu::Buffer, //2D map lines
+    vertex_count_flat: u32,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -31,10 +36,16 @@ pub struct GraticuleRenderResources {
 impl GraticuleRenderResources {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let verts = build_graticule_vertices();
+        let verts_flat = build_graticule_vertices_flat();
 
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("graticule.vertices"),
             contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let vertex_buffer_flat = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("graticule.vertices_flat"),
+            contents: bytemuck::cast_slice(&verts_flat),
             usage: wgpu::BufferUsages::VERTEX,
         });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -119,6 +130,8 @@ impl GraticuleRenderResources {
             pipeline,
             vertex_buffer,
             vertex_count: verts.len() as u32,
+            vertex_buffer_flat,
+            vertex_count_flat: verts_flat.len() as u32,
             uniform_buffer,
             bind_group,
         }
@@ -130,6 +143,7 @@ pub struct GraticuleRendererCallback {
     pub eye_dir: Vec3,
     pub eye_distance: f32,
     pub color: [f32; 4],
+    pub view: ViewProjection,
 }
 
 impl CallbackTrait for GraticuleRendererCallback {
@@ -145,10 +159,14 @@ impl CallbackTrait for GraticuleRendererCallback {
         let Some(res) = callback_resources.get::<Arc<GraticuleRenderResources>>() else {
             return Vec::new();
         };
+        let horizon = match self.view {
+            ViewProjection::Globe => 1.0 / self.eye_distance.max(1.001), //geometric horizon constant; 1.001 to avoid division by 0
+            ViewProjection::Equirectangular => -1.0, //map positions have z = 0, so against eye_dir = +Z this keeps every line visible
+        };
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye_dir: self.eye_dir.normalize().into(),
-            horizon: 1.0 / self.eye_distance.max(1.001), //geometric horizon constant; 1.001 to avoid division by 0
+            horizon,
             color: self.color,
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -162,8 +180,12 @@ impl CallbackTrait for GraticuleRendererCallback {
         };
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
-        render_pass.set_vertex_buffer(0, res.vertex_buffer.slice(..));
-        render_pass.draw(0..res.vertex_count, 0..1);
+        let (buffer, count) = match self.view {
+            ViewProjection::Globe => (&res.vertex_buffer, res.vertex_count),
+            ViewProjection::Equirectangular => (&res.vertex_buffer_flat, res.vertex_count_flat),
+        };
+        render_pass.set_vertex_buffer(0, buffer.slice(..));
+        render_pass.draw(0..count, 0..1);
     }
 }
 
@@ -183,6 +205,36 @@ fn build_graticule_vertices() -> Vec<[f32; 3]> {
         push_curve(&mut verts, MERIDIAN_SEGMENTS, |t| lat_lon_to_unit(-PI * 0.5 + PI * t, lon));
         lon_deg += LON_STEP_DEG;
     }
+    verts
+}
+
+//2D map graticule: in equirectangular projection parallels and meridians are exact straight lines
+//includes x = +-PI edge meridians and y = +-PI/2 borders
+fn build_graticule_vertices_flat() -> Vec<[f32; 3]> {
+    let mut verts: Vec<[f32; 3]> = Vec::new();
+    //one copy per wrap offset, so the grid is continuous however the window is centered (panning wraps in longitude)
+    for dx in crate::render::flat::WRAP_OFFSETS {
+        let dx = dx as f32;
+        //parallels (constant latitude), including the poles as the map's top/bottom border
+        let mut lat_deg = -90;
+        while lat_deg <= 90 {
+            let lat = (lat_deg as f64).to_radians() as f32;
+            verts.push([-PI as f32 + dx, lat, 0.0]);
+            verts.push([PI as f32 + dx, lat, 0.0]);
+            lat_deg += LAT_STEP_DEG;
+        }
+        //meridians (constant longitude); the +-180 seam meridian comes from the neighboring copy's -180, so stop short of it
+        let mut lon_deg = -180;
+        while lon_deg < 180 {
+            let lon = (lon_deg as f64).to_radians() as f32;
+            verts.push([lon + dx, -FRAC_PI_2 as f32, 0.0]);
+            verts.push([lon + dx, FRAC_PI_2 as f32, 0.0]);
+            lon_deg += LON_STEP_DEG;
+        }
+    }
+    //the +PI edge of the rightmost copy has no neighbor to supply it
+    verts.push([(PI + TAU) as f32, -FRAC_PI_2 as f32, 0.0]);
+    verts.push([(PI + TAU) as f32, FRAC_PI_2 as f32, 0.0]);
     verts
 }
 
@@ -207,5 +259,22 @@ mod tests {
             let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             assert!((len - 1.0).abs() < 1e-5, "non-unit vertex: {len}");
         }
+    }
+
+    #[test]
+    fn flat_graticule_covers_all_wrap_copies() {
+        let verts = build_graticule_vertices_flat();
+        assert!(verts.len().is_multiple_of(2), "line list comes in segment pairs");
+        for v in &verts {
+            assert!(v[0].abs() <= (PI + TAU) as f32 + 1e-6, "longitude within the wrapped copies: {}", v[0]);
+            assert!(v[1].abs() <= FRAC_PI_2 as f32 + 1e-6, "latitude within the map: {}", v[1]);
+            assert_eq!(v[2], 0.0, "flat lines live in the z = 0 map plane");
+        }
+        //the seam meridians and both polar borders are present
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!(verts.iter().any(|v| near(v[0], PI as f32)) && verts.iter().any(|v| near(v[0], -PI as f32)));
+        assert!(verts.iter().any(|v| near(v[1], FRAC_PI_2 as f32)) && verts.iter().any(|v| near(v[1], -FRAC_PI_2 as f32)));
+        //the parallels are continuous across the whole wrapped range
+        assert!(verts.iter().any(|v| near(v[0], (PI + TAU) as f32)) && verts.iter().any(|v| near(v[0], (-PI - TAU) as f32)));
     }
 }

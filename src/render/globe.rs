@@ -1,4 +1,4 @@
-use super::Camera;
+use super::{Camera, ViewProjection};
 use bytemuck::{Pod, Zeroable};
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackTrait, ScreenDescriptor};
@@ -15,9 +15,9 @@ pub const LIMB_VERTEX_COUNT: u32 = LIMB_SEGMENTS * 3; //triangle-list fan: one t
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     light_dir: [f32; 3],
-    _pad0: f32,    //wgsl uniform buffers must align to 16 bytes
-    eye: [f32; 3], //camera world position
-    _pad1: f32,
+    mode: u32,       //0 = 3D globe, 1 = 2D equirectangular map
+    eye: [f32; 3],   //camera world position
+    center_lon: f32, //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
 }
 
 pub struct GlobeRenderResources {
@@ -115,6 +115,8 @@ pub struct GlobeRendererCallback {
     pub view_proj: Mat4,
     pub light_dir: Vec3,
     pub eye: Vec3, //camera world position
+    pub view: ViewProjection,
+    pub center_lon: f32, //flat mode only
 }
 
 impl CallbackTrait for GlobeRendererCallback {
@@ -133,9 +135,9 @@ impl CallbackTrait for GlobeRendererCallback {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             light_dir: self.light_dir.normalize().into(),
-            _pad0: 0.0,
+            mode: self.view as u32,
             eye: self.eye.into(),
-            _pad1: 0.0,
+            center_lon: self.center_lon,
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         Vec::new()
