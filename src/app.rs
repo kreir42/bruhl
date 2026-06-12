@@ -17,6 +17,15 @@ use crate::{
 use eframe::{egui, egui_wgpu};
 use std::{f64::consts::FRAC_PI_2, sync::Arc};
 
+//create a FileDialog pre-pointed at the directory the app was launched from
+fn file_dialog() -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new();
+    match std::env::current_dir() {
+        Ok(dir) => dialog.set_directory(dir),
+        Err(_) => dialog,
+    }
+}
+
 const ZOOM_SENSITIVITY: f64 = 0.0015;
 const MIN_DISTANCE: f64 = 1.15;
 const MAX_DISTANCE: f64 = 5.0;
@@ -201,8 +210,9 @@ impl GlobeTilerApp {
             ui::ExportDialogAction::None => self.export_dialog = Some(dialog), //still open: keep editing
             ui::ExportDialogAction::Cancel => {}
             ui::ExportDialogAction::Export => {
-                if let Some(path) = rfd::FileDialog::new()
+                if let Some(path) = file_dialog()
                     .add_filter("GeoJSON (.geojson)", &["geojson", "json"])
+                    .add_filter("All files", &["*"])
                     .set_file_name("map.geojson")
                     .set_can_create_directories(true)
                     .save_file()
@@ -227,8 +237,9 @@ impl GlobeTilerApp {
         match action {
             MenuAction::Save => {
                 let background = self.background.as_ref().map(|b| &b.source);
-                if let Some(path) = rfd::FileDialog::new()
+                if let Some(path) = file_dialog()
                     .add_filter("Globe Tiler (.ron)", &["ron"])
+                    .add_filter("All files", &["*"])
                     .set_can_create_directories(true)
                     .save_file()
                     && let Err(e) = project::save(&path, &self.editor.graph, background)
@@ -239,8 +250,9 @@ impl GlobeTilerApp {
             MenuAction::Export => self.export_dialog = Some(ui::ExportDialog::default()),
             MenuAction::Load => self.confirm_load = true,
             MenuAction::SetBackground => {
-                if let Some(path) = rfd::FileDialog::new()
+                if let Some(path) = file_dialog()
                     .add_filter("Images (PNG, JPEG)", &["png", "jpg", "jpeg"])
+                    .add_filter("All files", &["*"])
                     .set_can_create_directories(false)
                     .pick_file()
                 {
@@ -281,8 +293,9 @@ impl GlobeTilerApp {
         }
         if load {
             self.confirm_load = false;
-            if let Some(path) = rfd::FileDialog::new()
+            if let Some(path) = file_dialog()
                 .add_filter("Globe Tiler (.ron)", &["ron"])
+                .add_filter("All files", &["*"])
                 .set_can_create_directories(false)
                 .pick_file()
             {
