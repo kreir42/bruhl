@@ -3,10 +3,13 @@ struct Uniforms {
     eye_dir: vec3<f32>,
     horizon: f32,
     viewport: vec2<f32>, //render-target size in physical pixels
-    _pad: vec2<f32>,
+    center_lon: f32,     //flat mode: camera center longitude; sprites wrap to the period nearest it
+    mode: u32,           //0 = globe, 1/2 = flat
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
+
+const TAU: f32 = 6.2831853;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -32,7 +35,12 @@ fn vs_main(
     @location(2) radius: f32,
 ) -> VsOut {
     var out: VsOut;
-    let clip = u.view_proj * vec4<f32>(center, 1.0);
+    //flat mode: shift the sprite's longitude into the period nearest the camera, so a single stored copy serves any pan position
+    var pos = center;
+    if (u.mode != 0u) {
+        pos.x = pos.x - round((pos.x - u.center_lon) / TAU) * TAU;
+    }
+    let clip = u.view_proj * vec4<f32>(pos, 1.0);
     let c = corner(vi);
     //pixel radius -> NDC offset, then scale by w so the sprite keeps a constant pixel size under perspective
     let ndc_offset = c * radius / (0.5 * u.viewport);

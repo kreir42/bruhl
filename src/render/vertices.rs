@@ -28,7 +28,7 @@ pub struct VertexInstance {
     radius: f32,
 }
 
-//append the sprite(s) for one vertex: a single instance in the globe view, one copy per wrap offset in the flat view so a window centered anywhere finds the wrapped copy
+//append the sprite for one vertex: a unit vector in the globe view, a single map-plane position in the flat view
 fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4], radius: f32, view: View) {
     match view {
         View::Globe => out.push(VertexInstance {
@@ -38,13 +38,11 @@ fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4],
         }),
         View::Flat(proj) => {
             let m = proj.unit_to_map(center);
-            for dx in crate::render::flat::WRAP_OFFSETS {
-                out.push(VertexInstance {
-                    center: [(m.x + dx) as f32, m.y as f32, 0.0],
-                    color,
-                    radius,
-                });
-            }
+            out.push(VertexInstance {
+                center: [m.x as f32, m.y as f32, 0.0],
+                color,
+                radius,
+            });
         }
     }
 }
@@ -56,7 +54,8 @@ struct Uniforms {
     eye_dir: [f32; 3],
     horizon: f32,
     viewport: [f32; 2],
-    _pad: [f32; 2],
+    center_lon: f32, //flat mode: the camera's center longitude; the shader wraps each sprite to the period nearest it
+    mode: u32,       //View::shader_mode(): 0 = globe, 1 = equirectangular, 2 = Mercator
 }
 
 pub struct VertexRenderResources {
@@ -169,6 +168,8 @@ pub struct VertexRendererCallback {
     pub eye_dir: Vec3,
     pub horizon: f32,
     pub viewport: Vec2,
+    pub center_lon: f32, //flat mode only
+    pub mode: u32,       //View::shader_mode()
     pub static_upload: Option<Vec<VertexInstance>>,
     pub static_count: u32,
     pub dynamic: Vec<VertexInstance>,
@@ -201,7 +202,8 @@ impl CallbackTrait for VertexRendererCallback {
             eye_dir: self.eye_dir.normalize().into(),
             horizon: self.horizon,
             viewport: [self.viewport.x.max(1.0), self.viewport.y.max(1.0)],
-            _pad: [0.0, 0.0],
+            center_lon: self.center_lon,
+            mode: self.mode,
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         if let Some(instances) = &self.static_upload {
@@ -293,15 +295,12 @@ mod tests {
     }
 
     #[test]
-    fn flat_instances_sit_in_the_map_plane_with_wrap_copies() {
-        use std::f32::consts::TAU;
+    fn flat_instances_sit_in_the_map_plane() {
         let mut g = Graph::new();
         g.add_vertex(lat_lon_to_unit(0.3, -1.2));
         let instances = build_static(&g, View::Flat(Projection::Equirectangular));
-        assert_eq!(instances.len(), 3, "one copy per wrap offset");
-        for (i, dx) in [-TAU, 0.0, TAU].into_iter().enumerate() {
-            let c = instances[i].center;
-            assert!((c[0] - (-1.2 + dx)).abs() < 1e-5 && (c[1] - 0.3).abs() < 1e-6 && c[2] == 0.0);
-        }
+        assert_eq!(instances.len(), 1, "a single copy; the shader wraps it to the camera");
+        let c = instances[0].center;
+        assert!((c[0] - -1.2).abs() < 1e-5 && (c[1] - 0.3).abs() < 1e-6 && c[2] == 0.0);
     }
 }

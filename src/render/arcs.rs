@@ -26,6 +26,7 @@ const DYNAMIC_CAPACITY: u64 = 50_000; //hover/ghosted edges, updated every frame
 pub struct ArcVertex {
     pos: [f32; 3],
     color: [f32; 4],
+    anchor_x: f32, //the longitude all vertices of one emitted segment share, so the shader wraps the segment rigidly to the camera (unused in globe view)
 }
 
 #[repr(C)]
@@ -34,6 +35,9 @@ struct Uniforms {
     view_proj: [[f32; 4]; 4],
     eye_dir: [f32; 3],
     horizon: f32,
+    center_lon: f32, //flat mode: camera center longitude; segments wrap to the period nearest it
+    mode: u32,       //0 = globe, 1/2 = flat
+    _pad: [f32; 2],
 }
 
 pub struct ArcRenderResources {
@@ -104,7 +108,7 @@ impl ArcRenderResources {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<ArcVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32],
                 }],
             },
             primitive: wgpu::PrimitiveState {
@@ -146,6 +150,8 @@ pub struct ArcRendererCallback {
     pub view_proj: Mat4,
     pub eye_dir: Vec3,
     pub horizon: f32,
+    pub center_lon: f32,                       //flat mode only
+    pub mode: u32,                             //View::shader_mode()
     pub static_upload: Option<Vec<ArcVertex>>, //Some only when the graph geometry changed
     pub static_count: u32,                     //number of valid vertices currently in the static buffer
     pub dynamic: Vec<ArcVertex>,
@@ -178,6 +184,9 @@ impl CallbackTrait for ArcRendererCallback {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye_dir: self.eye_dir.normalize().into(),
             horizon: self.horizon,
+            center_lon: self.center_lon,
+            mode: self.mode,
+            _pad: [0.0, 0.0],
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         if let Some(verts) = &self.static_upload {
@@ -207,18 +216,19 @@ impl CallbackTrait for ArcRendererCallback {
     }
 }
 
-//append one map-plane line segment, duplicated at each wrap offset so a window centered anywhere finds the wrapped copy
+//append one map-plane line segment once; both endpoints share anchor_x so the shader wraps the segment rigidly to the period nearest the camera
 fn push_flat_segment(out: &mut Vec<ArcVertex>, seg: [glam::DVec2; 2], color: [f32; 4]) {
-    for dx in crate::render::flat::WRAP_OFFSETS {
-        out.push(ArcVertex {
-            pos: [(seg[0].x + dx) as f32, seg[0].y as f32, 0.0],
-            color,
-        });
-        out.push(ArcVertex {
-            pos: [(seg[1].x + dx) as f32, seg[1].y as f32, 0.0],
-            color,
-        });
-    }
+    let anchor_x = seg[0].x as f32;
+    out.push(ArcVertex {
+        pos: [seg[0].x as f32, seg[0].y as f32, 0.0],
+        color,
+        anchor_x,
+    });
+    out.push(ArcVertex {
+        pos: [seg[1].x as f32, seg[1].y as f32, 0.0],
+        color,
+        anchor_x,
+    });
 }
 
 //densify a great-circle arc and append it to out: unit vectors for the globe view, map-plane positions (split at the antimeridian) for the flat view
@@ -228,13 +238,16 @@ fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32; 4], view:
             //bound the 3D sagitta: well-behaved under perspective
             let poly = arc_densify(a, b, RENDER_MAX_DEV);
             for seg in poly.windows(2) {
+                //anchor_x is unused in the globe view (mode == 0)
                 out.push(ArcVertex {
                     pos: [seg[0].x as f32, seg[0].y as f32, seg[0].z as f32],
                     color,
+                    anchor_x: 0.0,
                 });
                 out.push(ArcVertex {
                     pos: [seg[1].x as f32, seg[1].y as f32, seg[1].z as f32],
                     color,
+                    anchor_x: 0.0,
                 });
             }
         }
@@ -284,6 +297,7 @@ pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[
 mod tests {
     use super::*;
     use crate::{render::flat::Projection, sphere::primitives::lat_lon_to_unit};
+    use std::f32::consts::PI;
 
     #[test]
     fn static_geometry_is_a_paired_line_list_in_edge_colour() {
@@ -319,28 +333,25 @@ mod tests {
 
     #[test]
     fn flat_geometry_is_planar_and_split_at_the_seam() {
-        use std::f32::consts::{PI, TAU};
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.1, (PI - 0.2) as f64));
         let b = g.add_vertex(lat_lon_to_unit(0.1, -((PI - 0.2) as f64))); //short arc across the antimeridian
         g.add_edge(a, b).unwrap();
         let verts = build_static(&g, View::Flat(Projection::Equirectangular));
-        assert!(
-            verts.len().is_multiple_of(6),
-            "line list comes in segment pairs, one copy per wrap offset"
-        );
+        assert!(verts.len().is_multiple_of(2), "line list comes in segment pairs, a single copy");
         assert!(verts.iter().all(|v| v.pos[2] == 0.0), "flat positions live in the z = 0 map plane");
-        //each copy lies within the map shifted by its wrap offset
-        assert!(verts.iter().all(|v| {
-            let x_wrapped = v.pos[0] - (v.pos[0] / TAU).round() * TAU;
-            x_wrapped.abs() <= PI + 1e-6
-        }));
+        //a single stored copy lives in the primary [-PI, PI] longitude domain
+        assert!(verts.iter().all(|v| v.pos[0].abs() <= PI + 1e-6));
         for seg in verts.chunks(2) {
             assert!(
                 (seg[0].pos[0] - seg[1].pos[0]).abs() < PI,
                 "no segment streaks across the map: {} -> {}",
                 seg[0].pos[0],
                 seg[1].pos[0]
+            );
+            assert_eq!(
+                seg[0].anchor_x, seg[1].anchor_x,
+                "both endpoints share an anchor so the shader wraps the segment rigidly"
             );
         }
     }
