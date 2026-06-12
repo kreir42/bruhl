@@ -1,5 +1,5 @@
 use crate::{
-    render::flat::{FlatChord, View},
+    render::flat::{FLAT_RENDER_MAX_DEV, FlatChord, View},
     sphere::primitives::arc_densify,
     topo::graph::{EdgeId, Graph},
 };
@@ -223,10 +223,11 @@ fn push_flat_segment(out: &mut Vec<ArcVertex>, seg: [glam::DVec2; 2], color: [f3
 
 //densify a great-circle arc and append it to out: unit vectors for the globe view, map-plane positions (split at the antimeridian) for the flat view
 fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32; 4], view: View) {
-    let poly = arc_densify(a, b, RENDER_MAX_DEV);
-    for seg in poly.windows(2) {
-        match view {
-            View::Globe => {
+    match view {
+        View::Globe => {
+            //bound the 3D sagitta: well-behaved under perspective
+            let poly = arc_densify(a, b, RENDER_MAX_DEV);
+            for seg in poly.windows(2) {
                 out.push(ArcVertex {
                     pos: [seg[0].x as f32, seg[0].y as f32, seg[0].z as f32],
                     color,
@@ -236,13 +237,19 @@ fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32; 4], view:
                     color,
                 });
             }
-            View::Flat(proj) => match proj.split_chord(seg[0], seg[1]) {
-                FlatChord::One(s) => push_flat_segment(out, s, color),
-                FlatChord::Two(s0, s1) => {
-                    push_flat_segment(out, s0, color);
-                    push_flat_segment(out, s1, color);
+        }
+        View::Flat(proj) => {
+            //bound the deviation after projection so the polyline follows the curved projected arc near the poles
+            let poly = proj.densify_for_map(a, b, FLAT_RENDER_MAX_DEV, RENDER_MAX_DEV);
+            for seg in poly.windows(2) {
+                match proj.split_chord(seg[0], seg[1]) {
+                    FlatChord::One(s) => push_flat_segment(out, s, color),
+                    FlatChord::Two(s0, s1) => {
+                        push_flat_segment(out, s0, color);
+                        push_flat_segment(out, s1, color);
+                    }
                 }
-            },
+            }
         }
     }
 }

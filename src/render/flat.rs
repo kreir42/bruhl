@@ -1,4 +1,4 @@
-use crate::sphere::primitives::unit_to_lat_lon;
+use crate::sphere::primitives::{spherical_distance, unit_to_lat_lon};
 use glam::{DMat4, DVec2, DVec3, Mat4};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -12,6 +12,9 @@ pub const MERCATOR_Y_MAX: f64 = PI;
 
 //longitude offsets at which flat line/sprite geometry is duplicated, so a view window centered anywhere (the visible width is capped at one full period by Camera2D::clamp) always finds the wrapped copy; TODO avoid having to emit 3x vertices to GPU
 pub const WRAP_OFFSETS: [f64; 3] = [-TAU, 0.0, TAU];
+
+pub const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map); TODO derive from others
+const FLAT_DENSIFY_MAX_DEPTH: u32 = 24; //cap the bisection depth so an arc through/near a pole can't recurse without bound
 
 //a 2D flat-map projection of the sphere; the projection math lives here as methods (mirrored by render/projection.wgsl on the GPU)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -98,6 +101,37 @@ impl Projection {
         let y_c = self.lat_to_y(unit_to_lat_lon(crossing).0);
         let seam_a = PI.copysign(ma.x); //the seam endpoint on a's side: +PI or -PI matching a's longitude sign
         FlatChord::Two([ma, DVec2::new(seam_a, y_c)], [DVec2::new(-seam_a, y_c), mb])
+    }
+
+    //densify the great-circle arc a->b for the flat map: returns ordered sphere points whose projected polyline stays within max_map_dev (map-plane units) of the true projected arc
+    pub fn densify_for_map(self, a: DVec3, b: DVec3, max_map_dev: f64, max_sagitta: f64) -> Vec<DVec3> {
+        let mut out = vec![a];
+        self.densify_map_recurse(a, b, max_map_dev, max_sagitta, FLAT_DENSIFY_MAX_DEPTH, &mut out);
+        out.push(b);
+        out
+    }
+
+    fn densify_map_recurse(self, a: DVec3, b: DVec3, max_map_dev: f64, max_sagitta: f64, depth: u32, out: &mut Vec<DVec3>) {
+        let ma = self.unit_to_map(a);
+        let mut mb = self.unit_to_map(b);
+        let mid = (a + b).normalize(); //slerp midpoint, same as arc_densify
+        let mut m_mid = self.unit_to_map(mid);
+        //unwrap longitude onto a's branch so a seam crossing doesn't read as a huge x deviation
+        if (ma.x - mb.x).abs() > PI {
+            mb.x -= TAU.copysign(mb.x - ma.x);
+        }
+        if (ma.x - m_mid.x).abs() > PI {
+            m_mid.x -= TAU.copysign(m_mid.x - ma.x);
+        }
+        let map_dev = (m_mid - (ma + mb) * 0.5).length();
+        let d = spherical_distance(a, b);
+        let sagitta = 1.0 - (d * 0.5).cos();
+        if depth == 0 || (map_dev <= max_map_dev && sagitta <= max_sagitta) {
+            return;
+        }
+        self.densify_map_recurse(a, mid, max_map_dev, max_sagitta, depth - 1, out);
+        out.push(mid);
+        self.densify_map_recurse(mid, b, max_map_dev, max_sagitta, depth - 1, out);
     }
 }
 
@@ -305,5 +339,82 @@ mod tests {
         let a = lat_lon_to_unit(FRAC_PI_2 - 1e-4, 0.01);
         let b = lat_lon_to_unit(FRAC_PI_2 - 1e-4, -0.01);
         assert!(matches!(Projection::Equirectangular.split_chord(a, b), FlatChord::One(_)));
+    }
+
+    //helper: largest map-plane deviation of the densified polyline from the true projected arc, sampled densely along the slerp arc. mirrors the unwrap logic so a seam crossing isn't read as deviation.
+    fn max_projected_deviation(proj: Projection, poly: &[DVec3]) -> f64 {
+        let dist_to_seg = |p: DVec2, a: DVec2, b: DVec2| {
+            let ab = b - a;
+            let t = if ab.length_squared() > 0.0 {
+                ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (p - (a + ab * t)).length()
+        };
+        let mut worst = 0.0_f64;
+        for seg in poly.windows(2) {
+            let ma = proj.unit_to_map(seg[0]);
+            let mut mb = proj.unit_to_map(seg[1]);
+            //bring both endpoints onto a shared longitude branch
+            if (ma.x - mb.x).abs() > PI {
+                mb.x -= TAU.copysign(mb.x - ma.x);
+            }
+            for k in 1..16 {
+                let t = k as f64 / 16.0;
+                let p = (seg[0] + (seg[1] - seg[0]) * t).normalize(); //slerp sample (normalized lerp is on the great circle)
+                let mut mp = proj.unit_to_map(p);
+                if (ma.x - mp.x).abs() > PI {
+                    mp.x -= TAU.copysign(mp.x - ma.x);
+                }
+                worst = worst.max(dist_to_seg(mp, ma, mb));
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn polar_arc_densifies_within_tolerance() {
+        //a short arc near the north pole, where the lat->y map curves most
+        let a = lat_lon_to_unit(1.45, -0.2);
+        let b = lat_lon_to_unit(1.45, 0.2);
+        for proj in [Projection::Equirectangular, Projection::Mercator] {
+            let poly = proj.densify_for_map(a, b, FLAT_RENDER_MAX_DEV, 5e-4 /* arcs::RENDER_MAX_DEV */);
+            assert!(
+                poly.len() > 2,
+                "{proj:?}: a curving polar arc must add interior points, got {}",
+                poly.len()
+            );
+            let dev = max_projected_deviation(proj, &poly);
+            assert!(dev <= FLAT_RENDER_MAX_DEV * 1.5, "{proj:?}: projected deviation {dev} exceeds tolerance");
+        }
+    }
+
+    #[test]
+    fn equatorial_equirectangular_arc_stays_coarse() {
+        //a long arc along the equator projects to a straight horizontal line, so it should barely subdivide
+        let a = lat_lon_to_unit(0.0, -0.5);
+        let b = lat_lon_to_unit(0.0, 0.5);
+        let poly = Projection::Equirectangular.densify_for_map(a, b, FLAT_RENDER_MAX_DEV, 5e-4 /* arcs::RENDER_MAX_DEV */);
+        //only the 3D-sagitta cap drives subdivision here, not projection curvature
+        assert!(poly.len() < 40, "equatorial arc over-tessellated: {} points", poly.len());
+    }
+
+    #[test]
+    fn seam_crossing_polar_arc_emits_only_short_segments() {
+        let a = lat_lon_to_unit(1.4, PI - 0.05);
+        let b = lat_lon_to_unit(1.4, -(PI - 0.05));
+        let poly = Projection::Equirectangular.densify_for_map(a, b, FLAT_RENDER_MAX_DEV, 5e-4 /* arcs::RENDER_MAX_DEV */);
+        for seg in poly.windows(2) {
+            match Projection::Equirectangular.split_chord(seg[0], seg[1]) {
+                FlatChord::One([p, q]) => assert!((p.x - q.x).abs() < PI, "segment streaks across the map"),
+                FlatChord::Two([p0, p1], [q0, q1]) => {
+                    assert!(
+                        (p0.x - p1.x).abs() < PI && (q0.x - q1.x).abs() < PI,
+                        "seam-split segment streaks across the map"
+                    );
+                }
+            }
+        }
     }
 }
