@@ -8,14 +8,15 @@ use crate::{
     render::{
         ArcRenderResources, ArcRendererCallback, BackgroundRenderResources, BackgroundRendererCallback, Camera, Camera2D, DecodedImage,
         FacesRenderResources, FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources,
-        GraticuleRendererCallback, Projection, VertexRenderResources, VertexRendererCallback, View, arcs, faces, globe::default_light_dir, vertices,
+        GraticuleRendererCallback, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT, Projection, VertexRenderResources, VertexRendererCallback, View, arcs,
+        faces, globe::default_light_dir, vertices,
     },
     sphere::primitives::unit_to_lat_lon,
     ui,
     ui::MenuAction,
 };
 use eframe::{egui, egui_wgpu};
-use std::{f64::consts::FRAC_PI_2, sync::Arc};
+use std::sync::Arc;
 
 //create a FileDialog pre-pointed at the directory the app was launched from
 fn file_dialog() -> rfd::FileDialog {
@@ -27,9 +28,6 @@ fn file_dialog() -> rfd::FileDialog {
 }
 
 const ZOOM_SENSITIVITY: f64 = 0.0015;
-const MIN_DISTANCE: f64 = 1.15;
-const MAX_DISTANCE: f64 = 5.0;
-const PITCH_LIMIT: f64 = FRAC_PI_2 - 0.01; //to avoid gimbal flip
 const GRATICULE_COLOR: [f32; 4] = [0.75, 0.88, 1.0, 0.35];
 const FACE_HIGHLIGHT_COLOR: [f32; 4] = [1.0, 0.9, 0.45, 0.28]; //translucent tint over the picked face
 
@@ -313,16 +311,29 @@ impl GlobeTilerApp {
         }
     }
 
-    //after the projection changes, re-express the 2D camera's vertical center in the new flat projection's map-y units so the same latitude stays centered
-    fn sync_flat_camera_projection(&mut self) {
-        let View::Flat(new_proj) = self.view else { return };
-        let old_proj = self.camera_2d.projection;
-        if old_proj == new_proj {
+    //after the view changes, carry the screen-center sphere point and zoom from the outgoing camera to the incoming one so the two views frame the same part of the map
+    fn sync_view_switch(&mut self, old_view: View) {
+        if old_view == self.view {
             return;
         }
-        let lat = old_proj.y_to_lat(self.camera_2d.center_y);
-        self.camera_2d.center_y = new_proj.lat_to_y(lat);
-        self.camera_2d.projection = new_proj;
+        let (lat, lon, span) = match old_view {
+            View::Globe => {
+                let (lat, lon) = self.camera.center_lat_lon();
+                (lat, lon, self.camera.angular_span())
+            }
+            View::Flat(_) => {
+                let (lat, lon) = self.camera_2d.center_lat_lon();
+                (lat, lon, self.camera_2d.angular_span())
+            }
+        };
+        match self.view {
+            View::Globe => self.camera.set_anchor(lat, lon, span),
+            View::Flat(new_proj) => {
+                self.camera_2d.projection = new_proj;
+                self.camera_2d.set_anchor(lat, lon, span);
+                //range-fixing happens via Camera2D::clamp at the top of the next viewport frame
+            }
+        }
     }
 
     //right-side panel. the Background section shows an "Add image…" button until an image is loaded, then its config controls.
@@ -335,13 +346,14 @@ impl GlobeTilerApp {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.heading("Projection");
                 ui.separator();
+                let old_view = self.view;
                 let view_response = ui
                     .radio_value(&mut self.view, View::Globe, "3D globe")
                     .union(ui.radio_value(&mut self.view, View::Flat(Projection::Equirectangular), "2D equirectangular"))
                     .union(ui.radio_value(&mut self.view, View::Flat(Projection::Mercator), "2D Mercator"));
                 if view_response.changed() {
                     self.view_changed = true; //static geometry buffers hold the other projection's positions: rebuild
-                    self.sync_flat_camera_projection();
+                    self.sync_view_switch(old_view);
                 }
                 ui.add_space(12.0);
                 ui.heading("Background");

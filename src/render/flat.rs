@@ -64,6 +64,14 @@ impl Projection {
         }
     }
 
+    //return the local vertical map scale d(map-y)/d(lat) at the given latitude: 1 for equirectangular, sec(lat) for Mercator. used to convert between a flat "height" and a geographic vertical span
+    pub fn map_y_per_lat(self, lat: f64) -> f64 {
+        match self {
+            Projection::Mercator => 1.0 / lat.cos(),
+            Projection::Equirectangular => 1.0,
+        }
+    }
+
     //the map's top/bottom edge in y
     pub fn y_limit(self) -> f64 {
         match self {
@@ -173,6 +181,24 @@ impl Camera2D {
     pub fn view_proj_f32(&self, aspect: f64) -> Mat4 {
         let m = self.view_proj(aspect);
         Mat4::from_cols_array(&m.to_cols_array().map(|v| v as f32))
+    }
+
+    //return the sphere point under the screen center, as (lat, lon)
+    pub fn center_lat_lon(&self) -> (f64, f64) {
+        (self.projection.y_to_lat(self.center_y), self.center_lon)
+    }
+
+    //visible vertical span at the screen center, in radians of latitude (the shared zoom metric): height is in map-y units, divided by the local map-y-per-lat scale at the center
+    pub fn angular_span(&self) -> f64 {
+        let (lat, _) = self.center_lat_lon();
+        self.height / self.projection.map_y_per_lat(lat)
+    }
+
+    //center the screen on (lat, lon) at the given vertical span (radians of latitude), expressed in the current projection
+    pub fn set_anchor(&mut self, lat: f64, lon: f64, span: f64) {
+        self.center_lon = lon;
+        self.center_y = self.projection.lat_to_y(lat);
+        self.height = span * self.projection.map_y_per_lat(lat);
     }
 
     //keep the pan center on the map and the zoom in range: the vertical center clamps to the projection's map edge, longitude wraps, and the visible width is capped at one full period so no feature can show up twice
@@ -414,6 +440,78 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn anchor_round_trip_each_projection() {
+        for proj in [Projection::Equirectangular, Projection::Mercator] {
+            let mut cam = Camera2D {
+                projection: proj,
+                ..Camera2D::default()
+            };
+            let (lat, lon, span) = (0.6, -0.9, 0.3);
+            cam.set_anchor(lat, lon, span);
+            let (rlat, rlon) = cam.center_lat_lon();
+            assert!((rlat - lat).abs() < 1e-12, "{proj:?} lat");
+            assert!((rlon - lon).abs() < 1e-12, "{proj:?} lon");
+            assert!((cam.angular_span() - span).abs() < 1e-12, "{proj:?} span");
+        }
+    }
+
+    #[test]
+    fn span_to_height_uses_projection_scale() {
+        let span = 0.5;
+        //at the equator both projections express a span as the same height (map-y == lat locally)
+        for proj in [Projection::Equirectangular, Projection::Mercator] {
+            let mut cam = Camera2D {
+                projection: proj,
+                ..Camera2D::default()
+            };
+            cam.set_anchor(0.0, 0.0, span);
+            assert!((cam.height - span).abs() < 1e-12, "{proj:?} at equator");
+        }
+        //off the equator Mercator inflates the height by sec(lat); equirectangular does not
+        let lat = 1.0;
+        let mut merc = Camera2D {
+            projection: Projection::Mercator,
+            ..Camera2D::default()
+        };
+        merc.set_anchor(lat, 0.0, span);
+        assert!((merc.height - span / lat.cos()).abs() < 1e-12);
+        let mut equi = Camera2D::default();
+        equi.set_anchor(lat, 0.0, span);
+        assert!((equi.height - span).abs() < 1e-12);
+    }
+
+    //an anchor read from the globe camera, applied to each flat camera, reproduces the same center and zoom (and back)
+    #[test]
+    fn cross_camera_anchor_transfer() {
+        use crate::render::camera::Camera;
+        let globe = Camera {
+            yaw: 0.5,
+            pitch: 0.4,
+            distance: 2.2,
+            ..Camera::default()
+        };
+        let (glat, glon) = globe.center_lat_lon();
+        let gspan = globe.angular_span();
+        for proj in [Projection::Equirectangular, Projection::Mercator] {
+            let mut flat = Camera2D {
+                projection: proj,
+                ..Camera2D::default()
+            };
+            flat.set_anchor(glat, glon, gspan);
+            let (flat_lat, flat_lon) = flat.center_lat_lon();
+            assert!((flat_lat - glat).abs() < 1e-12, "{proj:?} lat");
+            assert!((flat_lon - glon).abs() < 1e-12, "{proj:?} lon");
+            assert!((flat.angular_span() - gspan).abs() < 1e-12, "{proj:?} span");
+            //and back onto the globe (within the in-range band)
+            let mut back = Camera::default();
+            back.set_anchor(flat_lat, flat_lon, flat.angular_span());
+            let (blat, blon) = back.center_lat_lon();
+            assert!((blat - glat).abs() < 1e-9 && (blon - glon).abs() < 1e-9);
+            assert!((back.angular_span() - gspan).abs() < 1e-9);
         }
     }
 }

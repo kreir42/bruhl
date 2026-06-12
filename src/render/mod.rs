@@ -9,7 +9,7 @@ pub mod vertices;
 
 pub use arcs::{ArcRenderResources, ArcRendererCallback};
 pub use background::{BackgroundRenderResources, BackgroundRendererCallback, DecodedImage};
-pub use camera::Camera;
+pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
 pub use faces::{FacesRenderResources, FacesRendererCallback};
 pub use flat::{Camera2D, Projection, View};
 pub use globe::{GlobeRenderResources, GlobeRendererCallback};
