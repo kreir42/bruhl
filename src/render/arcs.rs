@@ -1,5 +1,5 @@
 use crate::{
-    render::flat::{FlatChord, ViewProjection, split_chord},
+    render::flat::{FlatChord, View},
     sphere::primitives::arc_densify,
     topo::graph::{EdgeId, Graph},
 };
@@ -222,11 +222,11 @@ fn push_flat_segment(out: &mut Vec<ArcVertex>, seg: [glam::DVec2; 2], color: [f3
 }
 
 //densify a great-circle arc and append it to out: unit vectors for the globe view, map-plane positions (split at the antimeridian) for the flat view
-fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32; 4], view: ViewProjection) {
+fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32; 4], view: View) {
     let poly = arc_densify(a, b, RENDER_MAX_DEV);
     for seg in poly.windows(2) {
         match view {
-            ViewProjection::Globe => {
+            View::Globe => {
                 out.push(ArcVertex {
                     pos: [seg[0].x as f32, seg[0].y as f32, seg[0].z as f32],
                     color,
@@ -236,7 +236,7 @@ fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32; 4], view:
                     color,
                 });
             }
-            ViewProjection::Equirectangular | ViewProjection::Mercator => match split_chord(seg[0], seg[1], view) {
+            View::Flat(proj) => match proj.split_chord(seg[0], seg[1]) {
                 FlatChord::One(s) => push_flat_segment(out, s, color),
                 FlatChord::Two(s0, s1) => {
                     push_flat_segment(out, s0, color);
@@ -248,7 +248,7 @@ fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32; 4], view:
 }
 
 //return all edges of the graph, densified, in the default edge color
-pub fn build_static(graph: &Graph, view: ViewProjection) -> Vec<ArcVertex> {
+pub fn build_static(graph: &Graph, view: View) -> Vec<ArcVertex> {
     let mut out = Vec::new();
     for e in graph.edges.keys() {
         let (v0, v1) = graph.edge_vertices(e);
@@ -258,7 +258,7 @@ pub fn build_static(graph: &Graph, view: ViewProjection) -> Vec<ArcVertex> {
 }
 
 //return the transient overlay: the hovered edge highlighted plus the ghost arcs a click/release would create (one for the Add tool, one per former neighbor for the Move tool)
-pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[(DVec3, DVec3, bool)], view: ViewProjection) -> Vec<ArcVertex> {
+pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[(DVec3, DVec3, bool)], view: View) -> Vec<ArcVertex> {
     let mut out = Vec::new();
     if let Some(e) = hovered_edge
         && graph.edges.contains_key(e)
@@ -276,7 +276,7 @@ pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sphere::primitives::lat_lon_to_unit;
+    use crate::{render::flat::Projection, sphere::primitives::lat_lon_to_unit};
 
     #[test]
     fn static_geometry_is_a_paired_line_list_in_edge_colour() {
@@ -284,7 +284,7 @@ mod tests {
         let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
         let b = g.add_vertex(lat_lon_to_unit(0.0, 1.0)); //a long arc, so it densifies past two points
         g.add_edge(a, b).unwrap();
-        let verts = build_static(&g, ViewProjection::Globe);
+        let verts = build_static(&g, View::Globe);
         assert!(verts.len() >= 2 && verts.len().is_multiple_of(2), "line list comes in segment pairs");
         assert!(verts.iter().all(|v| v.color == EDGE_COLOR));
         assert!(
@@ -302,12 +302,12 @@ mod tests {
         let e = g.add_edge(a, b).unwrap();
         let ghost = (lat_lon_to_unit(0.1, 0.0), lat_lon_to_unit(0.2, 0.0), true);
         let invalid = (lat_lon_to_unit(0.3, 0.0), lat_lon_to_unit(0.4, 0.0), false);
-        let verts = build_overlay(&g, Some(e), &[ghost, invalid], ViewProjection::Globe);
+        let verts = build_overlay(&g, Some(e), &[ghost, invalid], View::Globe);
         assert!(verts.iter().any(|v| v.color == EDGE_HOVER_COLOR), "hovered edge present");
         assert!(verts.iter().any(|v| v.color == GHOST_ARC_COLOR), "valid ghost arc present");
         assert!(verts.iter().any(|v| v.color == GHOST_ARC_INVALID_COLOR), "refused ghost arc drawn red");
         //empty overlay when nothing is hovered and no preview
-        assert!(build_overlay(&g, None, &[], ViewProjection::Globe).is_empty());
+        assert!(build_overlay(&g, None, &[], View::Globe).is_empty());
     }
 
     #[test]
@@ -317,7 +317,7 @@ mod tests {
         let a = g.add_vertex(lat_lon_to_unit(0.1, (PI - 0.2) as f64));
         let b = g.add_vertex(lat_lon_to_unit(0.1, -((PI - 0.2) as f64))); //short arc across the antimeridian
         g.add_edge(a, b).unwrap();
-        let verts = build_static(&g, ViewProjection::Equirectangular);
+        let verts = build_static(&g, View::Flat(Projection::Equirectangular));
         assert!(
             verts.len().is_multiple_of(6),
             "line list comes in segment pairs, one copy per wrap offset"

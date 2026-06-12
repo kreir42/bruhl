@@ -1,4 +1,4 @@
-use super::{Camera, ViewProjection};
+use super::{Camera, View};
 use bytemuck::{Pod, Zeroable};
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackTrait, ScreenDescriptor};
@@ -9,6 +9,8 @@ use std::sync::Arc;
 pub const LIMB_SEGMENTS: u32 = 64; //fan resolution; must match SEGMENTS in globe.wgsl and faces.wgsl
 pub const LIMB_SAFETY: f64 = 1.01; //disk enlargement so the fan's straight edges still cover the limb circle; must match SAFETY in the shaders
 pub const LIMB_VERTEX_COUNT: u32 = LIMB_SEGMENTS * 3; //triangle-list fan: one triangle per segment
+
+pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("globe.wgsl")); //shared projection math (render/projection.wgsl) prepended to this pass's own source
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -60,7 +62,7 @@ impl GlobeRenderResources {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("globe.shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("globe.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("globe.pl"),
@@ -115,7 +117,7 @@ pub struct GlobeRendererCallback {
     pub view_proj: Mat4,
     pub light_dir: Vec3,
     pub eye: Vec3, //camera world position
-    pub view: ViewProjection,
+    pub view: View,
     pub center_lon: f32, //flat mode only
 }
 
@@ -135,7 +137,7 @@ impl CallbackTrait for GlobeRendererCallback {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             light_dir: self.light_dir.normalize().into(),
-            mode: self.view as u32,
+            mode: self.view.shader_mode(),
             eye: self.eye.into(),
             center_lon: self.center_lon,
         };

@@ -7,14 +7,14 @@ const SCHEMA_VERSION: u32 = 1; //bump when the on-disk shape of a saved map chan
 
 //how a background reference image is wrapped onto the sphere; TODO other projections
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Projection {
+pub enum ImageProjection {
     Equirectangular,
 }
 
 //wrapping configuration for the background image, edited live in the side panel
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BackgroundConfig {
-    pub projection: Projection,
+    pub projection: ImageProjection,
     pub top_lat_deg: f64,    //latitude of the image's top row
     pub bottom_lat_deg: f64, //latitude of the image's bottom row
     pub lon_offset_deg: f64, //central-meridian shift, positive rotates the map east
@@ -23,7 +23,7 @@ pub struct BackgroundConfig {
 impl Default for BackgroundConfig {
     fn default() -> Self {
         Self {
-            projection: Projection::Equirectangular,
+            projection: ImageProjection::Equirectangular,
             top_lat_deg: 90.0,
             bottom_lat_deg: -90.0,
             lon_offset_deg: 0.0,
@@ -129,7 +129,7 @@ mod tests {
         let bg = BackgroundImage {
             data: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3], //arbitrary bytes, not a real image: io doesn't decode
             config: BackgroundConfig {
-                projection: Projection::Equirectangular,
+                projection: ImageProjection::Equirectangular,
                 top_lat_deg: 85.0,
                 bottom_lat_deg: -85.0,
                 lon_offset_deg: 12.5,

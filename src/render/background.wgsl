@@ -19,30 +19,6 @@ struct VsOut {
 
 const SEGMENTS: u32 = 64u; //fan resolution; must match LIMB_SEGMENTS in globe.rs
 const SAFETY: f32 = 1.01;  //enlarge the disk so its straight edges still cover the limb circle; must match LIMB_SAFETY in globe.rs
-const TAU: f32 = 6.2831853;
-const PI: f32 = 3.14159265;
-const MERCATOR_Y_MAX: f32 = PI; //the Mercator map's top/bottom edge in map-y; see flat.rs
-
-//flat map y half-extent for the projection: PI/2 for equirectangular, MERCATOR_Y_MAX for Mercator
-fn flat_half_height(mode: u32) -> f32 {
-    if mode == 2u {
-        return MERCATOR_Y_MAX;
-    }
-    return PI / 2.0;
-}
-
-//in flat mode the first 6 vertices form a quad covering one full map period centered on the camera; the rest of the fan degenerates to a point (see globe.wgsl)
-fn flat_map_vertex(vi: u32, center_lon: f32, half_h: f32) -> vec3<f32> {
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
-    );
-    if vi >= 6u {
-        return vec3<f32>(center_lon, 0.0, 0.0);
-    }
-    let c = corners[vi];
-    return vec3<f32>(center_lon + c.x * PI, c.y * half_h, 0.0);
-}
 
 //emit the same camera-facing fan disk as the globe pass, so the rasterizer generates fragments exactly over the sphere's screen footprint (see globe.wgsl)
 @vertex
@@ -83,13 +59,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var lat: f32;
     var lon: f32;
     if u.mode != 0u {
-        //flat map: the fragment's map-plane position is (lon, y); recover latitude (Mercator stores y = asinh(tan(lat)), inverted by the Gudermannian, see https://en.wikipedia.org/wiki/Gudermannian_function)
+        //flat map: the fragment's map-plane position is (lon, y); recover latitude through the projection's inverse
         lon = in.world_pos.x;
-        if u.mode == 2u {
-            lat = atan(sinh(in.world_pos.y));
-        } else {
-            lat = in.world_pos.y;
-        }
+        lat = flat_y_to_lat(u.mode, in.world_pos.y);
     } else {
         let rd = normalize(in.world_pos - u.eye);
         let b = dot(u.eye, rd);

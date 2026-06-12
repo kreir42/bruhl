@@ -1,5 +1,5 @@
 use crate::{
-    render::flat::{ViewProjection, unit_to_map},
+    render::flat::View,
     topo::graph::{Graph, VertexId, VertexKind},
 };
 use bytemuck::{Pod, Zeroable};
@@ -29,15 +29,15 @@ pub struct VertexInstance {
 }
 
 //append the sprite(s) for one vertex: a single instance in the globe view, one copy per wrap offset in the flat view so a window centered anywhere finds the wrapped copy
-fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4], radius: f32, view: ViewProjection) {
+fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4], radius: f32, view: View) {
     match view {
-        ViewProjection::Globe => out.push(VertexInstance {
+        View::Globe => out.push(VertexInstance {
             center: [center.x as f32, center.y as f32, center.z as f32],
             color,
             radius,
         }),
-        ViewProjection::Equirectangular | ViewProjection::Mercator => {
-            let m = unit_to_map(center, view);
+        View::Flat(proj) => {
+            let m = proj.unit_to_map(center);
             for dx in crate::render::flat::WRAP_OFFSETS {
                 out.push(VertexInstance {
                     center: [(m.x + dx) as f32, m.y as f32, 0.0],
@@ -231,7 +231,7 @@ impl CallbackTrait for VertexRendererCallback {
 }
 
 //one sprite per graph vertex (per wrap offset in the flat view)
-pub fn build_static(graph: &Graph, view: ViewProjection) -> Vec<VertexInstance> {
+pub fn build_static(graph: &Graph, view: View) -> Vec<VertexInstance> {
     let mut out = Vec::new();
     for v in graph.vertices.keys() {
         let color = match graph.vertices[v].kind {
@@ -244,7 +244,7 @@ pub fn build_static(graph: &Graph, view: ViewProjection) -> Vec<VertexInstance> 
 }
 
 //return the hovered vertex highlighted, plus the add/move tool ghost vertex
-pub fn build_overlay(graph: &Graph, hovered: Option<VertexId>, ghost_vertex: Option<(DVec3, bool)>, view: ViewProjection) -> Vec<VertexInstance> {
+pub fn build_overlay(graph: &Graph, hovered: Option<VertexId>, ghost_vertex: Option<(DVec3, bool)>, view: View) -> Vec<VertexInstance> {
     let mut out = Vec::new();
     if let Some(v) = hovered
         && graph.vertices.contains_key(v)
@@ -261,14 +261,14 @@ pub fn build_overlay(graph: &Graph, hovered: Option<VertexId>, ghost_vertex: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sphere::primitives::lat_lon_to_unit;
+    use crate::{render::flat::Projection, sphere::primitives::lat_lon_to_unit};
 
     #[test]
     fn static_geometry_has_one_default_instance_per_vertex() {
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
         g.add_vertex(lat_lon_to_unit(0.1, 0.1));
-        let instances = build_static(&g, ViewProjection::Globe);
+        let instances = build_static(&g, View::Globe);
         assert_eq!(instances.len(), 2);
         assert!(instances.iter().all(|i| i.color == VERTEX_COLOR && i.radius == VERTEX_RADIUS));
         assert!(
@@ -282,14 +282,14 @@ mod tests {
     fn overlay_styles_hover_and_ghost_distinctly() {
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
-        let overlay = build_overlay(&g, Some(a), Some((lat_lon_to_unit(0.1, 0.1), true)), ViewProjection::Globe);
+        let overlay = build_overlay(&g, Some(a), Some((lat_lon_to_unit(0.1, 0.1), true)), View::Globe);
         assert_eq!(overlay.len(), 2);
         assert!(overlay.iter().any(|i| i.color == VERTEX_HOVER_COLOR));
         assert!(overlay.iter().any(|i| i.color == GHOST_VERTEX_COLOR));
         //a refused click draws the ghost vertex red
-        let refused = build_overlay(&g, None, Some((lat_lon_to_unit(0.1, 0.1), false)), ViewProjection::Globe);
+        let refused = build_overlay(&g, None, Some((lat_lon_to_unit(0.1, 0.1), false)), View::Globe);
         assert!(refused.iter().any(|i| i.color == GHOST_VERTEX_INVALID_COLOR));
-        assert!(build_overlay(&g, None, None, ViewProjection::Globe).is_empty());
+        assert!(build_overlay(&g, None, None, View::Globe).is_empty());
     }
 
     #[test]
@@ -297,7 +297,7 @@ mod tests {
         use std::f32::consts::TAU;
         let mut g = Graph::new();
         g.add_vertex(lat_lon_to_unit(0.3, -1.2));
-        let instances = build_static(&g, ViewProjection::Equirectangular);
+        let instances = build_static(&g, View::Flat(Projection::Equirectangular));
         assert_eq!(instances.len(), 3, "one copy per wrap offset");
         for (i, dx) in [-TAU, 0.0, TAU].into_iter().enumerate() {
             let c = instances[i].center;

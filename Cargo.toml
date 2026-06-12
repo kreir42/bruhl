@@ -25,5 +25,5 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wgpu = "29"
 
 [dev-dependencies]
-# matches the naga that wgpu 29 uses; lets us validate the WGSL shaders headless in tests
-naga = { version = "29", features = ["wgsl-in"] }
+naga = { version = "29", features = ["wgsl-in"] } #matches the naga that wgpu 29 uses; lets us validate the WGSL shaders headless in tests
+pollster = "0.4"

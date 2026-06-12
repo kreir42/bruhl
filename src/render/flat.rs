@@ -13,13 +13,31 @@ pub const MERCATOR_Y_MAX: f64 = PI;
 //longitude offsets at which flat line/sprite geometry is duplicated, so a view window centered anywhere (the visible width is capped at one full period by Camera2D::clamp) always finds the wrapped copy; TODO avoid having to emit 3x vertices to GPU
 pub const WRAP_OFFSETS: [f64; 3] = [-TAU, 0.0, TAU];
 
-//which projection the central viewport uses. discriminants feed the shader `mode` uniform (via `view as u32`): keep Globe=0, Equirectangular=1, Mercator=2
+//a 2D flat-map projection of the sphere; the projection math lives here as methods (mirrored by render/projection.wgsl on the GPU)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ViewProjection {
+pub enum Projection {
     #[default]
-    Globe,
     Equirectangular,
     Mercator,
+}
+
+//which view the central viewport uses: the 3D globe or a flat map in some projection
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum View {
+    #[default]
+    Globe,
+    Flat(Projection),
+}
+
+impl View {
+    //the WGSL "mode" uniform consumed by projection.wgsl
+    pub fn shader_mode(self) -> u32 {
+        match self {
+            View::Globe => 0,
+            View::Flat(Projection::Equirectangular) => 1,
+            View::Flat(Projection::Mercator) => 2,
+        }
+    }
 }
 
 //maximum latitude shown by the Mercator map (y = MERCATOR_Y_MAX); poles are at infinity
@@ -27,45 +45,69 @@ pub fn mercator_max_lat() -> f64 {
     MERCATOR_Y_MAX.sinh().atan()
 }
 
-//latitude -> flat map y for the projection. equirectangular is the identity; Mercator is asinh(tan(lat)) = ln(tan(PI/4 + lat/2))
-pub fn lat_to_y(lat: f64, proj: ViewProjection) -> f64 {
-    match proj {
-        ViewProjection::Mercator => lat.tan().asinh(),
-        _ => lat,
+impl Projection {
+    //latitude -> flat map y. equirectangular is the identity; Mercator is asinh(tan(lat)) = ln(tan(PI/4 + lat/2))
+    pub fn lat_to_y(self, lat: f64) -> f64 {
+        match self {
+            Projection::Mercator => lat.tan().asinh(),
+            Projection::Equirectangular => lat,
+        }
     }
-}
 
-//flat map y -> latitude, the inverse of lat_to_y. Mercator uses the Gudermannian atan(sinh(y))
-pub fn y_to_lat(y: f64, proj: ViewProjection) -> f64 {
-    match proj {
-        ViewProjection::Mercator => y.sinh().atan(),
-        _ => y,
+    //flat map y -> latitude, the inverse of lat_to_y. Mercator uses the Gudermannian atan(sinh(y)), see https://en.wikipedia.org/wiki/Gudermannian_function
+    pub fn y_to_lat(self, y: f64) -> f64 {
+        match self {
+            Projection::Mercator => y.sinh().atan(),
+            Projection::Equirectangular => y,
+        }
     }
-}
 
-//the map's top/bottom edge in y for the projection
-pub fn map_y_limit(proj: ViewProjection) -> f64 {
-    match proj {
-        ViewProjection::Mercator => MERCATOR_Y_MAX,
-        _ => FRAC_PI_2,
+    //the map's top/bottom edge in y
+    pub fn y_limit(self) -> f64 {
+        match self {
+            Projection::Mercator => MERCATOR_Y_MAX,
+            Projection::Equirectangular => FRAC_PI_2,
+        }
     }
-}
 
-//deepest zoom-out (largest visible vertical span) for the projection
-pub fn map_max_height(proj: ViewProjection) -> f64 {
-    match proj {
-        ViewProjection::Mercator => TAU, //the full square world is 2*PI tall
-        _ => MAX_HEIGHT_2D,
+    //deepest zoom-out (largest visible vertical span)
+    pub fn max_height(self) -> f64 {
+        match self {
+            Projection::Mercator => TAU, //the full square world is 2*PI tall
+            Projection::Equirectangular => MAX_HEIGHT_2D,
+        }
+    }
+
+    //unit vector -> map-plane position; poles get lon = 0 (convention)
+    pub fn unit_to_map(self, p: DVec3) -> DVec2 {
+        let (lat, lon) = unit_to_lat_lon(p);
+        DVec2::new(lon, self.lat_to_y(lat))
+    }
+
+    //project the short chord a->b to the map plane, splitting it at lon = +-PI when it crosses the antimeridian
+    //the crossing latitude comes from linearly interpolating the 3D chord to the z = 0, x < 0 half-plane; chords from arc_densify are <~0.07 rad, so the lerp error is below pixel size
+    pub fn split_chord(self, a: DVec3, b: DVec3) -> FlatChord {
+        let ma = self.unit_to_map(a);
+        let mb = self.unit_to_map(b);
+        if (ma.x - mb.x).abs() <= PI {
+            return FlatChord::One([ma, mb]);
+        }
+        //the seam (z = 0, x < 0) separates the endpoints: interpolate the chord to z = 0 for the crossing latitude
+        let t = if (a.z - b.z).abs() > f64::EPSILON { a.z / (a.z - b.z) } else { 0.5 };
+        let crossing = (a + (b - a) * t).normalize();
+        let y_c = self.lat_to_y(unit_to_lat_lon(crossing).0);
+        let seam_a = PI.copysign(ma.x); //the seam endpoint on a's side: +PI or -PI matching a's longitude sign
+        FlatChord::Two([ma, DVec2::new(seam_a, y_c)], [DVec2::new(-seam_a, y_c), mb])
     }
 }
 
 //2D map camera: a pan center plus the visible vertical span, all in flat map space (x = lon, y = lat_to_y(lat))
 #[derive(Clone, Copy, Debug)]
 pub struct Camera2D {
-    pub center_lon: f64,            //radians
-    pub center_y: f64,              //map y (== latitude in equirectangular); see lat_to_y
-    pub height: f64,                //visible vertical span in map-y units
-    pub projection: ViewProjection, //which flat projection the y axis is expressed in
+    pub center_lon: f64,        //radians
+    pub center_y: f64,          //map y (== latitude in equirectangular); see lat_to_y
+    pub height: f64,            //visible vertical span in map-y units
+    pub projection: Projection, //which flat projection the y axis is expressed in
 }
 
 impl Default for Camera2D {
@@ -74,7 +116,7 @@ impl Default for Camera2D {
             center_lon: 0.0,
             center_y: 0.0,
             height: PI, //the full latitude range fits; the whole map fits at aspect >= 2
-            projection: ViewProjection::Equirectangular,
+            projection: Projection::Equirectangular,
         }
     }
 }
@@ -103,40 +145,18 @@ impl Camera2D {
     //keep the pan center on the map and the zoom in range: the vertical center clamps to the projection's map edge, longitude wraps, and the visible width is capped at one full period so no feature can show up twice
     pub fn clamp(&mut self, aspect: f64) {
         self.center_lon = (self.center_lon + PI).rem_euclid(TAU) - PI;
-        let y_limit = map_y_limit(self.projection);
+        let y_limit = self.projection.y_limit();
         self.center_y = self.center_y.clamp(-y_limit, y_limit);
-        let proj_max = map_max_height(self.projection);
+        let proj_max = self.projection.max_height();
         let max_height = if aspect > 0.0 { proj_max.min(TAU / aspect) } else { proj_max };
         self.height = self.height.clamp(MIN_HEIGHT_2D, max_height.max(MIN_HEIGHT_2D));
     }
-}
-
-//unit vector -> map-plane position for the projection; poles get lon = 0 (convention)
-pub fn unit_to_map(p: DVec3, proj: ViewProjection) -> DVec2 {
-    let (lat, lon) = unit_to_lat_lon(p);
-    DVec2::new(lon, lat_to_y(lat, proj))
 }
 
 //a densified chord projected to the map plane: one segment, or two when it crosses the antimeridian
 pub enum FlatChord {
     One([DVec2; 2]),
     Two([DVec2; 2], [DVec2; 2]),
-}
-
-//project the short chord a->b to the map plane, splitting it at lon = +-PI when it crosses the antimeridian
-//the crossing latitude comes from linearly interpolating the 3D chord to the z = 0, x < 0 half-plane; chords from arc_densify are <~0.07 rad, so the lerp error is below pixel size
-pub fn split_chord(a: DVec3, b: DVec3, proj: ViewProjection) -> FlatChord {
-    let ma = unit_to_map(a, proj);
-    let mb = unit_to_map(b, proj);
-    if (ma.x - mb.x).abs() <= PI {
-        return FlatChord::One([ma, mb]);
-    }
-    //the seam (z = 0, x < 0) separates the endpoints: interpolate the chord to z = 0 for the crossing latitude
-    let t = if (a.z - b.z).abs() > f64::EPSILON { a.z / (a.z - b.z) } else { 0.5 };
-    let crossing = (a + (b - a) * t).normalize();
-    let y_c = lat_to_y(unit_to_lat_lon(crossing).0, proj);
-    let seam_a = PI.copysign(ma.x); //the seam endpoint on a's side: +PI or -PI matching a's longitude sign
-    FlatChord::Two([ma, DVec2::new(seam_a, y_c)], [DVec2::new(-seam_a, y_c), mb])
 }
 
 #[cfg(test)]
@@ -181,11 +201,19 @@ mod tests {
     }
 
     #[test]
+    fn shader_mode_matches_wgsl_contract() {
+        //projection.wgsl's "mode" mapping
+        assert_eq!(View::Globe.shader_mode(), 0);
+        assert_eq!(View::Flat(Projection::Equirectangular).shader_mode(), 1);
+        assert_eq!(View::Flat(Projection::Mercator).shader_mode(), 2);
+    }
+
+    #[test]
     fn mercator_clamp_uses_taller_world() {
         let mut cam = Camera2D {
             center_y: -10.0,
             height: 100.0,
-            projection: ViewProjection::Mercator,
+            projection: Projection::Mercator,
             ..Camera2D::default()
         };
         cam.clamp(1.0);
@@ -196,17 +224,17 @@ mod tests {
 
     #[test]
     fn lat_y_round_trip() {
-        for proj in [ViewProjection::Equirectangular, ViewProjection::Mercator] {
+        for proj in [Projection::Equirectangular, Projection::Mercator] {
             for &lat in &[-1.2_f64, -0.3, 0.0, 0.7, 1.3] {
-                let y = lat_to_y(lat, proj);
-                assert!((y_to_lat(y, proj) - lat).abs() < 1e-12, "round trip {proj:?} lat {lat}");
+                let y = proj.lat_to_y(lat);
+                assert!((proj.y_to_lat(y) - lat).abs() < 1e-12, "round trip {proj:?} lat {lat}");
             }
         }
         //equirectangular is the identity; Mercator stretches toward the poles
-        assert_eq!(lat_to_y(0.5, ViewProjection::Equirectangular), 0.5);
-        assert!(lat_to_y(1.0, ViewProjection::Mercator) > 1.0);
+        assert_eq!(Projection::Equirectangular.lat_to_y(0.5), 0.5);
+        assert!(Projection::Mercator.lat_to_y(1.0) > 1.0);
         //the map edge maps to the chosen max latitude
-        assert!((lat_to_y(mercator_max_lat(), ViewProjection::Mercator) - MERCATOR_Y_MAX).abs() < 1e-9);
+        assert!((Projection::Mercator.lat_to_y(mercator_max_lat()) - MERCATOR_Y_MAX).abs() < 1e-9);
     }
 
     //TODO: eventually remove this test and allow for wider zoom
@@ -225,7 +253,7 @@ mod tests {
     fn chord_away_from_seam_is_one_segment() {
         let a = lat_lon_to_unit(0.1, -0.02);
         let b = lat_lon_to_unit(0.2, 0.03);
-        match split_chord(a, b, ViewProjection::Equirectangular) {
+        match Projection::Equirectangular.split_chord(a, b) {
             FlatChord::One([ma, mb]) => {
                 assert!((ma.x - -0.02).abs() < 1e-12 && (ma.y - 0.1).abs() < 1e-12);
                 assert!((mb.x - 0.03).abs() < 1e-12 && (mb.y - 0.2).abs() < 1e-12);
@@ -238,7 +266,7 @@ mod tests {
     fn seam_crossing_chord_splits_at_antimeridian() {
         let a = lat_lon_to_unit(0.3, PI - 0.02);
         let b = lat_lon_to_unit(0.32, -(PI - 0.03));
-        match split_chord(a, b, ViewProjection::Equirectangular) {
+        match Projection::Equirectangular.split_chord(a, b) {
             FlatChord::Two([sa0, sa1], [sb0, sb1]) => {
                 //segments end/start exactly at the seam, on each endpoint's side
                 assert_eq!(sa1.x, PI);
@@ -258,13 +286,13 @@ mod tests {
     fn mercator_seam_crossing_uses_projected_y() {
         let a = lat_lon_to_unit(0.6, PI - 0.02);
         let b = lat_lon_to_unit(0.62, -(PI - 0.03));
-        match split_chord(a, b, ViewProjection::Mercator) {
+        match Projection::Mercator.split_chord(a, b) {
             FlatChord::Two([_, sa1], [sb0, _]) => {
                 assert_eq!(sa1.x, PI);
                 assert_eq!(sb0.x, -PI);
                 //the seam y is the Mercator-projected crossing latitude (> the raw latitude near 0.6)
                 assert_eq!(sa1.y, sb0.y);
-                let lat_c = y_to_lat(sa1.y, ViewProjection::Mercator);
+                let lat_c = Projection::Mercator.y_to_lat(sa1.y);
                 assert!(lat_c > 0.6 && lat_c < 0.62, "crossing latitude between the endpoints: {lat_c}");
                 assert!(sa1.y > lat_c, "Mercator stretches the seam y above the raw latitude");
             }
@@ -276,6 +304,6 @@ mod tests {
     fn pole_adjacent_chord_on_front_side_does_not_split() {
         let a = lat_lon_to_unit(FRAC_PI_2 - 1e-4, 0.01);
         let b = lat_lon_to_unit(FRAC_PI_2 - 1e-4, -0.01);
-        assert!(matches!(split_chord(a, b, ViewProjection::Equirectangular), FlatChord::One(_)));
+        assert!(matches!(Projection::Equirectangular.split_chord(a, b), FlatChord::One(_)));
     }
 }

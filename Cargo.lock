@@ -1046,6 +1046,7 @@ dependencies = [
  "image",
  "kiddo",
  "naga",
+ "pollster",
  "rfd",
  "ron",
  "serde",

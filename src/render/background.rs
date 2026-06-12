@@ -1,9 +1,11 @@
-use super::{ViewProjection, globe::LIMB_VERTEX_COUNT};
+use super::{View, globe::LIMB_VERTEX_COUNT};
 use bytemuck::{Pod, Zeroable};
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackTrait, ScreenDescriptor};
 use glam::{Mat4, Vec3};
 use std::sync::{Arc, Mutex};
+
+pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("background.wgsl")); //shared projection math prepended to this pass's own source
 
 //a decoded RGBA8 reference image, ready to upload. shared (Arc) so the per-frame callback clones cheaply
 pub struct DecodedImage {
@@ -94,7 +96,7 @@ impl BackgroundRenderResources {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("background.shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("background.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("background.pl"),
@@ -209,7 +211,7 @@ pub struct BackgroundRendererCallback {
     pub bottom_lat: f32,
     pub lon_offset: f32,
     pub image: Arc<DecodedImage>,
-    pub view: ViewProjection,
+    pub view: View,
     pub center_lon: f32, //flat mode only
 }
 
@@ -228,7 +230,7 @@ impl CallbackTrait for BackgroundRendererCallback {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye: self.eye.into(),
-            mode: self.view as u32,
+            mode: self.view.shader_mode(),
             top_lat: self.top_lat,
             bottom_lat: self.bottom_lat,
             lon_offset: self.lon_offset,

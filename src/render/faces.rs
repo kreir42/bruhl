@@ -1,5 +1,5 @@
 use crate::{
-    render::{flat::ViewProjection, globe::LIMB_VERTEX_COUNT},
+    render::{flat::View, globe::LIMB_VERTEX_COUNT},
     topo::graph::{FaceId, Graph},
 };
 use bytemuck::{Pod, Zeroable};
@@ -11,6 +11,8 @@ use std::sync::Arc;
 //must match the array bounds in faces.wgsl
 const MAX_POINTS: usize = 1024;
 const MAX_CYCLES: usize = 64;
+
+pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("faces.wgsl")); //shared projection math prepended to this pass's own source
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -64,7 +66,7 @@ impl FacesRenderResources {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("faces.shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("faces.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("faces.pl"),
@@ -123,7 +125,7 @@ pub struct FacesRendererCallback {
     pub selected: bool,        //whether a face is selected; a whole-sphere selection has no cycles but must still highlight
     pub points: Vec<[f32; 4]>, //flattened boundary vertices of the selected face's cycles
     pub cycles: Vec<[u32; 2]>, //(start, count) per cycle
-    pub view: ViewProjection,
+    pub view: View,
     pub center_lon: f32, //flat mode only; rides in counts.3 as bits
 }
 
@@ -151,7 +153,7 @@ impl CallbackTrait for FacesRendererCallback {
         let num_cycles = self.cycles.len().min(MAX_CYCLES);
         uniforms.counts[0] = num_cycles as u32;
         uniforms.counts[1] = self.selected as u32;
-        uniforms.counts[2] = self.view as u32;
+        uniforms.counts[2] = self.view.shader_mode();
         uniforms.counts[3] = self.center_lon.to_bits();
         for (dst, src) in uniforms.cycles.iter_mut().zip(&self.cycles[..num_cycles]) {
             *dst = [src[0], src[1], 0, 0];
