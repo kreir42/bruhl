@@ -43,9 +43,38 @@ impl View {
     }
 }
 
-//maximum latitude shown by the Mercator map (y = MERCATOR_Y_MAX); poles are at infinity
+//maximum latitude shown by the Mercator map (y = MERCATOR_Y_MAX) at the default setting. poles are at infinity
 pub fn mercator_max_lat() -> f64 {
     MERCATOR_Y_MAX.sinh().atan()
+}
+
+//per-projection parameters the user can tune; held alongside the active projection so each projection keeps its own value across view switches
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectionParams {
+    pub mercator_max_lat: f64, //latitude of the Mercator map's top/bottom edge, radians
+}
+
+impl Default for ProjectionParams {
+    fn default() -> Self {
+        Self {
+            mercator_max_lat: mercator_max_lat(),
+        }
+    }
+}
+
+impl ProjectionParams {
+    //the Mercator map's edge in map-y: y = asinh(tan(max_lat)); the poles sit beyond it at infinity
+    pub fn mercator_edge_y(self) -> f64 {
+        self.mercator_max_lat.tan().asinh()
+    }
+
+    //the scalar the analytic-sphere shaders read as proj_param (see projection.wgsl flat_half_height)
+    pub fn shader_param(self, proj: Projection) -> f32 {
+        match proj {
+            Projection::Mercator => self.mercator_edge_y() as f32,
+            Projection::Equirectangular => 1.0,
+        }
+    }
 }
 
 impl Projection {
@@ -74,17 +103,17 @@ impl Projection {
     }
 
     //the map's top/bottom edge in y
-    pub fn y_limit(self) -> f64 {
+    pub fn y_limit(self, params: ProjectionParams) -> f64 {
         match self {
-            Projection::Mercator => MERCATOR_Y_MAX,
+            Projection::Mercator => params.mercator_edge_y(),
             Projection::Equirectangular => FRAC_PI_2,
         }
     }
 
     //deepest zoom-out (largest visible vertical span)
-    pub fn max_height(self) -> f64 {
+    pub fn max_height(self, params: ProjectionParams) -> f64 {
         match self {
-            Projection::Mercator => TAU, //the full square world is 2*PI tall
+            Projection::Mercator => 2.0 * params.mercator_edge_y(), //the full square world is twice the edge tall
             Projection::Equirectangular => MAX_HEIGHT_2D,
         }
     }
@@ -146,10 +175,11 @@ impl Projection {
 //2D map camera: a pan center plus the visible vertical span, all in flat map space (x = lon, y = lat_to_y(lat))
 #[derive(Clone, Copy, Debug)]
 pub struct Camera2D {
-    pub center_lon: f64,        //radians
-    pub center_y: f64,          //map y (== latitude in equirectangular); see lat_to_y
-    pub height: f64,            //visible vertical span in map-y units
-    pub projection: Projection, //which flat projection the y axis is expressed in
+    pub center_lon: f64,          //radians
+    pub center_y: f64,            //map y (== latitude in equirectangular); see lat_to_y
+    pub height: f64,              //visible vertical span in map-y units
+    pub projection: Projection,   //which flat projection the y axis is expressed in
+    pub params: ProjectionParams, //per-projection tunables
 }
 
 impl Default for Camera2D {
@@ -159,6 +189,7 @@ impl Default for Camera2D {
             center_y: 0.0,
             height: PI, //the full latitude range fits; the whole map fits at aspect >= 2
             projection: Projection::Equirectangular,
+            params: ProjectionParams::default(),
         }
     }
 }
@@ -205,9 +236,9 @@ impl Camera2D {
     //keep the pan center on the map and the zoom in range: the vertical center clamps to the projection's map edge, longitude wraps, and the visible width is capped at one full period so no feature can show up twice
     pub fn clamp(&mut self, aspect: f64) {
         self.center_lon = (self.center_lon + PI).rem_euclid(TAU) - PI;
-        let y_limit = self.projection.y_limit();
+        let y_limit = self.projection.y_limit(self.params);
         self.center_y = self.center_y.clamp(-y_limit, y_limit);
-        let proj_max = self.projection.max_height();
+        let proj_max = self.projection.max_height(self.params);
         let max_height = if aspect > 0.0 { proj_max.min(TAU / aspect) } else { proj_max };
         self.height = self.height.clamp(MIN_HEIGHT_2D, max_height.max(MIN_HEIGHT_2D));
     }
@@ -277,7 +308,8 @@ mod tests {
             ..Camera2D::default()
         };
         cam.clamp(1.0);
-        assert_eq!(cam.center_y, -MERCATOR_Y_MAX); //the Mercator map edge, not PI/2
+        //the Mercator map edge (default ~= MERCATOR_Y_MAX), not PI/2; the default edge is derived through a transcendental round-trip
+        assert!((cam.center_y + MERCATOR_Y_MAX).abs() < 1e-12, "clamped to the Mercator edge: {}", cam.center_y);
         //at aspect 1 the one-period cap (TAU) is the whole 2*PI-tall square world
         assert!((cam.height - TAU).abs() < 1e-12, "height capped at TAU: {}", cam.height);
     }

@@ -11,7 +11,7 @@ pub use arcs::{ArcRenderResources, ArcRendererCallback};
 pub use background::{BackgroundRenderResources, BackgroundRendererCallback, DecodedImage};
 pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
 pub use faces::{FacesRenderResources, FacesRendererCallback};
-pub use flat::{Camera2D, Projection, View, mercator_max_lat};
+pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
 pub use globe::{GlobeRenderResources, GlobeRendererCallback};
 pub use graticule::{GraticuleRenderResources, GraticuleRendererCallback};
 pub use vertices::{VertexRenderResources, VertexRendererCallback};

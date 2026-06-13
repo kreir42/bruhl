@@ -1,5 +1,5 @@
 use crate::{
-    render::flat::{Projection, View},
+    render::flat::{Projection, ProjectionParams, View},
     sphere::primitives::lat_lon_to_unit,
 };
 use bytemuck::{Pod, Zeroable};
@@ -26,14 +26,13 @@ struct Uniforms {
     color: [f32; 4],
 }
 
+const FLAT_CAPACITY: u64 = 4096; //capacity (in vertices) of the flat-map line buffer
+
 pub struct GraticuleRenderResources {
     pipeline: wgpu::RenderPipeline,
-    vertex_buffer: wgpu::Buffer, //3D globe lines
+    vertex_buffer: wgpu::Buffer, //3D globe lines, fixed
     vertex_count: u32,
-    vertex_buffer_flat: wgpu::Buffer, //2D equirectangular map lines
-    vertex_count_flat: u32,
-    vertex_buffer_flat_mercator: wgpu::Buffer, //2D Mercator map lines
-    vertex_count_flat_mercator: u32,
+    vertex_buffer_flat: wgpu::Buffer, //current 2D map lines, re-uploaded when the projection or its params change
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -41,23 +40,17 @@ pub struct GraticuleRenderResources {
 impl GraticuleRenderResources {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let verts = build_graticule_vertices();
-        let verts_flat = build_graticule_vertices_flat(Projection::Equirectangular);
-        let verts_flat_mercator = build_graticule_vertices_flat(Projection::Mercator);
 
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("graticule.vertices"),
             contents: bytemuck::cast_slice(&verts),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let vertex_buffer_flat = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let vertex_buffer_flat = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("graticule.vertices_flat"),
-            contents: bytemuck::cast_slice(&verts_flat),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let vertex_buffer_flat_mercator = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("graticule.vertices_flat_mercator"),
-            contents: bytemuck::cast_slice(&verts_flat_mercator),
-            usage: wgpu::BufferUsages::VERTEX,
+            size: FLAT_CAPACITY * std::mem::size_of::<[f32; 3]>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("graticule.uniforms"),
@@ -142,9 +135,6 @@ impl GraticuleRenderResources {
             vertex_buffer,
             vertex_count: verts.len() as u32,
             vertex_buffer_flat,
-            vertex_count_flat: verts_flat.len() as u32,
-            vertex_buffer_flat_mercator,
-            vertex_count_flat_mercator: verts_flat_mercator.len() as u32,
             uniform_buffer,
             bind_group,
         }
@@ -157,6 +147,8 @@ pub struct GraticuleRendererCallback {
     pub eye_distance: f32,
     pub color: [f32; 4],
     pub view: View,
+    pub flat_upload: Option<Vec<[f32; 3]>>, //flat-map lines for the current projection+params; Some in flat view, None in globe view
+    pub flat_count: u32,                    //vertices currently in the flat buffer
 }
 
 impl CallbackTrait for GraticuleRendererCallback {
@@ -184,6 +176,13 @@ impl CallbackTrait for GraticuleRendererCallback {
             color: self.color,
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        if let Some(verts) = &self.flat_upload {
+            let n = (verts.len() as u64).min(FLAT_CAPACITY) as usize;
+            if verts.len() as u64 > FLAT_CAPACITY {
+                tracing::warn!("graticule.flat: {} vertices exceeds capacity {FLAT_CAPACITY}, truncating", verts.len());
+            }
+            queue.write_buffer(&res.vertex_buffer_flat, 0, bytemuck::cast_slice(&verts[..n]));
+        }
         Vec::new()
     }
 
@@ -196,8 +195,7 @@ impl CallbackTrait for GraticuleRendererCallback {
         render_pass.set_bind_group(0, &res.bind_group, &[]);
         let (buffer, count) = match self.view {
             View::Globe => (&res.vertex_buffer, res.vertex_count),
-            View::Flat(Projection::Equirectangular) => (&res.vertex_buffer_flat, res.vertex_count_flat),
-            View::Flat(Projection::Mercator) => (&res.vertex_buffer_flat_mercator, res.vertex_count_flat_mercator),
+            View::Flat(_) => (&res.vertex_buffer_flat, self.flat_count.min(FLAT_CAPACITY as u32)),
         };
         render_pass.set_vertex_buffer(0, buffer.slice(..));
         render_pass.draw(0..count, 0..1);
@@ -225,10 +223,10 @@ fn build_graticule_vertices() -> Vec<[f32; 3]> {
 
 //2D map graticule for the given flat projection: parallels and meridians are exact straight lines (both equirectangular and Mercator keep meridians vertical and parallels horizontal). includes the x = +-PI edge meridians and the y = +-y_limit top/bottom borders
 //parallels sit at y = lat_to_y(lat); the y_limit border replaces the poles, which Mercator pushes to infinity
-fn build_graticule_vertices_flat(proj: Projection) -> Vec<[f32; 3]> {
-    let y_limit = proj.y_limit() as f32;
+pub(crate) fn build_graticule_vertices_flat(proj: Projection, params: ProjectionParams) -> Vec<[f32; 3]> {
+    let y_limit = proj.y_limit(params) as f32;
     //latitude of the map's top edge: 90 deg for equirectangular, ~85 deg for Mercator (drawn as the y_limit border below)
-    let edge_lat_deg = proj.y_to_lat(proj.y_limit()).to_degrees().floor() as i32;
+    let edge_lat_deg = proj.y_to_lat(proj.y_limit(params)).to_degrees().floor() as i32;
     let mut verts: Vec<[f32; 3]> = Vec::new();
     //one copy per wrap offset, so the grid is continuous however the window is centered (panning wraps in longitude)
     for dx in crate::render::flat::WRAP_OFFSETS {
@@ -290,7 +288,7 @@ mod tests {
 
     #[test]
     fn flat_graticule_covers_all_wrap_copies() {
-        let verts = build_graticule_vertices_flat(Projection::Equirectangular);
+        let verts = build_graticule_vertices_flat(Projection::Equirectangular, ProjectionParams::default());
         assert!(verts.len().is_multiple_of(2), "line list comes in segment pairs");
         for v in &verts {
             assert!(v[0].abs() <= (PI + TAU) as f32 + 1e-6, "longitude within the wrapped copies: {}", v[0]);
@@ -307,7 +305,7 @@ mod tests {
 
     #[test]
     fn mercator_flat_graticule_stretches_parallels() {
-        let verts = build_graticule_vertices_flat(Projection::Mercator);
+        let verts = build_graticule_vertices_flat(Projection::Mercator, ProjectionParams::default());
         assert!(verts.len().is_multiple_of(2), "line list comes in segment pairs");
         let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
         for v in &verts {

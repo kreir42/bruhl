@@ -1,21 +1,20 @@
 //CPU/GPU parity for the shared flat-projection math: render/flat.rs vs projection.wgsl
 //two layers: f32 mirror functions of the WGSL checked against the f64 methods (runs everywhere), and a compute dispatch through the real shader (runs only where a GPU adapter is available; skips with a notice otherwise)
 
-use super::flat::{Projection, View, mercator_max_lat};
+use super::flat::{Projection, ProjectionParams, View, mercator_max_lat};
 use crate::sphere::primitives::lat_lon_to_unit;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 //f32 mirrors of projection.wgsl: must keep in sync line-for-line with the WGSL!!
 
 const WGSL_PI: f32 = std::f32::consts::PI; //mirrors "const PI" in projection.wgsl
-const WGSL_MERCATOR_Y_MAX: f32 = WGSL_PI; //mirrors "const MERCATOR_Y_MAX"
 
 //mirrors fn flat_half_height
-fn gpu_flat_half_height(mode: u32) -> f32 {
+fn gpu_flat_half_height(mode: u32, p: f32) -> f32 {
     if mode == 2 {
-        return WGSL_MERCATOR_Y_MAX;
+        return p;
     }
-    WGSL_PI / 2.0
+    (WGSL_PI / 2.0) * p
 }
 
 //mirrors fn flat_y_to_lat
@@ -79,9 +78,14 @@ fn wgsl_mirror_lat_to_y_matches_f64() {
 
 #[test]
 fn wgsl_mirror_half_height_matches_y_limit() {
+    let params = ProjectionParams::default();
     for proj in [Projection::Equirectangular, Projection::Mercator] {
         let mode = View::Flat(proj).shader_mode();
-        assert_eq!(gpu_flat_half_height(mode), proj.y_limit() as f32, "{proj:?} half-height");
+        assert_eq!(
+            gpu_flat_half_height(mode, params.shader_param(proj)),
+            proj.y_limit(params) as f32,
+            "{proj:?} half-height"
+        );
     }
 }
 
@@ -135,7 +139,7 @@ fn parity_samples() -> (Vec<[f32; 4]>, Vec<[f64; 4]>) {
     for proj in [Projection::Equirectangular, Projection::Mercator] {
         let mode = View::Flat(proj).shader_mode();
         for i in -4..=4 {
-            let y = (i as f64 / 4.0 * proj.y_limit()) as f32; //map edges included
+            let y = (i as f64 / 4.0 * proj.y_limit(ProjectionParams::default())) as f32; //map edges included
             for lon in [-PI as f32, -2.0, 0.0, 1.0, PI as f32] {
                 inputs.push([mode as f32, y, lon, 0.0]);
                 let lat = proj.y_to_lat(y as f64); //from the f32 input value, so the GPU and CPU start from the same point

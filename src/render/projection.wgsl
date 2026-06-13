@@ -2,14 +2,13 @@
 
 const TAU: f32 = 6.2831853;
 const PI: f32 = 3.14159265;
-const MERCATOR_Y_MAX: f32 = PI; //the Mercator map's top/bottom edge in map-y; see flat.rs
 
-//flat map y half-extent for the projection: PI/2 for equirectangular, MERCATOR_Y_MAX for Mercator
-fn flat_half_height(mode: u32) -> f32 {
+//flat map y half-extent for the projection. p is proj_param (ProjectionParams::shader_param): for Mercator it's the configurable map edge in map-y; for equirectangular it's a y-scale
+fn flat_half_height(mode: u32, p: f32) -> f32 {
     if mode == 2u {
-        return MERCATOR_Y_MAX;
+        return p;
     }
-    return PI / 2.0;
+    return (PI / 2.0) * p;
 }
 
 //flat map y -> latitude: the identity for equirectangular, the Gudermannian atan(sinh(y)) for Mercator (Mercator stores y = asinh(tan(lat)), see https://en.wikipedia.org/wiki/Gudermannian_function)

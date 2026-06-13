@@ -25,7 +25,8 @@ struct Uniforms {
     lon_offset: f32,
     center_lon: f32, //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
     image_mode: u32, //source image projection: 1 = equirectangular, 2 = Mercator
-    _pad: [u32; 3],  //pad to a 16-byte multiple, required for a uniform buffer
+    proj_param: f32, //flat mode: view projection tunable (see projection.wgsl flat_half_height)
+    _pad: [u32; 2],  //pad to a 16-byte multiple, required for a uniform buffer
 }
 
 //the texture currently on the GPU; Arc identity tracks whether re-upload is needed
@@ -216,6 +217,7 @@ pub struct BackgroundRendererCallback {
     pub view: View,
     pub center_lon: f32, //flat mode only
     pub image_mode: u32, //source image projection mode (View::Flat(_).shader_mode())
+    pub proj_param: f32, //flat mode only (see projection.wgsl flat_half_height)
 }
 
 impl CallbackTrait for BackgroundRendererCallback {
@@ -239,7 +241,8 @@ impl CallbackTrait for BackgroundRendererCallback {
             lon_offset: self.lon_offset,
             center_lon: self.center_lon,
             image_mode: self.image_mode,
-            _pad: [0; 3],
+            proj_param: self.proj_param,
+            _pad: [0; 2],
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

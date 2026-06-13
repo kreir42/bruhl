@@ -11,6 +11,7 @@ struct Uniforms {
     reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; same as graph.probe_offset() (epsilon/4), so the highlight uses the same reference as the CPU picking test
     highlight: vec4<f32>,
     counts: vec4<u32>, //.x = number of cycles; .y = 1 if a face is selected (else 0); .z = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .w = bitcast f32 center longitude (flat mode)
+    params: vec4<f32>, //.x = flat-mode projection tunable (see projection.wgsl flat_half_height)
     cycles: array<vec4<u32>, MAX_CYCLES>, //.x = start index into points, .y = vertex count
     points: array<vec4<f32>, MAX_POINTS>, //.xyz = unit boundary vertex
 };
@@ -31,7 +32,7 @@ const SAFETY: f32 = 1.01;  //enlarge the disk so its straight edges still cover 
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     if u.counts.z != 0u {
         var out: VsOut;
-        let pos = flat_map_vertex(vi, bitcast<f32>(u.counts.w), flat_half_height(u.counts.z));
+        let pos = flat_map_vertex(vi, bitcast<f32>(u.counts.w), flat_half_height(u.counts.z, u.params.x));
         out.clip = u.view_proj * vec4<f32>(pos, 1.0);
         out.world_pos = pos;
         return out;

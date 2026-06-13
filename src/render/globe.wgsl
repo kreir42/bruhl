@@ -4,6 +4,7 @@ struct Uniforms {
     mode: u32,       //0 = 3D globe, 1 = equirectangular, 2 = Mercator
     eye: vec3<f32>,  //camera world position
     center_lon: f32, //flat mode: the 2D camera's center longitude, so the map quad follows the wrapped pan
+    proj_param: f32, //flat mode: projection tunable (see projection.wgsl flat_half_height)
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -21,7 +22,7 @@ const SAFETY: f32 = 1.01;  //enlarge the disk so its straight edges still cover 
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     if u.mode != 0u {
         var out: VsOut;
-        let pos = flat_map_vertex(vi, u.center_lon, flat_half_height(u.mode));
+        let pos = flat_map_vertex(vi, u.center_lon, flat_half_height(u.mode, u.proj_param));
         out.clip_pos = u.view_proj * vec4<f32>(pos, 1.0);
         out.world_pos = pos;
         return out;

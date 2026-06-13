@@ -20,6 +20,8 @@ struct Uniforms {
     mode: u32,       //0 = 3D globe, 1 = equirectangular, 2 = Mercator
     eye: [f32; 3],   //camera world position
     center_lon: f32, //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
+    proj_param: f32, //flat mode: projection tunable (see projection.wgsl flat_half_height)
+    _pad: [f32; 3],  //pad to a 16-byte multiple, required for a uniform buffer
 }
 
 pub struct GlobeRenderResources {
@@ -119,6 +121,7 @@ pub struct GlobeRendererCallback {
     pub eye: Vec3, //camera world position
     pub view: View,
     pub center_lon: f32, //flat mode only
+    pub proj_param: f32, //flat mode only (see projection.wgsl flat_half_height)
 }
 
 impl CallbackTrait for GlobeRendererCallback {
@@ -140,6 +143,8 @@ impl CallbackTrait for GlobeRendererCallback {
             mode: self.view.shader_mode(),
             eye: self.eye.into(),
             center_lon: self.center_lon,
+            proj_param: self.proj_param,
+            _pad: [0.0; 3],
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         Vec::new()

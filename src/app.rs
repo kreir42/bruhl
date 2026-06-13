@@ -362,15 +362,25 @@ impl GlobeTilerApp {
                     self.view_changed = true; //static geometry buffers hold the other projection's positions: rebuild
                     self.sync_view_switch(old_view);
                 }
-                if let View::Globe = self.view {
-                    let mut fov_deg = self.camera.fov_y_rad.to_degrees();
-                    if ui.add(egui::Slider::new(&mut fov_deg, 10.0..=120.0).text("Field of view °")).changed() {
-                        //re-anchor so only the perspective changes; the screen center and zoom stay put
-                        let (lat, lon) = self.camera.center_lat_lon();
-                        let span = self.camera.angular_span();
-                        self.camera.fov_y_rad = fov_deg.to_radians();
-                        self.camera.set_anchor(lat, lon, span);
+                match self.view {
+                    View::Globe => {
+                        let mut fov_deg = self.camera.fov_y_rad.to_degrees();
+                        if ui.add(egui::Slider::new(&mut fov_deg, 10.0..=120.0).text("Field of view °")).changed() {
+                            //re-anchor so only the perspective changes
+                            let (lat, lon) = self.camera.center_lat_lon();
+                            let span = self.camera.angular_span();
+                            self.camera.fov_y_rad = fov_deg.to_radians();
+                            self.camera.set_anchor(lat, lon, span);
+                        }
                     }
+                    View::Flat(Projection::Mercator) => {
+                        //latitude of the map's top/bottom edge. cap below 90° where tan(lat) blows up
+                        let mut max_lat_deg = self.camera_2d.params.mercator_max_lat.to_degrees();
+                        if ui.add(egui::Slider::new(&mut max_lat_deg, 50.0..=89.5).text("Max latitude °")).changed() {
+                            self.camera_2d.params.mercator_max_lat = max_lat_deg.to_radians();
+                        }
+                    }
+                    View::Flat(Projection::Equirectangular) => {}
                 }
                 ui.add_space(12.0);
                 ui.heading("Background");
@@ -650,6 +660,11 @@ impl eframe::App for GlobeTilerApp {
                     self.camera_2d.center_lon as f32,
                 ),
             };
+            //flat-mode projection tunable consumed by the analytic-sphere shaders (Mercator edge / equirectangular scale). unused in globe view
+            let proj_param = match self.view {
+                View::Globe => 0.0,
+                View::Flat(p) => self.camera_2d.params.shader_param(p),
+            };
             let ppp = ui.ctx().pixels_per_point();
             let viewport = glam::Vec2::new(rect.width() * ppp, rect.height() * ppp);
             //the shaded globe always draws first; then the face highlight, graticule, edges, and vertex sprites on top
@@ -661,6 +676,7 @@ impl eframe::App for GlobeTilerApp {
                     eye,
                     view: self.view,
                     center_lon,
+                    proj_param,
                 },
             ));
             //the wrapped reference image, when enabled, composites over the globe; fragments outside its latitude band are discarded so the globe shows there
@@ -681,6 +697,7 @@ impl eframe::App for GlobeTilerApp {
                         view: self.view,
                         center_lon,
                         image_mode: View::Flat(cfg.projection).shader_mode(), //source image's projection; reuses the view mode numbering
+                        proj_param,
                     },
                 ));
             }
@@ -696,9 +713,16 @@ impl eframe::App for GlobeTilerApp {
                     cycles: face_cycles,
                     view: self.view,
                     center_lon,
+                    proj_param,
                 },
             ));
             if self.show_graticule {
+                //the flat graticule depends on the projection and its tunables (Mercator edge); rebuild it for the current frame
+                let graticule_flat = match self.view {
+                    View::Flat(p) => Some(crate::render::graticule::build_graticule_vertices_flat(p, self.camera_2d.params)),
+                    View::Globe => None,
+                };
+                let graticule_flat_count = graticule_flat.as_ref().map_or(0, |v| v.len() as u32);
                 painter.add(egui_wgpu::Callback::new_paint_callback(
                     rect,
                     GraticuleRendererCallback {
@@ -707,6 +731,8 @@ impl eframe::App for GlobeTilerApp {
                         eye_distance: eye.length(),
                         color: GRATICULE_COLOR,
                         view: self.view,
+                        flat_upload: graticule_flat,
+                        flat_count: graticule_flat_count,
                     },
                 ));
             }

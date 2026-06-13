@@ -70,7 +70,7 @@ fn cursor_to_map(cursor_in_rect: egui::Pos2, rect: egui::Rect, camera: &Camera2D
     let ndc_y = 1.0 - 2.0 * cy / height; //[0, height] -> [1, -1]
     let lon = camera.center_lon + ndc_x * camera.height * aspect / 2.0;
     let y = camera.center_y + ndc_y * camera.height / 2.0;
-    if y.abs() > camera.projection.y_limit() {
+    if y.abs() > camera.projection.y_limit(camera.params) {
         return None;
     }
     Some(SphereHit {
@@ -139,7 +139,7 @@ pub fn pixel_radius_to_rad(cursor_in_rect: egui::Pos2, rect: egui::Rect, view: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::flat::Projection;
+    use crate::render::flat::{Projection, ProjectionParams};
     use crate::sphere::primitives::lat_lon_to_unit;
     use std::f64::consts::PI;
 
@@ -200,13 +200,14 @@ mod tests {
             center_y,
             height: 0.2,
             projection: Projection::Mercator,
+            params: ProjectionParams::default(),
         };
         let hit = cursor_to_surface(egui::pos2(50.0, 50.0), rect_100(), &ViewRef::Flat(&camera)).expect("center is on the map");
         let expected = lat_lon_to_unit(0.5, 0.4);
         assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
         //above the Mercator map edge there is no surface
         let off = Camera2D {
-            center_y: Projection::Mercator.y_limit() + 0.05,
+            center_y: Projection::Mercator.y_limit(ProjectionParams::default()) + 0.05,
             height: 0.01,
             ..camera
         };

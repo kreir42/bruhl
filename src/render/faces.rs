@@ -21,7 +21,8 @@ struct Uniforms {
     eye: [f32; 3],         //camera world position
     reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; equals graph.probe_offset() (epsilon/4)
     highlight: [f32; 4],
-    counts: [u32; 4], //.0 = number of cycles; .1 = 1 if a face is selected (else 0); .2 = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .3 = padding
+    counts: [u32; 4], //.0 = number of cycles; .1 = 1 if a face is selected (else 0); .2 = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .3 = bitcast f32 center longitude (flat mode)
+    params: [f32; 4], //.0 = flat-mode projection tunable (see projection.wgsl flat_half_height); .1-.3 padding
     cycles: [[u32; 4]; MAX_CYCLES], //.0 = start index into points, .1 = vertex count
     points: [[f32; 4]; MAX_POINTS], //.012 = unit boundary vertex
 }
@@ -127,6 +128,7 @@ pub struct FacesRendererCallback {
     pub cycles: Vec<[u32; 2]>, //(start, count) per cycle
     pub view: View,
     pub center_lon: f32, //flat mode only; rides in counts.3 as bits
+    pub proj_param: f32, //flat mode only (see projection.wgsl flat_half_height)
 }
 
 impl CallbackTrait for FacesRendererCallback {
@@ -147,6 +149,7 @@ impl CallbackTrait for FacesRendererCallback {
             reference_offset: self.reference_offset,
             highlight: self.highlight,
             counts: [0; 4],
+            params: [self.proj_param, 0.0, 0.0, 0.0],
             cycles: [[0; 4]; MAX_CYCLES],
             points: [[0.0; 4]; MAX_POINTS],
         };
