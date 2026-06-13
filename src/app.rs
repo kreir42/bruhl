@@ -362,6 +362,16 @@ impl GlobeTilerApp {
                     self.view_changed = true; //static geometry buffers hold the other projection's positions: rebuild
                     self.sync_view_switch(old_view);
                 }
+                if let View::Globe = self.view {
+                    let mut fov_deg = self.camera.fov_y_rad.to_degrees();
+                    if ui.add(egui::Slider::new(&mut fov_deg, 10.0..=120.0).text("Field of view °")).changed() {
+                        //re-anchor so only the perspective changes; the screen center and zoom stay put
+                        let (lat, lon) = self.camera.center_lat_lon();
+                        let span = self.camera.angular_span();
+                        self.camera.fov_y_rad = fov_deg.to_radians();
+                        self.camera.set_anchor(lat, lon, span);
+                    }
+                }
                 ui.add_space(12.0);
                 ui.heading("Background");
                 match &mut self.background {
