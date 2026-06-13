@@ -7,19 +7,19 @@ pub mod globe;
 pub mod graticule;
 pub mod vertices;
 
-pub use arcs::{ArcRenderResources, ArcRendererCallback};
-pub use background::{BackgroundRenderResources, BackgroundRendererCallback, DecodedImage};
+pub use arcs::{ArcRenderResources, ArcVertex, ArcsFrame};
+pub use background::{BackgroundFrame, BackgroundRenderResources, DecodedImage};
 pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
-pub use faces::{FacesRenderResources, FacesRendererCallback};
+pub use faces::{FacesFrame, FacesRenderResources};
 pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
-pub use globe::{GlobeRenderResources, GlobeRendererCallback};
-pub use graticule::{GraticuleRenderResources, GraticuleRendererCallback};
-pub use vertices::{VertexRenderResources, VertexRendererCallback};
+pub use globe::{GlobeFrame, GlobeRenderResources, default_light_dir};
+pub use graticule::{GraticuleFrame, GraticuleRenderResources};
+pub use vertices::{VertexFrame, VertexInstance, VertexRenderResources};
 
 #[cfg(test)]
 mod projection_parity;
 
-//validation of every WGSL shader: parse + type-check with the same naga that wgpu 29 uses, so syntax and type errors are caught on cargo test
+//validation of every WGSL shader: parse + type-check with the same naga that wgpu uses, so syntax and type errors are caught on cargo test
 #[cfg(test)]
 mod shader_tests {
     use naga::valid::{Capabilities, ValidationFlags, Validator};

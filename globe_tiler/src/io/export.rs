@@ -2,11 +2,9 @@
 //antimeridian and pole cutting is hand-rolled: crossings are computed exactly on the sphere, then each ring is cut into chains and re-stitched along the [-180,180]x[-90,90] rectangle boundary
 //accepted degeneracies: a vertex exactly on the antimeridian or at a pole, an edge lying along the antimeridian, a pole exactly on a border
 
-use crate::{
-    sphere::primitives::{arc_densify, point_in_spherical_polygon_eps, unit_to_lat_lon},
-    topo::graph::{FaceId, Graph, HalfEdgeId, LabelId},
-};
+use crate::topo::graph::{FaceId, Graph, HalfEdgeId, LabelId};
 use anyhow::Context;
+use bruhl::sphere::primitives::{arc_densify, point_in_spherical_polygon_eps, unit_to_lat_lon};
 use geojson::{Feature, FeatureCollection, GeoJson, Geometry, GeometryValue, JsonObject, JsonValue, Position};
 use glam::DVec3;
 use std::{
@@ -361,7 +359,7 @@ fn closed_coords(ring: &Ring2, precision: Option<u8>) -> Vec<Position> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sphere::primitives::lat_lon_to_unit;
+    use bruhl::sphere::primitives::lat_lon_to_unit;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
     //helper: add a small triangle of angular half-extent size centered on (clat, clon)

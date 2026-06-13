@@ -3,13 +3,8 @@ use crate::{
     sphere::primitives::lat_lon_to_unit,
 };
 use bytemuck::{Pod, Zeroable};
-use eframe::{egui, egui_wgpu, wgpu};
-use egui_wgpu::{CallbackTrait, ScreenDescriptor};
 use glam::{Mat4, Vec3};
-use std::{
-    f64::consts::{PI, TAU},
-    sync::Arc,
-};
+use std::f64::consts::{PI, TAU};
 use wgpu::util::DeviceExt as _;
 
 const LAT_STEP_DEG: i32 = 15;
@@ -141,7 +136,7 @@ impl GraticuleRenderResources {
     }
 }
 
-pub struct GraticuleRendererCallback {
+pub struct GraticuleFrame {
     pub view_proj: Mat4,
     pub eye_dir: Vec3,
     pub eye_distance: f32,
@@ -151,19 +146,9 @@ pub struct GraticuleRendererCallback {
     pub flat_count: u32,                    //vertices currently in the flat buffer
 }
 
-impl CallbackTrait for GraticuleRendererCallback {
+impl GraticuleFrame {
     //write view_proj, light_dir, horizon, and color into the uniform buffer
-    fn prepare(
-        &self,
-        _device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _screen_descriptor: &ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
-        callback_resources: &mut egui_wgpu::CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        let Some(res) = callback_resources.get::<Arc<GraticuleRenderResources>>() else {
-            return Vec::new();
-        };
+    pub fn prepare(&self, queue: &wgpu::Queue, res: &GraticuleRenderResources) {
         let horizon = match self.view {
             View::Globe => 1.0 / self.eye_distance.max(1.001), //geometric horizon constant; 1.001 to avoid division by 0
             //flat maps have z = 0, so against eye_dir = +Z this keeps every line visible
@@ -183,14 +168,10 @@ impl CallbackTrait for GraticuleRendererCallback {
             }
             queue.write_buffer(&res.vertex_buffer_flat, 0, bytemuck::cast_slice(&verts[..n]));
         }
-        Vec::new()
     }
 
     //actual drawing
-    fn paint(&self, _info: egui::PaintCallbackInfo, render_pass: &mut wgpu::RenderPass<'static>, callback_resources: &egui_wgpu::CallbackResources) {
-        let Some(res) = callback_resources.get::<Arc<GraticuleRenderResources>>() else {
-            return;
-        };
+    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &GraticuleRenderResources) {
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
         let (buffer, count) = match self.view {
@@ -223,7 +204,7 @@ fn build_graticule_vertices() -> Vec<[f32; 3]> {
 
 //2D map graticule for the given flat projection: parallels and meridians are exact straight lines (both equirectangular and Mercator keep meridians vertical and parallels horizontal). includes the x = +-PI edge meridians and the y = +-y_limit top/bottom borders
 //parallels sit at y = lat_to_y(lat); the y_limit border replaces the poles, which Mercator pushes to infinity
-pub(crate) fn build_graticule_vertices_flat(proj: Projection, params: ProjectionParams) -> Vec<[f32; 3]> {
+pub fn build_graticule_vertices_flat(proj: Projection, params: ProjectionParams) -> Vec<[f32; 3]> {
     let y_limit = proj.y_limit(params) as f32;
     //latitude of the map's top edge: 90 deg for equirectangular, ~85 deg for Mercator (drawn as the y_limit border below)
     let edge_lat_deg = proj.y_to_lat(proj.y_limit(params), params).to_degrees().floor() as i32;

@@ -1,5 +1,6 @@
-use crate::{render::Projection, topo::graph::Graph};
+use crate::topo::graph::Graph;
 use anyhow::{Context, Result, bail};
+use bruhl::Projection;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
@@ -85,7 +86,8 @@ mod base64_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{editor::Editor, input::SnapTarget, sphere::primitives::lat_lon_to_unit};
+    use crate::{editor::Editor, input::SnapTarget};
+    use bruhl::sphere::primitives::lat_lon_to_unit;
 
     //draw two crossing great-circle edges so the graph contains a derived vertex, label one resulting face, then assert a save/load round-trip preserves the topology
     #[test]

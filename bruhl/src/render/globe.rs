@@ -1,9 +1,6 @@
 use super::{Camera, View};
 use bytemuck::{Pod, Zeroable};
-use eframe::{egui, egui_wgpu, wgpu};
-use egui_wgpu::{CallbackTrait, ScreenDescriptor};
 use glam::{Mat4, Vec3};
-use std::sync::Arc;
 
 //the globe and faces passes share a fragment-generating proxy: a camera-facing fan disk sized to the sphere's silhouette. both fragment shaders ray-cast the analytic sphere, so the disk only decides which pixels run
 pub const LIMB_SEGMENTS: u32 = 64; //fan resolution; must match SEGMENTS in globe.wgsl and faces.wgsl
@@ -114,8 +111,8 @@ impl GlobeRenderResources {
     }
 }
 
-//per-frame, created in App::ui
-pub struct GlobeRendererCallback {
+//per-frame draw inputs for the shaded globe
+pub struct GlobeFrame {
     pub view_proj: Mat4,
     pub light_dir: Vec3,
     pub eye: Vec3, //camera world position
@@ -124,19 +121,9 @@ pub struct GlobeRendererCallback {
     pub proj_param: f32, //flat mode only (see projection.wgsl flat_half_height)
 }
 
-impl CallbackTrait for GlobeRendererCallback {
+impl GlobeFrame {
     //write view_proj and light_dir into the uniform buffer
-    fn prepare(
-        &self,
-        _device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _screen_descriptor: &ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
-        callback_resources: &mut egui_wgpu::CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        let Some(res) = callback_resources.get::<Arc<GlobeRenderResources>>() else {
-            return Vec::new();
-        };
+    pub fn prepare(&self, queue: &wgpu::Queue, res: &GlobeRenderResources) {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             light_dir: self.light_dir.normalize().into(),
@@ -147,14 +134,10 @@ impl CallbackTrait for GlobeRendererCallback {
             _pad: [0.0; 3],
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        Vec::new()
     }
 
     //actual drawing
-    fn paint(&self, _info: egui::PaintCallbackInfo, render_pass: &mut wgpu::RenderPass<'static>, callback_resources: &egui_wgpu::CallbackResources) {
-        let Some(res) = callback_resources.get::<Arc<GlobeRenderResources>>() else {
-            return;
-        };
+    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &GlobeRenderResources) {
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
         render_pass.draw(0..LIMB_VERTEX_COUNT, 0..1);

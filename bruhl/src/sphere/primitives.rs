@@ -743,7 +743,7 @@ mod tests {
         assert!(!point_in_spherical_polygon(p, &boundary));
     }
 
-    //the big ocean/small island case: a boundary near the equator wraps a tiny "island" outside its interior, leaving the rest of the sphere (including both poles) inside. a winding-angle approach would mis-classify a pole here but ray-casting should handle it correctly
+    //the big ocean/small island case: a boundary near the equator wraps a tiny "island" outside its interior, leaving the rest of the sphere (including both poles) inside
     #[test]
     fn pip_polygon_covering_most_of_sphere_includes_pole() {
         let boundary = small_ring_cw_at_plus_x();

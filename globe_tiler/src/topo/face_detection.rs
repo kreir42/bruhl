@@ -1,7 +1,5 @@
-use crate::{
-    sphere::primitives::{azimuth_at_vertex, point_in_spherical_polygon_eps},
-    topo::graph::{Face, FaceId, Graph, HalfEdgeId, VertexId},
-};
+use crate::topo::graph::{Face, FaceId, Graph, HalfEdgeId, VertexId};
+use bruhl::sphere::primitives::{azimuth_at_vertex, point_in_spherical_polygon_eps};
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 
@@ -187,8 +185,8 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sphere::primitives::lat_lon_to_unit;
     use crate::topo::graph::FaceId;
+    use bruhl::sphere::primitives::lat_lon_to_unit;
 
     //a small triangle around the +X cap
     fn triangle() -> Graph {

@@ -5,18 +5,44 @@ use crate::{
         export::{GeoJsonExportOptions, export_geojson},
         project::{self, BackgroundConfig, BackgroundImage},
     },
-    render::{
-        ArcRenderResources, ArcRendererCallback, BackgroundRenderResources, BackgroundRendererCallback, Camera, Camera2D, DecodedImage,
-        FacesRenderResources, FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources,
-        GraticuleRendererCallback, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT, Projection, ProjectionParams, VertexRenderResources,
-        VertexRendererCallback, View, arcs, faces, globe::default_light_dir, mercator_max_lat, vertices,
-    },
-    sphere::primitives::unit_to_lat_lon,
+    scene::{arcs, faces, vertices},
     ui,
     ui::MenuAction,
 };
-use eframe::{egui, egui_wgpu};
+use bruhl::{
+    ArcsFrame, BackgroundFrame, Camera, Camera2D, CameraFrame, DecodedImage, FacesFrame, FrameData, GlobeFrame, GraticuleFrame, Map, Projection,
+    ProjectionParams, VertexFrame, View, mercator_max_lat,
+    render::{MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT},
+    sphere::primitives::unit_to_lat_lon,
+};
+use eframe::{egui, egui_wgpu, wgpu};
+use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use std::sync::Arc;
+
+//forwards one egui paint callback to the bruhl map renderer, which lives in egui's callback-resource map. FrameData carries no GPU handles, so it satisfies the callback's 'static bound
+struct MapShim(FrameData);
+
+impl CallbackTrait for MapShim {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(map) = callback_resources.get::<Map>() {
+            map.prepare(device, queue, &self.0);
+        }
+        Vec::new()
+    }
+
+    fn paint(&self, _info: egui::PaintCallbackInfo, render_pass: &mut wgpu::RenderPass<'static>, callback_resources: &CallbackResources) {
+        if let Some(map) = callback_resources.get::<Map>() {
+            map.paint(render_pass, &self.0);
+        }
+    }
+}
 
 //create a FileDialog pre-pointed at the directory the app was launched from
 fn file_dialog() -> rfd::FileDialog {
@@ -100,24 +126,8 @@ impl GlobeTilerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let wgpu = cc.wgpu_render_state.as_ref().expect("eframe was started without the wgpu backend");
         let mut renderer = wgpu.renderer.write();
-        renderer
-            .callback_resources
-            .insert(Arc::new(GlobeRenderResources::new(&wgpu.device, wgpu.target_format)));
-        renderer
-            .callback_resources
-            .insert(Arc::new(FacesRenderResources::new(&wgpu.device, wgpu.target_format)));
-        renderer
-            .callback_resources
-            .insert(Arc::new(GraticuleRenderResources::new(&wgpu.device, wgpu.target_format)));
-        renderer
-            .callback_resources
-            .insert(Arc::new(ArcRenderResources::new(&wgpu.device, wgpu.target_format)));
-        renderer
-            .callback_resources
-            .insert(Arc::new(VertexRenderResources::new(&wgpu.device, wgpu.target_format)));
-        renderer
-            .callback_resources
-            .insert(Arc::new(BackgroundRenderResources::new(&wgpu.device, wgpu.target_format)));
+        //the whole map renderer lives in egui's callback-resource map; the per-frame shim fetches it by type
+        renderer.callback_resources.insert(Map::new(&wgpu.device, wgpu.target_format));
         let max_texture_size = wgpu.device.limits().max_texture_dimension_2d;
         drop(renderer);
         Self {
@@ -525,10 +535,15 @@ impl eframe::App for GlobeTilerApp {
                 View::Globe => ViewRef::Globe(&self.camera),
                 View::Flat(_) => ViewRef::Flat(&self.camera_2d),
             };
-            self.last_hit = cursor.and_then(|p| cursor_to_surface(p, rect, &view_ref));
+            //bruhl's screen->surface inversion works in plain glam coordinates; convert egui's rect/cursor at the boundary
+            let brect = bruhl::Rect {
+                min: glam::Vec2::new(rect.min.x, rect.min.y),
+                size: glam::Vec2::new(rect.width(), rect.height()),
+            };
+            self.last_hit = cursor.and_then(|p| cursor_to_surface(glam::Vec2::new(p.x, p.y), brect, &view_ref));
             //effective snap radius: the larger of the fixed radian tolerance and the pixel radius converted to radians at the cursor
             let snap_radius = cursor
-                .and_then(|p| pixel_radius_to_rad(p, rect, &view_ref, DEFAULT_SNAP_RADIUS_PX))
+                .and_then(|p| pixel_radius_to_rad(glam::Vec2::new(p.x, p.y), brect, &view_ref, DEFAULT_SNAP_RADIUS_PX))
                 .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
             let tool = self.editor.tool;
             let ctrl = ui.input(|i| i.modifiers.ctrl);
@@ -537,8 +552,8 @@ impl eframe::App for GlobeTilerApp {
                 let grab = (tool == Tool::Move)
                     .then(|| {
                         let p = ui.input(|i| i.pointer.press_origin())?;
-                        let hit = cursor_to_surface(p, rect, &view_ref)?;
-                        let r = pixel_radius_to_rad(p, rect, &view_ref, DEFAULT_SNAP_RADIUS_PX)
+                        let hit = cursor_to_surface(glam::Vec2::new(p.x, p.y), brect, &view_ref)?;
+                        let r = pixel_radius_to_rad(glam::Vec2::new(p.x, p.y), brect, &view_ref, DEFAULT_SNAP_RADIUS_PX)
                             .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
                         self.editor.move_hover_candidate(hit.point, r)
                     })
@@ -653,130 +668,98 @@ impl eframe::App for GlobeTilerApp {
             let (face_points, face_cycles, face_selected) = faces::build_highlight(&self.editor.graph, self.editor.selected_face);
             let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs, self.view, self.camera_2d.params);
             let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex, self.view, self.camera_2d.params);
-            //camera-derived shared uniforms
-            let (view_proj, eye, eye_dir, horizon, center_lon) = match self.view {
-                View::Globe => {
-                    let eye = self.camera.eye_f32();
-                    (
-                        self.camera.view_proj_f32(aspect),
-                        eye,
-                        eye.normalize(),
-                        1.0 / eye.length().max(1.001),
-                        0.0,
-                    )
-                }
-                View::Flat(_) => (
-                    //in the flat view there is no far side: eye_dir = +Z against z = 0 map positions and horizon = -1 keep every visibility test positive
-                    self.camera_2d.view_proj_f32(aspect),
-                    glam::Vec3::ZERO,
-                    glam::Vec3::Z,
-                    -1.0,
-                    self.camera_2d.center_lon as f32,
-                ),
-            };
-            //flat-mode projection tunable consumed by the analytic-sphere shaders (Mercator edge / equirectangular scale). unused in globe view
-            let proj_param = match self.view {
-                View::Globe => 0.0,
-                View::Flat(p) => self.camera_2d.params.shader_param(p),
-            };
+            //camera-derived shared uniforms, computed once by bruhl for every pass this frame
             let ppp = ui.ctx().pixels_per_point();
             let viewport = glam::Vec2::new(rect.width() * ppp, rect.height() * ppp);
-            //the shaded globe always draws first; then the face highlight, graticule, edges, and vertex sprites on top
-            painter.add(egui_wgpu::Callback::new_paint_callback(
-                rect,
-                GlobeRendererCallback {
-                    view_proj,
-                    light_dir: default_light_dir(&self.camera),
-                    eye,
-                    view: self.view,
-                    center_lon,
-                    proj_param,
-                },
-            ));
+            let cam = CameraFrame::build(self.view, &self.camera, &self.camera_2d, aspect, viewport);
+            let mode = self.view.shader_mode();
+
             //the wrapped reference image, when enabled, composites over the globe; fragments outside its latitude band are discarded so the globe shows there
-            if let (true, Some(bg)) = (self.show_background, &self.background) {
-                let cfg = &bg.source.config;
-                let top_lat = cfg.top_lat_deg.to_radians() as f32;
-                //guard a degenerate band (top == bottom) so the shader's v denominator stays non-zero; TODO? debug_assert instead?
-                let bottom_lat = (cfg.bottom_lat_deg.to_radians() as f32).min(top_lat - 1e-4);
-                painter.add(egui_wgpu::Callback::new_paint_callback(
-                    rect,
-                    BackgroundRendererCallback {
-                        view_proj,
-                        eye,
+            let background = match (self.show_background, &self.background) {
+                (true, Some(bg)) => {
+                    let cfg = &bg.source.config;
+                    let top_lat = cfg.top_lat_deg.to_radians() as f32;
+                    //guard a degenerate band (top == bottom) so the shader's v denominator stays non-zero; TODO? debug_assert instead?
+                    let bottom_lat = (cfg.bottom_lat_deg.to_radians() as f32).min(top_lat - 1e-4);
+                    Some(BackgroundFrame {
+                        view_proj: cam.view_proj,
+                        eye: cam.eye,
                         top_lat,
                         bottom_lat,
                         lon_offset: cfg.lon_offset_deg.to_radians() as f32,
                         image: bg.rgba.clone(),
                         view: self.view,
-                        center_lon,
+                        center_lon: cam.center_lon,
                         image_mode: View::Flat(cfg.projection).shader_mode(), //source image's projection; reuses the view mode numbering
-                        proj_param,
-                    },
-                ));
-            }
-            painter.add(egui_wgpu::Callback::new_paint_callback(
-                rect,
-                FacesRendererCallback {
-                    view_proj,
-                    eye,
+                        proj_param: cam.proj_param,
+                    })
+                }
+                _ => None,
+            };
+            //the flat graticule depends on the projection and its tunables (Mercator edge); rebuild it for the current frame
+            let graticule = self.show_graticule.then(|| {
+                let flat_upload = match self.view {
+                    View::Flat(p) => Some(bruhl::render::graticule::build_graticule_vertices_flat(p, self.camera_2d.params)),
+                    View::Globe => None,
+                };
+                let flat_count = flat_upload.as_ref().map_or(0, |v| v.len() as u32);
+                GraticuleFrame {
+                    view_proj: cam.view_proj,
+                    eye_dir: cam.eye_dir,
+                    eye_distance: cam.eye.length(),
+                    color: GRATICULE_COLOR,
+                    view: self.view,
+                    flat_upload,
+                    flat_count,
+                }
+            });
+            //one callback: bruhl draws the globe, then background, faces, graticule, edges and vertex sprites in that order
+            let frame = FrameData {
+                globe: GlobeFrame {
+                    view_proj: cam.view_proj,
+                    light_dir: cam.light_dir,
+                    eye: cam.eye,
+                    view: self.view,
+                    center_lon: cam.center_lon,
+                    proj_param: cam.proj_param,
+                },
+                background,
+                faces: FacesFrame {
+                    view_proj: cam.view_proj,
+                    eye: cam.eye,
                     reference_offset: self.editor.graph.probe_offset() as f32,
                     highlight: FACE_HIGHLIGHT_COLOR,
                     selected: face_selected,
                     points: face_points,
                     cycles: face_cycles,
                     view: self.view,
-                    center_lon,
-                    proj_param,
+                    center_lon: cam.center_lon,
+                    proj_param: cam.proj_param,
                 },
-            ));
-            if self.show_graticule {
-                //the flat graticule depends on the projection and its tunables (Mercator edge); rebuild it for the current frame
-                let graticule_flat = match self.view {
-                    View::Flat(p) => Some(crate::render::graticule::build_graticule_vertices_flat(p, self.camera_2d.params)),
-                    View::Globe => None,
-                };
-                let graticule_flat_count = graticule_flat.as_ref().map_or(0, |v| v.len() as u32);
-                painter.add(egui_wgpu::Callback::new_paint_callback(
-                    rect,
-                    GraticuleRendererCallback {
-                        view_proj,
-                        eye_dir,
-                        eye_distance: eye.length(),
-                        color: GRATICULE_COLOR,
-                        view: self.view,
-                        flat_upload: graticule_flat,
-                        flat_count: graticule_flat_count,
-                    },
-                ));
-            }
-            painter.add(egui_wgpu::Callback::new_paint_callback(
-                rect,
-                ArcRendererCallback {
-                    view_proj,
-                    eye_dir,
-                    horizon,
-                    center_lon,
-                    mode: self.view.shader_mode(),
+                graticule,
+                arcs: ArcsFrame {
+                    view_proj: cam.view_proj,
+                    eye_dir: cam.eye_dir,
+                    horizon: cam.horizon,
+                    center_lon: cam.center_lon,
+                    mode,
                     static_upload: arc_static_upload,
                     static_count: self.arc_static_count,
                     dynamic: arc_overlay,
                 },
-            ));
-            painter.add(egui_wgpu::Callback::new_paint_callback(
-                rect,
-                VertexRendererCallback {
-                    view_proj,
-                    eye_dir,
-                    horizon,
-                    viewport,
-                    center_lon,
-                    mode: self.view.shader_mode(),
+                vertices: VertexFrame {
+                    view_proj: cam.view_proj,
+                    eye_dir: cam.eye_dir,
+                    horizon: cam.horizon,
+                    viewport: cam.viewport,
+                    center_lon: cam.center_lon,
+                    mode,
                     static_upload: vertex_static_upload,
                     static_count: self.vertex_static_count,
                     dynamic: vertex_overlay,
                 },
-            ));
+            };
+            painter.add(egui_wgpu::Callback::new_paint_callback(rect, MapShim(frame)));
         });
         self.show_label_dialog(ui.ctx());
         self.show_export_dialog(ui.ctx());

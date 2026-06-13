@@ -244,6 +244,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bruhl"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "image",
+ "naga",
+ "pollster",
+ "serde",
+ "tracing",
+ "wgpu",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1038,15 +1052,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
- "bytemuck",
+ "bruhl",
  "eframe",
  "egui",
  "geojson",
  "glam",
  "image",
  "kiddo",
- "naga",
- "pollster",
  "rfd",
  "ron",
  "serde",

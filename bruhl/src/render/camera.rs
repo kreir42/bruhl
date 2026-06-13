@@ -27,9 +27,9 @@ impl Default for Camera {
     }
 }
 
-//At yaw = 0, pitch = 0 the eye sits on +X, so the initial view is centered on (lat = 0, lon = 0).
-//Positive yaw rotates the eye toward +Z=90 deg west, so the visible surface appears to rotate eastward.
-//Positive `pitch` raises the eye toward `+Y` (above the equator).
+//at yaw = 0, pitch = 0 the eye sits on +X, so the initial view is centered on (lat = 0, lon = 0)
+//positive yaw rotates the eye toward +Z=90 deg west, so the visible surface appears to rotate eastward
+//positive pitch raises the eye toward +Y (above the equator)
 impl Camera {
     //returns camera position with respect to the sphere
     pub fn eye(&self) -> DVec3 {

@@ -1,12 +1,6 @@
-use crate::{
-    render::flat::{ProjectionParams, View},
-    topo::graph::{Graph, VertexId, VertexKind},
-};
+use crate::render::flat::{ProjectionParams, View};
 use bytemuck::{Pod, Zeroable};
-use eframe::{egui, egui_wgpu, wgpu};
-use egui_wgpu::{CallbackTrait, ScreenDescriptor};
 use glam::{DVec3, Mat4, Vec2, Vec3};
-use std::sync::Arc;
 
 //vertex rgbas and sizes. hover/ghost are drawn in the dynamic overlay
 pub const VERTEX_COLOR: [f32; 4] = [0.92, 0.93, 0.97, 1.0];
@@ -14,8 +8,8 @@ pub const VERTEX_DERIVED_COLOR: [f32; 4] = [0.55, 0.85, 0.95, 1.0];
 pub const VERTEX_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
 pub const GHOST_VERTEX_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.65];
 pub const GHOST_VERTEX_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.8]; //a click/release that the committer would refuse
-const VERTEX_RADIUS: f32 = 5.0;
-const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
+pub const VERTEX_RADIUS: f32 = 5.0;
+pub const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
 
 const STATIC_CAPACITY: u64 = 200_000; //all vertices, updated on add/remove
 const DYNAMIC_CAPACITY: u64 = 64; //hover/ghost, updated every frame
@@ -23,13 +17,13 @@ const DYNAMIC_CAPACITY: u64 = 64; //hover/ghost, updated every frame
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct VertexInstance {
-    center: [f32; 3],
-    color: [f32; 4],
-    radius: f32,
+    pub center: [f32; 3],
+    pub color: [f32; 4],
+    pub radius: f32,
 }
 
 //append the sprite for one vertex: a unit vector in the globe view, a single map-plane position in the flat view
-fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4], radius: f32, view: View, params: ProjectionParams) {
+pub fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4], radius: f32, view: View, params: ProjectionParams) {
     match view {
         View::Globe => out.push(VertexInstance {
             center: [center.x as f32, center.y as f32, center.z as f32],
@@ -163,7 +157,7 @@ impl VertexRenderResources {
     }
 }
 
-pub struct VertexRendererCallback {
+pub struct VertexFrame {
     pub view_proj: Mat4,
     pub eye_dir: Vec3,
     pub horizon: f32,
@@ -185,18 +179,8 @@ fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[VertexInstance], c
     }
 }
 
-impl CallbackTrait for VertexRendererCallback {
-    fn prepare(
-        &self,
-        _device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _screen_descriptor: &ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
-        callback_resources: &mut egui_wgpu::CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        let Some(res) = callback_resources.get::<Arc<VertexRenderResources>>() else {
-            return Vec::new();
-        };
+impl VertexFrame {
+    pub fn prepare(&self, queue: &wgpu::Queue, res: &VertexRenderResources) {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye_dir: self.eye_dir.normalize().into(),
@@ -210,13 +194,9 @@ impl CallbackTrait for VertexRendererCallback {
             upload(queue, &res.static_buffer, instances, STATIC_CAPACITY, "vertices.static");
         }
         upload(queue, &res.dynamic_buffer, &self.dynamic, DYNAMIC_CAPACITY, "vertices.dynamic");
-        Vec::new()
     }
 
-    fn paint(&self, _info: egui::PaintCallbackInfo, render_pass: &mut wgpu::RenderPass<'static>, callback_resources: &egui_wgpu::CallbackResources) {
-        let Some(res) = callback_resources.get::<Arc<VertexRenderResources>>() else {
-            return;
-        };
+    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &VertexRenderResources) {
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
         let static_count = self.static_count.min(STATIC_CAPACITY as u32);
@@ -229,103 +209,5 @@ impl CallbackTrait for VertexRendererCallback {
             render_pass.set_vertex_buffer(0, res.dynamic_buffer.slice(..));
             render_pass.draw(0..6, 0..dynamic_count);
         }
-    }
-}
-
-//one sprite per graph vertex (per wrap offset in the flat view)
-pub fn build_static(graph: &Graph, view: View, params: ProjectionParams) -> Vec<VertexInstance> {
-    let mut out = Vec::new();
-    for v in graph.vertices.keys() {
-        let color = match graph.vertices[v].kind {
-            VertexKind::Regular(_) => VERTEX_COLOR,
-            VertexKind::Derived { .. } => VERTEX_DERIVED_COLOR,
-        };
-        push_instances(&mut out, graph.vertex_position(v), color, VERTEX_RADIUS, view, params);
-    }
-    out
-}
-
-//return the hovered vertex highlighted, plus the add/move tool ghost vertex
-pub fn build_overlay(
-    graph: &Graph,
-    hovered: Option<VertexId>,
-    ghost_vertex: Option<(DVec3, bool)>,
-    view: View,
-    params: ProjectionParams,
-) -> Vec<VertexInstance> {
-    let mut out = Vec::new();
-    if let Some(v) = hovered
-        && graph.vertices.contains_key(v)
-    {
-        push_instances(
-            &mut out,
-            graph.vertex_position(v),
-            VERTEX_HOVER_COLOR,
-            VERTEX_HIGHLIGHT_RADIUS,
-            view,
-            params,
-        );
-    }
-    if let Some((p, valid)) = ghost_vertex {
-        let color = if valid { GHOST_VERTEX_COLOR } else { GHOST_VERTEX_INVALID_COLOR };
-        push_instances(&mut out, p, color, VERTEX_RADIUS, view, params);
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{render::flat::Projection, sphere::primitives::lat_lon_to_unit};
-
-    #[test]
-    fn static_geometry_has_one_default_instance_per_vertex() {
-        let mut g = Graph::new();
-        let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
-        g.add_vertex(lat_lon_to_unit(0.1, 0.1));
-        let instances = build_static(&g, View::Globe, ProjectionParams::default());
-        assert_eq!(instances.len(), 2);
-        assert!(instances.iter().all(|i| i.color == VERTEX_COLOR && i.radius == VERTEX_RADIUS));
-        assert!(
-            instances
-                .iter()
-                .any(|i| (DVec3::new(i.center[0] as f64, i.center[1] as f64, i.center[2] as f64) - g.vertex_position(a)).length() < 1e-4)
-        );
-    }
-
-    #[test]
-    fn overlay_styles_hover_and_ghost_distinctly() {
-        let mut g = Graph::new();
-        let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
-        let overlay = build_overlay(
-            &g,
-            Some(a),
-            Some((lat_lon_to_unit(0.1, 0.1), true)),
-            View::Globe,
-            ProjectionParams::default(),
-        );
-        assert_eq!(overlay.len(), 2);
-        assert!(overlay.iter().any(|i| i.color == VERTEX_HOVER_COLOR));
-        assert!(overlay.iter().any(|i| i.color == GHOST_VERTEX_COLOR));
-        //a refused click draws the ghost vertex red
-        let refused = build_overlay(
-            &g,
-            None,
-            Some((lat_lon_to_unit(0.1, 0.1), false)),
-            View::Globe,
-            ProjectionParams::default(),
-        );
-        assert!(refused.iter().any(|i| i.color == GHOST_VERTEX_INVALID_COLOR));
-        assert!(build_overlay(&g, None, None, View::Globe, ProjectionParams::default()).is_empty());
-    }
-
-    #[test]
-    fn flat_instances_sit_in_the_map_plane() {
-        let mut g = Graph::new();
-        g.add_vertex(lat_lon_to_unit(0.3, -1.2));
-        let instances = build_static(&g, View::Flat(Projection::Equirectangular), ProjectionParams::default());
-        assert_eq!(instances.len(), 1, "a single copy; the shader wraps it to the camera");
-        let c = instances[0].center;
-        assert!((c[0] - -1.2).abs() < 1e-5 && (c[1] - 0.3).abs() < 1e-6 && c[2] == 0.0);
     }
 }

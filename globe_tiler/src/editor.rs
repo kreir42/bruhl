@@ -1,8 +1,9 @@
 use crate::{
     input::{SnapTarget, pick_vertex, resolve_snap},
-    sphere::{index::EdgeIndex, primitives::antipodal},
+    sphere::index::EdgeIndex,
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
+use bruhl::sphere::primitives::antipodal;
 use glam::DVec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -503,7 +504,8 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{input::resolve_snap, sphere::primitives::lat_lon_to_unit, topo::graph::VertexKind};
+    use crate::{input::resolve_snap, topo::graph::VertexKind};
+    use bruhl::sphere::primitives::lat_lon_to_unit;
 
     //helper: resolve a click at a sphere point through the editor's own indices
     fn snap_at(ed: &Editor, p: DVec3) -> SnapTarget {

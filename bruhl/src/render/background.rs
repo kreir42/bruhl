@@ -1,7 +1,5 @@
 use super::{View, globe::LIMB_VERTEX_COUNT};
 use bytemuck::{Pod, Zeroable};
-use eframe::{egui, egui_wgpu, wgpu};
-use egui_wgpu::{CallbackTrait, ScreenDescriptor};
 use glam::{Mat4, Vec3};
 use std::sync::{Arc, Mutex};
 
@@ -206,8 +204,8 @@ impl BackgroundRenderResources {
     }
 }
 
-//per-frame, created in App::ui. carries the decoded image every frame (cheap Arc clone); the texture is only re-uploaded when the Arc pointer changes
-pub struct BackgroundRendererCallback {
+//per-frame draw inputs. carries the decoded image every frame (cheap Arc clone); the texture is only re-uploaded when the Arc pointer changes
+pub struct BackgroundFrame {
     pub view_proj: Mat4,
     pub eye: Vec3,
     pub top_lat: f32,
@@ -220,18 +218,9 @@ pub struct BackgroundRendererCallback {
     pub proj_param: f32, //flat mode only (see projection.wgsl flat_half_height)
 }
 
-impl CallbackTrait for BackgroundRendererCallback {
-    fn prepare(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        _screen_descriptor: &ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
-        callback_resources: &mut egui_wgpu::CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        let Some(res) = callback_resources.get::<Arc<BackgroundRenderResources>>() else {
-            return Vec::new();
-        };
+impl BackgroundFrame {
+    //needs the device because a changed image re-creates the GPU texture
+    pub fn prepare(&self, device: &wgpu::Device, queue: &wgpu::Queue, res: &BackgroundRenderResources) {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye: self.eye.into(),
@@ -251,13 +240,9 @@ impl CallbackTrait for BackgroundRendererCallback {
         if stale {
             *current = Some(res.upload(device, queue, self.image.clone()));
         }
-        Vec::new()
     }
 
-    fn paint(&self, _info: egui::PaintCallbackInfo, render_pass: &mut wgpu::RenderPass<'static>, callback_resources: &egui_wgpu::CallbackResources) {
-        let Some(res) = callback_resources.get::<Arc<BackgroundRenderResources>>() else {
-            return;
-        };
+    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &BackgroundRenderResources) {
         let current = res.current.lock().unwrap();
         let Some(bundle) = current.as_ref() else {
             return;

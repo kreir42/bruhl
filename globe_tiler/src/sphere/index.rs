@@ -1,7 +1,5 @@
-use crate::{
-    sphere::primitives::{antipodal, nearest_point_on_arc, slerp, spherical_distance},
-    topo::graph::{EdgeId, Graph, VertexId},
-};
+use crate::topo::graph::{EdgeId, Graph, VertexId};
+use bruhl::sphere::primitives::{antipodal, nearest_point_on_arc, slerp, spherical_distance};
 use glam::DVec3;
 use kiddo::{KdTree, SquaredEuclidean};
 use slotmap::{Key, KeyData};
@@ -240,7 +238,8 @@ impl EdgeIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{sphere::primitives::lat_lon_to_unit, topo::graph::Graph};
+    use crate::topo::graph::Graph;
+    use bruhl::sphere::primitives::lat_lon_to_unit;
 
     #[test]
     fn nearest_on_empty_index_is_none() {
@@ -352,7 +351,7 @@ mod tests {
     //candidate queries must never miss a vertex the exact predicate accepts: assert superset against a brute-force scan over random arcs and caps
     #[test]
     fn candidate_queries_are_supersets_of_brute_force() {
-        use crate::sphere::primitives::point_on_arc;
+        use bruhl::sphere::primitives::point_on_arc;
         let mut rng = Lcg(0xCAFE_F00D_BAAD_5EED);
         let mut g = Graph::new();
         let mut index = VertexIndex::new();
@@ -382,7 +381,7 @@ mod tests {
             }
             //arc query: every vertex within radius of the arc a->b must be among the candidates (skip near-antipodal pairs, the arc is undefined)
             let b = rand_point(&mut rng);
-            if crate::sphere::primitives::antipodal(a, b, 1e-6) {
+            if bruhl::sphere::primitives::antipodal(a, b, 1e-6) {
                 continue;
             }
             let tube: HashSet<VertexId> = index.candidates_near_arc(a, b, radius).into_iter().collect();
