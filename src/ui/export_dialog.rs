@@ -19,6 +19,8 @@ pub struct ExportDialog {
     pub densify: bool,          //subdivide exported arcs so 2D viewers approximate the great circles
     pub max_dev_deg: f64,       //max angular deviation when densifying, in degrees
     pub label_property: String, //the GeoJSON property key carrying the label
+    pub limit_precision: bool,  //round exported coordinates to a fixed number of decimal places
+    pub precision_digits: u8,   //decimal places kept when limit_precision is set
 }
 
 impl Default for ExportDialog {
@@ -28,6 +30,8 @@ impl Default for ExportDialog {
             densify: false,
             max_dev_deg: 0.5,
             label_property: "label".to_string(),
+            limit_precision: false,
+            precision_digits: 6,
         }
     }
 }
@@ -62,6 +66,11 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
         ui.horizontal(|ui| {
             ui.label("Label property");
             ui.text_edit_singleline(&mut dialog.label_property);
+        });
+        ui.checkbox(&mut dialog.limit_precision, "Limit coordinate precision");
+        ui.horizontal(|ui| {
+            ui.add_enabled(dialog.limit_precision, egui::DragValue::new(&mut dialog.precision_digits).range(0..=15));
+            ui.label("Decimal places");
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {

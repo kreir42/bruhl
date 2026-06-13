@@ -17,6 +17,7 @@ use std::{
 pub struct GeoJsonExportOptions {
     pub densify_max_dev_rad: Option<f64>, //None: emit ring vertices as-is; Some: subdivide arcs to this max angular deviation
     pub label_property: String,           //the Feature property key carrying the label name
+    pub coordinate_precision: Option<u8>, //None: full precision; Some(n): round lon/lat to n decimal places
 }
 
 impl Default for GeoJsonExportOptions {
@@ -24,7 +25,19 @@ impl Default for GeoJsonExportOptions {
         Self {
             densify_max_dev_rad: None,
             label_property: "label".to_string(),
+            coordinate_precision: None,
         }
+    }
+}
+
+//round to "places" decimal digits, or pass through unchanged if "places" is None
+fn round_coord(v: f64, places: Option<u8>) -> f64 {
+    match places {
+        Some(p) => {
+            let f = 10f64.powi(p as i32);
+            (v * f).round() / f
+        }
+        None => v,
     }
 }
 
@@ -53,8 +66,8 @@ fn build_feature_collection(graph: &Graph, opts: &GeoJsonExportOptions) -> Featu
             let mut coords: Vec<Vec<Vec<Position>>> = polygons_for_label(graph, &faces, opts.densify_max_dev_rad)
                 .into_iter()
                 .map(|(exterior, holes)| {
-                    let mut rings = vec![closed_coords(&exterior)];
-                    rings.extend(holes.iter().map(closed_coords));
+                    let mut rings = vec![closed_coords(&exterior, opts.coordinate_precision)];
+                    rings.extend(holes.iter().map(|h| closed_coords(h, opts.coordinate_precision)));
                     rings
                 })
                 .collect();
@@ -337,10 +350,11 @@ fn world_rectangle() -> Ring2 {
     vec![[-180.0, -90.0], [180.0, -90.0], [180.0, 90.0], [-180.0, 90.0]]
 }
 
-//return a ring as closed GeoJSON coordinates (first position repeated last)
-fn closed_coords(ring: &Ring2) -> Vec<Position> {
-    let mut out: Vec<Position> = ring.iter().map(|&p| Position::from(p)).collect();
-    out.push(Position::from(ring[0]));
+//return a ring as closed GeoJSON coordinates (first position repeated last), rounded to "precision" decimal places if set
+fn closed_coords(ring: &Ring2, precision: Option<u8>) -> Vec<Position> {
+    let round = |[lon, lat]: [f64; 2]| Position::from([round_coord(lon, precision), round_coord(lat, precision)]);
+    let mut out: Vec<Position> = ring.iter().map(|&p| round(p)).collect();
+    out.push(round(ring[0]));
     out
 }
 
@@ -691,6 +705,23 @@ mod tests {
         );
         assert_eq!(plain[0].len(), 4, "no extra points when densification is off");
         assert!(densified[0].len() > plain[0].len(), "densification must subdivide the arcs");
+    }
+
+    #[test]
+    fn coordinate_precision_rounds_output() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let opts = GeoJsonExportOptions {
+            coordinate_precision: Some(2),
+            ..Default::default()
+        };
+        let rings = polygon(&features(&g, &opts)[0]);
+        for p in &rings[0] {
+            for c in [p[0], p[1]] {
+                assert_eq!(c, (c * 100.0).round() / 100.0, "coordinate must round to 2 decimal places");
+            }
+        }
     }
 
     #[test]
