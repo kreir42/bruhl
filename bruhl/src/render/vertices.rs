@@ -155,18 +155,22 @@ impl VertexRenderResources {
             dynamic_buffer,
         }
     }
+
+    //replace the retained vertex sprites. Map calls this only when the scene/view/params changed
+    pub fn upload_static(&self, queue: &wgpu::Queue, instances: &[VertexInstance]) {
+        upload(queue, &self.static_buffer, instances, STATIC_CAPACITY, "vertices.static");
+    }
 }
 
+//the retained (static) vertex sprites live in Map; this carries only the per-frame uniforms and ephemeral overlay
 pub struct VertexFrame {
     pub view_proj: Mat4,
     pub eye_dir: Vec3,
     pub horizon: f32,
     pub viewport: Vec2,
-    pub center_lon: f32, //flat mode only
-    pub mode: u32,       //View::shader_mode()
-    pub static_upload: Option<Vec<VertexInstance>>,
-    pub static_count: u32,
-    pub dynamic: Vec<VertexInstance>,
+    pub center_lon: f32,                //flat mode only
+    pub mode: u32,                      //View::shader_mode()
+    pub ephemeral: Vec<VertexInstance>, //hover/ghost sprites, rebuilt every frame
 }
 
 fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[VertexInstance], capacity: u64, what: &str) {
@@ -190,21 +194,19 @@ impl VertexFrame {
             mode: self.mode,
         };
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        if let Some(instances) = &self.static_upload {
-            upload(queue, &res.static_buffer, instances, STATIC_CAPACITY, "vertices.static");
-        }
-        upload(queue, &res.dynamic_buffer, &self.dynamic, DYNAMIC_CAPACITY, "vertices.dynamic");
+        upload(queue, &res.dynamic_buffer, &self.ephemeral, DYNAMIC_CAPACITY, "vertices.dynamic");
     }
 
-    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &VertexRenderResources) {
+    //static_count is the retained sprite count Map last uploaded
+    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &VertexRenderResources, static_count: u32) {
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
-        let static_count = self.static_count.min(STATIC_CAPACITY as u32);
+        let static_count = static_count.min(STATIC_CAPACITY as u32);
         if static_count > 0 {
             render_pass.set_vertex_buffer(0, res.static_buffer.slice(..));
             render_pass.draw(0..6, 0..static_count);
         }
-        let dynamic_count = (self.dynamic.len() as u64).min(DYNAMIC_CAPACITY) as u32;
+        let dynamic_count = (self.ephemeral.len() as u64).min(DYNAMIC_CAPACITY) as u32;
         if dynamic_count > 0 {
             render_pass.set_vertex_buffer(0, res.dynamic_buffer.slice(..));
             render_pass.draw(0..6, 0..dynamic_count);

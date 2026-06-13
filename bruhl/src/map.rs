@@ -1,8 +1,13 @@
-use crate::render::{
-    ArcRenderResources, ArcsFrame, BackgroundFrame, BackgroundRenderResources, Camera, Camera2D, FacesFrame, FacesRenderResources, GlobeFrame,
-    GlobeRenderResources, GraticuleFrame, GraticuleRenderResources, VertexFrame, VertexRenderResources, View, default_light_dir,
+use crate::{
+    render::{
+        ArcRenderResources, ArcsFrame, BackgroundFrame, BackgroundRenderResources, Camera, Camera2D, FacesFrame, FacesRenderResources, GlobeFrame,
+        GlobeRenderResources, GraticuleFrame, GraticuleRenderResources, ProjectionParams, VertexFrame, VertexRenderResources, View,
+        default_light_dir,
+    },
+    scene::Scene,
 };
 use glam::{Mat4, Vec2, Vec3};
+use std::sync::Arc;
 
 //camera-derived uniforms shared across passes for one frame, computed once from the active view's camera
 pub struct CameraFrame {
@@ -46,7 +51,11 @@ impl CameraFrame {
 }
 
 //everything to draw for one frame. the optional passes are skipped entirely when None
+//"scene" is the retained geometry (Arc so FrameData stays 'static for the egui callback); "view"/"params" drive its tessellation
 pub struct FrameData {
+    pub scene: Arc<Scene>,
+    pub view: View,
+    pub params: ProjectionParams,
     pub globe: GlobeFrame,
     pub background: Option<BackgroundFrame>,
     pub faces: FacesFrame,
@@ -63,6 +72,9 @@ pub struct Map {
     graticule: GraticuleRenderResources,
     arcs: ArcRenderResources,
     vertices: VertexRenderResources,
+    last_built: Option<(u64, View, ProjectionParams)>, //(scene revision, view, projection params) the retained buffers were last tessellated for; a change re-bakes them
+    arc_static_count: u32,
+    vertex_static_count: u32,
 }
 
 impl Map {
@@ -74,11 +86,24 @@ impl Map {
             graticule: GraticuleRenderResources::new(device, target_format),
             arcs: ArcRenderResources::new(device, target_format),
             vertices: VertexRenderResources::new(device, target_format),
+            last_built: None,
+            arc_static_count: 0,
+            vertex_static_count: 0,
         }
     }
 
-    //upload this frame's uniforms and geometry; call before paint
-    pub fn prepare(&self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &FrameData) {
+    //upload this frame's uniforms and geometry; call before paint. re-tessellates the retained scene only when it (or the view/params) changed
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &FrameData) {
+        let key = (frame.scene.revision(), frame.view, frame.params);
+        if self.last_built != Some(key) {
+            let arcs = frame.scene.tessellate_arcs(frame.view, frame.params);
+            let points = frame.scene.tessellate_points(frame.view, frame.params);
+            self.arcs.upload_static(queue, &arcs);
+            self.vertices.upload_static(queue, &points);
+            self.arc_static_count = arcs.len() as u32;
+            self.vertex_static_count = points.len() as u32;
+            self.last_built = Some(key);
+        }
         frame.globe.prepare(queue, &self.globe);
         if let Some(bg) = &frame.background {
             bg.prepare(device, queue, &self.background);
@@ -101,7 +126,7 @@ impl Map {
         if let Some(g) = &frame.graticule {
             g.paint(render_pass, &self.graticule);
         }
-        frame.arcs.paint(render_pass, &self.arcs);
-        frame.vertices.paint(render_pass, &self.vertices);
+        frame.arcs.paint(render_pass, &self.arcs, self.arc_static_count);
+        frame.vertices.paint(render_pass, &self.vertices, self.vertex_static_count);
     }
 }

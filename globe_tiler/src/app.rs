@@ -5,13 +5,13 @@ use crate::{
         export::{GeoJsonExportOptions, export_geojson},
         project::{self, BackgroundConfig, BackgroundImage},
     },
-    scene::{arcs, faces, vertices},
+    scene::{arcs, faces, project, vertices},
     ui,
     ui::MenuAction,
 };
 use bruhl::{
     ArcsFrame, BackgroundFrame, Camera, Camera2D, CameraFrame, DecodedImage, FacesFrame, FrameData, GlobeFrame, GraticuleFrame, Map, Projection,
-    ProjectionParams, VertexFrame, View, mercator_max_lat,
+    Scene, VertexFrame, View, mercator_max_lat,
     render::{MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT},
     sphere::primitives::unit_to_lat_lon,
 };
@@ -31,7 +31,7 @@ impl CallbackTrait for MapShim {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(map) = callback_resources.get::<Map>() {
+        if let Some(map) = callback_resources.get_mut::<Map>() {
             map.prepare(device, queue, &self.0);
         }
         Vec::new()
@@ -83,8 +83,7 @@ pub struct GlobeTilerApp {
     editor: Editor,
     camera: Camera,
     camera_2d: Camera2D,
-    view: View,         //which view the viewport uses
-    view_changed: bool, //the chooser switched this frame: force a static-buffer rebuild
+    view: View, //which view the viewport uses
     last_hit: Option<SphereHit>,
     show_graticule: bool,
     drag: DragKind,
@@ -95,10 +94,7 @@ pub struct GlobeTilerApp {
     show_background: bool,        //when false (or no image), only the plain shaded globe is drawn
     max_texture_size: u32,        //device's max 2D texture dimension; images larger than this are rejected
     error_dialog: Option<String>, //a message shown in an error modal
-    //numbers of valid vertices currently uploaded to each static buffer
-    arc_static_count: u32,
-    vertex_static_count: u32,
-    last_built_params: ProjectionParams, //projection params the static buffers were last baked with; a change forces a rebuild
+    scene: Arc<Scene>, //bruhl's retained geometry; re-projected from the graph on edit. Arc so the per-frame FrameData stays 'static for the egui callback
 }
 
 //decode an embedded image file into RGBA8 for upload. reads the header first and rejects anything larger than max_texture_size on either axis
@@ -135,7 +131,6 @@ impl GlobeTilerApp {
             camera: Camera::default(),
             camera_2d: Camera2D::default(),
             view: View::default(),
-            view_changed: false,
             last_hit: None,
             show_graticule: true,
             drag: DragKind::None,
@@ -146,9 +141,7 @@ impl GlobeTilerApp {
             show_background: true,
             max_texture_size,
             error_dialog: None,
-            arc_static_count: 0,
-            vertex_static_count: 0,
-            last_built_params: ProjectionParams::default(),
+            scene: Arc::new(Scene::new()),
         }
     }
 
@@ -372,7 +365,6 @@ impl GlobeTilerApp {
                             .union(ui.selectable_value(&mut self.view, View::Flat(Projection::Mercator), "Mercator"))
                     });
                 if view_response.inner.is_some_and(|r| r.changed()) {
-                    self.view_changed = true; //static geometry buffers hold the other projection's positions: rebuild
                     self.sync_view_switch(old_view);
                 }
                 match self.view {
@@ -653,17 +645,9 @@ impl eframe::App for GlobeTilerApp {
                     .map_or((None, Vec::new()), |p| (p.ghost_vertex.map(|v| (v, p.vertex_valid)), p.ghost_arcs)),
                 _ => (None, Vec::new()),
             };
-            //rebuild the static geometry buffers when the graph changed, the projection switched, or a projection param moved the baked map-space positions (always consume the editor flag)
-            let params_changed = self.last_built_params != self.camera_2d.params;
-            self.last_built_params = self.camera_2d.params;
-            let dirty = self.editor.take_geometry_dirty() | std::mem::take(&mut self.view_changed) | params_changed;
-            let arc_static_upload = dirty.then(|| arcs::build_static(&self.editor.graph, self.view, self.camera_2d.params));
-            let vertex_static_upload = dirty.then(|| vertices::build_static(&self.editor.graph, self.view, self.camera_2d.params));
-            if let Some(v) = &arc_static_upload {
-                self.arc_static_count = v.len() as u32;
-            }
-            if let Some(v) = &vertex_static_upload {
-                self.vertex_static_count = v.len() as u32;
+            //re-project the graph into bruhl's retained scene when the topology changed. bruhl re-tessellates on its own when the view/projection params move
+            if self.editor.take_geometry_dirty() {
+                project(&self.editor.graph, Arc::make_mut(&mut self.scene));
             }
             let (face_points, face_cycles, face_selected) = faces::build_highlight(&self.editor.graph, self.editor.selected_face);
             let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs, self.view, self.camera_2d.params);
@@ -715,6 +699,9 @@ impl eframe::App for GlobeTilerApp {
             });
             //one callback: bruhl draws the globe, then background, faces, graticule, edges and vertex sprites in that order
             let frame = FrameData {
+                scene: self.scene.clone(),
+                view: self.view,
+                params: self.camera_2d.params,
                 globe: GlobeFrame {
                     view_proj: cam.view_proj,
                     light_dir: cam.light_dir,
@@ -743,9 +730,7 @@ impl eframe::App for GlobeTilerApp {
                     horizon: cam.horizon,
                     center_lon: cam.center_lon,
                     mode,
-                    static_upload: arc_static_upload,
-                    static_count: self.arc_static_count,
-                    dynamic: arc_overlay,
+                    ephemeral: arc_overlay,
                 },
                 vertices: VertexFrame {
                     view_proj: cam.view_proj,
@@ -754,9 +739,7 @@ impl eframe::App for GlobeTilerApp {
                     viewport: cam.viewport,
                     center_lon: cam.center_lon,
                     mode,
-                    static_upload: vertex_static_upload,
-                    static_count: self.vertex_static_count,
-                    dynamic: vertex_overlay,
+                    ephemeral: vertex_overlay,
                 },
             };
             painter.add(egui_wgpu::Callback::new_paint_callback(rect, MapShim(frame)));

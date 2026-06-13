@@ -1,6 +1,6 @@
 use crate::topo::graph::{EdgeId, FaceId, Graph, VertexId, VertexKind};
 use bruhl::{
-    ProjectionParams, View,
+    Edge, Point, ProjectionParams, Scene, View,
     render::{
         arcs::{ArcVertex, EDGE_COLOR, EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR, push_arc},
         faces::{MAX_CYCLES, MAX_POINTS},
@@ -11,19 +11,46 @@ use bruhl::{
     },
 };
 use glam::DVec3;
+use slotmap::Key;
+
+//project the graph's retained geometry into the bruhl scene: one edge per graph edge, one point per vertex
+//view-independent (positions are unit vectors, bruhl bakes the flat map-space at tessellation time). the tag carries the graph id so a future picking query can map a hit back to the topology
+pub fn project(graph: &Graph, scene: &mut Scene) {
+    let edges = graph
+        .edges
+        .keys()
+        .map(|e| {
+            let (v0, v1) = graph.edge_vertices(e);
+            Edge {
+                a: graph.vertex_position(v0),
+                b: graph.vertex_position(v1),
+                color: EDGE_COLOR,
+                tag: e.data().as_ffi(),
+            }
+        })
+        .collect();
+    let points = graph
+        .vertices
+        .keys()
+        .map(|v| {
+            let color = match graph.vertices[v].kind {
+                VertexKind::Regular(_) => VERTEX_COLOR,
+                VertexKind::Derived { .. } => VERTEX_DERIVED_COLOR,
+            };
+            Point {
+                pos: graph.vertex_position(v),
+                color,
+                radius: VERTEX_RADIUS,
+                tag: v.data().as_ffi(),
+            }
+        })
+        .collect();
+    scene.set_edges(edges);
+    scene.set_points(points);
+}
 
 pub mod arcs {
     use super::*;
-
-    //return all edges of the graph, densified, in the default edge color
-    pub fn build_static(graph: &Graph, view: View, params: ProjectionParams) -> Vec<ArcVertex> {
-        let mut out = Vec::new();
-        for e in graph.edges.keys() {
-            let (v0, v1) = graph.edge_vertices(e);
-            push_arc(&mut out, graph.vertex_position(v0), graph.vertex_position(v1), EDGE_COLOR, view, params);
-        }
-        out
-    }
 
     //return the transient overlay: the hovered edge highlighted plus the ghost arcs a click/release would create (one for the Add tool, one per former neighbor for the Move tool)
     pub fn build_overlay(
@@ -57,25 +84,7 @@ pub mod arcs {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use bruhl::Projection;
         use bruhl::sphere::primitives::lat_lon_to_unit;
-        use std::f32::consts::PI;
-
-        #[test]
-        fn static_geometry_is_a_paired_line_list_in_edge_colour() {
-            let mut g = Graph::new();
-            let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
-            let b = g.add_vertex(lat_lon_to_unit(0.0, 1.0)); //a long arc, so it densifies past two points
-            g.add_edge(a, b).unwrap();
-            let verts = build_static(&g, View::Globe, ProjectionParams::default());
-            assert!(verts.len() >= 2 && verts.len().is_multiple_of(2), "line list comes in segment pairs");
-            assert!(verts.iter().all(|v| v.color == EDGE_COLOR));
-            assert!(
-                verts
-                    .iter()
-                    .all(|v| (v.pos[0].powi(2) + v.pos[1].powi(2) + v.pos[2].powi(2) - 1.0).abs() < 1e-4)
-            );
-        }
 
         #[test]
         fn overlay_carries_hover_and_ghost_colours() {
@@ -92,49 +101,11 @@ pub mod arcs {
             //empty overlay when nothing is hovered and no preview
             assert!(build_overlay(&g, None, &[], View::Globe, ProjectionParams::default()).is_empty());
         }
-
-        #[test]
-        fn flat_geometry_is_planar_and_split_at_the_seam() {
-            let mut g = Graph::new();
-            let a = g.add_vertex(lat_lon_to_unit(0.1, (PI - 0.2) as f64));
-            let b = g.add_vertex(lat_lon_to_unit(0.1, -((PI - 0.2) as f64))); //short arc across the antimeridian
-            g.add_edge(a, b).unwrap();
-            let verts = build_static(&g, View::Flat(Projection::Equirectangular), ProjectionParams::default());
-            assert!(verts.len().is_multiple_of(2), "line list comes in segment pairs, a single copy");
-            assert!(verts.iter().all(|v| v.pos[2] == 0.0), "flat positions live in the z = 0 map plane");
-            //a single stored copy lives in the primary [-PI, PI] longitude domain
-            assert!(verts.iter().all(|v| v.pos[0].abs() <= PI + 1e-6));
-            for seg in verts.chunks(2) {
-                assert!(
-                    (seg[0].pos[0] - seg[1].pos[0]).abs() < PI,
-                    "no segment streaks across the map: {} -> {}",
-                    seg[0].pos[0],
-                    seg[1].pos[0]
-                );
-                assert_eq!(
-                    seg[0].anchor_x, seg[1].anchor_x,
-                    "both endpoints share an anchor so the shader wraps the segment rigidly"
-                );
-            }
-        }
     }
 }
 
 pub mod vertices {
     use super::*;
-
-    //one sprite per graph vertex (per wrap offset in the flat view)
-    pub fn build_static(graph: &Graph, view: View, params: ProjectionParams) -> Vec<VertexInstance> {
-        let mut out = Vec::new();
-        for v in graph.vertices.keys() {
-            let color = match graph.vertices[v].kind {
-                VertexKind::Regular(_) => VERTEX_COLOR,
-                VertexKind::Derived { .. } => VERTEX_DERIVED_COLOR,
-            };
-            push_instances(&mut out, graph.vertex_position(v), color, VERTEX_RADIUS, view, params);
-        }
-        out
-    }
 
     //return the hovered vertex highlighted, plus the add/move tool ghost vertex
     pub fn build_overlay(
@@ -167,23 +138,7 @@ pub mod vertices {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use bruhl::Projection;
         use bruhl::sphere::primitives::lat_lon_to_unit;
-
-        #[test]
-        fn static_geometry_has_one_default_instance_per_vertex() {
-            let mut g = Graph::new();
-            let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
-            g.add_vertex(lat_lon_to_unit(0.1, 0.1));
-            let instances = build_static(&g, View::Globe, ProjectionParams::default());
-            assert_eq!(instances.len(), 2);
-            assert!(instances.iter().all(|i| i.color == VERTEX_COLOR && i.radius == VERTEX_RADIUS));
-            assert!(
-                instances
-                    .iter()
-                    .any(|i| (DVec3::new(i.center[0] as f64, i.center[1] as f64, i.center[2] as f64) - g.vertex_position(a)).length() < 1e-4)
-            );
-        }
 
         #[test]
         fn overlay_styles_hover_and_ghost_distinctly() {
@@ -210,16 +165,33 @@ pub mod vertices {
             assert!(refused.iter().any(|i| i.color == GHOST_VERTEX_INVALID_COLOR));
             assert!(build_overlay(&g, None, None, View::Globe, ProjectionParams::default()).is_empty());
         }
+    }
+}
 
-        #[test]
-        fn flat_instances_sit_in_the_map_plane() {
-            let mut g = Graph::new();
-            g.add_vertex(lat_lon_to_unit(0.3, -1.2));
-            let instances = build_static(&g, View::Flat(Projection::Equirectangular), ProjectionParams::default());
-            assert_eq!(instances.len(), 1, "a single copy; the shader wraps it to the camera");
-            let c = instances[0].center;
-            assert!((c[0] - -1.2).abs() < 1e-5 && (c[1] - 0.3).abs() < 1e-6 && c[2] == 0.0);
-        }
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    use bruhl::sphere::primitives::lat_lon_to_unit;
+
+    #[test]
+    fn project_yields_one_edge_per_edge_and_one_point_per_vertex_with_graph_tags() {
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(0.1, 0.1));
+        let e = g.add_edge(a, b).unwrap();
+        let mut scene = Scene::new();
+        project(&g, &mut scene);
+        assert_eq!(scene.points().len(), 2);
+        assert_eq!(scene.edges().len(), 1);
+        assert!(scene.points().iter().all(|p| p.color == VERTEX_COLOR && p.radius == VERTEX_RADIUS));
+        assert!(scene.edges().iter().all(|edge| edge.color == EDGE_COLOR));
+        //tags round-trip the graph ids so a future picking query can map a hit back to the topology
+        assert_eq!(scene.edges()[0].tag, e.data().as_ffi());
+        let mut tags: Vec<u64> = scene.points().iter().map(|p| p.tag).collect();
+        tags.sort_unstable();
+        let mut want = vec![a.data().as_ffi(), b.data().as_ffi()];
+        want.sort_unstable();
+        assert_eq!(tags, want);
     }
 }
 

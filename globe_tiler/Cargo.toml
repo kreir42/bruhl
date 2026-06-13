@@ -3,7 +3,6 @@ name = "globe_tiler"
 version = "0.1.0"
 edition = "2024"
 description = "Graphical editor for partitioning a sphere into labeled polyareas, exporting GeoJSON."
-readme = "README.md"
 
 [dependencies]
 anyhow = "1.0.102"
