@@ -8,8 +8,8 @@ use crate::{
     render::{
         ArcRenderResources, ArcRendererCallback, BackgroundRenderResources, BackgroundRendererCallback, Camera, Camera2D, DecodedImage,
         FacesRenderResources, FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources,
-        GraticuleRendererCallback, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT, Projection, VertexRenderResources, VertexRendererCallback, View, arcs,
-        faces, globe::default_light_dir, mercator_max_lat, vertices,
+        GraticuleRendererCallback, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT, Projection, ProjectionParams, VertexRenderResources,
+        VertexRendererCallback, View, arcs, faces, globe::default_light_dir, mercator_max_lat, vertices,
     },
     sphere::primitives::unit_to_lat_lon,
     ui,
@@ -72,6 +72,7 @@ pub struct GlobeTilerApp {
     //numbers of valid vertices currently uploaded to each static buffer
     arc_static_count: u32,
     vertex_static_count: u32,
+    last_built_params: ProjectionParams, //projection params the static buffers were last baked with; a change forces a rebuild
 }
 
 //decode an embedded image file into RGBA8 for upload. reads the header first and rejects anything larger than max_texture_size on either axis
@@ -137,6 +138,7 @@ impl GlobeTilerApp {
             error_dialog: None,
             arc_static_count: 0,
             vertex_static_count: 0,
+            last_built_params: ProjectionParams::default(),
         }
     }
 
@@ -380,7 +382,16 @@ impl GlobeTilerApp {
                             self.camera_2d.params.mercator_max_lat = max_lat_deg.to_radians();
                         }
                     }
-                    View::Flat(Projection::Equirectangular) => {}
+                    View::Flat(Projection::Equirectangular) => {
+                        //standard parallel φ1: the latitude shown true to scale; stretches the map vertically by 1/cos(φ1). cap below 90° where cos -> 0
+                        let mut std_parallel_deg = self.camera_2d.params.equirect_std_parallel.to_degrees();
+                        if ui
+                            .add(egui::Slider::new(&mut std_parallel_deg, 0.0..=75.0).text("Standard parallel °"))
+                            .changed()
+                        {
+                            self.camera_2d.params.equirect_std_parallel = std_parallel_deg.to_radians();
+                        }
+                    }
                 }
                 ui.add_space(12.0);
                 ui.heading("Background");
@@ -626,10 +637,12 @@ impl eframe::App for GlobeTilerApp {
                     .map_or((None, Vec::new()), |p| (p.ghost_vertex.map(|v| (v, p.vertex_valid)), p.ghost_arcs)),
                 _ => (None, Vec::new()),
             };
-            //rebuild the static geometry buffers only when the graph changed or the projection switched (always consume the editor flag)
-            let dirty = self.editor.take_geometry_dirty() | std::mem::take(&mut self.view_changed);
-            let arc_static_upload = dirty.then(|| arcs::build_static(&self.editor.graph, self.view));
-            let vertex_static_upload = dirty.then(|| vertices::build_static(&self.editor.graph, self.view));
+            //rebuild the static geometry buffers when the graph changed, the projection switched, or a projection param moved the baked map-space positions (always consume the editor flag)
+            let params_changed = self.last_built_params != self.camera_2d.params;
+            self.last_built_params = self.camera_2d.params;
+            let dirty = self.editor.take_geometry_dirty() | std::mem::take(&mut self.view_changed) | params_changed;
+            let arc_static_upload = dirty.then(|| arcs::build_static(&self.editor.graph, self.view, self.camera_2d.params));
+            let vertex_static_upload = dirty.then(|| vertices::build_static(&self.editor.graph, self.view, self.camera_2d.params));
             if let Some(v) = &arc_static_upload {
                 self.arc_static_count = v.len() as u32;
             }
@@ -637,8 +650,8 @@ impl eframe::App for GlobeTilerApp {
                 self.vertex_static_count = v.len() as u32;
             }
             let (face_points, face_cycles, face_selected) = faces::build_highlight(&self.editor.graph, self.editor.selected_face);
-            let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs, self.view);
-            let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex, self.view);
+            let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs, self.view, self.camera_2d.params);
+            let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex, self.view, self.camera_2d.params);
             //camera-derived shared uniforms
             let (view_proj, eye, eye_dir, horizon, center_lon) = match self.view {
                 View::Globe => {

@@ -11,20 +11,20 @@ fn flat_half_height(mode: u32, p: f32) -> f32 {
     return (PI / 2.0) * p;
 }
 
-//flat map y -> latitude: the identity for equirectangular, the Gudermannian atan(sinh(y)) for Mercator (Mercator stores y = asinh(tan(lat)), see https://en.wikipedia.org/wiki/Gudermannian_function)
-fn flat_y_to_lat(mode: u32, y: f32) -> f32 {
+//flat map y -> latitude: equirectangular divides out the standard-parallel scale p, Mercator uses the Gudermannian atan(sinh(y)) (Mercator stores y = asinh(tan(lat)), see https://en.wikipedia.org/wiki/Gudermannian_function). p is proj_param (the equirectangular y-scale)
+fn flat_y_to_lat(mode: u32, y: f32, p: f32) -> f32 {
     if mode == 2u {
         return atan(sinh(y));
     }
-    return y;
+    return y / p;
 }
 
-//latitude -> flat map y: the identity for equirectangular, asinh(tan(lat)) for Mercator. inverse of flat_y_to_lat. mirrors Projection::lat_to_y in flat.rs
-fn flat_lat_to_y(mode: u32, lat: f32) -> f32 {
+//latitude -> flat map y: equirectangular scales by the standard parallel p, Mercator is asinh(tan(lat)). inverse of flat_y_to_lat. mirrors Projection::lat_to_y in flat.rs
+fn flat_lat_to_y(mode: u32, lat: f32, p: f32) -> f32 {
     if mode == 2u {
         return asinh(tan(lat));
     }
-    return lat;
+    return lat * p;
 }
 
 //(lat, lon) -> unit sphere point; coordinate convention: +Y north, (lat=0,lon=0) at +X, east is -Z

@@ -18,19 +18,27 @@ fn gpu_flat_half_height(mode: u32, p: f32) -> f32 {
 }
 
 //mirrors fn flat_y_to_lat
-fn gpu_flat_y_to_lat(mode: u32, y: f32) -> f32 {
+fn gpu_flat_y_to_lat(mode: u32, y: f32, p: f32) -> f32 {
     if mode == 2 {
         return y.sinh().atan();
     }
-    y
+    y / p
 }
 
 //mirrors fn flat_lat_to_y
-fn gpu_flat_lat_to_y(mode: u32, lat: f32) -> f32 {
+fn gpu_flat_lat_to_y(mode: u32, lat: f32, p: f32) -> f32 {
     if mode == 2 {
         return lat.tan().asinh();
     }
-    lat
+    lat * p
+}
+
+//non-default params so the equirectangular y-scale (p != 1) is actually exercised against the f64 methods and the real shader
+fn test_params() -> ProjectionParams {
+    ProjectionParams {
+        equirect_std_parallel: 0.5,
+        ..ProjectionParams::default()
+    }
 }
 
 //mirrors fn lat_lon_to_unit
@@ -49,11 +57,13 @@ fn sample_lats(proj: Projection) -> Vec<f64> {
 
 #[test]
 fn wgsl_mirror_y_to_lat_matches_f64() {
+    let params = test_params();
     for proj in [Projection::Equirectangular, Projection::Mercator] {
         let mode = View::Flat(proj).shader_mode();
+        let p = params.shader_param(proj);
         for lat in sample_lats(proj) {
-            let y = proj.lat_to_y(lat);
-            let gpu = gpu_flat_y_to_lat(mode, y as f32);
+            let y = proj.lat_to_y(lat, params);
+            let gpu = gpu_flat_y_to_lat(mode, y as f32, p);
             assert!(
                 (gpu as f64 - lat).abs() < 1e-5,
                 "{proj:?} lat {lat}: f32 inverse {gpu} drifted from the f64 forward map"
@@ -64,12 +74,14 @@ fn wgsl_mirror_y_to_lat_matches_f64() {
 
 #[test]
 fn wgsl_mirror_lat_to_y_matches_f64() {
+    let params = test_params();
     for proj in [Projection::Equirectangular, Projection::Mercator] {
         let mode = View::Flat(proj).shader_mode();
+        let p = params.shader_param(proj);
         for lat in sample_lats(proj) {
-            let gpu = gpu_flat_lat_to_y(mode, lat as f32);
+            let gpu = gpu_flat_lat_to_y(mode, lat as f32, p);
             assert!(
-                (gpu as f64 - proj.lat_to_y(lat)).abs() < 1e-5,
+                (gpu as f64 - proj.lat_to_y(lat, params)).abs() < 1e-5,
                 "{proj:?} lat {lat}: f32 forward {gpu} drifted from the f64 forward map"
             );
         }
@@ -78,14 +90,13 @@ fn wgsl_mirror_lat_to_y_matches_f64() {
 
 #[test]
 fn wgsl_mirror_half_height_matches_y_limit() {
-    let params = ProjectionParams::default();
+    let params = test_params();
     for proj in [Projection::Equirectangular, Projection::Mercator] {
         let mode = View::Flat(proj).shader_mode();
-        assert_eq!(
-            gpu_flat_half_height(mode, params.shader_param(proj)),
-            proj.y_limit(params) as f32,
-            "{proj:?} half-height"
-        );
+        //GPU computes (PI/2)*scale in f32, the CPU y_limit in f64 then casts: allow a ulp of f32 rounding
+        let gpu = gpu_flat_half_height(mode, params.shader_param(proj));
+        let cpu = proj.y_limit(params) as f32;
+        assert!((gpu - cpu).abs() < 1e-5, "{proj:?} half-height: GPU {gpu} vs CPU {cpu}");
     }
 }
 
@@ -107,7 +118,7 @@ fn wgsl_mirror_unit_vector_matches_primitives() {
 
 //appended after projection.wgsl: pumps the sample inputs through the GPU implementation itself
 const TEST_HARNESS: &str = r#"
-@group(0) @binding(0) var<storage, read> inputs: array<vec4<f32>>;        //x = mode (exact small integer), y = map-y, z = lon
+@group(0) @binding(0) var<storage, read> inputs: array<vec4<f32>>;        //x = mode (exact small integer), y = map-y, z = lon, w = proj_param
 @group(0) @binding(1) var<storage, read_write> outputs: array<vec4<f32>>; //xyz = unit point, w = recovered latitude
 
 @compute @workgroup_size(64)
@@ -117,7 +128,7 @@ fn test_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let mode = u32(inputs[i].x);
-    let lat = flat_y_to_lat(mode, inputs[i].y);
+    let lat = flat_y_to_lat(mode, inputs[i].y, inputs[i].w);
     outputs[i] = vec4<f32>(lat_lon_to_unit(lat, inputs[i].z), lat);
 }
 "#;
@@ -134,15 +145,17 @@ fn gpu_harness_parses_and_validates() {
 
 //(mode, y, lon) input rows with their f64-computed expected (unit point, latitude)
 fn parity_samples() -> (Vec<[f32; 4]>, Vec<[f64; 4]>) {
+    let params = test_params();
     let mut inputs = Vec::new();
     let mut expected = Vec::new();
     for proj in [Projection::Equirectangular, Projection::Mercator] {
         let mode = View::Flat(proj).shader_mode();
+        let proj_param = params.shader_param(proj);
         for i in -4..=4 {
-            let y = (i as f64 / 4.0 * proj.y_limit(ProjectionParams::default())) as f32; //map edges included
+            let y = (i as f64 / 4.0 * proj.y_limit(params)) as f32; //map edges included
             for lon in [-PI as f32, -2.0, 0.0, 1.0, PI as f32] {
-                inputs.push([mode as f32, y, lon, 0.0]);
-                let lat = proj.y_to_lat(y as f64); //from the f32 input value, so the GPU and CPU start from the same point
+                inputs.push([mode as f32, y, lon, proj_param]);
+                let lat = proj.y_to_lat(y as f64, params); //from the f32 input value, so the GPU and CPU start from the same point
                 let p = lat_lon_to_unit(lat, lon as f64);
                 expected.push([p.x, p.y, p.z, lat]);
             }

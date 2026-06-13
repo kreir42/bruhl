@@ -226,7 +226,7 @@ fn build_graticule_vertices() -> Vec<[f32; 3]> {
 pub(crate) fn build_graticule_vertices_flat(proj: Projection, params: ProjectionParams) -> Vec<[f32; 3]> {
     let y_limit = proj.y_limit(params) as f32;
     //latitude of the map's top edge: 90 deg for equirectangular, ~85 deg for Mercator (drawn as the y_limit border below)
-    let edge_lat_deg = proj.y_to_lat(proj.y_limit(params)).to_degrees().floor() as i32;
+    let edge_lat_deg = proj.y_to_lat(proj.y_limit(params), params).to_degrees().floor() as i32;
     let mut verts: Vec<[f32; 3]> = Vec::new();
     //one copy per wrap offset, so the grid is continuous however the window is centered (panning wraps in longitude)
     for dx in crate::render::flat::WRAP_OFFSETS {
@@ -235,7 +235,7 @@ pub(crate) fn build_graticule_vertices_flat(proj: Projection, params: Projection
         let mut lat_deg = -90 + LAT_STEP_DEG;
         while lat_deg < 90 {
             if lat_deg.abs() < edge_lat_deg {
-                let y = proj.lat_to_y((lat_deg as f64).to_radians()) as f32;
+                let y = proj.lat_to_y((lat_deg as f64).to_radians(), params) as f32;
                 verts.push([-PI as f32 + dx, y, 0.0]);
                 verts.push([PI as f32 + dx, y, 0.0]);
             }
@@ -315,7 +315,7 @@ mod tests {
         //the +-y_max borders are present; the poles themselves (lat +-90) are not, since Mercator sends them to infinity
         assert!(verts.iter().any(|v| near(v[1], MERCATOR_Y_MAX as f32)) && verts.iter().any(|v| near(v[1], -(MERCATOR_Y_MAX as f32))));
         //a parallel sits at its projected y, above the raw latitude (e.g. 75 deg -> lat_to_y(75 deg) > 75 deg in radians)
-        let y75 = Projection::Mercator.lat_to_y(75.0_f64.to_radians()) as f32;
+        let y75 = Projection::Mercator.lat_to_y(75.0_f64.to_radians(), ProjectionParams::default()) as f32;
         assert!(y75 > 75.0_f32.to_radians(), "Mercator stretches the 75 deg parallel");
         assert!(verts.iter().any(|v| near(v[1], y75)), "the 75 deg parallel sits at its projected y");
     }

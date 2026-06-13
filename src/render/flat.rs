@@ -51,13 +51,15 @@ pub fn mercator_max_lat() -> f64 {
 //per-projection parameters the user can tune; held alongside the active projection so each projection keeps its own value across view switches
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjectionParams {
-    pub mercator_max_lat: f64, //latitude of the Mercator map's top/bottom edge, radians
+    pub mercator_max_lat: f64,      //latitude of the Mercator map's top/bottom edge in radians
+    pub equirect_std_parallel: f64, //equirectangular standard parallel φ1, radians; 0 = Plate Carrée
 }
 
 impl Default for ProjectionParams {
     fn default() -> Self {
         Self {
             mercator_max_lat: mercator_max_lat(),
+            equirect_std_parallel: 0.0,
         }
     }
 }
@@ -68,37 +70,42 @@ impl ProjectionParams {
         self.mercator_max_lat.tan().asinh()
     }
 
-    //the scalar the analytic-sphere shaders read as proj_param (see projection.wgsl flat_half_height)
+    //equirectangular y-scale for the standard parallel φ1: map-y = lat / cos(φ1). keeps x = lon in [-PI, PI] while giving the 2cos(φ1):1 map shape
+    pub fn equirect_scale(self) -> f64 {
+        1.0 / self.equirect_std_parallel.cos()
+    }
+
+    //the scalar the analytic-sphere shaders read as proj_param (see projection.wgsl flat_half_height): Mercator map edge, or equirectangular y-scale
     pub fn shader_param(self, proj: Projection) -> f32 {
         match proj {
             Projection::Mercator => self.mercator_edge_y() as f32,
-            Projection::Equirectangular => 1.0,
+            Projection::Equirectangular => self.equirect_scale() as f32,
         }
     }
 }
 
 impl Projection {
-    //latitude -> flat map y. equirectangular is the identity; Mercator is asinh(tan(lat)) = ln(tan(PI/4 + lat/2))
-    pub fn lat_to_y(self, lat: f64) -> f64 {
+    //latitude -> flat map y. equirectangular scales by the standard parallel; Mercator is asinh(tan(lat)) = ln(tan(PI/4 + lat/2))
+    pub fn lat_to_y(self, lat: f64, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => lat.tan().asinh(),
-            Projection::Equirectangular => lat,
+            Projection::Equirectangular => lat * params.equirect_scale(),
         }
     }
 
     //flat map y -> latitude, the inverse of lat_to_y. Mercator uses the Gudermannian atan(sinh(y)), see https://en.wikipedia.org/wiki/Gudermannian_function
-    pub fn y_to_lat(self, y: f64) -> f64 {
+    pub fn y_to_lat(self, y: f64, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => y.sinh().atan(),
-            Projection::Equirectangular => y,
+            Projection::Equirectangular => y / params.equirect_scale(),
         }
     }
 
-    //return the local vertical map scale d(map-y)/d(lat) at the given latitude: 1 for equirectangular, sec(lat) for Mercator. used to convert between a flat "height" and a geographic vertical span
-    pub fn map_y_per_lat(self, lat: f64) -> f64 {
+    //return the local vertical map scale d(map-y)/d(lat) at the given latitude: the equirectangular y-scale, or sec(lat) for Mercator. used to convert between a flat "height" and a geographic vertical span
+    pub fn map_y_per_lat(self, lat: f64, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => 1.0 / lat.cos(),
-            Projection::Equirectangular => 1.0,
+            Projection::Equirectangular => params.equirect_scale(),
         }
     }
 
@@ -106,7 +113,7 @@ impl Projection {
     pub fn y_limit(self, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => params.mercator_edge_y(),
-            Projection::Equirectangular => FRAC_PI_2,
+            Projection::Equirectangular => FRAC_PI_2 * params.equirect_scale(),
         }
     }
 
@@ -114,45 +121,46 @@ impl Projection {
     pub fn max_height(self, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => 2.0 * params.mercator_edge_y(), //the full square world is twice the edge tall
-            Projection::Equirectangular => MAX_HEIGHT_2D,
+            Projection::Equirectangular => MAX_HEIGHT_2D * params.equirect_scale(),
         }
     }
 
     //unit vector -> map-plane position; poles get lon = 0 (convention)
-    pub fn unit_to_map(self, p: DVec3) -> DVec2 {
+    pub fn unit_to_map(self, p: DVec3, params: ProjectionParams) -> DVec2 {
         let (lat, lon) = unit_to_lat_lon(p);
-        DVec2::new(lon, self.lat_to_y(lat))
+        DVec2::new(lon, self.lat_to_y(lat, params))
     }
 
     //project the short chord a->b to the map plane, splitting it at lon = +-PI when it crosses the antimeridian
     //the crossing latitude comes from linearly interpolating the 3D chord to the z = 0, x < 0 half-plane; chords from arc_densify are <~0.07 rad, so the lerp error is below pixel size
-    pub fn split_chord(self, a: DVec3, b: DVec3) -> FlatChord {
-        let ma = self.unit_to_map(a);
-        let mb = self.unit_to_map(b);
+    pub fn split_chord(self, a: DVec3, b: DVec3, params: ProjectionParams) -> FlatChord {
+        let ma = self.unit_to_map(a, params);
+        let mb = self.unit_to_map(b, params);
         if (ma.x - mb.x).abs() <= PI {
             return FlatChord::One([ma, mb]);
         }
         //the seam (z = 0, x < 0) separates the endpoints: interpolate the chord to z = 0 for the crossing latitude
         let t = if (a.z - b.z).abs() > f64::EPSILON { a.z / (a.z - b.z) } else { 0.5 };
         let crossing = (a + (b - a) * t).normalize();
-        let y_c = self.lat_to_y(unit_to_lat_lon(crossing).0);
+        let y_c = self.lat_to_y(unit_to_lat_lon(crossing).0, params);
         let seam_a = PI.copysign(ma.x); //the seam endpoint on a's side: +PI or -PI matching a's longitude sign
         FlatChord::Two([ma, DVec2::new(seam_a, y_c)], [DVec2::new(-seam_a, y_c), mb])
     }
 
     //densify the great-circle arc a->b for the flat map: returns ordered sphere points whose projected polyline stays within max_map_dev (map-plane units) of the true projected arc
-    pub fn densify_for_map(self, a: DVec3, b: DVec3, max_map_dev: f64, max_sagitta: f64) -> Vec<DVec3> {
+    pub fn densify_for_map(self, a: DVec3, b: DVec3, max_map_dev: f64, max_sagitta: f64, params: ProjectionParams) -> Vec<DVec3> {
         let mut out = vec![a];
-        self.densify_map_recurse(a, b, max_map_dev, max_sagitta, FLAT_DENSIFY_MAX_DEPTH, &mut out);
+        self.densify_map_recurse(a, b, max_map_dev, max_sagitta, FLAT_DENSIFY_MAX_DEPTH, params, &mut out);
         out.push(b);
         out
     }
 
-    fn densify_map_recurse(self, a: DVec3, b: DVec3, max_map_dev: f64, max_sagitta: f64, depth: u32, out: &mut Vec<DVec3>) {
-        let ma = self.unit_to_map(a);
-        let mut mb = self.unit_to_map(b);
+    #[allow(clippy::too_many_arguments)]
+    fn densify_map_recurse(self, a: DVec3, b: DVec3, max_map_dev: f64, max_sagitta: f64, depth: u32, params: ProjectionParams, out: &mut Vec<DVec3>) {
+        let ma = self.unit_to_map(a, params);
+        let mut mb = self.unit_to_map(b, params);
         let mid = (a + b).normalize(); //slerp midpoint, same as arc_densify
-        let mut m_mid = self.unit_to_map(mid);
+        let mut m_mid = self.unit_to_map(mid, params);
         //unwrap longitude onto a's branch so a seam crossing doesn't read as a huge x deviation
         if (ma.x - mb.x).abs() > PI {
             mb.x -= TAU.copysign(mb.x - ma.x);
@@ -166,9 +174,9 @@ impl Projection {
         if depth == 0 || (map_dev <= max_map_dev && sagitta <= max_sagitta) {
             return;
         }
-        self.densify_map_recurse(a, mid, max_map_dev, max_sagitta, depth - 1, out);
+        self.densify_map_recurse(a, mid, max_map_dev, max_sagitta, depth - 1, params, out);
         out.push(mid);
-        self.densify_map_recurse(mid, b, max_map_dev, max_sagitta, depth - 1, out);
+        self.densify_map_recurse(mid, b, max_map_dev, max_sagitta, depth - 1, params, out);
     }
 }
 
@@ -217,20 +225,20 @@ impl Camera2D {
 
     //return the sphere point under the screen center, as (lat, lon)
     pub fn center_lat_lon(&self) -> (f64, f64) {
-        (self.projection.y_to_lat(self.center_y), self.center_lon)
+        (self.projection.y_to_lat(self.center_y, self.params), self.center_lon)
     }
 
     //visible vertical span at the screen center, in radians of latitude (the shared zoom metric): height is in map-y units, divided by the local map-y-per-lat scale at the center
     pub fn angular_span(&self) -> f64 {
         let (lat, _) = self.center_lat_lon();
-        self.height / self.projection.map_y_per_lat(lat)
+        self.height / self.projection.map_y_per_lat(lat, self.params)
     }
 
     //center the screen on (lat, lon) at the given vertical span (radians of latitude), expressed in the current projection
     pub fn set_anchor(&mut self, lat: f64, lon: f64, span: f64) {
         self.center_lon = lon;
-        self.center_y = self.projection.lat_to_y(lat);
-        self.height = span * self.projection.map_y_per_lat(lat);
+        self.center_y = self.projection.lat_to_y(lat, self.params);
+        self.height = span * self.projection.map_y_per_lat(lat, self.params);
     }
 
     //keep the pan center on the map and the zoom in range: the vertical center clamps to the projection's map edge, longitude wraps, and the visible width is capped at one full period so no feature can show up twice
@@ -309,24 +317,50 @@ mod tests {
         };
         cam.clamp(1.0);
         //the Mercator map edge (default ~= MERCATOR_Y_MAX), not PI/2; the default edge is derived through a transcendental round-trip
-        assert!((cam.center_y + MERCATOR_Y_MAX).abs() < 1e-12, "clamped to the Mercator edge: {}", cam.center_y);
+        assert!(
+            (cam.center_y + MERCATOR_Y_MAX).abs() < 1e-12,
+            "clamped to the Mercator edge: {}",
+            cam.center_y
+        );
         //at aspect 1 the one-period cap (TAU) is the whole 2*PI-tall square world
         assert!((cam.height - TAU).abs() < 1e-12, "height capped at TAU: {}", cam.height);
     }
 
     #[test]
     fn lat_y_round_trip() {
+        let p = ProjectionParams::default();
         for proj in [Projection::Equirectangular, Projection::Mercator] {
             for &lat in &[-1.2_f64, -0.3, 0.0, 0.7, 1.3] {
-                let y = proj.lat_to_y(lat);
-                assert!((proj.y_to_lat(y) - lat).abs() < 1e-12, "round trip {proj:?} lat {lat}");
+                let y = proj.lat_to_y(lat, p);
+                assert!((proj.y_to_lat(y, p) - lat).abs() < 1e-12, "round trip {proj:?} lat {lat}");
             }
         }
-        //equirectangular is the identity; Mercator stretches toward the poles
-        assert_eq!(Projection::Equirectangular.lat_to_y(0.5), 0.5);
-        assert!(Projection::Mercator.lat_to_y(1.0) > 1.0);
+        //equirectangular at the default (Plate Carrée) is the identity; Mercator stretches toward the poles
+        assert_eq!(Projection::Equirectangular.lat_to_y(0.5, p), 0.5);
+        assert!(Projection::Mercator.lat_to_y(1.0, p) > 1.0);
         //the map edge maps to the chosen max latitude
-        assert!((Projection::Mercator.lat_to_y(mercator_max_lat()) - MERCATOR_Y_MAX).abs() < 1e-9);
+        assert!((Projection::Mercator.lat_to_y(mercator_max_lat(), p) - MERCATOR_Y_MAX).abs() < 1e-9);
+    }
+
+    #[test]
+    fn equirect_standard_parallel_scales_y() {
+        //standard parallel φ1 scales map-y by 1/cos(φ1); φ1 = 0 is Plate Carrée (identity)
+        let phi1 = 60.0_f64.to_radians();
+        let p = ProjectionParams {
+            equirect_std_parallel: phi1,
+            ..ProjectionParams::default()
+        };
+        let s = 1.0 / phi1.cos();
+        assert!((s - 2.0).abs() < 1e-12, "1/cos(60°) = 2");
+        assert!((Projection::Equirectangular.lat_to_y(0.5, p) - 0.5 * s).abs() < 1e-12);
+        //round trip survives the scale
+        let y = Projection::Equirectangular.lat_to_y(0.7, p);
+        assert!((Projection::Equirectangular.y_to_lat(y, p) - 0.7).abs() < 1e-12);
+        //Mercator ignores the equirectangular parameter
+        assert_eq!(
+            Projection::Mercator.lat_to_y(0.5, p),
+            Projection::Mercator.lat_to_y(0.5, ProjectionParams::default())
+        );
     }
 
     //TODO: eventually remove this test and allow for wider zoom
@@ -345,7 +379,7 @@ mod tests {
     fn chord_away_from_seam_is_one_segment() {
         let a = lat_lon_to_unit(0.1, -0.02);
         let b = lat_lon_to_unit(0.2, 0.03);
-        match Projection::Equirectangular.split_chord(a, b) {
+        match Projection::Equirectangular.split_chord(a, b, ProjectionParams::default()) {
             FlatChord::One([ma, mb]) => {
                 assert!((ma.x - -0.02).abs() < 1e-12 && (ma.y - 0.1).abs() < 1e-12);
                 assert!((mb.x - 0.03).abs() < 1e-12 && (mb.y - 0.2).abs() < 1e-12);
@@ -358,7 +392,7 @@ mod tests {
     fn seam_crossing_chord_splits_at_antimeridian() {
         let a = lat_lon_to_unit(0.3, PI - 0.02);
         let b = lat_lon_to_unit(0.32, -(PI - 0.03));
-        match Projection::Equirectangular.split_chord(a, b) {
+        match Projection::Equirectangular.split_chord(a, b, ProjectionParams::default()) {
             FlatChord::Two([sa0, sa1], [sb0, sb1]) => {
                 //segments end/start exactly at the seam, on each endpoint's side
                 assert_eq!(sa1.x, PI);
@@ -378,13 +412,13 @@ mod tests {
     fn mercator_seam_crossing_uses_projected_y() {
         let a = lat_lon_to_unit(0.6, PI - 0.02);
         let b = lat_lon_to_unit(0.62, -(PI - 0.03));
-        match Projection::Mercator.split_chord(a, b) {
+        match Projection::Mercator.split_chord(a, b, ProjectionParams::default()) {
             FlatChord::Two([_, sa1], [sb0, _]) => {
                 assert_eq!(sa1.x, PI);
                 assert_eq!(sb0.x, -PI);
                 //the seam y is the Mercator-projected crossing latitude (> the raw latitude near 0.6)
                 assert_eq!(sa1.y, sb0.y);
-                let lat_c = Projection::Mercator.y_to_lat(sa1.y);
+                let lat_c = Projection::Mercator.y_to_lat(sa1.y, ProjectionParams::default());
                 assert!(lat_c > 0.6 && lat_c < 0.62, "crossing latitude between the endpoints: {lat_c}");
                 assert!(sa1.y > lat_c, "Mercator stretches the seam y above the raw latitude");
             }
@@ -396,7 +430,10 @@ mod tests {
     fn pole_adjacent_chord_on_front_side_does_not_split() {
         let a = lat_lon_to_unit(FRAC_PI_2 - 1e-4, 0.01);
         let b = lat_lon_to_unit(FRAC_PI_2 - 1e-4, -0.01);
-        assert!(matches!(Projection::Equirectangular.split_chord(a, b), FlatChord::One(_)));
+        assert!(matches!(
+            Projection::Equirectangular.split_chord(a, b, ProjectionParams::default()),
+            FlatChord::One(_)
+        ));
     }
 
     //helper: largest map-plane deviation of the densified polyline from the true projected arc, sampled densely along the slerp arc. mirrors the unwrap logic so a seam crossing isn't read as deviation.
@@ -410,10 +447,11 @@ mod tests {
             };
             (p - (a + ab * t)).length()
         };
+        let params = ProjectionParams::default();
         let mut worst = 0.0_f64;
         for seg in poly.windows(2) {
-            let ma = proj.unit_to_map(seg[0]);
-            let mut mb = proj.unit_to_map(seg[1]);
+            let ma = proj.unit_to_map(seg[0], params);
+            let mut mb = proj.unit_to_map(seg[1], params);
             //bring both endpoints onto a shared longitude branch
             if (ma.x - mb.x).abs() > PI {
                 mb.x -= TAU.copysign(mb.x - ma.x);
@@ -421,7 +459,7 @@ mod tests {
             for k in 1..16 {
                 let t = k as f64 / 16.0;
                 let p = (seg[0] + (seg[1] - seg[0]) * t).normalize(); //slerp sample (normalized lerp is on the great circle)
-                let mut mp = proj.unit_to_map(p);
+                let mut mp = proj.unit_to_map(p, params);
                 if (ma.x - mp.x).abs() > PI {
                     mp.x -= TAU.copysign(mp.x - ma.x);
                 }
@@ -437,7 +475,13 @@ mod tests {
         let a = lat_lon_to_unit(1.45, -0.2);
         let b = lat_lon_to_unit(1.45, 0.2);
         for proj in [Projection::Equirectangular, Projection::Mercator] {
-            let poly = proj.densify_for_map(a, b, FLAT_RENDER_MAX_DEV, 5e-4 /* arcs::RENDER_MAX_DEV */);
+            let poly = proj.densify_for_map(
+                a,
+                b,
+                FLAT_RENDER_MAX_DEV,
+                5e-4, //arcs::RENDER_MAX_DEV
+                ProjectionParams::default(),
+            );
             assert!(
                 poly.len() > 2,
                 "{proj:?}: a curving polar arc must add interior points, got {}",
@@ -453,7 +497,13 @@ mod tests {
         //a long arc along the equator projects to a straight horizontal line, so it should barely subdivide
         let a = lat_lon_to_unit(0.0, -0.5);
         let b = lat_lon_to_unit(0.0, 0.5);
-        let poly = Projection::Equirectangular.densify_for_map(a, b, FLAT_RENDER_MAX_DEV, 5e-4 /* arcs::RENDER_MAX_DEV */);
+        let poly = Projection::Equirectangular.densify_for_map(
+            a,
+            b,
+            FLAT_RENDER_MAX_DEV,
+            5e-4, //arcs::RENDER_MAX_DEV
+            ProjectionParams::default(),
+        );
         //only the 3D-sagitta cap drives subdivision here, not projection curvature
         assert!(poly.len() < 40, "equatorial arc over-tessellated: {} points", poly.len());
     }
@@ -462,9 +512,15 @@ mod tests {
     fn seam_crossing_polar_arc_emits_only_short_segments() {
         let a = lat_lon_to_unit(1.4, PI - 0.05);
         let b = lat_lon_to_unit(1.4, -(PI - 0.05));
-        let poly = Projection::Equirectangular.densify_for_map(a, b, FLAT_RENDER_MAX_DEV, 5e-4 /* arcs::RENDER_MAX_DEV */);
+        let poly = Projection::Equirectangular.densify_for_map(
+            a,
+            b,
+            FLAT_RENDER_MAX_DEV,
+            5e-4, //arcs::RENDER_MAX_DEV
+            ProjectionParams::default(),
+        );
         for seg in poly.windows(2) {
-            match Projection::Equirectangular.split_chord(seg[0], seg[1]) {
+            match Projection::Equirectangular.split_chord(seg[0], seg[1], ProjectionParams::default()) {
                 FlatChord::One([p, q]) => assert!((p.x - q.x).abs() < PI, "segment streaks across the map"),
                 FlatChord::Two([p0, p1], [q0, q1]) => {
                     assert!(

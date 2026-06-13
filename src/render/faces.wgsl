@@ -152,7 +152,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var p: vec3<f32>;
     if u.counts.z != 0u {
         //flat map: the fragment's map-plane position is (lon, y); rebuild the unit-sphere point the membership test runs on
-        p = lat_lon_to_unit(flat_y_to_lat(u.counts.z, in.world_pos.y), in.world_pos.x);
+        p = lat_lon_to_unit(flat_y_to_lat(u.counts.z, in.world_pos.y, u.params.x), in.world_pos.x);
     } else {
         //the proxy disk is flat, so its rasterized position isn't on the true sphere
         //ray-cast the analytic unit sphere along this pixel's view ray instead, so the highlight boundary lands at radius 1 exactly

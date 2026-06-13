@@ -63,7 +63,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if u.mode != 0u {
         //flat map: the fragment's map-plane position is (lon, y); recover latitude through the projection's inverse
         lon = in.world_pos.x;
-        lat = flat_y_to_lat(u.mode, in.world_pos.y);
+        lat = flat_y_to_lat(u.mode, in.world_pos.y, u.proj_param);
     } else {
         let rd = normalize(in.world_pos - u.eye);
         let b = dot(u.eye, rd);
@@ -82,10 +82,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard; //outside the image's latitude band: show the globe drawn underneath instead
     }
     let uu = fract((lon - u.lon_offset) / TAU + 0.5); //longitude wraps fully; sampler repeats in U
-    //the image's rows are linear in its projection's map-y; for equirectangular this reduces to the plain latitude lerp
-    let v_top = flat_lat_to_y(u.image_mode, u.top_lat);
-    let v_bot = flat_lat_to_y(u.image_mode, u.bottom_lat);
-    let vv = (v_top - flat_lat_to_y(u.image_mode, lat)) / (v_top - v_bot); //within the band by the test above, so vv is in [0,1]
+    //the image's rows are linear in its projection's map-y; for equirectangular this reduces to the plain latitude lerp. the source image is plain (no standard parallel), so scale = 1; any uniform scale cancels in the ratio below anyway
+    let v_top = flat_lat_to_y(u.image_mode, u.top_lat, 1.0);
+    let v_bot = flat_lat_to_y(u.image_mode, u.bottom_lat, 1.0);
+    let vv = (v_top - flat_lat_to_y(u.image_mode, lat, 1.0)) / (v_top - v_bot); //within the band by the test above, so vv is in [0,1]
     let color = textureSample(bg_tex, bg_samp, vec2<f32>(uu, vv));
     return vec4<f32>(color.rgb, 1.0); //unlit: show the reference image in true colors
 }

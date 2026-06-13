@@ -1,5 +1,5 @@
 use crate::{
-    render::flat::View,
+    render::flat::{ProjectionParams, View},
     topo::graph::{Graph, VertexId, VertexKind},
 };
 use bytemuck::{Pod, Zeroable};
@@ -29,7 +29,7 @@ pub struct VertexInstance {
 }
 
 //append the sprite for one vertex: a unit vector in the globe view, a single map-plane position in the flat view
-fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4], radius: f32, view: View) {
+fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4], radius: f32, view: View, params: ProjectionParams) {
     match view {
         View::Globe => out.push(VertexInstance {
             center: [center.x as f32, center.y as f32, center.z as f32],
@@ -37,7 +37,7 @@ fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4],
             radius,
         }),
         View::Flat(proj) => {
-            let m = proj.unit_to_map(center);
+            let m = proj.unit_to_map(center, params);
             out.push(VertexInstance {
                 center: [m.x as f32, m.y as f32, 0.0],
                 color,
@@ -233,29 +233,42 @@ impl CallbackTrait for VertexRendererCallback {
 }
 
 //one sprite per graph vertex (per wrap offset in the flat view)
-pub fn build_static(graph: &Graph, view: View) -> Vec<VertexInstance> {
+pub fn build_static(graph: &Graph, view: View, params: ProjectionParams) -> Vec<VertexInstance> {
     let mut out = Vec::new();
     for v in graph.vertices.keys() {
         let color = match graph.vertices[v].kind {
             VertexKind::Regular(_) => VERTEX_COLOR,
             VertexKind::Derived { .. } => VERTEX_DERIVED_COLOR,
         };
-        push_instances(&mut out, graph.vertex_position(v), color, VERTEX_RADIUS, view);
+        push_instances(&mut out, graph.vertex_position(v), color, VERTEX_RADIUS, view, params);
     }
     out
 }
 
 //return the hovered vertex highlighted, plus the add/move tool ghost vertex
-pub fn build_overlay(graph: &Graph, hovered: Option<VertexId>, ghost_vertex: Option<(DVec3, bool)>, view: View) -> Vec<VertexInstance> {
+pub fn build_overlay(
+    graph: &Graph,
+    hovered: Option<VertexId>,
+    ghost_vertex: Option<(DVec3, bool)>,
+    view: View,
+    params: ProjectionParams,
+) -> Vec<VertexInstance> {
     let mut out = Vec::new();
     if let Some(v) = hovered
         && graph.vertices.contains_key(v)
     {
-        push_instances(&mut out, graph.vertex_position(v), VERTEX_HOVER_COLOR, VERTEX_HIGHLIGHT_RADIUS, view);
+        push_instances(
+            &mut out,
+            graph.vertex_position(v),
+            VERTEX_HOVER_COLOR,
+            VERTEX_HIGHLIGHT_RADIUS,
+            view,
+            params,
+        );
     }
     if let Some((p, valid)) = ghost_vertex {
         let color = if valid { GHOST_VERTEX_COLOR } else { GHOST_VERTEX_INVALID_COLOR };
-        push_instances(&mut out, p, color, VERTEX_RADIUS, view);
+        push_instances(&mut out, p, color, VERTEX_RADIUS, view, params);
     }
     out
 }
@@ -270,7 +283,7 @@ mod tests {
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
         g.add_vertex(lat_lon_to_unit(0.1, 0.1));
-        let instances = build_static(&g, View::Globe);
+        let instances = build_static(&g, View::Globe, ProjectionParams::default());
         assert_eq!(instances.len(), 2);
         assert!(instances.iter().all(|i| i.color == VERTEX_COLOR && i.radius == VERTEX_RADIUS));
         assert!(
@@ -284,21 +297,33 @@ mod tests {
     fn overlay_styles_hover_and_ghost_distinctly() {
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
-        let overlay = build_overlay(&g, Some(a), Some((lat_lon_to_unit(0.1, 0.1), true)), View::Globe);
+        let overlay = build_overlay(
+            &g,
+            Some(a),
+            Some((lat_lon_to_unit(0.1, 0.1), true)),
+            View::Globe,
+            ProjectionParams::default(),
+        );
         assert_eq!(overlay.len(), 2);
         assert!(overlay.iter().any(|i| i.color == VERTEX_HOVER_COLOR));
         assert!(overlay.iter().any(|i| i.color == GHOST_VERTEX_COLOR));
         //a refused click draws the ghost vertex red
-        let refused = build_overlay(&g, None, Some((lat_lon_to_unit(0.1, 0.1), false)), View::Globe);
+        let refused = build_overlay(
+            &g,
+            None,
+            Some((lat_lon_to_unit(0.1, 0.1), false)),
+            View::Globe,
+            ProjectionParams::default(),
+        );
         assert!(refused.iter().any(|i| i.color == GHOST_VERTEX_INVALID_COLOR));
-        assert!(build_overlay(&g, None, None, View::Globe).is_empty());
+        assert!(build_overlay(&g, None, None, View::Globe, ProjectionParams::default()).is_empty());
     }
 
     #[test]
     fn flat_instances_sit_in_the_map_plane() {
         let mut g = Graph::new();
         g.add_vertex(lat_lon_to_unit(0.3, -1.2));
-        let instances = build_static(&g, View::Flat(Projection::Equirectangular));
+        let instances = build_static(&g, View::Flat(Projection::Equirectangular), ProjectionParams::default());
         assert_eq!(instances.len(), 1, "a single copy; the shader wraps it to the camera");
         let c = instances[0].center;
         assert!((c[0] - -1.2).abs() < 1e-5 && (c[1] - 0.3).abs() < 1e-6 && c[2] == 0.0);

@@ -74,7 +74,7 @@ fn cursor_to_map(cursor_in_rect: egui::Pos2, rect: egui::Rect, camera: &Camera2D
         return None;
     }
     Some(SphereHit {
-        point: lat_lon_to_unit(camera.projection.y_to_lat(y), lon),
+        point: lat_lon_to_unit(camera.projection.y_to_lat(y, camera.params), lon),
     })
 }
 
@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn mercator_center_inverts_to_latitude() {
         //in Mercator the camera's center_y is a projected coordinate, not a latitude
-        let center_y = Projection::Mercator.lat_to_y(0.5);
+        let center_y = Projection::Mercator.lat_to_y(0.5, ProjectionParams::default());
         let camera = Camera2D {
             center_lon: 0.4,
             center_y,
