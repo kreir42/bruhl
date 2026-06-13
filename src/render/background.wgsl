@@ -1,11 +1,12 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
     eye: vec3<f32>, //camera world position
-    mode: u32,       //0 = 3D globe, 1 = 2D equirectangular map, 2 = 2D Mercator map
+    mode: u32,       //0 = 3D globe, 1 = equirectangular, 2 = Mercator
     top_lat: f32,    //latitude of the image's top row in radians
     bottom_lat: f32, //latitude of the image's bottom row in radians
     lon_offset: f32, //central-meridian shift in radians
     center_lon: f32, //flat mode: the 2D camera's center longitude, so the map quad follows the wrapped pan
+    image_mode: u32, //the source image's projection (1 = equirectangular, 2 = Mercator)
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -53,7 +54,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     return out;
 }
 
-//ray-cast the analytic unit sphere, then map the surface point through the equirectangular wrap and sample the reference image
+//ray-cast the analytic unit sphere, then map the surface point through the image's projection wrap and sample the reference image
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var lat: f32;
@@ -80,7 +81,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard; //outside the image's latitude band: show the globe drawn underneath instead
     }
     let uu = fract((lon - u.lon_offset) / TAU + 0.5); //longitude wraps fully; sampler repeats in U
-    let vv = (u.top_lat - lat) / (u.top_lat - u.bottom_lat); //within the band by the test above, so vv is in [0,1]
+    //the image's rows are linear in its projection's map-y; for equirectangular this reduces to the plain latitude lerp
+    let v_top = flat_lat_to_y(u.image_mode, u.top_lat);
+    let v_bot = flat_lat_to_y(u.image_mode, u.bottom_lat);
+    let vv = (v_top - flat_lat_to_y(u.image_mode, lat)) / (v_top - v_bot); //within the band by the test above, so vv is in [0,1]
     let color = textureSample(bg_tex, bg_samp, vec2<f32>(uu, vv));
     return vec4<f32>(color.rgb, 1.0); //unlit: show the reference image in true colors
 }

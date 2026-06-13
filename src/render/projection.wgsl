@@ -20,6 +20,14 @@ fn flat_y_to_lat(mode: u32, y: f32) -> f32 {
     return y;
 }
 
+//latitude -> flat map y: the identity for equirectangular, asinh(tan(lat)) for Mercator. inverse of flat_y_to_lat. mirrors Projection::lat_to_y in flat.rs
+fn flat_lat_to_y(mode: u32, lat: f32) -> f32 {
+    if mode == 2u {
+        return asinh(tan(lat));
+    }
+    return lat;
+}
+
 //(lat, lon) -> unit sphere point; coordinate convention: +Y north, (lat=0,lon=0) at +X, east is -Z
 //mirrors sphere::primitives::lat_lon_to_unit; cos/sin are periodic, so out-of-domain longitudes wrap for free
 fn lat_lon_to_unit(lat: f32, lon: f32) -> vec3<f32> {

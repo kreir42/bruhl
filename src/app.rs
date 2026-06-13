@@ -3,13 +3,13 @@ use crate::{
     input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, ViewRef, cursor_to_surface, pixel_radius_to_rad, resolve_snap},
     io::{
         export::{GeoJsonExportOptions, export_geojson},
-        project::{self, BackgroundConfig, BackgroundImage, ImageProjection},
+        project::{self, BackgroundConfig, BackgroundImage},
     },
     render::{
         ArcRenderResources, ArcRendererCallback, BackgroundRenderResources, BackgroundRendererCallback, Camera, Camera2D, DecodedImage,
         FacesRenderResources, FacesRendererCallback, GlobeRenderResources, GlobeRendererCallback, GraticuleRenderResources,
         GraticuleRendererCallback, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT, Projection, VertexRenderResources, VertexRendererCallback, View, arcs,
-        faces, globe::default_light_dir, vertices,
+        faces, globe::default_light_dir, mercator_max_lat, vertices,
     },
     sphere::primitives::unit_to_lat_lon,
     ui,
@@ -347,11 +347,18 @@ impl GlobeTilerApp {
                 ui.heading("Projection");
                 ui.separator();
                 let old_view = self.view;
-                let view_response = ui
-                    .radio_value(&mut self.view, View::Globe, "3D globe")
-                    .union(ui.radio_value(&mut self.view, View::Flat(Projection::Equirectangular), "2D equirectangular"))
-                    .union(ui.radio_value(&mut self.view, View::Flat(Projection::Mercator), "2D Mercator"));
-                if view_response.changed() {
+                let view_response = egui::ComboBox::from_id_salt("view_projection")
+                    .selected_text(match self.view {
+                        View::Globe => "3D globe",
+                        View::Flat(Projection::Equirectangular) => "Equirectangular",
+                        View::Flat(Projection::Mercator) => "Mercator",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.view, View::Globe, "3D globe")
+                            .union(ui.selectable_value(&mut self.view, View::Flat(Projection::Equirectangular), "Equirectangular"))
+                            .union(ui.selectable_value(&mut self.view, View::Flat(Projection::Mercator), "Mercator"))
+                    });
+                if view_response.inner.is_some_and(|r| r.changed()) {
                     self.view_changed = true; //static geometry buffers hold the other projection's positions: rebuild
                     self.sync_view_switch(old_view);
                 }
@@ -367,14 +374,24 @@ impl GlobeTilerApp {
                         ui.checkbox(&mut self.show_background, "Show background");
                         ui.separator();
                         let cfg = &mut bg.source.config;
-                        let ImageProjection::Equirectangular = cfg.projection;
                         egui::ComboBox::from_label("Image projection")
-                            .selected_text("Equirectangular")
+                            .selected_text(match cfg.projection {
+                                Projection::Equirectangular => "Equirectangular",
+                                Projection::Mercator => "Mercator",
+                            })
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut cfg.projection, ImageProjection::Equirectangular, "Equirectangular");
+                                ui.selectable_value(&mut cfg.projection, Projection::Equirectangular, "Equirectangular");
+                                ui.selectable_value(&mut cfg.projection, Projection::Mercator, "Mercator");
                             });
-                        ui.add(egui::Slider::new(&mut cfg.top_lat_deg, -90.0..=90.0).text("Top latitude °"));
-                        ui.add(egui::Slider::new(&mut cfg.bottom_lat_deg, -90.0..=90.0).text("Bottom latitude °"));
+                        //Mercator pushes the poles to infinity: cap the latitude band so the shader's v stays finite
+                        let lat_limit = match cfg.projection {
+                            Projection::Equirectangular => 90.0,
+                            Projection::Mercator => mercator_max_lat().to_degrees(),
+                        };
+                        cfg.top_lat_deg = cfg.top_lat_deg.clamp(-lat_limit, lat_limit);
+                        cfg.bottom_lat_deg = cfg.bottom_lat_deg.clamp(-lat_limit, lat_limit);
+                        ui.add(egui::Slider::new(&mut cfg.top_lat_deg, -lat_limit..=lat_limit).text("Top latitude °"));
+                        ui.add(egui::Slider::new(&mut cfg.bottom_lat_deg, -lat_limit..=lat_limit).text("Bottom latitude °"));
                         ui.add(egui::Slider::new(&mut cfg.lon_offset_deg, -180.0..=180.0).text("Longitude offset °"));
                         ui.separator();
                         if ui.button("Remove background").clicked() {
@@ -653,6 +670,7 @@ impl eframe::App for GlobeTilerApp {
                         image: bg.rgba.clone(),
                         view: self.view,
                         center_lon,
+                        image_mode: View::Flat(cfg.projection).shader_mode(), //source image's projection; reuses the view mode numbering
                     },
                 ));
             }

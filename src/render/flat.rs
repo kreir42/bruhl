@@ -1,5 +1,6 @@
 use crate::sphere::primitives::{spherical_distance, unit_to_lat_lon};
 use glam::{DMat4, DVec2, DVec3, Mat4};
+use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 //flat map space convention: x = lon in [-PI, PI], y = lat in [-PI/2, PI/2], z = 0
@@ -15,8 +16,8 @@ pub const WRAP_OFFSETS: [f64; 3] = [-TAU, 0.0, TAU]; //longitude offsets at whic
 pub const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map); TODO derive from others
 const FLAT_DENSIFY_MAX_DEPTH: u32 = 24; //cap the bisection depth so an arc through/near a pole can't recurse without bound
 
-//a 2D flat-map projection of the sphere; the projection math lives here as methods (mirrored by render/projection.wgsl on the GPU)
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+//a 2D flat-map projection of the sphere; the projection math lives here as methods (mirrored by render/projection.wgsl on the GPU). also the source-image projection in BackgroundConfig
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Projection {
     #[default]
     Equirectangular,

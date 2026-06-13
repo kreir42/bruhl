@@ -26,6 +26,14 @@ fn gpu_flat_y_to_lat(mode: u32, y: f32) -> f32 {
     y
 }
 
+//mirrors fn flat_lat_to_y
+fn gpu_flat_lat_to_y(mode: u32, lat: f32) -> f32 {
+    if mode == 2 {
+        return lat.tan().asinh();
+    }
+    lat
+}
+
 //mirrors fn lat_lon_to_unit
 fn gpu_lat_lon_to_unit(lat: f32, lon: f32) -> [f32; 3] {
     [lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin()]
@@ -50,6 +58,20 @@ fn wgsl_mirror_y_to_lat_matches_f64() {
             assert!(
                 (gpu as f64 - lat).abs() < 1e-5,
                 "{proj:?} lat {lat}: f32 inverse {gpu} drifted from the f64 forward map"
+            );
+        }
+    }
+}
+
+#[test]
+fn wgsl_mirror_lat_to_y_matches_f64() {
+    for proj in [Projection::Equirectangular, Projection::Mercator] {
+        let mode = View::Flat(proj).shader_mode();
+        for lat in sample_lats(proj) {
+            let gpu = gpu_flat_lat_to_y(mode, lat as f32);
+            assert!(
+                (gpu as f64 - proj.lat_to_y(lat)).abs() < 1e-5,
+                "{proj:?} lat {lat}: f32 forward {gpu} drifted from the f64 forward map"
             );
         }
     }
