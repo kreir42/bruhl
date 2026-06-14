@@ -8,7 +8,7 @@ use crate::{
 use glam::{Mat4, Vec2, Vec3};
 use std::sync::Arc;
 
-//camera-derived uniforms shared across passes for one frame, built once by Map from the active view's camera and handed to every pass
+//camera-derived uniforms shared across passes for one frame, built once by Bruhl from the active view's camera and handed to every pass
 pub(crate) struct CameraFrame {
     pub view_proj: Mat4,
     pub eye: Vec3,     //camera world position (origin in the flat view)
@@ -49,28 +49,21 @@ impl CameraFrame {
     }
 }
 
-//everything to draw for one frame. bruhl derives the per-pass camera uniforms itself from the viewport, so the embedder only supplies the viewport and each pass's own data. the optional passes (background, graticule) are skipped entirely when None
-//"scene" is the retained geometry (Arc so FrameData stays 'static for the egui callback). the flat camera's "params" drive its tessellation
-pub struct FrameData {
-    pub scene: Arc<Scene>,
-    pub viewport: Viewport,
-    pub aspect: f64,
-    pub viewport_px: Vec2, //physical pixels
-    pub background: Option<BackgroundFrame>,
-    pub faces: FacesFrame,
-    pub graticule: Option<[f32; 4]>,         //the line colour; None hides the graticule
-    pub arc_overlay: Vec<ArcVertex>,         //ephemeral hover/ghost edges, rebuilt every frame
-    pub vertex_overlay: Vec<VertexInstance>, //ephemeral hover/ghost sprites, rebuilt every frame
-}
-
-//owns the GPU resources of every pass; created once against the embedder's device
-pub struct Map {
+//owns the GPU resources of every pass plus the retained draw state. everything has a default, so a fresh Bruhl draws an empty default-camera globe. the optional passes (background, graticule) are skipped while their state is None
+pub struct Bruhl {
     globe: GlobeRenderResources,
     background: BackgroundRenderResources,
     faces: FacesRenderResources,
     graticule: GraticuleRenderResources,
     arcs: ArcRenderResources,
     vertices: VertexRenderResources,
+    //retained draw state, set via the methods below; defaults draw an empty globe
+    scene: Arc<Scene>,
+    viewport: Viewport,
+    background_frame: Option<BackgroundFrame>,
+    face: FacesFrame,
+    reference_offset: f32,             //exterior-reference nudge for the face pass; graph.probe_offset() (epsilon/4)
+    graticule_color: Option<[f32; 4]>, //the line colour; None hides the graticule
     last_built: Option<(u64, View, ProjectionParams)>, //(scene revision, view, projection params) the retained buffers were last tessellated for; a change re-bakes them
     arc_static_count: u32,
     vertex_static_count: u32,
@@ -80,7 +73,7 @@ pub struct Map {
     graticule_flat_count: u32,
 }
 
-impl Map {
+impl Bruhl {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         Self {
             globe: GlobeRenderResources::new(device, target_format),
@@ -89,6 +82,12 @@ impl Map {
             graticule: GraticuleRenderResources::new(device, target_format),
             arcs: ArcRenderResources::new(device, target_format),
             vertices: VertexRenderResources::new(device, target_format),
+            scene: Arc::new(Scene::new()),
+            viewport: Viewport::default(),
+            background_frame: None,
+            face: FacesFrame::default(),
+            reference_offset: 0.0,
+            graticule_color: None,
             last_built: None,
             arc_static_count: 0,
             vertex_static_count: 0,
@@ -98,14 +97,56 @@ impl Map {
         }
     }
 
-    //upload this frame's uniforms and geometry; call before paint. re-tessellates the retained scene only when it (or the view/params) changed
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &FrameData) {
-        let params = frame.viewport.flat.params;
-        let cam = CameraFrame::build(&frame.viewport, frame.aspect, frame.viewport_px);
-        let key = (frame.scene.revision(), frame.viewport.view, params);
+    //retained geometry; bruhl re-tessellates on its own when the scene revision (or the view/params) changes
+    pub fn set_scene(&mut self, scene: Arc<Scene>) {
+        self.scene = scene;
+    }
+
+    //the active view plus both cameras; drives the per-pass camera uniforms and the flat-view tessellation params
+    pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
+    }
+
+    //the wrapped reference image, or None to draw only the plain shaded globe
+    pub fn set_background(&mut self, background: Option<BackgroundFrame>) {
+        self.background_frame = background;
+    }
+
+    //the selected-face highlight (colour + boundary cycles); default is no selection
+    pub fn set_face_highlight(&mut self, face: FacesFrame) {
+        self.face = face;
+    }
+
+    //the exterior-reference nudge off a boundary edge (graph.probe_offset(), epsilon/4); tracks the scene's tolerance, matching CPU picking
+    pub fn set_reference_offset(&mut self, offset: f32) {
+        self.reference_offset = offset;
+    }
+
+    //the graticule line colour, or None to hide it
+    pub fn set_graticule(&mut self, color: Option<[f32; 4]>) {
+        self.graticule_color = color;
+    }
+
+    //upload the retained state plus this frame's ephemeral overlays; call before paint. re-tessellates the retained scene only when it (or the view/params) changed. viewport_px is the render target size in physical pixels
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        viewport_px: Vec2,
+        arc_overlay: &[ArcVertex],
+        vertex_overlay: &[VertexInstance],
+    ) {
+        let aspect = if viewport_px.y > 0.0 {
+            (viewport_px.x / viewport_px.y) as f64
+        } else {
+            1.0
+        };
+        let params = self.viewport.flat.params;
+        let cam = CameraFrame::build(&self.viewport, aspect, viewport_px);
+        let key = (self.scene.revision(), self.viewport.view, params);
         if self.last_built != Some(key) {
-            let arcs = frame.scene.tessellate_arcs(frame.viewport.view, params);
-            let points = frame.scene.tessellate_points(frame.viewport.view, params);
+            let arcs = self.scene.tessellate_arcs(self.viewport.view, params);
+            let points = self.scene.tessellate_points(self.viewport.view, params);
             self.arcs.upload_static(queue, &arcs);
             self.vertices.upload_static(queue, &points);
             self.arc_static_count = arcs.len() as u32;
@@ -113,27 +154,27 @@ impl Map {
             self.last_built = Some(key);
         }
         self.globe.prepare(queue, &cam);
-        if let Some(bg) = &frame.background {
+        if let Some(bg) = &self.background_frame {
             self.background.prepare(device, queue, &cam, bg);
         }
-        self.faces.prepare(queue, &cam, &frame.faces);
-        self.graticule_flat_count = match frame.graticule {
+        self.faces.prepare(queue, &cam, &self.face, self.reference_offset);
+        self.graticule_flat_count = match self.graticule_color {
             Some(color) => self.graticule.prepare(queue, &cam, color, params),
             None => 0,
         };
-        self.arc_dynamic_count = self.arcs.prepare(queue, &cam, &frame.arc_overlay);
-        self.vertex_dynamic_count = self.vertices.prepare(queue, &cam, &frame.vertex_overlay);
+        self.arc_dynamic_count = self.arcs.prepare(queue, &cam, arc_overlay);
+        self.vertex_dynamic_count = self.vertices.prepare(queue, &cam, vertex_overlay);
     }
 
     //draw order: shaded globe, background image, face highlight, graticule, edges, vertex sprites
-    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, frame: &FrameData) {
+    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>) {
         self.globe.paint(render_pass);
-        if frame.background.is_some() {
+        if self.background_frame.is_some() {
             self.background.paint(render_pass);
         }
         self.faces.paint(render_pass);
-        if frame.graticule.is_some() {
-            self.graticule.paint(render_pass, frame.viewport.view, self.graticule_flat_count);
+        if self.graticule_color.is_some() {
+            self.graticule.paint(render_pass, self.viewport.view, self.graticule_flat_count);
         }
         self.arcs.paint(render_pass, self.arc_static_count, self.arc_dynamic_count);
         self.vertices.paint(render_pass, self.vertex_static_count, self.vertex_dynamic_count);

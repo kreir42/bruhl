@@ -4,7 +4,7 @@ mod render;
 mod scene;
 mod sphere;
 
-pub use map::{FrameData, Map};
+pub use map::Bruhl;
 pub use pick::{Rect, SphereHit, cursor_to_surface, pixel_radius_to_rad};
 pub use render::{
     ArcVertex, BackgroundFrame, Camera, Camera2D, DecodedImage, FacesFrame, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT, Projection, ProjectionParams,

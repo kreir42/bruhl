@@ -110,9 +110,9 @@ impl FacesRenderResources {
     }
 }
 
-//per-frame draw inputs for the face highlight; the camera uniforms come from the shared CameraFrame
+//the selected-face highlight; the camera uniforms come from the shared CameraFrame
+#[derive(Default)]
 pub struct FacesFrame {
-    pub reference_offset: f32, //exterior-reference offset off a boundary edge; graph.probe_offset() (epsilon/4), matching CPU picking
     pub highlight: [f32; 4],
     pub selected: bool,        //whether a face is selected; a whole-sphere selection has no cycles but must still highlight
     pub points: Vec<[f32; 4]>, //flattened boundary vertices of the selected face's cycles
@@ -120,11 +120,12 @@ pub struct FacesFrame {
 }
 
 impl FacesRenderResources {
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, frame: &FacesFrame) {
+    //reference_offset is the exterior-reference nudge off a boundary edge (graph.probe_offset(), epsilon/4), matching CPU picking; TODO
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, frame: &FacesFrame, reference_offset: f32) {
         let mut uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             eye: cam.eye.into(),
-            reference_offset: frame.reference_offset,
+            reference_offset,
             highlight: frame.highlight,
             counts: [0; 4],
             params: [cam.proj_param, 0.0, 0.0, 0.0],

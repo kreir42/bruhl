@@ -61,7 +61,7 @@ pub struct Editor {
     add_prev: Option<VertexId>,        //add tool's previous vertex: None = first-placement, Some = chaining
     move_drag: Option<MoveDrag>,       //move tool: Some only while a vertex drag is in progress
     geometry_dirty: bool,              //set whenever the geometry changed; drained by sync into the baked scene
-    scene: Arc<Scene>, //bruhl's baked runtime model, re-projected from the graph after every edit. Arc so the per-frame FrameData stays 'static for the egui callback
+    scene: Arc<Scene>, //bruhl's baked runtime model, re-projected from the graph after every edit. Arc so the editor and the resident Bruhl share one copy
     scene_index: SceneIndex, //spatial index over the baked scene (vertex/edge tags), rebuilt with it; cursor picking queries this
 }
 

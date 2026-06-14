@@ -10,17 +10,21 @@ use crate::{
     ui::MenuAction,
 };
 use bruhl::{
-    BackgroundFrame, DecodedImage, FacesFrame, FrameData, MAX_DISTANCE, MIN_DISTANCE, Map, PITCH_LIMIT, Projection, View, mercator_max_lat,
-    unit_to_lat_lon,
+    ArcVertex, BackgroundFrame, Bruhl, DecodedImage, FacesFrame, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT, Projection, VertexInstance, View,
+    mercator_max_lat, unit_to_lat_lon,
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use std::sync::Arc;
 
-//forwards one egui paint callback to the bruhl map renderer, which lives in egui's callback-resource map. FrameData carries no GPU handles, so it satisfies the callback's 'static bound
-struct MapShim(FrameData);
+//the per-frame ephemeral overlays handed to the Bruhl renderer. the retained state is pushed via Bruhl's setters before the callback is queued; these hover/ghost overlays are rebuilt every frame, so they ride the callback to satisfy its 'static bound
+struct BruhlShim {
+    viewport_px: glam::Vec2, //render target size, physical pixels
+    arc_overlay: Vec<ArcVertex>,
+    vertex_overlay: Vec<VertexInstance>,
+}
 
-impl CallbackTrait for MapShim {
+impl CallbackTrait for BruhlShim {
     fn prepare(
         &self,
         device: &wgpu::Device,
@@ -29,15 +33,15 @@ impl CallbackTrait for MapShim {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(map) = callback_resources.get_mut::<Map>() {
-            map.prepare(device, queue, &self.0);
+        if let Some(bruhl) = callback_resources.get_mut::<Bruhl>() {
+            bruhl.prepare(device, queue, self.viewport_px, &self.arc_overlay, &self.vertex_overlay);
         }
         Vec::new()
     }
 
     fn paint(&self, _info: egui::PaintCallbackInfo, render_pass: &mut wgpu::RenderPass<'static>, callback_resources: &CallbackResources) {
-        if let Some(map) = callback_resources.get::<Map>() {
-            map.paint(render_pass, &self.0);
+        if let Some(bruhl) = callback_resources.get::<Bruhl>() {
+            bruhl.paint(render_pass);
         }
     }
 }
@@ -87,9 +91,10 @@ pub struct GlobeTilerApp {
     export_dialog: Option<ui::ExportDialog>, //the File>Export options dialog
     confirm_load: bool,                      //File>Load: "discard current map?"
     background: Option<BackgroundState>,
-    show_background: bool,        //when false (or no image), only the plain shaded globe is drawn
-    max_texture_size: u32,        //device's max 2D texture dimension; images larger than this are rejected
-    error_dialog: Option<String>, //a message shown in an error modal
+    show_background: bool,                //when false (or no image), only the plain shaded globe is drawn
+    max_texture_size: u32,                //device's max 2D texture dimension; images larger than this are rejected
+    error_dialog: Option<String>,         //a message shown in an error modal
+    render_state: egui_wgpu::RenderState, //shared handle to egui's renderer; lets us reach the resident Bruhl to push its retained state each frame
 }
 
 //decode an embedded image file into RGBA8 for upload. reads the header first and rejects anything larger than max_texture_size on either axis
@@ -115,10 +120,10 @@ fn decode_background(data: &[u8], max_texture_size: u32) -> anyhow::Result<Decod
 
 impl GlobeTilerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let wgpu = cc.wgpu_render_state.as_ref().expect("eframe was started without the wgpu backend");
+        let wgpu = cc.wgpu_render_state.clone().expect("eframe was started without the wgpu backend");
         let mut renderer = wgpu.renderer.write();
-        //the whole map renderer lives in egui's callback-resource map; the per-frame shim fetches it by type
-        renderer.callback_resources.insert(Map::new(&wgpu.device, wgpu.target_format));
+        //the whole map renderer lives in egui's callback-resource map; the per-frame shim fetches it by type, and update() reaches it through the cloned render state to push its retained draw state
+        renderer.callback_resources.insert(Bruhl::new(&wgpu.device, wgpu.target_format));
         let max_texture_size = wgpu.device.limits().max_texture_dimension_2d;
         drop(renderer);
         Self {
@@ -134,6 +139,7 @@ impl GlobeTilerApp {
             show_background: true,
             max_texture_size,
             error_dialog: None,
+            render_state: wgpu,
         }
     }
 
@@ -648,25 +654,31 @@ impl eframe::App for GlobeTilerApp {
                 }
                 _ => None,
             };
-            //one callback: bruhl builds the shared camera uniforms, then draws the globe, background, faces, graticule, edges and vertex sprites in that order
-            let frame = FrameData {
-                scene: self.editor.scene(),
-                viewport: self.viewport,
-                aspect,
-                viewport_px: viewport,
-                background,
-                faces: FacesFrame {
-                    reference_offset: self.editor.graph.probe_offset() as f32,
-                    highlight: FACE_HIGHLIGHT_COLOR,
-                    selected: face_selected,
-                    points: face_points,
-                    cycles: face_cycles,
+            //push the retained draw state into the resident Bruhl, then queue the callback carrying only this frame's ephemeral overlays. bruhl builds the shared camera uniforms, then draws the globe, background, faces, graticule, edges and vertex sprites in that order
+            {
+                let mut renderer = self.render_state.renderer.write();
+                if let Some(bruhl) = renderer.callback_resources.get_mut::<Bruhl>() {
+                    bruhl.set_scene(self.editor.scene());
+                    bruhl.set_viewport(self.viewport);
+                    bruhl.set_reference_offset(self.editor.graph.probe_offset() as f32);
+                    bruhl.set_background(background);
+                    bruhl.set_face_highlight(FacesFrame {
+                        highlight: FACE_HIGHLIGHT_COLOR,
+                        selected: face_selected,
+                        points: face_points,
+                        cycles: face_cycles,
+                    });
+                    bruhl.set_graticule(self.show_graticule.then_some(GRATICULE_COLOR));
+                }
+            }
+            painter.add(egui_wgpu::Callback::new_paint_callback(
+                rect,
+                BruhlShim {
+                    viewport_px: viewport,
+                    arc_overlay,
+                    vertex_overlay,
                 },
-                graticule: self.show_graticule.then_some(GRATICULE_COLOR),
-                arc_overlay,
-                vertex_overlay,
-            };
-            painter.add(egui_wgpu::Callback::new_paint_callback(rect, MapShim(frame)));
+            ));
         });
         self.show_label_dialog(ui.ctx());
         self.show_export_dialog(ui.ctx());
