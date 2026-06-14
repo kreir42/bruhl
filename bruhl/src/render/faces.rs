@@ -120,7 +120,7 @@ pub struct FacesFrame {
 }
 
 impl FacesRenderResources {
-    //reference_offset is the exterior-reference nudge off a boundary edge (graph.probe_offset(), epsilon/4), matching CPU picking; TODO
+    //reference_offset is the exterior-reference nudge off a boundary edge (graph.probe_offset(), epsilon/4), matching CPU picking
     pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, frame: &FacesFrame, reference_offset: f32) {
         let mut uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),

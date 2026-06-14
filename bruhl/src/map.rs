@@ -8,6 +8,8 @@ use crate::{
 use glam::{Mat4, Vec2, Vec3};
 use std::sync::Arc;
 
+pub const DEFAULT_EPSILON: f64 = 1e-3; //default minimum feature size; the embedder overrides it via set_epsilon to match its own topology tolerance; TODO max/min limits
+
 //camera-derived uniforms shared across passes for one frame, built once by Bruhl from the active view's camera and handed to every pass
 pub(crate) struct CameraFrame {
     pub view_proj: Mat4,
@@ -62,7 +64,7 @@ pub struct Bruhl {
     viewport: Viewport,
     background_frame: Option<BackgroundFrame>,
     face: FacesFrame,
-    reference_offset: f32,             //exterior-reference nudge for the face pass; graph.probe_offset() (epsilon/4)
+    epsilon: f64, //minimum feature size, the single tolerance derived values come from
     graticule_color: Option<[f32; 4]>, //the line colour; None hides the graticule
     last_built: Option<(u64, View, ProjectionParams)>, //(scene revision, view, projection params) the retained buffers were last tessellated for; a change re-bakes them
     arc_static_count: u32,
@@ -86,7 +88,7 @@ impl Bruhl {
             viewport: Viewport::default(),
             background_frame: None,
             face: FacesFrame::default(),
-            reference_offset: 0.0,
+            epsilon: DEFAULT_EPSILON,
             graticule_color: None,
             last_built: None,
             arc_static_count: 0,
@@ -117,9 +119,14 @@ impl Bruhl {
         self.face = face;
     }
 
-    //the exterior-reference nudge off a boundary edge (graph.probe_offset(), epsilon/4); tracks the scene's tolerance, matching CPU picking
-    pub fn set_reference_offset(&mut self, offset: f32) {
-        self.reference_offset = offset;
+    //the minimum feature size (the embedder's topology tolerance). derived values like the face pass's exterior-reference nudge follow from it, so it must match the CPU picking tolerance
+    pub fn set_epsilon(&mut self, epsilon: f64) {
+        self.epsilon = epsilon;
+    }
+
+    //exterior-reference nudge off a boundary edge for the face pass, a quarter of the feature size so it can never overshoot the thinnest legal feature
+    fn reference_offset(&self) -> f32 {
+        (self.epsilon * 0.25) as f32
     }
 
     //the graticule line colour, or None to hide it
@@ -157,7 +164,7 @@ impl Bruhl {
         if let Some(bg) = &self.background_frame {
             self.background.prepare(device, queue, &cam, bg);
         }
-        self.faces.prepare(queue, &cam, &self.face, self.reference_offset);
+        self.faces.prepare(queue, &cam, &self.face, self.reference_offset());
         self.graticule_flat_count = match self.graticule_color {
             Some(color) => self.graticule.prepare(queue, &cam, color, params),
             None => 0,

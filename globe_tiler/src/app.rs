@@ -660,7 +660,7 @@ impl eframe::App for GlobeTilerApp {
                 if let Some(bruhl) = renderer.callback_resources.get_mut::<Bruhl>() {
                     bruhl.set_scene(self.editor.scene());
                     bruhl.set_viewport(self.viewport);
-                    bruhl.set_reference_offset(self.editor.graph.probe_offset() as f32);
+                    bruhl.set_epsilon(self.editor.graph.epsilon());
                     bruhl.set_background(background);
                     bruhl.set_face_highlight(FacesFrame {
                         highlight: FACE_HIGHLIGHT_COLOR,
