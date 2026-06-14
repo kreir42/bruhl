@@ -1,6 +1,7 @@
-use super::{Camera, View};
+use super::Camera;
+use crate::map::CameraFrame;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::Vec3;
 
 //the globe and faces passes share a fragment-generating proxy: a camera-facing fan disk sized to the sphere's silhouette. both fragment shaders ray-cast the analytic sphere, so the disk only decides which pixels run
 pub(crate) const LIMB_SEGMENTS: u32 = 64; //fan resolution; must match SEGMENTS in globe.wgsl and faces.wgsl
@@ -112,35 +113,25 @@ impl GlobeRenderResources {
     }
 }
 
-//per-frame draw inputs for the shaded globe
-pub struct GlobeFrame {
-    pub view_proj: Mat4,
-    pub light_dir: Vec3,
-    pub eye: Vec3, //camera world position
-    pub view: View,
-    pub center_lon: f32, //flat mode only
-    pub proj_param: f32, //flat mode only (see projection.wgsl flat_half_height)
-}
-
-impl GlobeFrame {
-    //write view_proj and light_dir into the uniform buffer
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, res: &GlobeRenderResources) {
+impl GlobeRenderResources {
+    //write the shared camera uniforms (view_proj, light_dir, eye, mode) into the buffer
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame) {
         let uniforms = Uniforms {
-            view_proj: self.view_proj.to_cols_array_2d(),
-            light_dir: self.light_dir.normalize().into(),
-            mode: self.view.shader_mode(),
-            eye: self.eye.into(),
-            center_lon: self.center_lon,
-            proj_param: self.proj_param,
+            view_proj: cam.view_proj.to_cols_array_2d(),
+            light_dir: cam.light_dir.normalize().into(),
+            mode: cam.view.shader_mode(),
+            eye: cam.eye.into(),
+            center_lon: cam.center_lon,
+            proj_param: cam.proj_param,
             _pad: [0.0; 3],
         };
-        queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
     //actual drawing
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &GlobeRenderResources) {
-        render_pass.set_pipeline(&res.pipeline);
-        render_pass.set_bind_group(0, &res.bind_group, &[]);
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>) {
+        render_pass.set_pipeline(&self.pipeline);
+        render_pass.set_bind_group(0, &self.bind_group, &[]);
         render_pass.draw(0..LIMB_VERTEX_COUNT, 0..1);
     }
 }

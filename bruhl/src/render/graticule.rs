@@ -1,9 +1,9 @@
 use crate::{
+    map::CameraFrame,
     render::flat::{Projection, ProjectionParams, View},
     sphere::primitives::lat_lon_to_unit,
 };
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
 use std::f64::consts::{PI, TAU};
 use wgpu::util::DeviceExt as _;
 
@@ -136,47 +136,40 @@ impl GraticuleRenderResources {
     }
 }
 
-pub struct GraticuleFrame {
-    pub view_proj: Mat4,
-    pub eye_dir: Vec3,
-    pub eye_distance: f32,
-    pub color: [f32; 4],
-    pub view: View,
-    pub flat_upload: Option<Vec<[f32; 3]>>, //flat-map lines for the current projection+params; Some in flat view, None in globe view
-    pub flat_count: u32,                    //vertices currently in the flat buffer
-}
-
-impl GraticuleFrame {
-    //write view_proj, light_dir, horizon, and color into the uniform buffer
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, res: &GraticuleRenderResources) {
-        let horizon = match self.view {
-            View::Globe => 1.0 / self.eye_distance.max(1.001), //geometric horizon constant; 1.001 to avoid division by 0
+impl GraticuleRenderResources {
+    //write the camera uniforms and colour. in the flat view rebuild and upload the projection-dependent lines, returning their vertex count (0 on the globe, which uses the static buffer)
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, color: [f32; 4], params: ProjectionParams) -> u32 {
+        let horizon = match cam.view {
+            View::Globe => 1.0 / cam.eye.length().max(1.001), //geometric horizon constant; 1.001 to avoid division by 0
             //flat maps have z = 0, so against eye_dir = +Z this keeps every line visible
             View::Flat(_) => -1.0,
         };
         let uniforms = Uniforms {
-            view_proj: self.view_proj.to_cols_array_2d(),
-            eye_dir: self.eye_dir.normalize().into(),
+            view_proj: cam.view_proj.to_cols_array_2d(),
+            eye_dir: cam.eye_dir.normalize().into(),
             horizon,
-            color: self.color,
+            color,
         };
-        queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        if let Some(verts) = &self.flat_upload {
-            let n = (verts.len() as u64).min(FLAT_CAPACITY) as usize;
-            if verts.len() as u64 > FLAT_CAPACITY {
-                tracing::warn!("graticule.flat: {} vertices exceeds capacity {FLAT_CAPACITY}, truncating", verts.len());
-            }
-            queue.write_buffer(&res.vertex_buffer_flat, 0, bytemuck::cast_slice(&verts[..n]));
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        let View::Flat(proj) = cam.view else {
+            return 0;
+        };
+        let verts = build_graticule_vertices_flat(proj, params);
+        let n = (verts.len() as u64).min(FLAT_CAPACITY) as usize;
+        if verts.len() as u64 > FLAT_CAPACITY {
+            tracing::warn!("graticule.flat: {} vertices exceeds capacity {FLAT_CAPACITY}, truncating", verts.len());
         }
+        queue.write_buffer(&self.vertex_buffer_flat, 0, bytemuck::cast_slice(&verts[..n]));
+        n as u32
     }
 
-    //actual drawing
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &GraticuleRenderResources) {
-        render_pass.set_pipeline(&res.pipeline);
-        render_pass.set_bind_group(0, &res.bind_group, &[]);
-        let (buffer, count) = match self.view {
-            View::Globe => (&res.vertex_buffer, res.vertex_count),
-            View::Flat(_) => (&res.vertex_buffer_flat, self.flat_count.min(FLAT_CAPACITY as u32)),
+    //actual drawing. flat_count is this frame's flat-line vertex count from prepare (ignored on the globe)
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, view: View, flat_count: u32) {
+        render_pass.set_pipeline(&self.pipeline);
+        render_pass.set_bind_group(0, &self.bind_group, &[]);
+        let (buffer, count) = match view {
+            View::Globe => (&self.vertex_buffer, self.vertex_count),
+            View::Flat(_) => (&self.vertex_buffer_flat, flat_count.min(FLAT_CAPACITY as u32)),
         };
         render_pass.set_vertex_buffer(0, buffer.slice(..));
         render_pass.draw(0..count, 0..1);
@@ -204,7 +197,7 @@ fn build_graticule_vertices() -> Vec<[f32; 3]> {
 
 //2D map graticule for the given flat projection: parallels and meridians are exact straight lines (both equirectangular and Mercator keep meridians vertical and parallels horizontal). includes the x = +-PI edge meridians and the y = +-y_limit top/bottom borders
 //parallels sit at y = lat_to_y(lat); the y_limit border replaces the poles, which Mercator pushes to infinity
-pub fn build_graticule_vertices_flat(proj: Projection, params: ProjectionParams) -> Vec<[f32; 3]> {
+pub(crate) fn build_graticule_vertices_flat(proj: Projection, params: ProjectionParams) -> Vec<[f32; 3]> {
     let y_limit = proj.y_limit(params) as f32;
     //latitude of the map's top edge: 90 deg for equirectangular, ~85 deg for Mercator (drawn as the y_limit border below)
     let edge_lat_deg = proj.y_to_lat(proj.y_limit(params), params).to_degrees().floor() as i32;

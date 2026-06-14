@@ -1,6 +1,5 @@
-use crate::render::{flat::View, globe::LIMB_VERTEX_COUNT};
+use crate::{map::CameraFrame, render::globe::LIMB_VERTEX_COUNT};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
 
 //must match the array bounds in faces.wgsl. pub so the caller building the highlight can respect the same capacity
 pub(crate) const MAX_POINTS: usize = 1024;
@@ -111,48 +110,43 @@ impl FacesRenderResources {
     }
 }
 
-//per-frame draw inputs for the face highlight
+//per-frame draw inputs for the face highlight; the camera uniforms come from the shared CameraFrame
 pub struct FacesFrame {
-    pub view_proj: Mat4,
-    pub eye: Vec3,             //camera world position
     pub reference_offset: f32, //exterior-reference offset off a boundary edge; graph.probe_offset() (epsilon/4), matching CPU picking
     pub highlight: [f32; 4],
     pub selected: bool,        //whether a face is selected; a whole-sphere selection has no cycles but must still highlight
     pub points: Vec<[f32; 4]>, //flattened boundary vertices of the selected face's cycles
     pub cycles: Vec<[u32; 2]>, //(start, count) per cycle
-    pub view: View,
-    pub center_lon: f32, //flat mode only; rides in counts.3 as bits
-    pub proj_param: f32, //flat mode only (see projection.wgsl flat_half_height)
 }
 
-impl FacesFrame {
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, res: &FacesRenderResources) {
+impl FacesRenderResources {
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, frame: &FacesFrame) {
         let mut uniforms = Uniforms {
-            view_proj: self.view_proj.to_cols_array_2d(),
-            eye: self.eye.into(),
-            reference_offset: self.reference_offset,
-            highlight: self.highlight,
+            view_proj: cam.view_proj.to_cols_array_2d(),
+            eye: cam.eye.into(),
+            reference_offset: frame.reference_offset,
+            highlight: frame.highlight,
             counts: [0; 4],
-            params: [self.proj_param, 0.0, 0.0, 0.0],
+            params: [cam.proj_param, 0.0, 0.0, 0.0],
             cycles: [[0; 4]; MAX_CYCLES],
             points: [[0.0; 4]; MAX_POINTS],
         };
-        let num_cycles = self.cycles.len().min(MAX_CYCLES);
+        let num_cycles = frame.cycles.len().min(MAX_CYCLES);
         uniforms.counts[0] = num_cycles as u32;
-        uniforms.counts[1] = self.selected as u32;
-        uniforms.counts[2] = self.view.shader_mode();
-        uniforms.counts[3] = self.center_lon.to_bits();
-        for (dst, src) in uniforms.cycles.iter_mut().zip(&self.cycles[..num_cycles]) {
+        uniforms.counts[1] = frame.selected as u32;
+        uniforms.counts[2] = cam.view.shader_mode();
+        uniforms.counts[3] = cam.center_lon.to_bits();
+        for (dst, src) in uniforms.cycles.iter_mut().zip(&frame.cycles[..num_cycles]) {
             *dst = [src[0], src[1], 0, 0];
         }
-        let num_points = self.points.len().min(MAX_POINTS);
-        uniforms.points[..num_points].copy_from_slice(&self.points[..num_points]);
-        queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        let num_points = frame.points.len().min(MAX_POINTS);
+        uniforms.points[..num_points].copy_from_slice(&frame.points[..num_points]);
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &FacesRenderResources) {
-        render_pass.set_pipeline(&res.pipeline);
-        render_pass.set_bind_group(0, &res.bind_group, &[]);
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>) {
+        render_pass.set_pipeline(&self.pipeline);
+        render_pass.set_bind_group(0, &self.bind_group, &[]);
         render_pass.draw(0..LIMB_VERTEX_COUNT, 0..1);
     }
 }

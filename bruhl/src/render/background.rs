@@ -1,6 +1,6 @@
-use super::{View, globe::LIMB_VERTEX_COUNT};
+use super::globe::LIMB_VERTEX_COUNT;
+use crate::map::CameraFrame;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
 use std::sync::{Arc, Mutex};
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("background.wgsl")); //shared projection math prepended to this pass's own source
@@ -204,50 +204,45 @@ impl BackgroundRenderResources {
     }
 }
 
-//per-frame draw inputs. carries the decoded image every frame (cheap Arc clone); the texture is only re-uploaded when the Arc pointer changes
+//per-frame draw inputs. carries the decoded image every frame (cheap Arc clone). the texture is only re-uploaded when the Arc pointer changes the reference image and its placement. the camera uniforms come from the shared CameraFrame
 pub struct BackgroundFrame {
-    pub view_proj: Mat4,
-    pub eye: Vec3,
+    pub image: Arc<DecodedImage>,
     pub top_lat: f32,
     pub bottom_lat: f32,
     pub lon_offset: f32,
-    pub image: Arc<DecodedImage>,
-    pub view: View,
-    pub center_lon: f32, //flat mode only
-    pub image_mode: u32, //source image projection mode (View::Flat(_).shader_mode())
-    pub proj_param: f32, //flat mode only (see projection.wgsl flat_half_height)
+    pub image_mode: u32, //source image projection mode (View::Flat(proj).shader_mode())
 }
 
-impl BackgroundFrame {
+impl BackgroundRenderResources {
     //needs the device because a changed image re-creates the GPU texture
-    pub(crate) fn prepare(&self, device: &wgpu::Device, queue: &wgpu::Queue, res: &BackgroundRenderResources) {
+    pub(crate) fn prepare(&self, device: &wgpu::Device, queue: &wgpu::Queue, cam: &CameraFrame, frame: &BackgroundFrame) {
         let uniforms = Uniforms {
-            view_proj: self.view_proj.to_cols_array_2d(),
-            eye: self.eye.into(),
-            mode: self.view.shader_mode(),
-            top_lat: self.top_lat,
-            bottom_lat: self.bottom_lat,
-            lon_offset: self.lon_offset,
-            center_lon: self.center_lon,
-            image_mode: self.image_mode,
-            proj_param: self.proj_param,
+            view_proj: cam.view_proj.to_cols_array_2d(),
+            eye: cam.eye.into(),
+            mode: cam.view.shader_mode(),
+            top_lat: frame.top_lat,
+            bottom_lat: frame.bottom_lat,
+            lon_offset: frame.lon_offset,
+            center_lon: cam.center_lon,
+            image_mode: frame.image_mode,
+            proj_param: cam.proj_param,
             _pad: [0; 2],
         };
-        queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let mut current = res.current.lock().unwrap();
-        let stale = current.as_ref().is_none_or(|b| !Arc::ptr_eq(&b.image, &self.image));
+        let mut current = self.current.lock().unwrap();
+        let stale = current.as_ref().is_none_or(|b| !Arc::ptr_eq(&b.image, &frame.image));
         if stale {
-            *current = Some(res.upload(device, queue, self.image.clone()));
+            *current = Some(self.upload(device, queue, frame.image.clone()));
         }
     }
 
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &BackgroundRenderResources) {
-        let current = res.current.lock().unwrap();
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>) {
+        let current = self.current.lock().unwrap();
         let Some(bundle) = current.as_ref() else {
             return;
         };
-        render_pass.set_pipeline(&res.pipeline);
+        render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, &bundle.bind_group, &[]);
         render_pass.draw(0..LIMB_VERTEX_COUNT, 0..1);
     }

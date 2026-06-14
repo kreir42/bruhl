@@ -10,8 +10,7 @@ use crate::{
     ui::MenuAction,
 };
 use bruhl::{
-    ArcsFrame, BackgroundFrame, Camera, Camera2D, CameraFrame, DecodedImage, FacesFrame, FrameData, GlobeFrame, GraticuleFrame, Map, Projection,
-    VertexFrame, View, mercator_max_lat,
+    BackgroundFrame, Camera, Camera2D, DecodedImage, FacesFrame, FrameData, Map, Projection, View, mercator_max_lat,
     render::{MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT},
     sphere::primitives::unit_to_lat_lon,
 };
@@ -647,11 +646,8 @@ impl eframe::App for GlobeTilerApp {
             let (face_points, face_cycles, face_selected) = self.editor.selected_face_highlight();
             let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs, self.view, self.camera_2d.params);
             let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex, self.view, self.camera_2d.params);
-            //camera-derived shared uniforms, computed once by bruhl for every pass this frame
             let ppp = ui.ctx().pixels_per_point();
             let viewport = glam::Vec2::new(rect.width() * ppp, rect.height() * ppp);
-            let cam = CameraFrame::build(self.view, &self.camera, &self.camera_2d, aspect, viewport);
-            let mode = self.view.shader_mode();
 
             //the wrapped reference image, when enabled, composites over the globe; fragments outside its latitude band are discarded so the globe shows there
             let background = match (self.show_background, &self.background) {
@@ -661,81 +657,34 @@ impl eframe::App for GlobeTilerApp {
                     //guard a degenerate band (top == bottom) so the shader's v denominator stays non-zero; TODO? debug_assert instead?
                     let bottom_lat = (cfg.bottom_lat_deg.to_radians() as f32).min(top_lat - 1e-4);
                     Some(BackgroundFrame {
-                        view_proj: cam.view_proj,
-                        eye: cam.eye,
                         top_lat,
                         bottom_lat,
                         lon_offset: cfg.lon_offset_deg.to_radians() as f32,
                         image: bg.rgba.clone(),
-                        view: self.view,
-                        center_lon: cam.center_lon,
                         image_mode: View::Flat(cfg.projection).shader_mode(), //source image's projection; reuses the view mode numbering
-                        proj_param: cam.proj_param,
                     })
                 }
                 _ => None,
             };
-            //the flat graticule depends on the projection and its tunables (Mercator edge); rebuild it for the current frame
-            let graticule = self.show_graticule.then(|| {
-                let flat_upload = match self.view {
-                    View::Flat(p) => Some(bruhl::render::graticule::build_graticule_vertices_flat(p, self.camera_2d.params)),
-                    View::Globe => None,
-                };
-                let flat_count = flat_upload.as_ref().map_or(0, |v| v.len() as u32);
-                GraticuleFrame {
-                    view_proj: cam.view_proj,
-                    eye_dir: cam.eye_dir,
-                    eye_distance: cam.eye.length(),
-                    color: GRATICULE_COLOR,
-                    view: self.view,
-                    flat_upload,
-                    flat_count,
-                }
-            });
-            //one callback: bruhl draws the globe, then background, faces, graticule, edges and vertex sprites in that order
+            //one callback: bruhl builds the shared camera uniforms, then draws the globe, background, faces, graticule, edges and vertex sprites in that order
             let frame = FrameData {
                 scene: self.editor.scene(),
                 view: self.view,
-                params: self.camera_2d.params,
-                globe: GlobeFrame {
-                    view_proj: cam.view_proj,
-                    light_dir: cam.light_dir,
-                    eye: cam.eye,
-                    view: self.view,
-                    center_lon: cam.center_lon,
-                    proj_param: cam.proj_param,
-                },
+                globe_camera: self.camera,
+                flat_camera: self.camera_2d,
+                aspect,
+                viewport,
                 background,
                 faces: FacesFrame {
-                    view_proj: cam.view_proj,
-                    eye: cam.eye,
                     reference_offset: self.editor.graph.probe_offset() as f32,
                     highlight: FACE_HIGHLIGHT_COLOR,
                     selected: face_selected,
                     points: face_points,
                     cycles: face_cycles,
-                    view: self.view,
-                    center_lon: cam.center_lon,
-                    proj_param: cam.proj_param,
                 },
-                graticule,
-                arcs: ArcsFrame {
-                    view_proj: cam.view_proj,
-                    eye_dir: cam.eye_dir,
-                    horizon: cam.horizon,
-                    center_lon: cam.center_lon,
-                    mode,
-                    ephemeral: arc_overlay,
-                },
-                vertices: VertexFrame {
-                    view_proj: cam.view_proj,
-                    eye_dir: cam.eye_dir,
-                    horizon: cam.horizon,
-                    viewport: cam.viewport,
-                    center_lon: cam.center_lon,
-                    mode,
-                    ephemeral: vertex_overlay,
-                },
+                graticule: self.show_graticule.then_some(GRATICULE_COLOR),
+                arc_overlay,
+                vertex_overlay,
             };
             painter.add(egui_wgpu::Callback::new_paint_callback(rect, MapShim(frame)));
         });

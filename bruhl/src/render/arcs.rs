@@ -1,9 +1,10 @@
 use crate::{
+    map::CameraFrame,
     render::flat::{FLAT_RENDER_MAX_DEV, FlatChord, ProjectionParams, View},
     sphere::primitives::arc_densify,
 };
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, Mat4, Vec3};
+use glam::DVec3;
 
 const RENDER_MAX_DEV: f64 = 5e-4; //max sagitta deviation when tessellating an arc for display
 
@@ -146,16 +147,6 @@ impl ArcRenderResources {
     }
 }
 
-//per-frame draw of the edge geometry. the retained (static) edges live in Map; this carries only the per-frame uniforms and ephemeral overlay
-pub struct ArcsFrame {
-    pub view_proj: Mat4,
-    pub eye_dir: Vec3,
-    pub horizon: f32,
-    pub center_lon: f32,           //flat mode only
-    pub mode: u32,                 //View::shader_mode()
-    pub ephemeral: Vec<ArcVertex>, //hover/ghost edges, rebuilt every frame
-}
-
 fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[ArcVertex], capacity: u64, what: &str) {
     let n = (data.len() as u64).min(capacity) as usize;
     if data.len() as u64 > capacity {
@@ -166,32 +157,33 @@ fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[ArcVertex], capaci
     }
 }
 
-impl ArcsFrame {
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, res: &ArcRenderResources) {
+impl ArcRenderResources {
+    //write the camera uniforms and upload the ephemeral overlay; returns the ephemeral vertex count to draw. the retained edges live in Map
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, ephemeral: &[ArcVertex]) -> u32 {
         let uniforms = Uniforms {
-            view_proj: self.view_proj.to_cols_array_2d(),
-            eye_dir: self.eye_dir.normalize().into(),
-            horizon: self.horizon,
-            center_lon: self.center_lon,
-            mode: self.mode,
+            view_proj: cam.view_proj.to_cols_array_2d(),
+            eye_dir: cam.eye_dir.normalize().into(),
+            horizon: cam.horizon,
+            center_lon: cam.center_lon,
+            mode: cam.view.shader_mode(),
             _pad: [0.0, 0.0],
         };
-        queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        upload(queue, &res.dynamic_buffer, &self.ephemeral, DYNAMIC_CAPACITY, "arcs.dynamic");
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        upload(queue, &self.dynamic_buffer, ephemeral, DYNAMIC_CAPACITY, "arcs.dynamic");
+        (ephemeral.len() as u64).min(DYNAMIC_CAPACITY) as u32
     }
 
-    //actual drawing. static_count is the retained edge vertex count Map last uploaded
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &ArcRenderResources, static_count: u32) {
-        render_pass.set_pipeline(&res.pipeline);
-        render_pass.set_bind_group(0, &res.bind_group, &[]);
+    //actual drawing. static_count is the retained edge vertex count Map last uploaded. dynamic_count is this frame's ephemeral count from prepare
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, static_count: u32, dynamic_count: u32) {
+        render_pass.set_pipeline(&self.pipeline);
+        render_pass.set_bind_group(0, &self.bind_group, &[]);
         let static_count = static_count.min(STATIC_CAPACITY as u32);
         if static_count > 0 {
-            render_pass.set_vertex_buffer(0, res.static_buffer.slice(..));
+            render_pass.set_vertex_buffer(0, self.static_buffer.slice(..));
             render_pass.draw(0..static_count, 0..1);
         }
-        let dynamic_count = (self.ephemeral.len() as u64).min(DYNAMIC_CAPACITY) as u32;
         if dynamic_count > 0 {
-            render_pass.set_vertex_buffer(0, res.dynamic_buffer.slice(..));
+            render_pass.set_vertex_buffer(0, self.dynamic_buffer.slice(..));
             render_pass.draw(0..dynamic_count, 0..1);
         }
     }

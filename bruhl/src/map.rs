@@ -1,16 +1,15 @@
 use crate::{
     render::{
-        ArcRenderResources, ArcsFrame, BackgroundFrame, BackgroundRenderResources, Camera, Camera2D, FacesFrame, FacesRenderResources, GlobeFrame,
-        GlobeRenderResources, GraticuleFrame, GraticuleRenderResources, ProjectionParams, VertexFrame, VertexRenderResources, View,
-        default_light_dir,
+        ArcRenderResources, ArcVertex, BackgroundFrame, BackgroundRenderResources, Camera, Camera2D, FacesFrame, FacesRenderResources,
+        GlobeRenderResources, GraticuleRenderResources, ProjectionParams, VertexInstance, VertexRenderResources, View, default_light_dir,
     },
     scene::Scene,
 };
 use glam::{Mat4, Vec2, Vec3};
 use std::sync::Arc;
 
-//camera-derived uniforms shared across passes for one frame, computed once from the active view's camera
-pub struct CameraFrame {
+//camera-derived uniforms shared across passes for one frame, built once by Map from the active view's camera and handed to every pass
+pub(crate) struct CameraFrame {
     pub view_proj: Mat4,
     pub eye: Vec3,     //camera world position (origin in the flat view)
     pub eye_dir: Vec3, //normalized view direction
@@ -50,18 +49,20 @@ impl CameraFrame {
     }
 }
 
-//everything to draw for one frame. the optional passes are skipped entirely when None
-//"scene" is the retained geometry (Arc so FrameData stays 'static for the egui callback); "view"/"params" drive its tessellation
+//everything to draw for one frame. bruhl derives the per-pass camera uniforms itself from the cameras + view + viewport, so the embedder only supplies the cameras and each pass's own data. the optional passes (background, graticule) are skipped entirely when None
+//"scene" is the retained geometry (Arc so FrameData stays 'static for the egui callback). the flat camera's "params" drive its tessellation
 pub struct FrameData {
     pub scene: Arc<Scene>,
     pub view: View,
-    pub params: ProjectionParams,
-    pub globe: GlobeFrame,
+    pub globe_camera: Camera,
+    pub flat_camera: Camera2D,
+    pub aspect: f64,
+    pub viewport: Vec2, //physical pixels
     pub background: Option<BackgroundFrame>,
     pub faces: FacesFrame,
-    pub graticule: Option<GraticuleFrame>,
-    pub arcs: ArcsFrame,
-    pub vertices: VertexFrame,
+    pub graticule: Option<[f32; 4]>,         //the line colour; None hides the graticule
+    pub arc_overlay: Vec<ArcVertex>,         //ephemeral hover/ghost edges, rebuilt every frame
+    pub vertex_overlay: Vec<VertexInstance>, //ephemeral hover/ghost sprites, rebuilt every frame
 }
 
 //owns the GPU resources of every pass; created once against the embedder's device
@@ -75,6 +76,10 @@ pub struct Map {
     last_built: Option<(u64, View, ProjectionParams)>, //(scene revision, view, projection params) the retained buffers were last tessellated for; a change re-bakes them
     arc_static_count: u32,
     vertex_static_count: u32,
+    //per-frame transient counts carried from prepare to paint
+    arc_dynamic_count: u32,
+    vertex_dynamic_count: u32,
+    graticule_flat_count: u32,
 }
 
 impl Map {
@@ -89,44 +94,50 @@ impl Map {
             last_built: None,
             arc_static_count: 0,
             vertex_static_count: 0,
+            arc_dynamic_count: 0,
+            vertex_dynamic_count: 0,
+            graticule_flat_count: 0,
         }
     }
 
     //upload this frame's uniforms and geometry; call before paint. re-tessellates the retained scene only when it (or the view/params) changed
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &FrameData) {
-        let key = (frame.scene.revision(), frame.view, frame.params);
+        let params = frame.flat_camera.params;
+        let cam = CameraFrame::build(frame.view, &frame.globe_camera, &frame.flat_camera, frame.aspect, frame.viewport);
+        let key = (frame.scene.revision(), frame.view, params);
         if self.last_built != Some(key) {
-            let arcs = frame.scene.tessellate_arcs(frame.view, frame.params);
-            let points = frame.scene.tessellate_points(frame.view, frame.params);
+            let arcs = frame.scene.tessellate_arcs(frame.view, params);
+            let points = frame.scene.tessellate_points(frame.view, params);
             self.arcs.upload_static(queue, &arcs);
             self.vertices.upload_static(queue, &points);
             self.arc_static_count = arcs.len() as u32;
             self.vertex_static_count = points.len() as u32;
             self.last_built = Some(key);
         }
-        frame.globe.prepare(queue, &self.globe);
+        self.globe.prepare(queue, &cam);
         if let Some(bg) = &frame.background {
-            bg.prepare(device, queue, &self.background);
+            self.background.prepare(device, queue, &cam, bg);
         }
-        frame.faces.prepare(queue, &self.faces);
-        if let Some(g) = &frame.graticule {
-            g.prepare(queue, &self.graticule);
-        }
-        frame.arcs.prepare(queue, &self.arcs);
-        frame.vertices.prepare(queue, &self.vertices);
+        self.faces.prepare(queue, &cam, &frame.faces);
+        self.graticule_flat_count = match frame.graticule {
+            Some(color) => self.graticule.prepare(queue, &cam, color, params),
+            None => 0,
+        };
+        self.arc_dynamic_count = self.arcs.prepare(queue, &cam, &frame.arc_overlay);
+        self.vertex_dynamic_count = self.vertices.prepare(queue, &cam, &frame.vertex_overlay);
     }
 
     //draw order: shaded globe, background image, face highlight, graticule, edges, vertex sprites
     pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, frame: &FrameData) {
-        frame.globe.paint(render_pass, &self.globe);
-        if let Some(bg) = &frame.background {
-            bg.paint(render_pass, &self.background);
+        self.globe.paint(render_pass);
+        if frame.background.is_some() {
+            self.background.paint(render_pass);
         }
-        frame.faces.paint(render_pass, &self.faces);
-        if let Some(g) = &frame.graticule {
-            g.paint(render_pass, &self.graticule);
+        self.faces.paint(render_pass);
+        if frame.graticule.is_some() {
+            self.graticule.paint(render_pass, frame.view, self.graticule_flat_count);
         }
-        frame.arcs.paint(render_pass, &self.arcs, self.arc_static_count);
-        frame.vertices.paint(render_pass, &self.vertices, self.vertex_static_count);
+        self.arcs.paint(render_pass, self.arc_static_count, self.arc_dynamic_count);
+        self.vertices.paint(render_pass, self.vertex_static_count, self.vertex_dynamic_count);
     }
 }
