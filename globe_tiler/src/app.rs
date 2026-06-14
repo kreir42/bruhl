@@ -488,8 +488,8 @@ impl eframe::App for GlobeTilerApp {
             } else {
                 1.0
             };
-            //re-clamp every frame: a viewport resize must not widen the 2D window past one map period; TODO remove this limitation
-            self.viewport.flat.clamp(aspect);
+            //re-clamp every frame: a viewport resize must not widen the 2D window past one map period; TODO remove this limitation. no-op outside the flat view
+            self.viewport.clamp(aspect);
             let cursor = response.hover_pos();
             //the active view's cursor mapping
             let view_ref = &self.viewport;
@@ -540,13 +540,13 @@ impl eframe::App for GlobeTilerApp {
                         globe.pitch += delta.y as f64 * rad_per_pixel;
                         globe.pitch = globe.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
                     }
-                    View::Flat(_) => {
+                    View::Flat(proj) => {
                         //pan: the map follows the cursor, so the view center moves opposite the horizontal drag and with the vertical one (screen y points down). pan is uniform in map-y
                         let flat = &mut self.viewport.flat;
                         let units_per_pixel = flat.height / rect.height() as f64;
                         flat.center_lon -= delta.x as f64 * units_per_pixel;
                         flat.center_y += delta.y as f64 * units_per_pixel;
-                        flat.clamp(aspect);
+                        flat.clamp(proj, aspect);
                     }
                 }
             }
@@ -557,9 +557,9 @@ impl eframe::App for GlobeTilerApp {
                     let factor = (-scroll_y * ZOOM_SENSITIVITY).exp();
                     match self.viewport.view {
                         View::Globe => self.viewport.globe.distance = (self.viewport.globe.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE),
-                        View::Flat(_) => {
+                        View::Flat(proj) => {
                             self.viewport.flat.height *= factor;
-                            self.viewport.flat.clamp(aspect);
+                            self.viewport.flat.clamp(proj, aspect);
                         }
                     }
                 }

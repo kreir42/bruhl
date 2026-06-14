@@ -1,4 +1,4 @@
-use crate::render::{Camera, Camera2D, View};
+use crate::render::{Camera, Camera2D, Projection, View};
 
 //the central viewport's camera state: the 3D orbit camera, the flat-map camera, and which view is active. one camera is live at a time, selected by "view"
 #[derive(Clone, Copy, Debug, Default)]
@@ -18,10 +18,10 @@ impl Viewport {
         }
     }
 
-    //a flat view over the given map camera, in that camera's own projection
-    pub fn flat(flat: Camera2D) -> Self {
+    //a flat view over the given map camera, in the given projection
+    pub fn flat(flat: Camera2D, proj: Projection) -> Self {
         Self {
-            view: View::Flat(flat.projection),
+            view: View::Flat(proj),
             flat,
             ..Self::default()
         }
@@ -31,7 +31,7 @@ impl Viewport {
     pub fn center_lat_lon(&self) -> (f64, f64) {
         match self.view {
             View::Globe => self.globe.center_lat_lon(),
-            View::Flat(_) => self.flat.center_lat_lon(),
+            View::Flat(proj) => self.flat.center_lat_lon(proj),
         }
     }
 
@@ -39,7 +39,7 @@ impl Viewport {
     pub fn angular_span(&self) -> f64 {
         match self.view {
             View::Globe => self.globe.angular_span(),
-            View::Flat(_) => self.flat.angular_span(),
+            View::Flat(proj) => self.flat.angular_span(proj),
         }
     }
 
@@ -47,11 +47,18 @@ impl Viewport {
     pub fn set_anchor(&mut self, lat: f64, lon: f64, span: f64) {
         match self.view {
             View::Globe => self.globe.set_anchor(lat, lon, span),
-            View::Flat(_) => self.flat.set_anchor(lat, lon, span),
+            View::Flat(proj) => self.flat.set_anchor(proj, lat, lon, span),
         }
     }
 
-    //switch the active view, carrying the screen-center point and zoom across so both views frame the same place. switching to a flat view also re-points the flat camera at that view's projection
+    //keep the flat camera's pan center and zoom in range; a no-op outside the flat view (the projection comes from the active view)
+    pub fn clamp(&mut self, aspect: f64) {
+        if let View::Flat(proj) = self.view {
+            self.flat.clamp(proj, aspect);
+        }
+    }
+
+    //switch the active view, carrying the screen-center point and zoom across so both views frame the same place
     pub fn set_view(&mut self, view: View) {
         if view == self.view {
             return;
@@ -59,9 +66,6 @@ impl Viewport {
         let (lat, lon) = self.center_lat_lon();
         let span = self.angular_span();
         self.view = view;
-        if let View::Flat(proj) = view {
-            self.flat.projection = proj;
-        }
         self.set_anchor(lat, lon, span);
     }
 }

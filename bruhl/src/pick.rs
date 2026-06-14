@@ -1,5 +1,5 @@
 use crate::{
-    render::{Camera, Camera2D, View, Viewport},
+    render::{Camera, Camera2D, Projection, View, Viewport},
     sphere::primitives::lat_lon_to_unit,
 };
 use glam::{DMat3, DVec3, Vec2};
@@ -29,13 +29,13 @@ pub struct SphereHit {
 pub fn cursor_to_surface(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport) -> Option<SphereHit> {
     match viewport.view {
         View::Globe => cursor_to_sphere(cursor_in_rect, rect, &viewport.globe),
-        View::Flat(_) => cursor_to_map(cursor_in_rect, rect, &viewport.flat),
+        View::Flat(proj) => cursor_to_map(cursor_in_rect, rect, &viewport.flat, proj),
     }
 }
 
 //invert the orthographic map window: cursor -> map (lon, y) -> (lon, lat) -> unit vector
 //None above/below the map. longitude wraps, so any horizontal position is on the map
-fn cursor_to_map(cursor_in_rect: Vec2, rect: Rect, camera: &Camera2D) -> Option<SphereHit> {
+fn cursor_to_map(cursor_in_rect: Vec2, rect: Rect, camera: &Camera2D, proj: Projection) -> Option<SphereHit> {
     let width = rect.width() as f64;
     let height = rect.height() as f64;
     if width <= 0.0 || height <= 0.0 {
@@ -48,11 +48,11 @@ fn cursor_to_map(cursor_in_rect: Vec2, rect: Rect, camera: &Camera2D) -> Option<
     let ndc_y = 1.0 - 2.0 * cy / height; //[0, height] -> [1, -1]
     let lon = camera.center_lon + ndc_x * camera.height * aspect / 2.0;
     let y = camera.center_y + ndc_y * camera.height / 2.0;
-    if y.abs() > camera.projection.y_limit(camera.params) {
+    if y.abs() > proj.y_limit(camera.params) {
         return None;
     }
     Some(SphereHit {
-        point: lat_lon_to_unit(camera.projection.y_to_lat(y, camera.params), lon),
+        point: lat_lon_to_unit(proj.y_to_lat(y, camera.params), lon),
     })
 }
 
@@ -167,7 +167,8 @@ mod tests {
             height: 1.0,
             ..Camera2D::default()
         };
-        let hit = cursor_to_surface(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(camera)).expect("center is on the map");
+        let hit =
+            cursor_to_surface(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(camera, Projection::Equirectangular)).expect("center is on the map");
         let expected = lat_lon_to_unit(-0.2, 0.4);
         assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
     }
@@ -180,10 +181,9 @@ mod tests {
             center_lon: 0.4,
             center_y,
             height: 0.2,
-            projection: Projection::Mercator,
             params: ProjectionParams::default(),
         };
-        let hit = cursor_to_surface(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(camera)).expect("center is on the map");
+        let hit = cursor_to_surface(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(camera, Projection::Mercator)).expect("center is on the map");
         let expected = lat_lon_to_unit(0.5, 0.4);
         assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
         //above the Mercator map edge there is no surface
@@ -192,7 +192,7 @@ mod tests {
             height: 0.01,
             ..camera
         };
-        assert!(cursor_to_surface(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(off)).is_none());
+        assert!(cursor_to_surface(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(off, Projection::Mercator)).is_none());
     }
 
     #[test]
@@ -203,13 +203,13 @@ mod tests {
             ..Camera2D::default()
         };
         //top edge maps to lat = PI/2: still on the map
-        assert!(cursor_to_surface(Vec2::new(50.0, 0.0), rect_100(), &Viewport::flat(camera)).is_some());
+        assert!(cursor_to_surface(Vec2::new(50.0, 0.0), rect_100(), &Viewport::flat(camera, Projection::Equirectangular)).is_some());
         //zoomed out past the map, the window's top-left corner lies outside it
         let zoomed_out = Camera2D {
             height: 4.0,
             ..Camera2D::default()
         };
-        assert!(cursor_to_surface(Vec2::new(1.0, 1.0), rect_100(), &Viewport::flat(zoomed_out)).is_none());
+        assert!(cursor_to_surface(Vec2::new(1.0, 1.0), rect_100(), &Viewport::flat(zoomed_out, Projection::Equirectangular)).is_none());
     }
 
     #[test]
@@ -220,7 +220,8 @@ mod tests {
             ..Camera2D::default()
         };
         //three quarters across: ndc_x = 0.5 -> lon = PI + 0.25, i.e. wrapped to -PI + 0.25
-        let hit = cursor_to_surface(Vec2::new(75.0, 50.0), rect_100(), &Viewport::flat(camera)).expect("east of the seam is on the map");
+        let hit = cursor_to_surface(Vec2::new(75.0, 50.0), rect_100(), &Viewport::flat(camera, Projection::Equirectangular))
+            .expect("east of the seam is on the map");
         let expected = lat_lon_to_unit(0.0, -PI + 0.25);
         assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
     }
@@ -235,8 +236,20 @@ mod tests {
             height: 2.0,
             ..Camera2D::default()
         };
-        let near = pixel_radius_to_rad(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(near_cam), 8.0).expect("center is on the map");
-        let far = pixel_radius_to_rad(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(far_cam), 8.0).expect("center is on the map");
+        let near = pixel_radius_to_rad(
+            Vec2::new(50.0, 50.0),
+            rect_100(),
+            &Viewport::flat(near_cam, Projection::Equirectangular),
+            8.0,
+        )
+        .expect("center is on the map");
+        let far = pixel_radius_to_rad(
+            Vec2::new(50.0, 50.0),
+            rect_100(),
+            &Viewport::flat(far_cam, Projection::Equirectangular),
+            8.0,
+        )
+        .expect("center is on the map");
         assert!(far > near, "zooming out should widen the pixel snap radius ({near} -> {far})");
         assert!(near > 0.0);
     }
@@ -249,7 +262,7 @@ mod tests {
             height: 0.2,
             ..Camera2D::default()
         };
-        let view = Viewport::flat(camera);
+        let view = Viewport::flat(camera, Projection::Equirectangular);
         let r = pixel_radius_to_rad(Vec2::new(50.0, 50.0), rect_100(), &view, 8.0).expect("center is on the map");
         //vertical displacement: 8 px of a 100 px viewport spanning 0.2 rad
         let vertical = 8.0 / 100.0 * 0.2;
