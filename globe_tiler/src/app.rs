@@ -340,10 +340,10 @@ impl GlobeTilerApp {
                         let mut fov_deg = self.viewport.globe.fov_y_rad.to_degrees();
                         if ui.add(egui::Slider::new(&mut fov_deg, 10.0..=120.0).text("Field of view °")).changed() {
                             //re-anchor so only the perspective changes
-                            let (lat, lon) = self.viewport.globe.center_lat_lon();
-                            let span = self.viewport.globe.angular_span();
+                            let (lat, lon) = self.viewport.center_lat_lon();
+                            let span = self.viewport.angular_span();
                             self.viewport.globe.fov_y_rad = fov_deg.to_radians();
-                            self.viewport.globe.set_anchor(lat, lon, span);
+                            self.viewport.set_anchor(lat, lon, span);
                         }
                     }
                     View::Flat(Projection::Mercator) => {
@@ -539,13 +539,13 @@ impl eframe::App for GlobeTilerApp {
                         globe.pitch += delta.y as f64 * rad_per_pixel;
                         globe.pitch = globe.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
                     }
-                    View::Flat(proj) => {
+                    View::Flat(_) => {
                         //pan: the map follows the cursor, so the view center moves opposite the horizontal drag and with the vertical one (screen y points down). pan is uniform in map-y
                         let flat = &mut self.viewport.flat;
                         let units_per_pixel = flat.height / rect.height() as f64;
                         flat.center_lon -= delta.x as f64 * units_per_pixel;
                         flat.center_y += delta.y as f64 * units_per_pixel;
-                        flat.clamp(proj, aspect);
+                        self.viewport.clamp(aspect);
                     }
                 }
             }
@@ -556,9 +556,9 @@ impl eframe::App for GlobeTilerApp {
                     let factor = (-scroll_y * ZOOM_SENSITIVITY).exp();
                     match self.viewport.view {
                         View::Globe => self.viewport.globe.distance = (self.viewport.globe.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE),
-                        View::Flat(proj) => {
+                        View::Flat(_) => {
                             self.viewport.flat.height *= factor;
-                            self.viewport.flat.clamp(proj, aspect);
+                            self.viewport.clamp(aspect);
                         }
                     }
                 }

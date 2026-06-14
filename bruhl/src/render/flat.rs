@@ -222,25 +222,25 @@ impl Camera2D {
     }
 
     //return the sphere point under the screen center, as (lat, lon)
-    pub fn center_lat_lon(&self, proj: Projection) -> (f64, f64) {
+    pub(crate) fn center_lat_lon(&self, proj: Projection) -> (f64, f64) {
         (proj.y_to_lat(self.center_y, self.params), self.center_lon)
     }
 
     //visible vertical span at the screen center, in radians of latitude (the shared zoom metric): height is in map-y units, divided by the local map-y-per-lat scale at the center
-    pub fn angular_span(&self, proj: Projection) -> f64 {
+    pub(crate) fn angular_span(&self, proj: Projection) -> f64 {
         let (lat, _) = self.center_lat_lon(proj);
         self.height / proj.map_y_per_lat(lat, self.params)
     }
 
     //center the screen on (lat, lon) at the given vertical span (radians of latitude), expressed in the given projection
-    pub fn set_anchor(&mut self, proj: Projection, lat: f64, lon: f64, span: f64) {
+    pub(crate) fn set_anchor(&mut self, proj: Projection, lat: f64, lon: f64, span: f64) {
         self.center_lon = lon;
         self.center_y = proj.lat_to_y(lat, self.params);
         self.height = span * proj.map_y_per_lat(lat, self.params);
     }
 
     //keep the pan center on the map and the zoom in range: the vertical center clamps to the projection's map edge, longitude wraps, and the visible width is capped at one full period so no feature can show up twice
-    pub fn clamp(&mut self, proj: Projection, aspect: f64) {
+    pub(crate) fn clamp(&mut self, proj: Projection, aspect: f64) {
         self.center_lon = (self.center_lon + PI).rem_euclid(TAU) - PI;
         let y_limit = proj.y_limit(self.params);
         self.center_y = self.center_y.clamp(-y_limit, y_limit);

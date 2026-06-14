@@ -62,17 +62,17 @@ impl Camera {
     }
 
     //return the sphere point under the screen center, as (lat, lon): eye().normalize() inverted through the coordinate convention gives lat = pitch, lon = -yaw
-    pub fn center_lat_lon(&self) -> (f64, f64) {
+    pub(crate) fn center_lat_lon(&self) -> (f64, f64) {
         (self.pitch, -self.yaw)
     }
 
     //visible vertical span at the screen center, in radians of latitude (the shared zoom metric): the surface point sits at distance-1 from the eye, subtending 2*(distance-1)*tan(fov/2)
-    pub fn angular_span(&self) -> f64 {
+    pub(crate) fn angular_span(&self) -> f64 {
         2.0 * (self.distance - 1.0).max(0.0) * (self.fov_y_rad * 0.5).tan()
     }
 
     //center the screen on (lat, lon) at the given vertical span (radians of latitude); pitch and distance are clamped to their orbit ranges
-    pub fn set_anchor(&mut self, lat: f64, lon: f64, span: f64) {
+    pub(crate) fn set_anchor(&mut self, lat: f64, lon: f64, span: f64) {
         self.pitch = lat.clamp(-PITCH_LIMIT, PITCH_LIMIT);
         self.yaw = -lon;
         self.distance = (1.0 + span / (2.0 * (self.fov_y_rad * 0.5).tan())).clamp(MIN_DISTANCE, MAX_DISTANCE);
