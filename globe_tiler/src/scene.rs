@@ -1,8 +1,7 @@
 use crate::topo::graph::{EdgeId, Graph, VertexId, VertexKind};
 use bruhl::{
-    ArcVertex, EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR, GHOST_VERTEX_COLOR, GHOST_VERTEX_INVALID_COLOR, Point, PolyArea,
-    ProjectionParams, Scene, TopoEdge, VERTEX_COLOR, VERTEX_DERIVED_COLOR, VERTEX_HIGHLIGHT_RADIUS, VERTEX_HOVER_COLOR, VERTEX_RADIUS,
-    VertexInstance, View, push_arc, push_instances,
+    EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR, GHOST_VERTEX_COLOR, GHOST_VERTEX_INVALID_COLOR, OverlayArc, OverlayPoint, Point,
+    PolyArea, Scene, TopoEdge, VERTEX_COLOR, VERTEX_DERIVED_COLOR, VERTEX_HIGHLIGHT_RADIUS, VERTEX_HOVER_COLOR, VERTEX_RADIUS,
 };
 use glam::DVec3;
 use slotmap::Key;
@@ -76,31 +75,22 @@ pub fn project(graph: &Graph, scene: &mut Scene) {
 pub mod arcs {
     use super::*;
 
-    //return the transient overlay: the hovered edge highlighted plus the ghost arcs a click/release would create (one for the Add tool, one per former neighbor for the Move tool)
-    pub fn build_overlay(
-        graph: &Graph,
-        hovered_edge: Option<EdgeId>,
-        ghost_arcs: &[(DVec3, DVec3, bool)],
-        view: View,
-        params: ProjectionParams,
-    ) -> Vec<ArcVertex> {
+    //return the transient overlay: the hovered edge highlighted plus the ghost arcs a click/release would create. bruhl tessellates and projects these for the active view
+    pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[(DVec3, DVec3, bool)]) -> Vec<OverlayArc> {
         let mut out = Vec::new();
         if let Some(e) = hovered_edge
             && graph.edges.contains_key(e)
         {
             let (v0, v1) = graph.edge_vertices(e);
-            push_arc(
-                &mut out,
-                graph.vertex_position(v0),
-                graph.vertex_position(v1),
-                EDGE_HOVER_COLOR,
-                view,
-                params,
-            );
+            out.push(OverlayArc {
+                a: graph.vertex_position(v0),
+                b: graph.vertex_position(v1),
+                color: EDGE_HOVER_COLOR,
+            });
         }
         for &(a, b, valid) in ghost_arcs {
             let color = if valid { GHOST_ARC_COLOR } else { GHOST_ARC_INVALID_COLOR };
-            push_arc(&mut out, a, b, color, view, params);
+            out.push(OverlayArc { a, b, color });
         }
         out
     }
@@ -118,12 +108,12 @@ pub mod arcs {
             let e = g.add_edge(a, b).unwrap();
             let ghost = (lat_lon_to_unit(0.1, 0.0), lat_lon_to_unit(0.2, 0.0), true);
             let invalid = (lat_lon_to_unit(0.3, 0.0), lat_lon_to_unit(0.4, 0.0), false);
-            let verts = build_overlay(&g, Some(e), &[ghost, invalid], View::Globe, ProjectionParams::default());
+            let verts = build_overlay(&g, Some(e), &[ghost, invalid]);
             assert!(verts.iter().any(|v| v.color == EDGE_HOVER_COLOR), "hovered edge present");
             assert!(verts.iter().any(|v| v.color == GHOST_ARC_COLOR), "valid ghost arc present");
             assert!(verts.iter().any(|v| v.color == GHOST_ARC_INVALID_COLOR), "refused ghost arc drawn red");
             //empty overlay when nothing is hovered and no preview
-            assert!(build_overlay(&g, None, &[], View::Globe, ProjectionParams::default()).is_empty());
+            assert!(build_overlay(&g, None, &[]).is_empty());
         }
     }
 }
@@ -131,30 +121,25 @@ pub mod arcs {
 pub mod vertices {
     use super::*;
 
-    //return the hovered vertex highlighted, plus the add/move tool ghost vertex
-    pub fn build_overlay(
-        graph: &Graph,
-        hovered: Option<VertexId>,
-        ghost_vertex: Option<(DVec3, bool)>,
-        view: View,
-        params: ProjectionParams,
-    ) -> Vec<VertexInstance> {
+    //return the hovered vertex highlighted, plus the add/move tool ghost vertex. bruhl projects these for the active view
+    pub fn build_overlay(graph: &Graph, hovered: Option<VertexId>, ghost_vertex: Option<(DVec3, bool)>) -> Vec<OverlayPoint> {
         let mut out = Vec::new();
         if let Some(v) = hovered
             && graph.vertices.contains_key(v)
         {
-            push_instances(
-                &mut out,
-                graph.vertex_position(v),
-                VERTEX_HOVER_COLOR,
-                VERTEX_HIGHLIGHT_RADIUS,
-                view,
-                params,
-            );
+            out.push(OverlayPoint {
+                pos: graph.vertex_position(v),
+                color: VERTEX_HOVER_COLOR,
+                radius: VERTEX_HIGHLIGHT_RADIUS,
+            });
         }
         if let Some((p, valid)) = ghost_vertex {
             let color = if valid { GHOST_VERTEX_COLOR } else { GHOST_VERTEX_INVALID_COLOR };
-            push_instances(&mut out, p, color, VERTEX_RADIUS, view, params);
+            out.push(OverlayPoint {
+                pos: p,
+                color,
+                radius: VERTEX_RADIUS,
+            });
         }
         out
     }
@@ -168,26 +153,14 @@ pub mod vertices {
         fn overlay_styles_hover_and_ghost_distinctly() {
             let mut g = Graph::new();
             let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
-            let overlay = build_overlay(
-                &g,
-                Some(a),
-                Some((lat_lon_to_unit(0.1, 0.1), true)),
-                View::Globe,
-                ProjectionParams::default(),
-            );
+            let overlay = build_overlay(&g, Some(a), Some((lat_lon_to_unit(0.1, 0.1), true)));
             assert_eq!(overlay.len(), 2);
             assert!(overlay.iter().any(|i| i.color == VERTEX_HOVER_COLOR));
             assert!(overlay.iter().any(|i| i.color == GHOST_VERTEX_COLOR));
             //a refused click draws the ghost vertex red
-            let refused = build_overlay(
-                &g,
-                None,
-                Some((lat_lon_to_unit(0.1, 0.1), false)),
-                View::Globe,
-                ProjectionParams::default(),
-            );
+            let refused = build_overlay(&g, None, Some((lat_lon_to_unit(0.1, 0.1), false)));
             assert!(refused.iter().any(|i| i.color == GHOST_VERTEX_INVALID_COLOR));
-            assert!(build_overlay(&g, None, None, View::Globe, ProjectionParams::default()).is_empty());
+            assert!(build_overlay(&g, None, None).is_empty());
         }
     }
 }

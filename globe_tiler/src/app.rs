@@ -10,7 +10,7 @@ use crate::{
     ui::MenuAction,
 };
 use bruhl::{
-    ArcVertex, BackgroundFrame, Bruhl, DecodedImage, FacesFrame, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT, Projection, VertexInstance, View,
+    BackgroundFrame, Bruhl, DecodedImage, FacesFrame, MAX_DISTANCE, MIN_DISTANCE, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection, View,
     mercator_max_lat, unit_to_lat_lon,
 };
 use eframe::{egui, egui_wgpu, wgpu};
@@ -20,8 +20,8 @@ use std::sync::Arc;
 //the per-frame ephemeral overlays handed to the Bruhl renderer. the retained state is pushed via Bruhl's setters before the callback is queued; these hover/ghost overlays are rebuilt every frame, so they ride the callback to satisfy its 'static bound
 struct BruhlShim {
     viewport_px: glam::Vec2, //render target size, physical pixels
-    arc_overlay: Vec<ArcVertex>,
-    vertex_overlay: Vec<VertexInstance>,
+    arc_overlay: Vec<OverlayArc>,
+    vertex_overlay: Vec<OverlayPoint>,
 }
 
 impl CallbackTrait for BruhlShim {
@@ -620,20 +620,8 @@ impl eframe::App for GlobeTilerApp {
             };
             //the editor keeps the baked scene current after every edit; bruhl re-tessellates on its own when the view/projection params move
             let (face_points, face_cycles, face_selected) = self.editor.selected_face_highlight();
-            let arc_overlay = arcs::build_overlay(
-                &self.editor.graph,
-                hovered_edge,
-                &ghost_arcs,
-                self.viewport.view,
-                self.viewport.flat.params,
-            );
-            let vertex_overlay = vertices::build_overlay(
-                &self.editor.graph,
-                hovered_vertex,
-                ghost_vertex,
-                self.viewport.view,
-                self.viewport.flat.params,
-            );
+            let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs);
+            let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex);
             let ppp = ui.ctx().pixels_per_point();
             let viewport = glam::Vec2::new(rect.width() * ppp, rect.height() * ppp);
 

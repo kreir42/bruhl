@@ -204,8 +204,15 @@ fn push_flat_segment(out: &mut Vec<ArcVertex>, seg: [glam::DVec2; 2], color: [f3
     });
 }
 
+//one great-circle arc overlay in world space; bruhl tessellates and projects it for the active view each frame
+pub struct OverlayArc {
+    pub a: DVec3,
+    pub b: DVec3,
+    pub color: [f32; 4],
+}
+
 //densify a great-circle arc and append it to out: unit vectors for the globe view, map-plane positions (split at the antimeridian) for the flat view
-pub fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32; 4], view: View, params: ProjectionParams) {
+pub(crate) fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32; 4], view: View, params: ProjectionParams) {
     match view {
         View::Globe => {
             //bound the 3D sagitta: well-behaved under perspective

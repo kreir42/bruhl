@@ -1,10 +1,9 @@
 use crate::{
     render::{
-        ArcVertex, VertexInstance,
-        arcs::{EDGE_COLOR, push_arc},
+        arcs::{ArcVertex, EDGE_COLOR, push_arc},
         faces::{MAX_CYCLES, MAX_POINTS},
         flat::{ProjectionParams, View},
-        vertices::push_instances,
+        vertices::{VertexInstance, push_instances},
     },
     sphere::primitives::{nearest_point_on_arc, point_in_spherical_polygon_eps, spherical_distance},
 };

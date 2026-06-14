@@ -25,8 +25,15 @@ pub struct VertexInstance {
     pub radius: f32,
 }
 
+//one vertex-sprite overlay in world space; bruhl projects it for the active view each frame
+pub struct OverlayPoint {
+    pub pos: DVec3,
+    pub color: [f32; 4],
+    pub radius: f32,
+}
+
 //append the sprite for one vertex: a unit vector in the globe view, a single map-plane position in the flat view
-pub fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4], radius: f32, view: View, params: ProjectionParams) {
+pub(crate) fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color: [f32; 4], radius: f32, view: View, params: ProjectionParams) {
     match view {
         View::Globe => out.push(VertexInstance {
             center: [center.x as f32, center.y as f32, center.z as f32],

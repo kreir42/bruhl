@@ -1,7 +1,8 @@
 use crate::{
     render::{
-        ArcRenderResources, ArcVertex, BackgroundFrame, BackgroundRenderResources, FacesFrame, FacesRenderResources, GlobeRenderResources,
-        GraticuleRenderResources, ProjectionParams, VertexInstance, VertexRenderResources, View, Viewport, default_light_dir,
+        ArcRenderResources, BackgroundFrame, BackgroundRenderResources, FacesFrame, FacesRenderResources, GlobeRenderResources,
+        GraticuleRenderResources, OverlayArc, OverlayPoint, ProjectionParams, VertexRenderResources, View, Viewport, arcs::push_arc,
+        default_light_dir, vertices::push_instances,
     },
     scene::Scene,
 };
@@ -64,8 +65,8 @@ pub struct Bruhl {
     viewport: Viewport,
     background_frame: Option<BackgroundFrame>,
     face: FacesFrame,
-    epsilon: f64, //minimum feature size, the single tolerance derived values come from
-    graticule_color: Option<[f32; 4]>, //the line colour; None hides the graticule
+    epsilon: f64,                                      //minimum feature size, the single tolerance derived values come from
+    graticule_color: Option<[f32; 4]>,                 //the line colour; None hides the graticule
     last_built: Option<(u64, View, ProjectionParams)>, //(scene revision, view, projection params) the retained buffers were last tessellated for; a change re-bakes them
     arc_static_count: u32,
     vertex_static_count: u32,
@@ -134,14 +135,14 @@ impl Bruhl {
         self.graticule_color = color;
     }
 
-    //upload the retained state plus this frame's ephemeral overlays; call before paint. re-tessellates the retained scene only when it (or the view/params) changed. viewport_px is the render target size in physical pixels
+    //upload the retained state plus this frame's ephemeral overlays; call before paint. re-tessellates the retained scene only when it (or the view/params) changed. viewport_px is the render target size in physical pixels. the overlays are world-space arcs/points; bruhl tessellates and projects them for the active view
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         viewport_px: Vec2,
-        arc_overlay: &[ArcVertex],
-        vertex_overlay: &[VertexInstance],
+        arc_overlay: &[OverlayArc],
+        point_overlay: &[OverlayPoint],
     ) {
         let aspect = if viewport_px.y > 0.0 {
             (viewport_px.x / viewport_px.y) as f64
@@ -149,6 +150,7 @@ impl Bruhl {
             1.0
         };
         let params = self.viewport.flat.params;
+        let view = self.viewport.view;
         let cam = CameraFrame::build(&self.viewport, aspect, viewport_px);
         let key = (self.scene.revision(), self.viewport.view, params);
         if self.last_built != Some(key) {
@@ -169,8 +171,16 @@ impl Bruhl {
             Some(color) => self.graticule.prepare(queue, &cam, color, params),
             None => 0,
         };
-        self.arc_dynamic_count = self.arcs.prepare(queue, &cam, arc_overlay);
-        self.vertex_dynamic_count = self.vertices.prepare(queue, &cam, vertex_overlay);
+        let mut arc_verts = Vec::new();
+        for o in arc_overlay {
+            push_arc(&mut arc_verts, o.a, o.b, o.color, view, params);
+        }
+        let mut point_verts = Vec::new();
+        for o in point_overlay {
+            push_instances(&mut point_verts, o.pos, o.color, o.radius, view, params);
+        }
+        self.arc_dynamic_count = self.arcs.prepare(queue, &cam, &arc_verts);
+        self.vertex_dynamic_count = self.vertices.prepare(queue, &cam, &point_verts);
     }
 
     //draw order: shaded globe, background image, face highlight, graticule, edges, vertex sprites

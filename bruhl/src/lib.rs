@@ -7,13 +7,13 @@ mod sphere;
 pub use map::Bruhl;
 pub use pick::{Rect, SphereHit, cursor_to_surface, pixel_radius_to_rad};
 pub use render::{
-    ArcVertex, BackgroundFrame, Camera, Camera2D, DecodedImage, FacesFrame, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT, Projection, ProjectionParams,
-    VertexInstance, View, Viewport,
-    arcs::{EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR, push_arc},
+    BackgroundFrame, Camera, Camera2D, DecodedImage, FacesFrame, MAX_DISTANCE, MIN_DISTANCE, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection,
+    ProjectionParams, View, Viewport,
+    arcs::{EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR},
     mercator_max_lat,
     vertices::{
         GHOST_VERTEX_COLOR, GHOST_VERTEX_INVALID_COLOR, VERTEX_COLOR, VERTEX_DERIVED_COLOR, VERTEX_HIGHLIGHT_RADIUS, VERTEX_HOVER_COLOR,
-        VERTEX_RADIUS, push_instances,
+        VERTEX_RADIUS,
     },
 };
 pub use scene::{Point, PolyArea, Scene, SceneIndex, TopoEdge};
