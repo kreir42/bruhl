@@ -32,7 +32,7 @@ impl Default for Camera {
 //positive pitch raises the eye toward +Y (above the equator)
 impl Camera {
     //returns camera position with respect to the sphere
-    pub fn eye(&self) -> DVec3 {
+    pub(crate) fn eye(&self) -> DVec3 {
         let cp = self.pitch.cos();
         let sp = self.pitch.sin();
         let cy = self.yaw.cos();
@@ -41,23 +41,23 @@ impl Camera {
     }
 
     //world -> camera space transformation matrix
-    pub fn view(&self) -> DMat4 {
+    pub(crate) fn view(&self) -> DMat4 {
         DMat4::look_at_rh(self.eye(), DVec3::ZERO, DVec3::Y)
     }
 
     //camera -> clip space transformation matrix
-    pub fn projection(&self, aspect: f64) -> DMat4 {
+    pub(crate) fn projection(&self, aspect: f64) -> DMat4 {
         DMat4::perspective_rh(self.fov_y_rad, aspect, self.near, self.far)
     }
 
     //f32 version of view() for wgpu
-    pub fn view_proj_f32(&self, aspect: f64) -> Mat4 {
+    pub(crate) fn view_proj_f32(&self, aspect: f64) -> Mat4 {
         let m = self.projection(aspect) * self.view();
         Mat4::from_cols_array(&m.to_cols_array().map(|v| v as f32))
     }
 
     //f32 version of eye() for wgpu
-    pub fn eye_f32(&self) -> Vec3 {
+    pub(crate) fn eye_f32(&self) -> Vec3 {
         self.eye().as_vec3()
     }
 

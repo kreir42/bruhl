@@ -5,15 +5,15 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 //flat map space convention: x = lon in [-PI, PI], y = lat in [-PI/2, PI/2], z = 0
 
-pub const MIN_HEIGHT_2D: f64 = 0.01; //deepest zoom: visible vertical span in radians
-pub const MAX_HEIGHT_2D: f64 = 4.0; //equirectangular: whole map visible with margin even at narrow aspects
+pub(crate) const MIN_HEIGHT_2D: f64 = 0.01; //deepest zoom: visible vertical span in radians
+pub(crate) const MAX_HEIGHT_2D: f64 = 4.0; //equirectangular: whole map visible with margin even at narrow aspects
 
 //Mercator clamps the poles (y->infinity) at a max latitude. y_max = PI gives a square [-PI, PI]^2 world, matching the equirectangular [-PI, PI] x [-PI/2, PI/2] convention; the whole map then fits at aspect <= 1 under the "cap visible width at one period" rule. MERCATOR_MAX_LAT ~= 85.05 deg.
-pub const MERCATOR_Y_MAX: f64 = PI;
+pub(crate) const MERCATOR_Y_MAX: f64 = PI;
 
-pub const WRAP_OFFSETS: [f64; 3] = [-TAU, 0.0, TAU]; //longitude offsets at which flat geometry is duplicated, so a view window centered anywhere (the visible width is capped at one full period by Camera2D::clamp) always finds the wrapped copy. used only by the graticule
+pub(crate) const WRAP_OFFSETS: [f64; 3] = [-TAU, 0.0, TAU]; //longitude offsets at which flat geometry is duplicated, so a view window centered anywhere (the visible width is capped at one full period by Camera2D::clamp) always finds the wrapped copy. used only by the graticule
 
-pub const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map); TODO derive from others
+pub(crate) const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map); TODO derive from others
 const FLAT_DENSIFY_MAX_DEPTH: u32 = 24; //cap the bisection depth so an arc through/near a pole can't recurse without bound
 
 //a 2D flat-map projection of the sphere; the projection math lives here as methods (mirrored by render/projection.wgsl on the GPU). also the source-image projection in BackgroundConfig
@@ -66,17 +66,17 @@ impl Default for ProjectionParams {
 
 impl ProjectionParams {
     //the Mercator map's edge in map-y: y = asinh(tan(max_lat)); the poles sit beyond it at infinity
-    pub fn mercator_edge_y(self) -> f64 {
+    pub(crate) fn mercator_edge_y(self) -> f64 {
         self.mercator_max_lat.tan().asinh()
     }
 
     //equirectangular y-scale for the standard parallel φ1: map-y = lat / cos(φ1). keeps x = lon in [-PI, PI] while giving the 2cos(φ1):1 map shape
-    pub fn equirect_scale(self) -> f64 {
+    pub(crate) fn equirect_scale(self) -> f64 {
         1.0 / self.equirect_std_parallel.cos()
     }
 
     //the scalar the analytic-sphere shaders read as proj_param (see projection.wgsl flat_half_height): Mercator map edge, or equirectangular y-scale
-    pub fn shader_param(self, proj: Projection) -> f32 {
+    pub(crate) fn shader_param(self, proj: Projection) -> f32 {
         match proj {
             Projection::Mercator => self.mercator_edge_y() as f32,
             Projection::Equirectangular => self.equirect_scale() as f32,
@@ -86,7 +86,7 @@ impl ProjectionParams {
 
 impl Projection {
     //latitude -> flat map y. equirectangular scales by the standard parallel; Mercator is asinh(tan(lat)) = ln(tan(PI/4 + lat/2))
-    pub fn lat_to_y(self, lat: f64, params: ProjectionParams) -> f64 {
+    pub(crate) fn lat_to_y(self, lat: f64, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => lat.tan().asinh(),
             Projection::Equirectangular => lat * params.equirect_scale(),
@@ -94,7 +94,7 @@ impl Projection {
     }
 
     //flat map y -> latitude, the inverse of lat_to_y. Mercator uses the Gudermannian atan(sinh(y)), see https://en.wikipedia.org/wiki/Gudermannian_function
-    pub fn y_to_lat(self, y: f64, params: ProjectionParams) -> f64 {
+    pub(crate) fn y_to_lat(self, y: f64, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => y.sinh().atan(),
             Projection::Equirectangular => y / params.equirect_scale(),
@@ -102,7 +102,7 @@ impl Projection {
     }
 
     //return the local vertical map scale d(map-y)/d(lat) at the given latitude: the equirectangular y-scale, or sec(lat) for Mercator. used to convert between a flat "height" and a geographic vertical span
-    pub fn map_y_per_lat(self, lat: f64, params: ProjectionParams) -> f64 {
+    pub(crate) fn map_y_per_lat(self, lat: f64, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => 1.0 / lat.cos(),
             Projection::Equirectangular => params.equirect_scale(),
@@ -110,7 +110,7 @@ impl Projection {
     }
 
     //the map's top/bottom edge in y
-    pub fn y_limit(self, params: ProjectionParams) -> f64 {
+    pub(crate) fn y_limit(self, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => params.mercator_edge_y(),
             Projection::Equirectangular => FRAC_PI_2 * params.equirect_scale(),
@@ -118,7 +118,7 @@ impl Projection {
     }
 
     //deepest zoom-out (largest visible vertical span)
-    pub fn max_height(self, params: ProjectionParams) -> f64 {
+    pub(crate) fn max_height(self, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => 2.0 * params.mercator_edge_y(), //the full square world is twice the edge tall
             Projection::Equirectangular => MAX_HEIGHT_2D * params.equirect_scale(),
@@ -126,14 +126,14 @@ impl Projection {
     }
 
     //unit vector -> map-plane position; poles get lon = 0 (convention)
-    pub fn unit_to_map(self, p: DVec3, params: ProjectionParams) -> DVec2 {
+    pub(crate) fn unit_to_map(self, p: DVec3, params: ProjectionParams) -> DVec2 {
         let (lat, lon) = unit_to_lat_lon(p);
         DVec2::new(lon, self.lat_to_y(lat, params))
     }
 
     //project the short chord a->b to the map plane, splitting it at lon = +-PI when it crosses the antimeridian
     //the crossing latitude comes from linearly interpolating the 3D chord to the z = 0, x < 0 half-plane; chords from arc_densify are <~0.07 rad, so the lerp error is below pixel size
-    pub fn split_chord(self, a: DVec3, b: DVec3, params: ProjectionParams) -> FlatChord {
+    pub(crate) fn split_chord(self, a: DVec3, b: DVec3, params: ProjectionParams) -> FlatChord {
         let ma = self.unit_to_map(a, params);
         let mb = self.unit_to_map(b, params);
         if (ma.x - mb.x).abs() <= PI {
@@ -148,7 +148,7 @@ impl Projection {
     }
 
     //densify the great-circle arc a->b for the flat map: returns ordered sphere points whose projected polyline stays within max_map_dev (map-plane units) of the true projected arc
-    pub fn densify_for_map(self, a: DVec3, b: DVec3, max_map_dev: f64, max_sagitta: f64, params: ProjectionParams) -> Vec<DVec3> {
+    pub(crate) fn densify_for_map(self, a: DVec3, b: DVec3, max_map_dev: f64, max_sagitta: f64, params: ProjectionParams) -> Vec<DVec3> {
         let mut out = vec![a];
         self.densify_map_recurse(a, b, max_map_dev, max_sagitta, FLAT_DENSIFY_MAX_DEPTH, params, &mut out);
         out.push(b);
@@ -204,7 +204,7 @@ impl Default for Camera2D {
 
 impl Camera2D {
     //map space -> clip space: an orthographic window of "height" map-y units centered on (center_lon, center_y)
-    pub fn view_proj(&self, aspect: f64) -> DMat4 {
+    pub(crate) fn view_proj(&self, aspect: f64) -> DMat4 {
         let half_h = self.height / 2.0;
         let half_w = half_h * aspect;
         DMat4::orthographic_rh(
@@ -218,7 +218,7 @@ impl Camera2D {
     }
 
     //f32 version of view_proj() for wgpu
-    pub fn view_proj_f32(&self, aspect: f64) -> Mat4 {
+    pub(crate) fn view_proj_f32(&self, aspect: f64) -> Mat4 {
         let m = self.view_proj(aspect);
         Mat4::from_cols_array(&m.to_cols_array().map(|v| v as f32))
     }
@@ -253,7 +253,7 @@ impl Camera2D {
 }
 
 //a densified chord projected to the map plane: one segment, or two when it crosses the antimeridian
-pub enum FlatChord {
+pub(crate) enum FlatChord {
     One([DVec2; 2]),
     Two([DVec2; 2], [DVec2; 2]),
 }

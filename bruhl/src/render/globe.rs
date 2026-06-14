@@ -3,9 +3,10 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
 //the globe and faces passes share a fragment-generating proxy: a camera-facing fan disk sized to the sphere's silhouette. both fragment shaders ray-cast the analytic sphere, so the disk only decides which pixels run
-pub const LIMB_SEGMENTS: u32 = 64; //fan resolution; must match SEGMENTS in globe.wgsl and faces.wgsl
-pub const LIMB_SAFETY: f64 = 1.01; //disk enlargement so the fan's straight edges still cover the limb circle; must match SAFETY in the shaders
-pub const LIMB_VERTEX_COUNT: u32 = LIMB_SEGMENTS * 3; //triangle-list fan: one triangle per segment
+pub(crate) const LIMB_SEGMENTS: u32 = 64; //fan resolution; must match SEGMENTS in globe.wgsl and faces.wgsl
+#[cfg(test)]
+const LIMB_SAFETY: f64 = 1.01; //disk enlargement so the fan's straight edges still cover the limb circle; must match SAFETY in the shaders (only the fan-geometry test reads it on the Rust side)
+pub(crate) const LIMB_VERTEX_COUNT: u32 = LIMB_SEGMENTS * 3; //triangle-list fan: one triangle per segment
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("globe.wgsl")); //shared projection math (render/projection.wgsl) prepended to this pass's own source
 
@@ -21,14 +22,14 @@ struct Uniforms {
     _pad: [f32; 3],  //pad to a 16-byte multiple, required for a uniform buffer
 }
 
-pub struct GlobeRenderResources {
+pub(crate) struct GlobeRenderResources {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
 impl GlobeRenderResources {
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globe.uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -123,7 +124,7 @@ pub struct GlobeFrame {
 
 impl GlobeFrame {
     //write view_proj and light_dir into the uniform buffer
-    pub fn prepare(&self, queue: &wgpu::Queue, res: &GlobeRenderResources) {
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, res: &GlobeRenderResources) {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             light_dir: self.light_dir.normalize().into(),
@@ -137,14 +138,14 @@ impl GlobeFrame {
     }
 
     //actual drawing
-    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &GlobeRenderResources) {
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &GlobeRenderResources) {
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
         render_pass.draw(0..LIMB_VERTEX_COUNT, 0..1);
     }
 }
 
-pub fn default_light_dir(camera: &Camera) -> Vec3 {
+pub(crate) fn default_light_dir(camera: &Camera) -> Vec3 {
     camera.eye_f32().normalize() //light comes from the direction of the camera
 }
 

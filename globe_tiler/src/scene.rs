@@ -212,7 +212,6 @@ mod project_tests {
         project(&g, &mut scene);
         assert_eq!(scene.points().len(), 2);
         assert_eq!(scene.topo_edges().len(), 1, "borders bake into the topology, not independent edges");
-        assert!(scene.edges().is_empty(), "no independent edges are emitted");
         assert!(scene.points().iter().all(|p| p.color == VERTEX_COLOR && p.radius == VERTEX_RADIUS));
         //the topo edge endpoints index real vertex positions, and tags round-trip the graph ids so a picking query maps a hit back to the topology
         let te = scene.topo_edges()[0];

@@ -7,14 +7,22 @@ pub mod globe;
 pub mod graticule;
 pub mod vertices;
 
-pub use arcs::{ArcRenderResources, ArcVertex, ArcsFrame};
-pub use background::{BackgroundFrame, BackgroundRenderResources, DecodedImage};
+pub use arcs::{ArcVertex, ArcsFrame};
+pub use background::{BackgroundFrame, DecodedImage};
 pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
-pub use faces::{FacesFrame, FacesRenderResources};
+pub use faces::FacesFrame;
 pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
-pub use globe::{GlobeFrame, GlobeRenderResources, default_light_dir};
-pub use graticule::{GraticuleFrame, GraticuleRenderResources};
-pub use vertices::{VertexFrame, VertexInstance, VertexRenderResources};
+pub use globe::GlobeFrame;
+pub use graticule::GraticuleFrame;
+pub use vertices::{VertexFrame, VertexInstance};
+
+//internal to Map; not part of the public surface
+pub(crate) use arcs::ArcRenderResources;
+pub(crate) use background::BackgroundRenderResources;
+pub(crate) use faces::FacesRenderResources;
+pub(crate) use globe::{GlobeRenderResources, default_light_dir};
+pub(crate) use graticule::GraticuleRenderResources;
+pub(crate) use vertices::VertexRenderResources;
 
 #[cfg(test)]
 mod projection_parity;

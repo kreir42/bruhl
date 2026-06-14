@@ -35,7 +35,7 @@ struct TextureBundle {
     texture: wgpu::Texture,
 }
 
-pub struct BackgroundRenderResources {
+pub(crate) struct BackgroundRenderResources {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
@@ -45,7 +45,7 @@ pub struct BackgroundRenderResources {
 }
 
 impl BackgroundRenderResources {
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("background.uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -220,7 +220,7 @@ pub struct BackgroundFrame {
 
 impl BackgroundFrame {
     //needs the device because a changed image re-creates the GPU texture
-    pub fn prepare(&self, device: &wgpu::Device, queue: &wgpu::Queue, res: &BackgroundRenderResources) {
+    pub(crate) fn prepare(&self, device: &wgpu::Device, queue: &wgpu::Queue, res: &BackgroundRenderResources) {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye: self.eye.into(),
@@ -242,7 +242,7 @@ impl BackgroundFrame {
         }
     }
 
-    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &BackgroundRenderResources) {
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &BackgroundRenderResources) {
         let current = res.current.lock().unwrap();
         let Some(bundle) = current.as_ref() else {
             return;

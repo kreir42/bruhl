@@ -52,7 +52,7 @@ struct Uniforms {
     mode: u32,       //View::shader_mode(): 0 = globe, 1 = equirectangular, 2 = Mercator
 }
 
-pub struct VertexRenderResources {
+pub(crate) struct VertexRenderResources {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -61,7 +61,7 @@ pub struct VertexRenderResources {
 }
 
 impl VertexRenderResources {
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let static_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vertices.static"),
             size: STATIC_CAPACITY * std::mem::size_of::<VertexInstance>() as u64,
@@ -157,7 +157,7 @@ impl VertexRenderResources {
     }
 
     //replace the retained vertex sprites. Map calls this only when the scene/view/params changed
-    pub fn upload_static(&self, queue: &wgpu::Queue, instances: &[VertexInstance]) {
+    pub(crate) fn upload_static(&self, queue: &wgpu::Queue, instances: &[VertexInstance]) {
         upload(queue, &self.static_buffer, instances, STATIC_CAPACITY, "vertices.static");
     }
 }
@@ -184,7 +184,7 @@ fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[VertexInstance], c
 }
 
 impl VertexFrame {
-    pub fn prepare(&self, queue: &wgpu::Queue, res: &VertexRenderResources) {
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, res: &VertexRenderResources) {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye_dir: self.eye_dir.normalize().into(),
@@ -198,7 +198,7 @@ impl VertexFrame {
     }
 
     //static_count is the retained sprite count Map last uploaded
-    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &VertexRenderResources, static_count: u32) {
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &VertexRenderResources, static_count: u32) {
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
         let static_count = static_count.min(STATIC_CAPACITY as u32);

@@ -3,8 +3,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
 //must match the array bounds in faces.wgsl. pub so the caller building the highlight can respect the same capacity
-pub const MAX_POINTS: usize = 1024;
-pub const MAX_CYCLES: usize = 64;
+pub(crate) const MAX_POINTS: usize = 1024;
+pub(crate) const MAX_CYCLES: usize = 64;
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("faces.wgsl")); //shared projection math prepended to this pass's own source
 
@@ -21,14 +21,14 @@ struct Uniforms {
     points: [[f32; 4]; MAX_POINTS], //.012 = unit boundary vertex
 }
 
-pub struct FacesRenderResources {
+pub(crate) struct FacesRenderResources {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
 impl FacesRenderResources {
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         //the proxy disk is generated in the vertex shader; fs_main ray-casts the true sphere per fragment
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("faces.uniforms"),
@@ -126,7 +126,7 @@ pub struct FacesFrame {
 }
 
 impl FacesFrame {
-    pub fn prepare(&self, queue: &wgpu::Queue, res: &FacesRenderResources) {
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, res: &FacesRenderResources) {
         let mut uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye: self.eye.into(),
@@ -150,7 +150,7 @@ impl FacesFrame {
         queue.write_buffer(&res.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &FacesRenderResources) {
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &FacesRenderResources) {
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
         render_pass.draw(0..LIMB_VERTEX_COUNT, 0..1);

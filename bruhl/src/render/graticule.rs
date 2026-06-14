@@ -23,7 +23,7 @@ struct Uniforms {
 
 const FLAT_CAPACITY: u64 = 4096; //capacity (in vertices) of the flat-map line buffer
 
-pub struct GraticuleRenderResources {
+pub(crate) struct GraticuleRenderResources {
     pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer, //3D globe lines, fixed
     vertex_count: u32,
@@ -33,7 +33,7 @@ pub struct GraticuleRenderResources {
 }
 
 impl GraticuleRenderResources {
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let verts = build_graticule_vertices();
 
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -148,7 +148,7 @@ pub struct GraticuleFrame {
 
 impl GraticuleFrame {
     //write view_proj, light_dir, horizon, and color into the uniform buffer
-    pub fn prepare(&self, queue: &wgpu::Queue, res: &GraticuleRenderResources) {
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, res: &GraticuleRenderResources) {
         let horizon = match self.view {
             View::Globe => 1.0 / self.eye_distance.max(1.001), //geometric horizon constant; 1.001 to avoid division by 0
             //flat maps have z = 0, so against eye_dir = +Z this keeps every line visible
@@ -171,7 +171,7 @@ impl GraticuleFrame {
     }
 
     //actual drawing
-    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &GraticuleRenderResources) {
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &GraticuleRenderResources) {
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
         let (buffer, count) = match self.view {

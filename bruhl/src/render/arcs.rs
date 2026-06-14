@@ -8,7 +8,7 @@ use glam::{DVec3, Mat4, Vec3};
 const RENDER_MAX_DEV: f64 = 5e-4; //max sagitta deviation when tessellating an arc for display
 
 //edge styles (rgba). hover/ghost are drawn in the dynamic overlay on top of the static edges
-pub const EDGE_COLOR: [f32; 4] = [0.78, 0.84, 0.92, 1.0];
+pub(crate) const EDGE_COLOR: [f32; 4] = [0.78, 0.84, 0.92, 1.0];
 pub const EDGE_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
 pub const GHOST_ARC_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.55];
 pub const GHOST_ARC_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.65]; //a click/release that the committer would refuse
@@ -36,7 +36,7 @@ struct Uniforms {
     _pad: [f32; 2],
 }
 
-pub struct ArcRenderResources {
+pub(crate) struct ArcRenderResources {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -45,7 +45,7 @@ pub struct ArcRenderResources {
 }
 
 impl ArcRenderResources {
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let static_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("arcs.static"),
             size: STATIC_CAPACITY * std::mem::size_of::<ArcVertex>() as u64,
@@ -141,7 +141,7 @@ impl ArcRenderResources {
     }
 
     //replace the retained edge geometry. Map calls this only when the scene/view/params changed
-    pub fn upload_static(&self, queue: &wgpu::Queue, verts: &[ArcVertex]) {
+    pub(crate) fn upload_static(&self, queue: &wgpu::Queue, verts: &[ArcVertex]) {
         upload(queue, &self.static_buffer, verts, STATIC_CAPACITY, "arcs.static");
     }
 }
@@ -167,7 +167,7 @@ fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[ArcVertex], capaci
 }
 
 impl ArcsFrame {
-    pub fn prepare(&self, queue: &wgpu::Queue, res: &ArcRenderResources) {
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, res: &ArcRenderResources) {
         let uniforms = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             eye_dir: self.eye_dir.normalize().into(),
@@ -181,7 +181,7 @@ impl ArcsFrame {
     }
 
     //actual drawing. static_count is the retained edge vertex count Map last uploaded
-    pub fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &ArcRenderResources, static_count: u32) {
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, res: &ArcRenderResources, static_count: u32) {
         render_pass.set_pipeline(&res.pipeline);
         render_pass.set_bind_group(0, &res.bind_group, &[]);
         let static_count = static_count.min(STATIC_CAPACITY as u32);
