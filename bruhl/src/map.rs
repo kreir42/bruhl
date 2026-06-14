@@ -1,7 +1,7 @@
 use crate::{
     render::{
-        ArcRenderResources, ArcVertex, BackgroundFrame, BackgroundRenderResources, Camera, Camera2D, FacesFrame, FacesRenderResources,
-        GlobeRenderResources, GraticuleRenderResources, ProjectionParams, VertexInstance, VertexRenderResources, View, default_light_dir,
+        ArcRenderResources, ArcVertex, BackgroundFrame, BackgroundRenderResources, FacesFrame, FacesRenderResources, GlobeRenderResources,
+        GraticuleRenderResources, ProjectionParams, VertexInstance, VertexRenderResources, View, Viewport, default_light_dir,
     },
     scene::Scene,
 };
@@ -22,18 +22,18 @@ pub(crate) struct CameraFrame {
 }
 
 impl CameraFrame {
-    pub fn build(view: View, globe: &Camera, flat: &Camera2D, aspect: f64, viewport_px: Vec2) -> Self {
-        let (view_proj, eye, eye_dir, horizon, center_lon) = match view {
+    pub fn build(vp: &Viewport, aspect: f64, viewport_px: Vec2) -> Self {
+        let (view_proj, eye, eye_dir, horizon, center_lon) = match vp.view {
             View::Globe => {
-                let eye = globe.eye_f32();
-                (globe.view_proj_f32(aspect), eye, eye.normalize(), 1.0 / eye.length().max(1.001), 0.0)
+                let eye = vp.globe.eye_f32();
+                (vp.globe.view_proj_f32(aspect), eye, eye.normalize(), 1.0 / eye.length().max(1.001), 0.0)
             }
             //in the flat view there is no far side: eye_dir = +Z against z = 0 map positions and horizon = -1 keep every visibility test positive
-            View::Flat(_) => (flat.view_proj_f32(aspect), Vec3::ZERO, Vec3::Z, -1.0, flat.center_lon as f32),
+            View::Flat(_) => (vp.flat.view_proj_f32(aspect), Vec3::ZERO, Vec3::Z, -1.0, vp.flat.center_lon as f32),
         };
-        let proj_param = match view {
+        let proj_param = match vp.view {
             View::Globe => 0.0,
-            View::Flat(p) => flat.params.shader_param(p),
+            View::Flat(p) => vp.flat.params.shader_param(p),
         };
         Self {
             view_proj,
@@ -43,21 +43,19 @@ impl CameraFrame {
             center_lon,
             proj_param,
             viewport: viewport_px,
-            light_dir: default_light_dir(globe),
-            view,
+            light_dir: default_light_dir(&vp.globe),
+            view: vp.view,
         }
     }
 }
 
-//everything to draw for one frame. bruhl derives the per-pass camera uniforms itself from the cameras + view + viewport, so the embedder only supplies the cameras and each pass's own data. the optional passes (background, graticule) are skipped entirely when None
+//everything to draw for one frame. bruhl derives the per-pass camera uniforms itself from the viewport, so the embedder only supplies the viewport and each pass's own data. the optional passes (background, graticule) are skipped entirely when None
 //"scene" is the retained geometry (Arc so FrameData stays 'static for the egui callback). the flat camera's "params" drive its tessellation
 pub struct FrameData {
     pub scene: Arc<Scene>,
-    pub view: View,
-    pub globe_camera: Camera,
-    pub flat_camera: Camera2D,
+    pub viewport: Viewport,
     pub aspect: f64,
-    pub viewport: Vec2, //physical pixels
+    pub viewport_px: Vec2, //physical pixels
     pub background: Option<BackgroundFrame>,
     pub faces: FacesFrame,
     pub graticule: Option<[f32; 4]>,         //the line colour; None hides the graticule
@@ -102,12 +100,12 @@ impl Map {
 
     //upload this frame's uniforms and geometry; call before paint. re-tessellates the retained scene only when it (or the view/params) changed
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &FrameData) {
-        let params = frame.flat_camera.params;
-        let cam = CameraFrame::build(frame.view, &frame.globe_camera, &frame.flat_camera, frame.aspect, frame.viewport);
-        let key = (frame.scene.revision(), frame.view, params);
+        let params = frame.viewport.flat.params;
+        let cam = CameraFrame::build(&frame.viewport, frame.aspect, frame.viewport_px);
+        let key = (frame.scene.revision(), frame.viewport.view, params);
         if self.last_built != Some(key) {
-            let arcs = frame.scene.tessellate_arcs(frame.view, params);
-            let points = frame.scene.tessellate_points(frame.view, params);
+            let arcs = frame.scene.tessellate_arcs(frame.viewport.view, params);
+            let points = frame.scene.tessellate_points(frame.viewport.view, params);
             self.arcs.upload_static(queue, &arcs);
             self.vertices.upload_static(queue, &points);
             self.arc_static_count = arcs.len() as u32;
@@ -135,7 +133,7 @@ impl Map {
         }
         self.faces.paint(render_pass);
         if frame.graticule.is_some() {
-            self.graticule.paint(render_pass, frame.view, self.graticule_flat_count);
+            self.graticule.paint(render_pass, frame.viewport.view, self.graticule_flat_count);
         }
         self.arcs.paint(render_pass, self.arc_static_count, self.arc_dynamic_count);
         self.vertices.paint(render_pass, self.vertex_static_count, self.vertex_dynamic_count);

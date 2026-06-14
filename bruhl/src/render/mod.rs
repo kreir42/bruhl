@@ -6,6 +6,7 @@ pub mod flat;
 pub mod globe;
 pub mod graticule;
 pub mod vertices;
+pub mod viewport;
 
 pub use arcs::ArcVertex;
 pub use background::{BackgroundFrame, DecodedImage};
@@ -13,6 +14,7 @@ pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
 pub use faces::FacesFrame;
 pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
 pub use vertices::VertexInstance;
+pub use viewport::Viewport;
 
 //internal to Map; not part of the public surface
 pub(crate) use arcs::ArcRenderResources;
