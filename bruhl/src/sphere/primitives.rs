@@ -174,6 +174,7 @@ pub fn point_in_spherical_polygon_eps(p: DVec3, boundary: &[DVec3], offset: f64)
 }
 
 //convenience wrapper using a fixed reference offset; the topology layer calls point_in_spherical_polygon_eps with a feature-size-derived offset instead
+#[cfg(test)]
 pub fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
     point_in_spherical_polygon_eps(p, boundary, 1e-3)
 }

@@ -87,7 +87,7 @@ mod base64_bytes {
 mod tests {
     use super::*;
     use crate::{editor::Editor, input::SnapTarget};
-    use bruhl::sphere::primitives::lat_lon_to_unit;
+    use bruhl::lat_lon_to_unit;
 
     //draw two crossing great-circle edges so the graph contains a derived vertex, label one resulting face, then assert a save/load round-trip preserves the topology
     #[test]

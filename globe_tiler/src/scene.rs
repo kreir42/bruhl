@@ -1,13 +1,8 @@
 use crate::topo::graph::{EdgeId, Graph, VertexId, VertexKind};
 use bruhl::{
-    Point, PolyArea, ProjectionParams, Scene, TopoEdge, View,
-    render::{
-        arcs::{ArcVertex, EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR, push_arc},
-        vertices::{
-            GHOST_VERTEX_COLOR, GHOST_VERTEX_INVALID_COLOR, VERTEX_COLOR, VERTEX_DERIVED_COLOR, VERTEX_HIGHLIGHT_RADIUS, VERTEX_HOVER_COLOR,
-            VERTEX_RADIUS, VertexInstance, push_instances,
-        },
-    },
+    ArcVertex, EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR, GHOST_VERTEX_COLOR, GHOST_VERTEX_INVALID_COLOR, Point, PolyArea,
+    ProjectionParams, Scene, TopoEdge, VERTEX_COLOR, VERTEX_DERIVED_COLOR, VERTEX_HIGHLIGHT_RADIUS, VERTEX_HOVER_COLOR, VERTEX_RADIUS,
+    VertexInstance, View, push_arc, push_instances,
 };
 use glam::DVec3;
 use slotmap::Key;
@@ -113,7 +108,7 @@ pub mod arcs {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use bruhl::sphere::primitives::lat_lon_to_unit;
+        use bruhl::lat_lon_to_unit;
 
         #[test]
         fn overlay_carries_hover_and_ghost_colours() {
@@ -167,7 +162,7 @@ pub mod vertices {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use bruhl::sphere::primitives::lat_lon_to_unit;
+        use bruhl::lat_lon_to_unit;
 
         #[test]
         fn overlay_styles_hover_and_ghost_distinctly() {
@@ -200,7 +195,7 @@ pub mod vertices {
 #[cfg(test)]
 mod project_tests {
     use super::*;
-    use bruhl::sphere::primitives::lat_lon_to_unit;
+    use bruhl::lat_lon_to_unit;
 
     #[test]
     fn project_bakes_one_topo_edge_per_edge_and_one_point_per_vertex_with_graph_tags() {

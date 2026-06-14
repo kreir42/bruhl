@@ -10,9 +10,8 @@ use crate::{
     ui::MenuAction,
 };
 use bruhl::{
-    BackgroundFrame, DecodedImage, FacesFrame, FrameData, Map, Projection, View, mercator_max_lat,
-    render::{MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT},
-    sphere::primitives::unit_to_lat_lon,
+    BackgroundFrame, DecodedImage, FacesFrame, FrameData, MAX_DISTANCE, MIN_DISTANCE, Map, PITCH_LIMIT, Projection, View, mercator_max_lat,
+    unit_to_lat_lon,
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};

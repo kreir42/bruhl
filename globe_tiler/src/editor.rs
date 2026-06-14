@@ -3,7 +3,7 @@ use crate::{
     scene::project,
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
-use bruhl::{Scene, SceneIndex, sphere::primitives::antipodal};
+use bruhl::{Scene, SceneIndex, antipodal};
 use glam::DVec3;
 use slotmap::{Key, KeyData};
 use std::sync::Arc;
@@ -545,7 +545,7 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::topo::graph::VertexKind;
-    use bruhl::sphere::primitives::lat_lon_to_unit;
+    use bruhl::lat_lon_to_unit;
 
     //helper: resolve a click at a sphere point through the editor's baked spatial index (kept current by every edit)
     fn snap_at(ed: &Editor, p: DVec3) -> SnapTarget {
