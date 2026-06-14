@@ -1811,7 +1811,7 @@ mod tests {
     //the internal vertex index must track every mutation path: drive random edits through all of them and compare against a fresh rebuild
     #[test]
     fn vertex_index_stays_in_sync_through_random_edits() {
-        let mut rng = Lcg(0x1DE_AC_CE55_0_F00D);
+        let mut rng = Lcg(0x001D_EACC_E550_F00D);
         let mut g = Graph::new();
         for _ in 0..7 {
             let lat = (rng.unit_f64() - 0.5) * 1.0;
@@ -1862,7 +1862,7 @@ mod tests {
     //the index-narrowed arc scans must answer exactly like a brute-force scan over all vertices
     #[test]
     fn arc_vertex_scans_match_brute_force() {
-        let mut rng = Lcg(0xA5CA_4B1A_5ED_C0DE);
+        let mut rng = Lcg(0x0A5C_A4B1_A5ED_C0DE);
         let mut g = Graph::with_epsilon(0.02);
         for _ in 0..300 {
             let lat = (rng.unit_f64() - 0.5) * std::f64::consts::PI;
