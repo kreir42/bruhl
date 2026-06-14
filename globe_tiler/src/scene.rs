@@ -1,7 +1,7 @@
 use crate::topo::graph::{EdgeId, Graph, VertexId, VertexKind};
 use bruhl::{
     EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR, GHOST_VERTEX_COLOR, GHOST_VERTEX_INVALID_COLOR, OverlayArc, OverlayPoint, Point,
-    PolyArea, Scene, TopoEdge, VERTEX_COLOR, VERTEX_DERIVED_COLOR, VERTEX_HIGHLIGHT_RADIUS, VERTEX_HOVER_COLOR, VERTEX_RADIUS,
+    PolyArea, Scene, TopoEdge, VERTEX_DERIVED_COLOR, VERTEX_HIGHLIGHT_RADIUS, VERTEX_HOVER_COLOR, VERTEX_RADIUS,
 };
 use glam::DVec3;
 use slotmap::Key;
@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 //turn the DCEL into bruhl's runtime model: shared vertices + TopoEdges + one PolyArea per face, plus one Point per vertex. picking indexes the points and topo edges
 //tags carry the graph ids so a picking query maps a hit back to the topology
-pub fn project(graph: &Graph, scene: &mut Scene) {
+//returns the per-tag point colour overrides (derived vertices); regular vertices take Bruhl's default point colour. handed to Bruhl::set_point_overrides, decoupled from the geometry so a recolour never re-tessellates
+pub fn project(graph: &Graph, scene: &mut Scene) -> HashMap<u64, [f32; 4]> {
     //stable index for every vertex/edge, so cycles can reference them positionally
     let vertex_idx: HashMap<VertexId, u32> = graph.vertices.keys().enumerate().map(|(i, v)| (v, i as u32)).collect();
     let edge_idx: HashMap<EdgeId, u32> = graph.edges.keys().enumerate().map(|(i, e)| (e, i as u32)).collect();
@@ -52,24 +53,25 @@ pub fn project(graph: &Graph, scene: &mut Scene) {
             }
         })
         .collect();
+    let mut point_overrides = HashMap::new();
     let points = graph
         .vertices
         .keys()
         .map(|v| {
-            let color = match graph.vertices[v].kind {
-                VertexKind::Regular(_) => VERTEX_COLOR,
-                VertexKind::Derived { .. } => VERTEX_DERIVED_COLOR,
-            };
+            let tag = v.data().as_ffi();
+            if matches!(graph.vertices[v].kind, VertexKind::Derived { .. }) {
+                point_overrides.insert(tag, VERTEX_DERIVED_COLOR);
+            }
             Point {
                 pos: graph.vertex_position(v),
-                color,
                 radius: VERTEX_RADIUS,
-                tag: v.data().as_ffi(),
+                tag,
             }
         })
         .collect();
     scene.set_topology(vertices, topo_edges, polyareas);
     scene.set_points(points);
+    point_overrides
 }
 
 pub mod arcs {
@@ -177,10 +179,14 @@ mod project_tests {
         let b = g.add_vertex(lat_lon_to_unit(0.1, 0.1));
         let e = g.add_edge(a, b).unwrap();
         let mut scene = Scene::new();
-        project(&g, &mut scene);
+        let overrides = project(&g, &mut scene);
         assert_eq!(scene.points().len(), 2);
         assert_eq!(scene.topo_edges().len(), 1, "borders bake into the topology, not independent edges");
-        assert!(scene.points().iter().all(|p| p.color == VERTEX_COLOR && p.radius == VERTEX_RADIUS));
+        assert!(scene.points().iter().all(|p| p.radius == VERTEX_RADIUS));
+        assert!(
+            overrides.is_empty(),
+            "two regular vertices take the default colour, so no per-tag overrides"
+        );
         //the topo edge endpoints index real vertex positions, and tags round-trip the graph ids so a picking query maps a hit back to the topology
         let te = scene.topo_edges()[0];
         assert_eq!(te.tag, e.data().as_ffi());

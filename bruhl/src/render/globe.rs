@@ -16,11 +16,12 @@ pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), 
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     light_dir: [f32; 3],
-    mode: u32,       //0 = 3D globe, 1 = equirectangular, 2 = Mercator
-    eye: [f32; 3],   //camera world position
-    center_lon: f32, //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
-    proj_param: f32, //flat mode: projection tunable (see projection.wgsl flat_half_height)
-    _pad: [f32; 3],  //pad to a 16-byte multiple, required for a uniform buffer
+    mode: u32,            //0 = 3D globe, 1 = equirectangular, 2 = Mercator
+    eye: [f32; 3],        //camera world position
+    center_lon: f32,      //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
+    proj_param: f32,      //flat mode: projection tunable (see projection.wgsl flat_half_height)
+    _pad: [f32; 3],       //pad to a 16-byte multiple, required for a uniform buffer
+    base_color: [f32; 4], //the unlit globe/map surface colour (rgb used; a ignored)
 }
 
 pub(crate) struct GlobeRenderResources {
@@ -114,8 +115,8 @@ impl GlobeRenderResources {
 }
 
 impl GlobeRenderResources {
-    //write the shared camera uniforms (view_proj, light_dir, eye, mode) into the buffer
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame) {
+    //write the shared camera uniforms (view_proj, light_dir, eye, mode) plus the surface colour into the buffer
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, base_color: [f32; 4]) {
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             light_dir: cam.light_dir.normalize().into(),
@@ -124,6 +125,7 @@ impl GlobeRenderResources {
             center_lon: cam.center_lon,
             proj_param: cam.proj_param,
             _pad: [0.0; 3],
+            base_color,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }

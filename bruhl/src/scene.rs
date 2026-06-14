@@ -1,6 +1,6 @@
 use crate::{
     render::{
-        arcs::{ArcVertex, EDGE_COLOR, push_arc},
+        arcs::{ArcVertex, push_arc},
         faces::{MAX_CYCLES, MAX_POINTS},
         flat::{ProjectionParams, View},
         vertices::{VertexInstance, push_instances},
@@ -11,13 +11,14 @@ use glam::DVec3;
 use kiddo::{KdTree, SquaredEuclidean};
 use std::collections::{HashMap, HashSet};
 
-//flattened boundary of a face for the faces pass: ring vertices (xyz + pad) and (start, count) per cycle into them
-pub type FaceHighlight = (Vec<[f32; 4]>, Vec<[u32; 2]>);
+const PLACEHOLDER_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.0]; //placeholder written into tessellated geometry; Bruhl overwrites it before upload, so it never reaches the GPU
+
+pub(crate) type ColorSpan = (u64, usize, usize); //(feature tag, start, len) into a tessellated vertex/instance list, so Bruhl can recolour one feature's range without re-tessellating
+pub type FaceHighlight = (Vec<[f32; 4]>, Vec<[u32; 2]>); //flattened boundary of a face for the faces pass: ring vertices (xyz + pad) and (start, count) per cycle into them
 
 #[derive(Clone, Copy, Debug)]
 pub struct Point {
     pub pos: DVec3,
-    pub color: [f32; 4],
     pub radius: f32,
     pub tag: u64,
 }
@@ -148,20 +149,23 @@ impl Scene {
         &self.polyareas
     }
 
-    //densify every baked topology border into the GPU line-list (unit vectors on the globe, map-plane positions split at the antimeridian on the flat view), in the shared edge colour. called by Map only when the scene/view/params changed
-    pub(crate) fn tessellate_arcs(&self, view: View, params: ProjectionParams) -> Vec<ArcVertex> {
+    //densify every baked topology border into the GPU line-list (unit vectors on the globe, map-plane positions split at the antimeridian on the flat view). vertices carry a placeholder colour, bruhl fills it from its defaults + per-tag overrides in a separate pass, so a recolour never re-tessellates. the returned spans map each edge tag to its (start, len) range into the vertex list. called by Map only when the scene/view/params changed
+    pub(crate) fn tessellate_arcs(&self, view: View, params: ProjectionParams) -> (Vec<ArcVertex>, Vec<ColorSpan>) {
         let mut out = Vec::new();
+        let mut spans = Vec::with_capacity(self.topo_edges.len());
         for te in &self.topo_edges {
+            let start = out.len();
             push_arc(
                 &mut out,
                 self.vertices[te.v0 as usize],
                 self.vertices[te.v1 as usize],
-                EDGE_COLOR,
+                PLACEHOLDER_COLOR,
                 view,
                 params,
             );
+            spans.push((te.tag, start, out.len() - start));
         }
-        out
+        (out, spans)
     }
 
     //return the directed vertex ring of one polyarea cycle: the start vertex of each oriented edge, in order
@@ -217,13 +221,16 @@ impl Scene {
             .map(|pa| pa.tag)
     }
 
-    //one sprite instance per point (per wrap offset in the flat view)
-    pub(crate) fn tessellate_points(&self, view: View, params: ProjectionParams) -> Vec<VertexInstance> {
+    //return one sprite instance per point (per wrap offset in the flat view), with a placeholder colour bruhl fills per-tag. the returned spans map each point tag to its (start, len) range into the instance list
+    pub(crate) fn tessellate_points(&self, view: View, params: ProjectionParams) -> (Vec<VertexInstance>, Vec<ColorSpan>) {
         let mut out = Vec::new();
+        let mut spans = Vec::with_capacity(self.points.len());
         for p in &self.points {
-            push_instances(&mut out, p.pos, p.color, p.radius, view, params);
+            let start = out.len();
+            push_instances(&mut out, p.pos, PLACEHOLDER_COLOR, p.radius, view, params);
+            spans.push((p.tag, start, out.len() - start));
         }
-        out
+        (out, spans)
     }
 }
 
@@ -314,11 +321,7 @@ impl SceneIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Projection,
-        render::vertices::{VERTEX_COLOR, VERTEX_RADIUS},
-        sphere::primitives::lat_lon_to_unit,
-    };
+    use crate::{Projection, render::vertices::VERTEX_RADIUS, sphere::primitives::lat_lon_to_unit};
 
     #[test]
     fn set_points_bumps_the_revision() {
@@ -326,7 +329,6 @@ mod tests {
         assert_eq!(s.revision(), 0);
         s.set_points(vec![Point {
             pos: lat_lon_to_unit(0.0, 0.0),
-            color: VERTEX_COLOR,
             radius: VERTEX_RADIUS,
             tag: 0,
         }]);
@@ -340,20 +342,20 @@ mod tests {
         s.set_points(vec![
             Point {
                 pos: a,
-                color: VERTEX_COLOR,
                 radius: VERTEX_RADIUS,
                 tag: 0,
             },
             Point {
                 pos: lat_lon_to_unit(0.1, 0.1),
-                color: VERTEX_COLOR,
                 radius: VERTEX_RADIUS,
                 tag: 1,
             },
         ]);
-        let instances = s.tessellate_points(View::Globe, ProjectionParams::default());
+        //the spans map each point tag to its single instance
+        let (instances, spans) = s.tessellate_points(View::Globe, ProjectionParams::default());
         assert_eq!(instances.len(), 2);
-        assert!(instances.iter().all(|i| i.color == VERTEX_COLOR && i.radius == VERTEX_RADIUS));
+        assert!(instances.iter().all(|i| i.radius == VERTEX_RADIUS));
+        assert_eq!(spans, vec![(0, 0, 1), (1, 1, 1)]);
         assert!(
             instances
                 .iter()
@@ -422,11 +424,10 @@ mod tests {
         let mut s = Scene::new();
         s.set_points(vec![Point {
             pos: lat_lon_to_unit(0.3, -1.2),
-            color: VERTEX_COLOR,
             radius: VERTEX_RADIUS,
             tag: 0,
         }]);
-        let instances = s.tessellate_points(View::Flat(Projection::Equirectangular), ProjectionParams::default());
+        let (instances, _spans) = s.tessellate_points(View::Flat(Projection::Equirectangular), ProjectionParams::default());
         assert_eq!(instances.len(), 1, "a single copy; the shader wraps it to the camera");
         let c = instances[0].center;
         assert!((c[0] - -1.2).abs() < 1e-5 && (c[1] - 0.3).abs() < 1e-6 && c[2] == 0.0);
@@ -492,13 +493,11 @@ mod tests {
         s.set_points(vec![
             Point {
                 pos: a,
-                color: VERTEX_COLOR,
                 radius: VERTEX_RADIUS,
                 tag: 10,
             },
             Point {
                 pos: c,
-                color: VERTEX_COLOR,
                 radius: VERTEX_RADIUS,
                 tag: 12,
             },

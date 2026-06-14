@@ -647,6 +647,7 @@ impl eframe::App for GlobeTilerApp {
                 let mut renderer = self.render_state.renderer.write();
                 if let Some(bruhl) = renderer.callback_resources.get_mut::<Bruhl>() {
                     bruhl.set_scene(self.editor.scene());
+                    bruhl.set_point_overrides(self.editor.point_overrides()); //idempotent; only re-resolves colours when they actually change
                     bruhl.set_viewport(self.viewport);
                     bruhl.set_epsilon(self.editor.graph.epsilon());
                     bruhl.set_background(background);

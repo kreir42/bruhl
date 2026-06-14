@@ -6,6 +6,7 @@ use crate::{
 use bruhl::{Scene, SceneIndex, antipodal};
 use glam::DVec3;
 use slotmap::{Key, KeyData};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -56,13 +57,14 @@ struct MoveDrag {
 pub struct Editor {
     pub graph: Graph,
     pub tool: Tool,
-    pub always_cascade: bool,          //remove tool option: if true, never bridge a degree-2 vertex, always cascade
-    pub selected_face: Option<FaceId>, //label tool: the face the user last picked
-    add_prev: Option<VertexId>,        //add tool's previous vertex: None = first-placement, Some = chaining
-    move_drag: Option<MoveDrag>,       //move tool: Some only while a vertex drag is in progress
-    geometry_dirty: bool,              //set whenever the geometry changed; drained by sync into the baked scene
+    pub always_cascade: bool,                //remove tool option: if true, never bridge a degree-2 vertex, always cascade
+    pub selected_face: Option<FaceId>,       //label tool: the face the user last picked
+    add_prev: Option<VertexId>,              //add tool's previous vertex: None = first-placement, Some = chaining
+    move_drag: Option<MoveDrag>,             //move tool: Some only while a vertex drag is in progress
+    geometry_dirty: bool,                    //set whenever the geometry changed; drained by sync into the baked scene
     scene: Arc<Scene>, //bruhl's baked runtime model, re-projected from the graph after every edit. Arc so the editor and the resident Bruhl share one copy
     scene_index: SceneIndex, //spatial index over the baked scene (vertex/edge tags), rebuilt with it; cursor picking queries this
+    point_overrides: HashMap<u64, [f32; 4]>, //per-tag vertex colours (derived vertices), re-derived with the scene; pushed to Bruhl::set_point_overrides
 }
 
 impl Default for Editor {
@@ -98,6 +100,7 @@ impl Editor {
             geometry_dirty: true,
             scene: Arc::new(Scene::new()),
             scene_index: SceneIndex::default(),
+            point_overrides: HashMap::new(),
         };
         ed.sync();
         ed
@@ -112,13 +115,18 @@ impl Editor {
         if !std::mem::take(&mut self.geometry_dirty) {
             return;
         }
-        project(&self.graph, Arc::make_mut(&mut self.scene));
+        self.point_overrides = project(&self.graph, Arc::make_mut(&mut self.scene));
         self.scene_index = SceneIndex::build(&self.scene);
     }
 
     //the baked runtime scene, cloned cheaply for the per-frame render callback
     pub fn scene(&self) -> Arc<Scene> {
         self.scene.clone()
+    }
+
+    //per-tag vertex colour overrides for the current scene; pushed to Bruhl alongside the scene
+    pub fn point_overrides(&self) -> HashMap<u64, [f32; 4]> {
+        self.point_overrides.clone()
     }
 
     //map a baked feature tag back to the graph id it was projected from

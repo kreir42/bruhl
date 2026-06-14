@@ -1,15 +1,35 @@
 use crate::{
     render::{
         ArcRenderResources, BackgroundFrame, BackgroundRenderResources, FacesFrame, FacesRenderResources, GlobeRenderResources,
-        GraticuleRenderResources, OverlayArc, OverlayPoint, ProjectionParams, VertexRenderResources, View, Viewport, arcs::push_arc,
-        default_light_dir, vertices::push_instances,
+        GraticuleRenderResources, OverlayArc, OverlayPoint, ProjectionParams, VertexRenderResources, View, Viewport,
+        arcs::{ArcVertex, EDGE_COLOR, push_arc},
+        default_light_dir,
+        vertices::{VERTEX_COLOR, VertexInstance, push_instances},
     },
-    scene::Scene,
+    scene::{ColorSpan, Scene},
 };
 use glam::{Mat4, Vec2, Vec3};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 pub const DEFAULT_EPSILON: f64 = 1e-3; //default minimum feature size; the embedder overrides it via set_epsilon to match its own topology tolerance; TODO max/min limits
+const DEFAULT_BACKGROUND: [f32; 4] = [0.22, 0.38, 0.62, 1.0]; //the default surface colour of the unlit globe/map; matches the former hard-coded globe.wgsl base
+
+//Bruhl's default feature colours; a feature uses its default unless the embedder overrides it by tag
+struct Colors {
+    background: [f32; 4], //the globe/flat-map surface
+    point: [f32; 4],      //vertices with no per-tag override
+    arc: [f32; 4],        //edges with no per-tag override
+}
+
+impl Default for Colors {
+    fn default() -> Self {
+        Self {
+            background: DEFAULT_BACKGROUND,
+            point: VERTEX_COLOR,
+            arc: EDGE_COLOR,
+        }
+    }
+}
 
 //camera-derived uniforms shared across passes for one frame, built once by Bruhl from the active view's camera and handed to every pass
 pub(crate) struct CameraFrame {
@@ -68,6 +88,16 @@ pub struct Bruhl {
     epsilon: f64,                                      //minimum feature size, the single tolerance derived values come from
     graticule_color: Option<[f32; 4]>,                 //the line colour; None hides the graticule
     last_built: Option<(u64, View, ProjectionParams)>, //(scene revision, view, projection params) the retained buffers were last tessellated for; a change re-bakes them
+    //appearance: defaults + per-tag overrides. resolving colour is decoupled from tessellating geometry, so a recolour never re-bakes the static buffers
+    colors: Colors,
+    point_overrides: HashMap<u64, [f32; 4]>, //vertex tag -> colour, overriding colors.point
+    arc_overrides: HashMap<u64, [f32; 4]>,   //edge tag -> colour, overriding colors.arc
+    color_dirty: bool,                       //a default/override changed; the static colour buffers need re-resolving (but not re-tessellating)
+    //cached tessellated geometry with placeholder colours, plus the per-feature spans the recolour pass writes into. rebuilt only when last_built changes
+    arc_verts: Vec<ArcVertex>,
+    arc_spans: Vec<ColorSpan>,
+    point_insts: Vec<VertexInstance>,
+    point_spans: Vec<ColorSpan>,
     arc_static_count: u32,
     vertex_static_count: u32,
     //per-frame transient counts carried from prepare to paint
@@ -92,6 +122,14 @@ impl Bruhl {
             epsilon: DEFAULT_EPSILON,
             graticule_color: None,
             last_built: None,
+            colors: Colors::default(),
+            point_overrides: HashMap::new(),
+            arc_overrides: HashMap::new(),
+            color_dirty: true,
+            arc_verts: Vec::new(),
+            arc_spans: Vec::new(),
+            point_insts: Vec::new(),
+            point_spans: Vec::new(),
             arc_static_count: 0,
             vertex_static_count: 0,
             arc_dynamic_count: 0,
@@ -135,6 +173,52 @@ impl Bruhl {
         self.graticule_color = color;
     }
 
+    //the unlit globe/flat-map surface colour. pushed to the globe pass every frame, so no rebuild is needed
+    pub fn set_background_color(&mut self, color: [f32; 4]) {
+        self.colors.background = color;
+    }
+
+    //the default colour for vertices/edges that carry no per-tag override
+    pub fn set_point_color(&mut self, color: [f32; 4]) {
+        self.colors.point = color;
+        self.color_dirty = true;
+    }
+
+    pub fn set_arc_color(&mut self, color: [f32; 4]) {
+        self.colors.arc = color;
+        self.color_dirty = true;
+    }
+
+    //replace the per-tag colour overrides wholesale (the embedder rebuilds these alongside the scene). idempotent: a no-op replacement does not trigger a recolour, so this is safe to call every frame
+    pub fn set_point_overrides(&mut self, overrides: HashMap<u64, [f32; 4]>) {
+        if self.point_overrides != overrides {
+            self.point_overrides = overrides;
+            self.color_dirty = true;
+        }
+    }
+    pub fn set_arc_overrides(&mut self, overrides: HashMap<u64, [f32; 4]>) {
+        if self.arc_overrides != overrides {
+            self.arc_overrides = overrides;
+            self.color_dirty = true;
+        }
+    }
+
+    //resolve every static feature's colour (override, else default) into the cached geometry, in place. walks the per-feature spans, so it never re-tessellates
+    fn apply_colors(&mut self) {
+        for &(tag, start, len) in &self.arc_spans {
+            let c = self.arc_overrides.get(&tag).copied().unwrap_or(self.colors.arc);
+            for v in &mut self.arc_verts[start..start + len] {
+                v.color = c;
+            }
+        }
+        for &(tag, start, len) in &self.point_spans {
+            let c = self.point_overrides.get(&tag).copied().unwrap_or(self.colors.point);
+            for inst in &mut self.point_insts[start..start + len] {
+                inst.color = c;
+            }
+        }
+    }
+
     //upload the retained state plus this frame's ephemeral overlays; call before paint. re-tessellates the retained scene only when it (or the view/params) changed. viewport_px is the render target size in physical pixels. the overlays are world-space arcs/points; bruhl tessellates and projects them for the active view
     pub fn prepare(
         &mut self,
@@ -152,17 +236,23 @@ impl Bruhl {
         let params = self.viewport.flat.params;
         let view = self.viewport.view;
         let cam = CameraFrame::build(&self.viewport, aspect, viewport_px);
+        //re-tessellate only on a geometry/view/params change; recolour (cheap, no densify) on that or any colour change
         let key = (self.scene.revision(), self.viewport.view, params);
-        if self.last_built != Some(key) {
-            let arcs = self.scene.tessellate_arcs(self.viewport.view, params);
-            let points = self.scene.tessellate_points(self.viewport.view, params);
-            self.arcs.upload_static(queue, &arcs);
-            self.vertices.upload_static(queue, &points);
-            self.arc_static_count = arcs.len() as u32;
-            self.vertex_static_count = points.len() as u32;
+        let geometry_changed = self.last_built != Some(key);
+        if geometry_changed {
+            (self.arc_verts, self.arc_spans) = self.scene.tessellate_arcs(self.viewport.view, params);
+            (self.point_insts, self.point_spans) = self.scene.tessellate_points(self.viewport.view, params);
+            self.arc_static_count = self.arc_verts.len() as u32;
+            self.vertex_static_count = self.point_insts.len() as u32;
             self.last_built = Some(key);
         }
-        self.globe.prepare(queue, &cam);
+        if geometry_changed || self.color_dirty {
+            self.apply_colors();
+            self.arcs.upload_static(queue, &self.arc_verts);
+            self.vertices.upload_static(queue, &self.point_insts);
+            self.color_dirty = false;
+        }
+        self.globe.prepare(queue, &cam, self.colors.background);
         if let Some(bg) = &self.background_frame {
             self.background.prepare(device, queue, &cam, bg);
         }
