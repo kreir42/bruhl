@@ -1,9 +1,8 @@
-use crate::topo::graph::{EdgeId, FaceId, Graph, VertexId, VertexKind};
+use crate::topo::graph::{EdgeId, Graph, VertexId, VertexKind};
 use bruhl::{
-    Edge, Point, ProjectionParams, Scene, View,
+    Point, PolyArea, ProjectionParams, Scene, TopoEdge, View,
     render::{
-        arcs::{ArcVertex, EDGE_COLOR, EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR, push_arc},
-        faces::{MAX_CYCLES, MAX_POINTS},
+        arcs::{ArcVertex, EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR, push_arc},
         vertices::{
             GHOST_VERTEX_COLOR, GHOST_VERTEX_INVALID_COLOR, VERTEX_COLOR, VERTEX_DERIVED_COLOR, VERTEX_HIGHLIGHT_RADIUS, VERTEX_HOVER_COLOR,
             VERTEX_RADIUS, VertexInstance, push_instances,
@@ -12,20 +11,50 @@ use bruhl::{
 };
 use glam::DVec3;
 use slotmap::Key;
+use std::collections::HashMap;
 
-//project the graph's retained geometry into the bruhl scene: one edge per graph edge, one point per vertex
-//view-independent (positions are unit vectors, bruhl bakes the flat map-space at tessellation time). the tag carries the graph id so a future picking query can map a hit back to the topology
+//turn the DCEL into bruhl's runtime model: shared vertices + TopoEdges + one PolyArea per face, plus one Point per vertex. picking indexes the points and topo edges
+//tags carry the graph ids so a picking query maps a hit back to the topology
 pub fn project(graph: &Graph, scene: &mut Scene) {
-    let edges = graph
+    //stable index for every vertex/edge, so cycles can reference them positionally
+    let vertex_idx: HashMap<VertexId, u32> = graph.vertices.keys().enumerate().map(|(i, v)| (v, i as u32)).collect();
+    let edge_idx: HashMap<EdgeId, u32> = graph.edges.keys().enumerate().map(|(i, e)| (e, i as u32)).collect();
+    let vertices: Vec<DVec3> = graph.vertices.keys().map(|v| graph.vertex_position(v)).collect();
+    let topo_edges: Vec<TopoEdge> = graph
         .edges
         .keys()
         .map(|e| {
             let (v0, v1) = graph.edge_vertices(e);
-            Edge {
-                a: graph.vertex_position(v0),
-                b: graph.vertex_position(v1),
-                color: EDGE_COLOR,
+            TopoEdge {
+                v0: vertex_idx[&v0],
+                v1: vertex_idx[&v1],
                 tag: e.data().as_ffi(),
+            }
+        })
+        .collect();
+    //each face's boundary cycles, oriented straight from the half-edges (interior on the left). a half-edge equal to its edge's second stored half-edge runs against the TopoEdge's v0->v1 sense, so it is reversed
+    let polyareas: Vec<PolyArea> = graph
+        .faces
+        .iter()
+        .map(|(f, face)| {
+            let cycles = face
+                .boundaries
+                .iter()
+                .map(|&start| {
+                    graph
+                        .collect_cycle(start)
+                        .into_iter()
+                        .map(|h| {
+                            let e = graph.half_edges[h].edge;
+                            let reversed = graph.edges[e].half_edges[1] == h;
+                            (edge_idx[&e], reversed)
+                        })
+                        .collect()
+                })
+                .collect();
+            PolyArea {
+                cycles,
+                tag: f.data().as_ffi(),
             }
         })
         .collect();
@@ -45,7 +74,7 @@ pub fn project(graph: &Graph, scene: &mut Scene) {
             }
         })
         .collect();
-    scene.set_edges(edges);
+    scene.set_topology(vertices, topo_edges, polyareas);
     scene.set_points(points);
 }
 
@@ -174,7 +203,7 @@ mod project_tests {
     use bruhl::sphere::primitives::lat_lon_to_unit;
 
     #[test]
-    fn project_yields_one_edge_per_edge_and_one_point_per_vertex_with_graph_tags() {
+    fn project_bakes_one_topo_edge_per_edge_and_one_point_per_vertex_with_graph_tags() {
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
         let b = g.add_vertex(lat_lon_to_unit(0.1, 0.1));
@@ -182,43 +211,46 @@ mod project_tests {
         let mut scene = Scene::new();
         project(&g, &mut scene);
         assert_eq!(scene.points().len(), 2);
-        assert_eq!(scene.edges().len(), 1);
+        assert_eq!(scene.topo_edges().len(), 1, "borders bake into the topology, not independent edges");
+        assert!(scene.edges().is_empty(), "no independent edges are emitted");
         assert!(scene.points().iter().all(|p| p.color == VERTEX_COLOR && p.radius == VERTEX_RADIUS));
-        assert!(scene.edges().iter().all(|edge| edge.color == EDGE_COLOR));
-        //tags round-trip the graph ids so a future picking query can map a hit back to the topology
-        assert_eq!(scene.edges()[0].tag, e.data().as_ffi());
+        //the topo edge endpoints index real vertex positions, and tags round-trip the graph ids so a picking query maps a hit back to the topology
+        let te = scene.topo_edges()[0];
+        assert_eq!(te.tag, e.data().as_ffi());
+        assert!(
+            (scene.vertices()[te.v0 as usize] - g.vertex_position(a)).length() < 1e-9
+                || (scene.vertices()[te.v0 as usize] - g.vertex_position(b)).length() < 1e-9
+        );
         let mut tags: Vec<u64> = scene.points().iter().map(|p| p.tag).collect();
         tags.sort_unstable();
         let mut want = vec![a.data().as_ffi(), b.data().as_ffi()];
         want.sort_unstable();
         assert_eq!(tags, want);
     }
-}
 
-pub mod faces {
-    use super::*;
-
-    //flatten the selected face's boundary cycles into the (points, cycles) the shader consumes, plus whether a face is actually selected
-    pub fn build_highlight(graph: &Graph, selected: Option<FaceId>) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, bool) {
-        let mut points: Vec<[f32; 4]> = Vec::new();
-        let mut cycles: Vec<[u32; 2]> = Vec::new();
-        let Some(f) = selected else {
-            return (points, cycles, false);
-        };
-        if !graph.faces.contains_key(f) {
-            return (points, cycles, false); //stale id after an edit (faces are regenerated by detect_faces); TODO? debug_assert?
-        }
-        for ring in graph.face_rings(f) {
-            if cycles.len() >= MAX_CYCLES || points.len() + ring.len() > MAX_POINTS {
-                tracing::warn!("face highlight exceeds buffer capacity ({MAX_CYCLES} cycles / {MAX_POINTS} points); truncating");
-                break;
-            }
-            let start = points.len() as u32;
-            for p in &ring {
-                points.push([p.x as f32, p.y as f32, p.z as f32, 0.0]);
-            }
-            cycles.push([start, ring.len() as u32]);
-        }
-        (points, cycles, true)
+    #[test]
+    fn project_bakes_a_closed_triangle_into_two_polyareas_the_picked_face_highlights() {
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.1, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(-0.05, -0.05));
+        let c = g.add_vertex(lat_lon_to_unit(-0.05, 0.05));
+        g.add_edge(a, b).unwrap();
+        g.add_edge(b, c).unwrap();
+        g.add_edge(c, a).unwrap();
+        let mut scene = Scene::new();
+        project(&g, &mut scene);
+        assert_eq!(scene.polyareas().len(), 2, "a closed triangle splits the sphere into inside and outside");
+        //the baked PolyArea the editor would pick agrees with the DCEL face_at, and highlights through bruhl
+        let inside = lat_lon_to_unit(0.0, 0.0);
+        let fid = g.face_at(inside);
+        let tag = fid.data().as_ffi();
+        assert_eq!(
+            scene.polyarea_at(inside, g.probe_offset()),
+            Some(tag),
+            "bruhl picks the same face the DCEL does"
+        );
+        let (points, cycles) = scene.face_highlight(tag).expect("the picked polyarea highlights");
+        assert_eq!(cycles.len(), 1, "the interior face has one boundary cycle");
+        assert_eq!(points.len(), 3, "of three vertices");
     }
 }

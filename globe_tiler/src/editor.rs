@@ -1,10 +1,12 @@
 use crate::{
-    input::{SnapTarget, pick_vertex, resolve_snap},
-    sphere::index::EdgeIndex,
+    input::SnapTarget,
+    scene::project,
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
-use bruhl::sphere::primitives::antipodal;
+use bruhl::{Scene, SceneIndex, sphere::primitives::antipodal};
 use glam::DVec3;
+use slotmap::{Key, KeyData};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tool {
@@ -53,13 +55,14 @@ struct MoveDrag {
 
 pub struct Editor {
     pub graph: Graph,
-    pub edge_index: EdgeIndex,
     pub tool: Tool,
     pub always_cascade: bool,          //remove tool option: if true, never bridge a degree-2 vertex, always cascade
     pub selected_face: Option<FaceId>, //label tool: the face the user last picked
     add_prev: Option<VertexId>,        //add tool's previous vertex: None = first-placement, Some = chaining
     move_drag: Option<MoveDrag>,       //move tool: Some only while a vertex drag is in progress
-    geometry_dirty: bool,              //set whenever the rendered geometry changed
+    geometry_dirty: bool,              //set whenever the geometry changed; drained by sync into the baked scene
+    scene: Arc<Scene>, //bruhl's baked runtime model, re-projected from the graph after every edit. Arc so the per-frame FrameData stays 'static for the egui callback
+    scene_index: SceneIndex, //spatial index over the baked scene (vertex/edge tags), rebuilt with it; cursor picking queries this
 }
 
 impl Default for Editor {
@@ -75,44 +78,73 @@ impl Editor {
 
     //construct an editor over a fresh map with a chosen minimum feature size
     pub fn with_epsilon(epsilon: f64) -> Self {
-        let graph = Graph::with_epsilon(epsilon);
-        let mut edge_index = EdgeIndex::new();
-        edge_index.rebuild(&graph);
-        Self {
-            graph,
-            edge_index,
-            tool: Tool::Add,
-            always_cascade: false,
-            selected_face: None,
-            add_prev: None,
-            move_drag: None,
-            geometry_dirty: true,
-        }
+        Self::over(Graph::with_epsilon(epsilon))
     }
 
-    //construct an editor over a graph loaded from a project file (io::load rebuilds its vertex index): rebuild the edge index, reset tool/selection state, and mark geometry dirty so the renderer rebuilds
+    //construct an editor over a graph loaded from a project file (io::load rebuilds the graph's own vertex index), resetting tool/selection state and baking the initial scene
     pub fn from_project(graph: Graph) -> Self {
-        let mut edge_index = EdgeIndex::new();
-        edge_index.rebuild(&graph);
-        Self {
+        Self::over(graph)
+    }
+
+    //shared constructor: bake the initial scene + index so picking and rendering work before the first edit
+    fn over(graph: Graph) -> Self {
+        let mut ed = Self {
             graph,
-            edge_index,
             tool: Tool::Add,
             always_cascade: false,
             selected_face: None,
             add_prev: None,
             move_drag: None,
             geometry_dirty: true,
-        }
+            scene: Arc::new(Scene::new()),
+            scene_index: SceneIndex::default(),
+        };
+        ed.sync();
+        ed
     }
 
     pub fn add_previous(&self) -> Option<VertexId> {
         self.add_prev
     }
 
-    //return and reset the dirty flag. true means the renderer should rebuild its static geometry buffers
-    pub fn take_geometry_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.geometry_dirty)
+    //re-bake the graph into the runtime scene and its spatial index, if an edit changed the geometry. called at the end of every edit, so the scene the renderer and cursor picking read is always current
+    fn sync(&mut self) {
+        if !std::mem::take(&mut self.geometry_dirty) {
+            return;
+        }
+        project(&self.graph, Arc::make_mut(&mut self.scene));
+        self.scene_index = SceneIndex::build(&self.scene);
+    }
+
+    //the baked runtime scene, cloned cheaply for the per-frame render callback
+    pub fn scene(&self) -> Arc<Scene> {
+        self.scene.clone()
+    }
+
+    //map a baked feature tag back to the graph id it was projected from
+    fn vertex_from_tag(tag: u64) -> VertexId {
+        VertexId::from(KeyData::from_ffi(tag))
+    }
+
+    //resolve what the cursor at point snaps to, vertex > edge > empty, querying the baked spatial index and mapping tags back to graph ids. the snap *policy* (priority, the move-tool exclusions below) is the editor's; the geometry is bruhl's
+    pub fn resolve_snap(&self, point: DVec3, snap_radius: f64) -> SnapTarget {
+        if let Some(v) = self.pick_vertex(point, snap_radius) {
+            return SnapTarget::Vertex(v);
+        }
+        if let Some((tag, on_arc)) = self.scene_index.nearest_edge(point, snap_radius) {
+            return SnapTarget::Edge {
+                id: EdgeId::from(KeyData::from_ffi(tag)),
+                point: on_arc,
+            };
+        }
+        SnapTarget::Empty(point)
+    }
+
+    //nearest vertex within snap_radius of point, via the baked index
+    fn pick_vertex(&self, point: DVec3, snap_radius: f64) -> Option<VertexId> {
+        self.scene_index
+            .nearest_vertex(point, snap_radius)
+            .map(|(tag, _)| Self::vertex_from_tag(tag))
     }
 
     //switch tools. leaving Add ends any in-progress chain; leaving Move cancels any in-progress drag
@@ -132,7 +164,7 @@ impl Editor {
         self.move_drag = None;
     }
 
-    //a left-click resolved to a snap target, dispatched by the active tool
+    //a left-click resolved to a snap target, dispatched by the active tool, then the scene is re-baked if the edit changed the geometry
     pub fn on_click(&mut self, snap: SnapTarget) {
         match self.tool {
             Tool::Add => self.add_click(snap),
@@ -140,16 +172,28 @@ impl Editor {
             Tool::Move => {}
             Tool::Label => self.label_click(snap),
         }
+        self.sync();
     }
 
-    //label tool: pick the face under the cursor. snapping is disabled for this tool, so the target is the raw sphere point. the Vertex/Edge arms are defensive and use the snapped position
+    //label tool: pick the face under the cursor through the baked topology (bruhl's polyarea_at, the same membership test the highlight uses). snapping is disabled for this tool, so the target is the raw sphere point. the Vertex/Edge arms are defensive and use the snapped position
     fn label_click(&mut self, snap: SnapTarget) {
         let p = match snap {
             SnapTarget::Empty(p) => p,
             SnapTarget::Edge { point, .. } => point,
             SnapTarget::Vertex(v) => self.graph.vertex_position(v),
         };
-        self.selected_face = Some(self.graph.face_at(p));
+        self.selected_face = self
+            .scene
+            .polyarea_at(p, self.graph.probe_offset())
+            .map(|tag| FaceId::from(KeyData::from_ffi(tag)));
+    }
+
+    //the (points, cycles, selected) the faces pass draws for the picked face, expanded from the baked polyarea. selected is false with no pick or a stale selection
+    pub fn selected_face_highlight(&self) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, bool) {
+        match self.selected_face.and_then(|f| self.scene.face_highlight(f.data().as_ffi())) {
+            Some((points, cycles)) => (points, cycles, true),
+            None => (Vec::new(), Vec::new(), false),
+        }
     }
 
     //the selected face's label name, or None when no face is selected or the selected face is unlabeled
@@ -320,7 +364,7 @@ impl Editor {
 
     //the vertex a move drag starting under the cursor would grab
     pub fn move_hover_candidate(&self, point: DVec3, snap_radius: f64) -> Option<VertexId> {
-        pick_vertex(self.graph.vertex_index(), point, snap_radius)
+        self.pick_vertex(point, snap_radius)
     }
 
     //begin dragging v: capture its real edges (walking through derived crossings)
@@ -339,7 +383,7 @@ impl Editor {
         if disable_snap {
             return SnapTarget::Empty(point);
         }
-        let snap = resolve_snap(&self.graph, &self.edge_index, point, snap_radius);
+        let snap = self.resolve_snap(point, snap_radius);
         let Some(md) = &self.move_drag else { return snap };
         match snap {
             SnapTarget::Vertex(u) if md.own_crossings.contains(&u) => SnapTarget::Empty(point),
@@ -389,8 +433,14 @@ impl Editor {
         })
     }
 
-    //commit the drag on release: detach the dragged vertex's real edges, collapse the crossings they leave behind, place/merge/split at the destination, and reconnect to the former real neighbors, then clears the drag state
+    //commit the drag on release, then re-bake the scene
     pub fn commit_move(&mut self, snap: SnapTarget, snap_radius: f64) {
+        self.commit_move_impl(snap, snap_radius);
+        self.sync();
+    }
+
+    //detach the dragged vertex's real edges, collapse the crossings they leave behind, place/merge/split at the destination, and reconnect to the former real neighbors, then clear the drag state
+    fn commit_move_impl(&mut self, snap: SnapTarget, snap_radius: f64) {
         let Some(md) = self.move_drag.take() else {
             return;
         };
@@ -402,10 +452,6 @@ impl Editor {
         if let SnapTarget::Empty(p) = snap
             && self.graph.try_move_vertex(v, p)
         {
-            for &e in &md.own_subedges {
-                self.edge_index.remove(e);
-                self.edge_index.insert(&self.graph, e);
-            }
             self.geometry_dirty = true;
             return;
         }
@@ -444,7 +490,7 @@ impl Editor {
                 self.graph.promote_vertex(u); //a derived target is promoted first
                 u
             }
-            Target::SplitAt(pt) => match self.edge_index.pick(&self.graph, pt, snap_radius) {
+            Target::SplitAt(pt) => match self.graph.pick_edge(pt, snap_radius) {
                 Some((e, on_arc)) => self.graph.split_edge(e, on_arc).unwrap_or_else(|_| self.graph.add_vertex(pt)),
                 None => self.graph.add_vertex(pt), //the edge vanished in the collapse: just drop a vertex
             },
@@ -459,18 +505,12 @@ impl Editor {
         self.selected_face = None; //face ids bordering the edit are regenerated
     }
 
-    //drain the graph's pending change set and apply it to the edge index (the graph keeps its own vertex index in sync), marking geometry dirty if anything changed
+    //drain the graph's pending change set, marking geometry dirty if anything changed (sync re-bakes the whole scene + index, so no per-edge index bookkeeping is needed here). the graph keeps its own vertex index in sync internally
     fn apply_change(&mut self) {
         let change = self.graph.take_change();
         if change.vertices_added.is_empty() && change.vertices_removed.is_empty() && change.edges_added.is_empty() && change.edges_removed.is_empty()
         {
             return;
-        }
-        for e in change.edges_removed {
-            self.edge_index.remove(e);
-        }
-        for e in change.edges_added {
-            self.edge_index.insert(&self.graph, e);
         }
         self.geometry_dirty = true;
     }
@@ -504,12 +544,12 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{input::resolve_snap, topo::graph::VertexKind};
+    use crate::topo::graph::VertexKind;
     use bruhl::sphere::primitives::lat_lon_to_unit;
 
-    //helper: resolve a click at a sphere point through the editor's own indices
+    //helper: resolve a click at a sphere point through the editor's baked spatial index (kept current by every edit)
     fn snap_at(ed: &Editor, p: DVec3) -> SnapTarget {
-        resolve_snap(&ed.graph, &ed.edge_index, p, 0.04)
+        ed.resolve_snap(p, 0.04)
     }
 
     //helper: count the derived vertices currently in the graph
@@ -867,7 +907,11 @@ mod tests {
         ed.commit_move(SnapTarget::Empty(dest), 0.04);
         assert_eq!(ed.graph.vertices.len(), 7, "p, q, n0, n1, moved target, and two crossings");
         assert_eq!(ed.graph.edges.len(), 7, "p-q split into three plus two arms split into two each");
-        assert_eq!(ed.edge_index.len(), ed.graph.edges.len(), "edge index matches the live edge set");
+        assert_eq!(
+            ed.scene().topo_edges().len(),
+            ed.graph.edges.len(),
+            "the baked topology matches the live edge set"
+        );
     }
 
     #[test]

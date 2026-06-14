@@ -250,6 +250,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "image",
+ "kiddo",
  "naga",
  "pollster",
  "serde",

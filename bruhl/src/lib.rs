@@ -10,4 +10,4 @@ pub use render::{
     ArcVertex, ArcsFrame, BackgroundFrame, Camera, Camera2D, DecodedImage, FacesFrame, GlobeFrame, GraticuleFrame, Projection, ProjectionParams,
     VertexFrame, VertexInstance, View, default_light_dir, mercator_max_lat,
 };
-pub use scene::{Edge, Point, PolyArea, Scene, TopoEdge};
+pub use scene::{Edge, Point, PolyArea, Scene, SceneIndex, TopoEdge};

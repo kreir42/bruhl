@@ -1,17 +1,17 @@
 use crate::{
     editor::{Editor, Tool},
-    input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, ViewRef, cursor_to_surface, pixel_radius_to_rad, resolve_snap},
+    input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, ViewRef, cursor_to_surface, pixel_radius_to_rad},
     io::{
         export::{GeoJsonExportOptions, export_geojson},
         project::{self, BackgroundConfig, BackgroundImage},
     },
-    scene::{arcs, faces, project, vertices},
+    scene::{arcs, vertices},
     ui,
     ui::MenuAction,
 };
 use bruhl::{
     ArcsFrame, BackgroundFrame, Camera, Camera2D, CameraFrame, DecodedImage, FacesFrame, FrameData, GlobeFrame, GraticuleFrame, Map, Projection,
-    Scene, VertexFrame, View, mercator_max_lat,
+    VertexFrame, View, mercator_max_lat,
     render::{MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT},
     sphere::primitives::unit_to_lat_lon,
 };
@@ -94,7 +94,6 @@ pub struct GlobeTilerApp {
     show_background: bool,        //when false (or no image), only the plain shaded globe is drawn
     max_texture_size: u32,        //device's max 2D texture dimension; images larger than this are rejected
     error_dialog: Option<String>, //a message shown in an error modal
-    scene: Arc<Scene>, //bruhl's retained geometry; re-projected from the graph on edit. Arc so the per-frame FrameData stays 'static for the egui callback
 }
 
 //decode an embedded image file into RGBA8 for upload. reads the header first and rejects anything larger than max_texture_size on either axis
@@ -141,7 +140,6 @@ impl GlobeTilerApp {
             show_background: true,
             max_texture_size,
             error_dialog: None,
-            scene: Arc::new(Scene::new()),
         }
     }
 
@@ -170,7 +168,7 @@ impl GlobeTilerApp {
             (Tool::Move, DragKind::MoveVertex) => Some(self.editor.move_destination_snap(hit.point, ctrl, snap_radius)), //dragging a vertex: snap the destination (vertex > edge), excluding the vertex's own geometry; Ctrl disables
             (Tool::Move, _) => self.editor.move_hover_candidate(hit.point, snap_radius).map(SnapTarget::Vertex), //hovering in Move mode: only vertices are draggable, so highlight the nearest vertex (if any)
             _ if (tool == Tool::Add && ctrl) || tool == Tool::Label => Some(SnapTarget::Empty(hit.point)), //Add suppresses snapping while Ctrl is held; Label always picks the raw point
-            _ => Some(resolve_snap(&self.editor.graph, &self.editor.edge_index, hit.point, snap_radius)),
+            _ => Some(self.editor.resolve_snap(hit.point, snap_radius)),
         }
     }
 
@@ -645,11 +643,8 @@ impl eframe::App for GlobeTilerApp {
                     .map_or((None, Vec::new()), |p| (p.ghost_vertex.map(|v| (v, p.vertex_valid)), p.ghost_arcs)),
                 _ => (None, Vec::new()),
             };
-            //re-project the graph into bruhl's retained scene when the topology changed. bruhl re-tessellates on its own when the view/projection params move
-            if self.editor.take_geometry_dirty() {
-                project(&self.editor.graph, Arc::make_mut(&mut self.scene));
-            }
-            let (face_points, face_cycles, face_selected) = faces::build_highlight(&self.editor.graph, self.editor.selected_face);
+            //the editor keeps the baked scene current after every edit; bruhl re-tessellates on its own when the view/projection params move
+            let (face_points, face_cycles, face_selected) = self.editor.selected_face_highlight();
             let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs, self.view, self.camera_2d.params);
             let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex, self.view, self.camera_2d.params);
             //camera-derived shared uniforms, computed once by bruhl for every pass this frame
@@ -699,7 +694,7 @@ impl eframe::App for GlobeTilerApp {
             });
             //one callback: bruhl draws the globe, then background, faces, graticule, edges and vertex sprites in that order
             let frame = FrameData {
-                scene: self.scene.clone(),
+                scene: self.editor.scene(),
                 view: self.view,
                 params: self.camera_2d.params,
                 globe: GlobeFrame {

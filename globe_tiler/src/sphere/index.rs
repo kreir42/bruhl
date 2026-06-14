@@ -1,5 +1,5 @@
-use crate::topo::graph::{EdgeId, Graph, VertexId};
-use bruhl::sphere::primitives::{antipodal, nearest_point_on_arc, slerp, spherical_distance};
+use crate::topo::graph::{Graph, VertexId};
+use bruhl::sphere::primitives::{antipodal, slerp, spherical_distance};
 use glam::DVec3;
 use kiddo::{KdTree, SquaredEuclidean};
 use slotmap::{Key, KeyData};
@@ -142,99 +142,6 @@ impl VertexIndex {
     }
 }
 
-const EDGE_LONG_ARC_RAD: f64 = 0.3; //arcs longer than this also index quarter points
-const EDGE_QUERY_MARGIN_RAD: f64 = 0.2; //candidate-search radius beyond the snap radius
-
-//k-d tree over edge sample points (midpoint, plus quarter points for long arcs), used to narrow edge picks to a few candidates that are then refined exactly against the arc
-//kept in sync with the graph incrementally; each edge's sample points are remembered so a single edge can be removed without a rescan
-#[derive(Default)]
-pub struct EdgeIndex {
-    tree: KdTree<f64, 3>,
-    samples: HashMap<EdgeId, Vec<[f64; 3]>>,
-}
-
-impl EdgeIndex {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn len(&self) -> usize {
-        self.samples.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.tree = KdTree::new();
-        self.samples.clear();
-    }
-
-    //rebuild the index from scratch over every graph edge
-    pub fn rebuild(&mut self, graph: &Graph) {
-        self.clear();
-        for e in graph.edges.keys() {
-            self.insert(graph, e);
-        }
-    }
-
-    //index edge e: its arc midpoint, plus quarter points for long arcs so a pick away from the midpoint still finds it
-    pub fn insert(&mut self, graph: &Graph, e: EdgeId) {
-        let (v0, v1) = graph.edge_vertices(e);
-        let a = graph.vertex_position(v0);
-        let b = graph.vertex_position(v1);
-        let mid = (a + b).normalize();
-        let mut pts = vec![[mid.x, mid.y, mid.z]];
-        if spherical_distance(a, b) > EDGE_LONG_ARC_RAD {
-            for q in [(a + mid).normalize(), (mid + b).normalize()] {
-                pts.push([q.x, q.y, q.z]);
-            }
-        }
-        debug_assert!(!self.samples.contains_key(&e), "edge already indexed");
-        let ffi = e.data().as_ffi();
-        for p in &pts {
-            self.tree.add(p, ffi);
-        }
-        self.samples.insert(e, pts);
-    }
-
-    //drop an edge from the index
-    pub fn remove(&mut self, e: EdgeId) {
-        if let Some(pts) = self.samples.remove(&e) {
-            let ffi = e.data().as_ffi();
-            for p in &pts {
-                self.tree.remove(p, ffi);
-            }
-        }
-    }
-
-    //return nearest edge to point within snap_radius radians, with the exact nearest point on its arc
-    pub fn pick(&self, graph: &Graph, point: DVec3, snap_radius: f64) -> Option<(EdgeId, DVec3)> {
-        if self.tree.size() == 0 {
-            return None;
-        }
-        let chord_sq = chord_sq_for_angle((snap_radius + EDGE_QUERY_MARGIN_RAD).min(PI));
-        let mut seen: HashSet<u64> = HashSet::new();
-        let mut best: Option<(EdgeId, DVec3, f64)> = None;
-        for nn in self.tree.within::<SquaredEuclidean>(&[point.x, point.y, point.z], chord_sq) {
-            if !seen.insert(nn.item) {
-                continue; //several samples may point at the same edge
-            }
-            let e = EdgeId::from(KeyData::from_ffi(nn.item));
-            let Some((v0, v1)) = graph.edges.contains_key(e).then(|| graph.edge_vertices(e)) else {
-                continue;
-            };
-            let np = nearest_point_on_arc(point, graph.vertex_position(v0), graph.vertex_position(v1));
-            let d = spherical_distance(point, np);
-            if d <= snap_radius && best.is_none_or(|(_, _, bd)| d < bd) {
-                best = Some((e, np, d));
-            }
-        }
-        best.map(|(e, np, _)| (e, np))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,45 +200,6 @@ mod tests {
         let (id, _) = index.nearest(lat_lon_to_unit(0.0, 0.0)).unwrap();
         assert_eq!(id, b, "after removing a, b is nearest");
         assert_eq!(index.len(), 1);
-    }
-
-    #[test]
-    fn edge_index_picks_short_arc_near_midpoint() {
-        let mut g = Graph::new();
-        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.1));
-        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
-        let e = g.add_edge(a, b).unwrap();
-        let mut index = EdgeIndex::new();
-        index.rebuild(&g);
-        //just north of the midpoint -> picks the edge, snapping to the midpoint
-        let (got, np) = index.pick(&g, lat_lon_to_unit(0.01, 0.0), 0.05).unwrap();
-        assert_eq!(got, e);
-        assert!((np - lat_lon_to_unit(0.0, 0.0)).length() < 1e-6, "snaps onto the arc midpoint");
-        //far away -> no pick
-        assert!(index.pick(&g, lat_lon_to_unit(0.5, 0.0), 0.05).is_none());
-    }
-
-    #[test]
-    fn edge_index_picks_long_arc_away_from_midpoint() {
-        //a ~1.4 rad arc: a query near its three-quarter point must still find it (quarter-point sampling)
-        let mut g = Graph::new();
-        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.7));
-        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.7));
-        let e = g.add_edge(a, b).unwrap();
-        let mut index = EdgeIndex::new();
-        index.rebuild(&g);
-        let near_three_quarter = lat_lon_to_unit(0.01, 0.35); //on the equatorial arc, between midpoint and b
-        let (got, np) = index.pick(&g, near_three_quarter, 0.05).unwrap();
-        assert_eq!(got, e);
-        assert!(np.y.abs() < 1e-6, "snapped point lies on the equatorial arc");
-    }
-
-    #[test]
-    fn edge_index_empty_graph_picks_nothing() {
-        let g = Graph::new();
-        let mut index = EdgeIndex::new();
-        index.rebuild(&g);
-        assert!(index.pick(&g, DVec3::X, 0.1).is_none());
     }
 
     //a deterministic linear congruential generator so we don't need to pull in an rng crate
@@ -437,68 +305,6 @@ mod tests {
                     best.1
                 );
                 assert!(spherical_distance(q, g.vertex_position(got_id)) <= best.1 + 1e-9);
-            }
-        }
-    }
-
-    //drive the graph with random edits, applying its reported change set to an incremental EdgeIndex (exactly as the editor does), and assert that index always answers picks identically to a freshly rebuilt one over the live edges
-    #[test]
-    fn edge_index_incremental_matches_rebuild() {
-        let mut rng = Lcg(0xED6E_1DEC_0FFE_E001);
-        let mut g = Graph::new();
-        //edits produce crossings without near-antipodal arcs
-        for _ in 0..8 {
-            let lat = (rng.unit_f64() - 0.5) * 1.0;
-            let lon = (rng.unit_f64() - 0.5) * 1.0;
-            g.add_vertex(lat_lon_to_unit(lat, lon));
-        }
-        let _ = g.take_change();
-        let mut index = EdgeIndex::new();
-        for step in 0..150 {
-            let verts: Vec<_> = g.vertices.keys().collect();
-            let edges: Vec<_> = g.edges.keys().collect();
-            let roll = rng.unit_f64();
-            if roll < 0.5 && verts.len() >= 2 {
-                let a = verts[(rng.next_u64() as usize) % verts.len()];
-                let b = verts[(rng.next_u64() as usize) % verts.len()];
-                let _ = g.add_edge(a, b);
-            } else if roll < 0.65 && !edges.is_empty() {
-                let e = edges[(rng.next_u64() as usize) % edges.len()];
-                let (v0, v1) = g.edge_vertices(e);
-                let mid = (g.vertex_position(v0) + g.vertex_position(v1)).normalize();
-                let _ = g.split_edge(e, mid);
-            } else if !edges.is_empty() {
-                let e = edges[(rng.next_u64() as usize) % edges.len()];
-                g.remove_edge(e).unwrap();
-            } else {
-                continue;
-            }
-            //apply the change set incrementally, the same order the editor uses
-            let change = g.take_change();
-            for e in change.edges_removed {
-                index.remove(e);
-            }
-            for e in change.edges_added {
-                index.insert(&g, e);
-            }
-            //the incremental index must always hold exactly the live edge set
-            let indexed: std::collections::HashSet<EdgeId> = index.samples.keys().copied().collect();
-            let live: std::collections::HashSet<EdgeId> = g.edges.keys().collect();
-            assert_eq!(indexed, live, "incremental edge index drifted from the live edge set");
-            //periodically, confirm picks match a fresh rebuild at the same snapped distance
-            if step % 5 == 0 {
-                let mut fresh = EdgeIndex::new();
-                fresh.rebuild(&g);
-                for _ in 0..5 {
-                    let q = lat_lon_to_unit((rng.unit_f64() - 0.5) * 1.2, (rng.unit_f64() - 0.5) * 1.2);
-                    let di = index.pick(&g, q, 0.1).map(|(_, p)| spherical_distance(q, p));
-                    let df = fresh.pick(&g, q, 0.1).map(|(_, p)| spherical_distance(q, p));
-                    match (di, df) {
-                        (Some(a), Some(b)) => assert!((a - b).abs() < 1e-9, "pick distance mismatch: incremental {a}, rebuilt {b}"),
-                        (None, None) => {}
-                        _ => panic!("incremental and rebuilt edge index disagree on whether anything is picked"),
-                    }
-                }
             }
         }
     }

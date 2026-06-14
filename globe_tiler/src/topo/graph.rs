@@ -1,5 +1,5 @@
 use crate::sphere::index::VertexIndex;
-use bruhl::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, point_on_arc, spherical_distance};
+use bruhl::sphere::primitives::{antipodal, arc_arc_intersect, azimuth_at_vertex, nearest_point_on_arc, point_on_arc, spherical_distance};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use slotmap::{SlotMap, new_key_type};
@@ -695,6 +695,20 @@ impl Graph {
         let mut edges: Vec<EdgeId> = self.half_edges.values().filter(|he| he.origin == v).map(|he| he.edge).collect();
         edges.sort_unstable();
         edges
+    }
+
+    //brute-force nearest edge within snap_radius of point, with the exact nearest point on its arc. used only mid-edit, where the baked scene index is stale (one query per commit). cursor picking goes through bruhl's SceneIndex; TODO
+    pub fn pick_edge(&self, point: DVec3, snap_radius: f64) -> Option<(EdgeId, DVec3)> {
+        let mut best: Option<(EdgeId, DVec3, f64)> = None;
+        for e in self.edges.keys() {
+            let (v0, v1) = self.edge_vertices(e);
+            let np = nearest_point_on_arc(point, self.vertex_position(v0), self.vertex_position(v1));
+            let d = spherical_distance(point, np);
+            if d <= snap_radius && best.is_none_or(|(_, _, bd)| d < bd) {
+                best = Some((e, np, d));
+            }
+        }
+        best.map(|(e, np, _)| (e, np))
     }
 
     //return the two endpoint vertices of an edge
