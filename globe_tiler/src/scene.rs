@@ -202,7 +202,7 @@ mod project_tests {
     }
 
     #[test]
-    fn project_bakes_a_closed_triangle_into_two_polyareas_the_picked_face_highlights() {
+    fn project_bakes_a_closed_triangle_into_two_polyareas_the_picked_face_fills() {
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.1, 0.0));
         let b = g.add_vertex(lat_lon_to_unit(-0.05, -0.05));
@@ -213,7 +213,7 @@ mod project_tests {
         let mut scene = Scene::new();
         project(&g, &mut scene);
         assert_eq!(scene.polyareas().len(), 2, "a closed triangle splits the sphere into inside and outside");
-        //the baked PolyArea the editor would pick agrees with the DCEL face_at, and highlights through bruhl
+        //the baked PolyArea the editor would pick agrees with the DCEL face_at
         let inside = lat_lon_to_unit(0.0, 0.0);
         let fid = g.face_at(inside);
         let tag = fid.data().as_ffi();
@@ -222,8 +222,5 @@ mod project_tests {
             Some(tag),
             "bruhl picks the same face the DCEL does"
         );
-        let (points, cycles) = scene.face_highlight(tag).expect("the picked polyarea highlights");
-        assert_eq!(cycles.len(), 1, "the interior face has one boundary cycle");
-        assert_eq!(points.len(), 3, "of three vertices");
     }
 }

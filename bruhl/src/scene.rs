@@ -1,7 +1,6 @@
 use crate::{
     render::{
         arcs::{ArcVertex, push_arc},
-        faces::{MAX_CYCLES, MAX_POINTS},
         flat::{ProjectionParams, View},
         vertices::{VertexInstance, push_instances},
     },
@@ -9,12 +8,33 @@ use crate::{
 };
 use glam::DVec3;
 use kiddo::{KdTree, SquaredEuclidean};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    f64::consts::{PI, TAU},
+};
 
 const PLACEHOLDER_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.0]; //placeholder written into tessellated geometry; Bruhl overwrites it before upload, so it never reaches the GPU
+const EDGE_LONG_ARC_RAD: f64 = 0.3; //arcs longer than this also index quarter points
+const EDGE_QUERY_MARGIN_RAD: f64 = 0.2; //edge candidate search radius beyond the snap radius
+
+//instance flags consumed by faces.wgsl; must match the GLOBE_FULL/FLAT_FULL constants there
+const GLOBE_FULL: u32 = 1; //cap too large (or whole-sphere face): use the full silhouette disk on the globe
+const FLAT_FULL: u32 = 2; //face wraps the antimeridian / a pole (or is whole-sphere): use the full map quad on the flat view
+const CAP_FULL_RADIUS: f64 = 1.4; //cap angular radius beyond which the globe proxy falls back to the full silhouette disk
 
 pub(crate) type ColorSpan = (u64, usize, usize); //(feature tag, start, len) into a tessellated vertex/instance list, so Bruhl can recolour one feature's range without re-tessellating
-pub type FaceHighlight = (Vec<[f32; 4]>, Vec<[u32; 2]>); //flattened boundary of a face for the faces pass: ring vertices (xyz + pad) and (start, count) per cycle into them
+
+//per-face render metadata baked from the topology, view-independent. the faces pass turns the non-transparent ones into instances. cycle_start/count index Scene::bake_faces's flat cycles list
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FaceMeta {
+    pub tag: u64,
+    pub cap_center: [f32; 3], //unit cap centre (globe proxy)
+    pub cap_radius: f32,      //cap angular radius, radians
+    pub bbox: [f32; 4],       //lon_min, lon_max, lat_min, lat_max (flat proxy)
+    pub cycle_start: u32,
+    pub cycle_count: u32,
+    pub flags: u32,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Point {
@@ -184,23 +204,49 @@ impl Scene {
         cycle.iter().all(|&(e, r)| cycle.contains(&(e, !r)))
     }
 
-    //flatten the polyarea's boundary cycles into the (points, cycles) the faces pass consumes, or None if no polyarea carries this tag. an area with no cycles (the whole-sphere polyarea) yields empty buffers but still resolves, so the caller highlights it
-    pub fn face_highlight(&self, tag: u64) -> Option<FaceHighlight> {
-        let pa = self.polyareas.iter().find(|p| p.tag == tag)?;
+    //bake every polyarea's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + pad), the (start, count) per cycle into them, and one FaceMeta per polyarea (proxy bounds + cycle range). view-independent: membership runs on unit-sphere points in both views, so this is keyed only on the scene revision. Bruhl resolves each face's colour and skips the transparent ones before drawing
+    pub(crate) fn bake_faces(&self) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceMeta>) {
         let mut points: Vec<[f32; 4]> = Vec::new();
         let mut cycles: Vec<[u32; 2]> = Vec::new();
-        for cycle in &pa.cycles {
-            if cycles.len() >= MAX_CYCLES || points.len() + cycle.len() > MAX_POINTS {
-                tracing::warn!("face highlight exceeds buffer capacity ({MAX_CYCLES} cycles / {MAX_POINTS} points); truncating");
-                break;
+        let mut meta: Vec<FaceMeta> = Vec::with_capacity(self.polyareas.len());
+        for pa in &self.polyareas {
+            let cycle_start = cycles.len() as u32;
+            let mut ring_dirs: Vec<DVec3> = Vec::new();
+            for cycle in &pa.cycles {
+                let start = points.len() as u32;
+                let ring = self.cycle_ring(cycle);
+                for p in &ring {
+                    points.push([p.x as f32, p.y as f32, p.z as f32, 0.0]);
+                    ring_dirs.push(*p);
+                }
+                cycles.push([start, ring.len() as u32]);
             }
-            let start = points.len() as u32;
-            for p in self.cycle_ring(cycle) {
-                points.push([p.x as f32, p.y as f32, p.z as f32, 0.0]);
+            let cycle_count = cycles.len() as u32 - cycle_start;
+            let (cap_center, cap_radius, bbox, mut flags) = face_bounds(&ring_dirs);
+            if pa.cycles.is_empty() {
+                flags |= GLOBE_FULL | FLAT_FULL; //whole-sphere polyarea: always inside, fill everywhere
+            } else {
+                //a face whose interior is the "outer" side is not contained by the cap/bbox of its boundary vertices. detect it by testing the point farthest from the cap centre: if the face reaches its own antipode, no sub-hemisphere proxy bounds it, so fall back to the full-screen proxies
+                let antipode = -DVec3::new(cap_center[0] as f64, cap_center[1] as f64, cap_center[2] as f64);
+                let outer = pa
+                    .cycles
+                    .iter()
+                    .all(|c| Self::cycle_is_filament(c) || point_in_spherical_polygon_eps(antipode, &self.cycle_ring(c), 1e-4));
+                if outer {
+                    flags |= GLOBE_FULL | FLAT_FULL;
+                }
             }
-            cycles.push([start, cycle.len() as u32]);
+            meta.push(FaceMeta {
+                tag: pa.tag,
+                cap_center,
+                cap_radius,
+                bbox,
+                cycle_start,
+                cycle_count,
+                flags,
+            });
         }
-        Some((points, cycles))
+        (points, cycles, meta)
     }
 
     //return the tag of the polyarea containing p, or None if p lies on a boundary. a point is inside iff inside every area-enclosing cycle, filaments skipped. offset is the embedder's probe nudge off a boundary edge
@@ -239,8 +285,56 @@ fn chord_sq_for_angle(angle: f64) -> f64 {
     2.0 - 2.0 * angle.cos()
 }
 
-const EDGE_LONG_ARC_RAD: f64 = 0.3; //arcs longer than this also index quarter points
-const EDGE_QUERY_MARGIN_RAD: f64 = 0.2; //edge candidate search radius beyond the snap radius
+//derive a face's render proxy bounds from its boundary vertices: the globe cap and the flat lon/lat bbox, plus flags for the cases the bounds can't capture, where the shader falls back to a full-screen proxy. coordinate convention matches lat_lon_to_unit
+fn face_bounds(ring: &[DVec3]) -> ([f32; 3], f32, [f32; 4], u32) {
+    if ring.is_empty() {
+        return ([0.0, 0.0, 1.0], 0.0, [0.0; 4], GLOBE_FULL | FLAT_FULL);
+    }
+    let mut flags = 0u32;
+    //globe cap: centroid direction, radius = furthest boundary vertex
+    let sum: DVec3 = ring.iter().copied().sum();
+    let center = if sum.length() > 1e-9 {
+        sum.normalize()
+    } else {
+        flags |= GLOBE_FULL;
+        DVec3::Z
+    };
+    let cap_radius = ring.iter().map(|d| center.dot(*d).clamp(-1.0, 1.0).acos()).fold(0.0_f64, f64::max);
+    if cap_radius > CAP_FULL_RADIUS {
+        flags |= GLOBE_FULL;
+    }
+    //flat lat range
+    let (mut lat_min, mut lat_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for d in ring {
+        let lat = d.y.clamp(-1.0, 1.0).asin();
+        lat_min = lat_min.min(lat);
+        lat_max = lat_max.max(lat);
+    }
+    //flat lon range: the minimal covering arc is the complement of the largest gap between sorted longitudes
+    let mut lons: Vec<f64> = ring.iter().map(|d| (-d.z).atan2(d.x)).collect();
+    lons.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = lons.len();
+    let mut gap = TAU - (lons[n - 1] - lons[0]); //wrap gap across the antimeridian
+    let mut gap_at = n - 1;
+    for i in 0..n - 1 {
+        let g = lons[i + 1] - lons[i];
+        if g > gap {
+            gap = g;
+            gap_at = i;
+        }
+    }
+    let (lon_min, lon_max) = if gap_at == n - 1 {
+        (lons[0], lons[n - 1]) //covering arc is contiguous, no wrap
+    } else {
+        (lons[gap_at + 1], lons[gap_at] + TAU) //covering arc wraps through the antimeridian
+    };
+    if lon_max - lon_min > PI {
+        flags |= FLAT_FULL; //spans over half the globe in longitude (antimeridian/pole face): fill the whole map width/height
+    }
+    let cap = [center.x as f32, center.y as f32, center.z as f32];
+    let bbox = [lon_min as f32, lon_max as f32, lat_min as f32, lat_max as f32];
+    (cap, cap_radius as f32, bbox, flags)
+}
 
 //k-d trees over a Scene's pickable features, keyed on the embedder's feature tags. rebuilt from a Scene whenever its revision changes (the embedder owns the rebuild). vertex picking runs over the Scene's points (which carry vertex tags); edge picking over the baked topology edges
 //euclidean distance on unit vectors is monotonic with angular distance, so nearest-neighbour and radius queries correspond to the spherical ones (same construction as the former app-side sphere::index)
@@ -460,16 +554,55 @@ mod tests {
     }
 
     #[test]
-    fn face_highlight_expands_a_polyarea_into_one_ring() {
+    fn bake_faces_expands_each_polyarea_into_one_ring() {
         let (s, a, b, c, _) = two_triangles();
-        let (points, cycles) = s.face_highlight(1).expect("polyarea 1 exists");
-        assert_eq!(cycles, vec![[0, 3]], "one cycle of three vertices starting at index 0");
+        let (points, cycles, meta) = s.bake_faces();
+        assert_eq!(meta.len(), 2, "two polyareas, two instances");
+        let m1 = meta.iter().find(|m| m.tag == 1).expect("polyarea 1 baked");
+        assert_eq!(m1.cycle_count, 1, "triangle abc has one boundary cycle");
+        let rng = cycles[m1.cycle_start as usize];
+        assert_eq!(rng, [0, 3], "one cycle of three vertices starting at index 0");
         //the ring walks a->c->b (start vertex of each oriented edge a-c, c-b, b-a)
-        let got: Vec<DVec3> = points.iter().map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)).collect();
+        let got: Vec<DVec3> = points[rng[0] as usize..(rng[0] + rng[1]) as usize]
+            .iter()
+            .map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64))
+            .collect();
         for (g, want) in got.iter().zip([a, c, b]) {
             assert!((*g - want).length() < 1e-6, "ring vertex {g:?} != {want:?}");
         }
-        assert!(s.face_highlight(999).is_none(), "an unknown tag highlights nothing");
+        //the two triangles bake into disjoint cycle ranges
+        let m2 = meta.iter().find(|m| m.tag == 2).expect("polyarea 2 baked");
+        assert_ne!(m1.cycle_start, m2.cycle_start, "the two faces own distinct cycle ranges");
+        //the cap centre points outward toward the faces' shared region near (lat 0, lon 0) ~ +X
+        assert!(DVec3::new(m1.cap_center[0] as f64, m1.cap_center[1] as f64, m1.cap_center[2] as f64).dot(DVec3::X) > 0.9);
+        assert_eq!(m1.flags, 0, "a small face needs neither full-disk nor full-map fallback");
+    }
+
+    #[test]
+    fn bake_faces_flags_the_outer_face_for_a_full_screen_proxy() {
+        //a single small triangle near +X splits the sphere into a small inside face and the large outside face
+        let a = lat_lon_to_unit(0.1, -0.1);
+        let b = lat_lon_to_unit(0.1, 0.1);
+        let c = lat_lon_to_unit(-0.1, 0.0);
+        let edges = vec![
+            TopoEdge { v0: 0, v1: 1, tag: 200 }, //a-b
+            TopoEdge { v0: 1, v1: 2, tag: 201 }, //b-c
+            TopoEdge { v0: 2, v1: 0, tag: 202 }, //c-a
+        ];
+        let inside = PolyArea {
+            cycles: vec![vec![(0, false), (1, false), (2, false)]],
+            tag: 1,
+        };
+        let outside = PolyArea {
+            cycles: vec![vec![(2, true), (1, true), (0, true)]],
+            tag: 2,
+        };
+        let mut s = Scene::new();
+        s.set_topology(vec![a, b, c], edges, vec![inside, outside]);
+        let (_pts, _cyc, meta) = s.bake_faces();
+        //exactly the outer face (whichever orientation it is) reaches its own antipode, so only it falls back to the full-screen proxies
+        let full: Vec<u64> = meta.iter().filter(|m| m.flags & (GLOBE_FULL | FLAT_FULL) != 0).map(|m| m.tag).collect();
+        assert_eq!(full.len(), 1, "exactly one face is the outer one");
     }
 
     #[test]

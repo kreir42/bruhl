@@ -10,8 +10,8 @@ use crate::{
     ui::MenuAction,
 };
 use bruhl::{
-    BackgroundFrame, Bruhl, DecodedImage, FacesFrame, MAX_DISTANCE, MIN_DISTANCE, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection, View,
-    mercator_max_lat, unit_to_lat_lon,
+    BackgroundFrame, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection, View, mercator_max_lat,
+    unit_to_lat_lon,
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -57,7 +57,6 @@ fn file_dialog() -> rfd::FileDialog {
 
 const ZOOM_SENSITIVITY: f64 = 0.0015;
 const GRATICULE_COLOR: [f32; 4] = [0.75, 0.88, 1.0, 0.35];
-const FACE_HIGHLIGHT_COLOR: [f32; 4] = [1.0, 0.9, 0.45, 0.28]; //translucent tint over the picked face
 
 //what the in-progress left-drag is doing, decided once at drag start
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -619,7 +618,6 @@ impl eframe::App for GlobeTilerApp {
                 _ => (None, Vec::new()),
             };
             //the editor keeps the baked scene current after every edit; bruhl re-tessellates on its own when the view/projection params move
-            let (face_points, face_cycles, face_selected) = self.editor.selected_face_highlight();
             let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs);
             let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex);
             let ppp = ui.ctx().pixels_per_point();
@@ -651,12 +649,7 @@ impl eframe::App for GlobeTilerApp {
                     bruhl.set_viewport(self.viewport);
                     bruhl.set_epsilon(self.editor.graph.epsilon());
                     bruhl.set_background(background);
-                    bruhl.set_face_highlight(FacesFrame {
-                        highlight: FACE_HIGHLIGHT_COLOR,
-                        selected: face_selected,
-                        points: face_points,
-                        cycles: face_cycles,
-                    });
+                    bruhl.set_face_overrides(self.editor.face_overrides()); //idempotent; the default face colour stays transparent
                     bruhl.set_graticule(self.show_graticule.then_some(GRATICULE_COLOR));
                 }
             }

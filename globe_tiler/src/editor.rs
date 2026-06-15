@@ -9,6 +9,8 @@ use slotmap::{Key, KeyData};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+const FACE_HIGHLIGHT_COLOR: [f32; 4] = [1.0, 0.9, 0.45, 0.28]; //translucent tint the Label tool paints over the picked face
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tool {
     #[default]
@@ -196,12 +198,11 @@ impl Editor {
             .map(|tag| FaceId::from(KeyData::from_ffi(tag)));
     }
 
-    //the (points, cycles, selected) the faces pass draws for the picked face, expanded from the baked polyarea. selected is false with no pick or a stale selection
-    pub fn selected_face_highlight(&self) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, bool) {
-        match self.selected_face.and_then(|f| self.scene.face_highlight(f.data().as_ffi())) {
-            Some((points, cycles)) => (points, cycles, true),
-            None => (Vec::new(), Vec::new(), false),
-        }
+    //per-tag face colour overrides pushed to Bruhl: the picked face tinted, every other polyarea left at Bruhl's transparent default. empty with no pick (a stale tag simply matches no baked face)
+    pub fn face_overrides(&self) -> HashMap<u64, [f32; 4]> {
+        self.selected_face
+            .map(|f| HashMap::from([(f.data().as_ffi(), FACE_HIGHLIGHT_COLOR)]))
+            .unwrap_or_default()
     }
 
     //the selected face's label name, or None when no face is selected or the selected face is unlabeled

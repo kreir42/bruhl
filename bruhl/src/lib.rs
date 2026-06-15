@@ -7,8 +7,8 @@ mod sphere;
 pub use map::Bruhl;
 pub use pick::{Rect, SphereHit, cursor_to_surface, pixel_radius_to_rad};
 pub use render::{
-    BackgroundFrame, Camera, Camera2D, DecodedImage, FacesFrame, MAX_DISTANCE, MIN_DISTANCE, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection,
-    ProjectionParams, View, Viewport,
+    BackgroundFrame, Camera, Camera2D, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection, ProjectionParams,
+    View, Viewport,
     arcs::{EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR},
     mercator_max_lat,
     vertices::{
