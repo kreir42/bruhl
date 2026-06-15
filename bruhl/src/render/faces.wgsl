@@ -120,18 +120,6 @@ fn vs_main(
     return out;
 }
 
-//true if the directed edge a->b has its reverse b->a also present in the cycle, i.e. it is a filament edge
-fn edge_reverse_present(start: u32, count: u32, a: vec3<f32>, b: vec3<f32>) -> bool {
-    for (var j = 0u; j < count; j = j + 1u) {
-        let c = points[start + j].xyz;
-        let d = points[start + (j + 1u) % count].xyz;
-        if all(c == b) && all(d == a) {
-            return true;
-        }
-    }
-    return false;
-}
-
 //test whether p lies inside the cycle of count boundary vertices starting at start
 //f32 version of sphere::primitives::point_in_spherical_polygon (parity ray-casting on great circles with half-open side rule), see rust code for more explanations
 fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
@@ -142,11 +130,11 @@ fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
     var r = vec3<f32>(0.0, 0.0, 0.0);
     var best = EPS;
     for (var i = 0u; i < count; i = i + 1u) {
+        if points[start + i].w != 0.0 {
+            continue; //filament edge (flag baked by Scene::bake_faces): both sides are interior, so its right-offset is not exterior
+        }
         let a = points[start + i].xyz;
         let b = points[start + (i + 1u) % count].xyz;
-        if edge_reverse_present(start, count, a, b) {
-            continue; //filament edge: both sides are interior, so its right-offset is not exterior
-        }
         let cross_ab = cross(a, b);
         let cls = dot(cross_ab, cross_ab);
         let mid_un = a + b;

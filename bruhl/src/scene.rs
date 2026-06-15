@@ -208,7 +208,8 @@ impl Scene {
         cycle.iter().all(|&(e, r)| cycle.contains(&(e, !r)))
     }
 
-    //bake every polyarea's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + pad), the (start, count) per cycle into them, and one FaceMeta per polyarea (proxy bounds + cycle range). view-independent: membership runs on unit-sphere points in both views, so this is keyed only on the scene revision. Bruhl resolves each face's colour and skips the transparent ones before drawing
+    //bake every polyarea's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + filament flag), the (start, count) per cycle into them, and one FaceMeta per polyarea (proxy bounds + cycle range). view-independent: membership runs on unit-sphere points in both views, so this is keyed only on the scene revision. Bruhl resolves each face's colour and skips the transparent ones before drawing
+    //each vertex's .w marks whether the directed edge leaving it is a filament edge (its reverse is also in the cycle: a spur woven into a real ring, or the bridge joining a hole to its outer ring). pip excludes those from its exterior-reference search; precomputing the flag here once per geometry change spares the shader an O(count) reverse-scan per edge per fragment, every frame
     pub(crate) fn bake_faces(&self) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceMeta>) {
         let mut points: Vec<[f32; 4]> = Vec::new();
         let mut cycles: Vec<[u32; 2]> = Vec::new();
@@ -218,9 +219,12 @@ impl Scene {
             let mut ring_dirs: Vec<DVec3> = Vec::new();
             for cycle in &pa.cycles {
                 let start = points.len() as u32;
+                let edge_set: HashSet<(u32, bool)> = cycle.iter().copied().collect();
                 let ring = self.cycle_ring(cycle);
-                for p in &ring {
-                    points.push([p.x as f32, p.y as f32, p.z as f32, 0.0]);
+                for (i, p) in ring.iter().enumerate() {
+                    let (e, reversed) = cycle[i];
+                    let filament = edge_set.contains(&(e, !reversed));
+                    points.push([p.x as f32, p.y as f32, p.z as f32, if filament { 1.0 } else { 0.0 }]);
                     ring_dirs.push(*p);
                 }
                 cycles.push([start, ring.len() as u32]);
@@ -630,6 +634,33 @@ mod tests {
         //exactly the outer face (whichever orientation it is) reaches its own antipode, so only it falls back to the full-screen proxies
         let full: Vec<u64> = meta.iter().filter(|m| m.flags & (GLOBE_FULL | FLAT_FULL) != 0).map(|m| m.tag).collect();
         assert_eq!(full.len(), 1, "exactly one face is the outer one");
+    }
+
+    //bake_faces marks each filament edge (a spur woven into a real ring) with .w = 1.0, so faces.wgsl can skip it as an exterior-reference candidate without rescanning the ring per fragment. the real ring edges stay 0.0
+    #[test]
+    fn bake_faces_flags_filament_edges_in_the_w_lane() {
+        let a = lat_lon_to_unit(0.1, -0.1);
+        let b = lat_lon_to_unit(0.1, 0.1);
+        let c = lat_lon_to_unit(-0.1, 0.0);
+        let tip = lat_lon_to_unit(0.0, 0.5); //spur tip
+        let edges = vec![
+            TopoEdge { v0: 0, v1: 1, tag: 400 }, //a-b
+            TopoEdge { v0: 1, v1: 2, tag: 401 }, //b-c
+            TopoEdge { v0: 2, v1: 0, tag: 402 }, //c-a
+            TopoEdge { v0: 0, v1: 3, tag: 403 }, //a-tip, the spur
+        ];
+        //the ring with the spur woven in at a: a->tip->a->b->c->a. the two spur edges (3,false)/(3,true) are filament edges
+        let pa = PolyArea {
+            cycles: vec![vec![(3, false), (3, true), (0, false), (1, false), (2, false)]],
+            tag: 1,
+        };
+        let mut s = Scene::new();
+        s.set_topology(vec![a, b, c, tip], edges, vec![pa]);
+        let (points, cycles, _meta) = s.bake_faces();
+        let [start, count] = cycles[0];
+        let flags: Vec<f32> = (0..count).map(|i| points[(start + i) as usize][3]).collect();
+        //ring is a->tip->a->b->c (start vertex of each oriented edge); edges 0 (a->tip) and 1 (tip->a) are the spur, rest are real
+        assert_eq!(flags, vec![1.0, 1.0, 0.0, 0.0, 0.0], "only the two spur edges are flagged");
     }
 
     #[test]
