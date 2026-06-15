@@ -125,7 +125,11 @@ impl Scene {
     }
 
     //replace the baked static topology and rebuild its adjacency tables. whole-replace like the other setters (edits only), bumping the revision Map watches
-    pub fn set_topology(&mut self, vertices: Vec<DVec3>, edges: Vec<TopoEdge>, polyareas: Vec<PolyArea>) {
+    pub fn set_topology(&mut self, vertices: Vec<DVec3>, edges: Vec<TopoEdge>, mut polyareas: Vec<PolyArea>) {
+        //drop whole-filament cycles (dangling chains that enclose no area). their edges still render via topo_edges
+        for pa in &mut polyareas {
+            pa.cycles.retain(|c| !Self::cycle_is_filament(c));
+        }
         self.adjacency = Adjacency::build(&vertices, &edges, &polyareas);
         self.vertices = vertices;
         self.topo_edges = edges;
@@ -231,7 +235,7 @@ impl Scene {
                 let outer = pa
                     .cycles
                     .iter()
-                    .all(|c| Self::cycle_is_filament(c) || point_in_spherical_polygon_eps(antipode, &self.cycle_ring(c), 1e-4));
+                    .all(|c| point_in_spherical_polygon_eps(antipode, &self.cycle_ring(c), 1e-4));
                 if outer {
                     flags |= GLOBE_FULL | FLAT_FULL;
                 }
@@ -249,7 +253,7 @@ impl Scene {
         (points, cycles, meta)
     }
 
-    //return the tag of the polyarea containing p, or None if p lies on a boundary. a point is inside iff inside every area-enclosing cycle, filaments skipped. offset is the embedder's probe nudge off a boundary edge
+    //return the tag of the polyarea containing p, or None if p lies on a boundary. a point is inside iff inside every cycle (all stored cycles enclose area; filaments are dropped at set_topology). offset is the embedder's probe nudge off a boundary edge
     pub fn polyarea_at(&self, p: DVec3, offset: f64) -> Option<u64> {
         if self.topo_edges.is_empty() {
             //an edgeless map is one whole-sphere polyarea
@@ -257,13 +261,7 @@ impl Scene {
         }
         self.polyareas
             .iter()
-            .find(|pa| {
-                !pa.cycles.is_empty()
-                    && pa
-                        .cycles
-                        .iter()
-                        .all(|c| Self::cycle_is_filament(c) || point_in_spherical_polygon_eps(p, &self.cycle_ring(c), offset))
-            })
+            .find(|pa| !pa.cycles.is_empty() && pa.cycles.iter().all(|c| point_in_spherical_polygon_eps(p, &self.cycle_ring(c), offset)))
             .map(|pa| pa.tag)
     }
 
@@ -511,6 +509,35 @@ mod tests {
         let mut s = Scene::new();
         s.set_topology(vertices, edges, vec![p]);
         assert!(s.border_edges(1, 1).is_empty(), "a polyarea has no border with itself");
+    }
+
+    //set_topology drops a whole-filament cycle (a dangling chain that is its own boundary component) but keeps a real area cycle and an embedded-spur cycle (a spur woven into a real ring is one non-filament cycle)
+    #[test]
+    fn set_topology_strips_whole_filament_cycles_but_keeps_embedded_spurs() {
+        let a = lat_lon_to_unit(0.1, -0.1);
+        let b = lat_lon_to_unit(0.1, 0.1);
+        let c = lat_lon_to_unit(-0.1, 0.0);
+        let tip = lat_lon_to_unit(0.0, 0.5); //spur tip, well outside the triangle
+        let vertices = vec![a, b, c, tip];
+        let edges = vec![
+            TopoEdge { v0: 0, v1: 1, tag: 300 }, //a-b
+            TopoEdge { v0: 1, v1: 2, tag: 301 }, //b-c
+            TopoEdge { v0: 2, v1: 0, tag: 302 }, //c-a
+            TopoEdge { v0: 0, v1: 3, tag: 303 }, //a-tip, the spur
+        ];
+        //one polyarea with two cycles: a real ring with the spur woven in (a->tip->a->b->c->a), and a separate pure-filament cycle on the spur alone
+        let pa = PolyArea {
+            cycles: vec![
+                vec![(3, false), (3, true), (0, false), (1, false), (2, false)], //embedded spur: a->tip->a->b->c->a, not a filament overall
+                vec![(3, false), (3, true)],                                     //whole filament: the spur out and back
+            ],
+            tag: 1,
+        };
+        let mut s = Scene::new();
+        s.set_topology(vertices, edges, vec![pa]);
+        let stored = &s.polyareas()[0];
+        assert_eq!(stored.cycles.len(), 1, "the pure-filament cycle is dropped, the spurred ring is kept");
+        assert_eq!(stored.cycles[0].len(), 5, "the kept cycle is the embedded-spur ring, untouched");
     }
 
     #[test]
