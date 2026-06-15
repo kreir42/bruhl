@@ -221,6 +221,7 @@ impl GlobeTilerApp {
                         densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
                         label_property: dialog.label_property.trim().to_string(),
                         coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
+                        cut_antimeridian: dialog.cut_antimeridian,
                     };
                     if let Err(e) = export_geojson(&path, &self.editor.graph, &opts) {
                         let msg = format!("{e:#}");

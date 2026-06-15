@@ -16,6 +16,7 @@ pub struct GeoJsonExportOptions {
     pub densify_max_dev_rad: Option<f64>, //None: emit ring vertices as-is; Some: subdivide arcs to this max angular deviation
     pub label_property: String,           //the Feature property key carrying the label name
     pub coordinate_precision: Option<u8>, //None: full precision; Some(n): round lon/lat to n decimal places
+    pub cut_antimeridian: bool,           //true: split rings at the antimeridian/poles per RFC 7946; false: project rings as-is
 }
 
 impl Default for GeoJsonExportOptions {
@@ -24,6 +25,7 @@ impl Default for GeoJsonExportOptions {
             densify_max_dev_rad: None,
             label_property: "label".to_string(),
             coordinate_precision: None,
+            cut_antimeridian: true,
         }
     }
 }
@@ -61,7 +63,7 @@ fn build_feature_collection(graph: &Graph, opts: &GeoJsonExportOptions) -> Featu
     let features = labeled
         .into_iter()
         .map(|(name, faces)| {
-            let mut coords: Vec<Vec<Vec<Position>>> = polygons_for_label(graph, &faces, opts.densify_max_dev_rad)
+            let mut coords: Vec<Vec<Vec<Position>>> = polygons_for_label(graph, &faces, opts.densify_max_dev_rad, opts.cut_antimeridian)
                 .into_iter()
                 .map(|(exterior, holes)| {
                     let mut rings = vec![closed_coords(&exterior, opts.coordinate_precision)];
@@ -95,19 +97,27 @@ fn build_feature_collection(graph: &Graph, opts: &GeoJsonExportOptions) -> Featu
 }
 
 //return the label's polyarea as planar polygons: one per face (or several, if the antimeridian cut splits it), each an exterior ring plus its holes
-fn polygons_for_label(graph: &Graph, faces: &[FaceId], densify: Option<f64>) -> Vec<(Ring2, Vec<Ring2>)> {
+fn polygons_for_label(graph: &Graph, faces: &[FaceId], densify: Option<f64>, cut: bool) -> Vec<(Ring2, Vec<Ring2>)> {
     let probe = graph.probe_offset();
     let mut polygons: Vec<(Ring2, Vec<Ring2>)> = Vec::new();
     for &f in faces {
         let sphere_rings = face_border_rings(graph, f);
+        let densified_rings: Vec<Vec<DVec3>> = match densify {
+            Some(max_dev) => sphere_rings.iter().map(|r| densify_ring(r, max_dev)).collect(),
+            None => sphere_rings.clone(),
+        };
+        if !cut {
+            //no antimeridian/pole handling: emit the face's rings as one polygon, projected as-is. orientation is normalized so coordinates survive even for rings that wrap in planar space (RFC 7946 compliance is the caller's responsibility when cutting is off)
+            if let Some(polygon) = raw_polygon(&densified_rings) {
+                polygons.push(polygon);
+            }
+            continue;
+        }
         //cut every ring of the face at its antimeridian crossings
         let mut closed: Vec<Ring2> = Vec::new();
         let mut chains: Vec<Ring2> = Vec::new();
-        for ring in &sphere_rings {
-            match densify {
-                Some(max_dev) => cut_ring(&densify_ring(ring, max_dev), &mut closed, &mut chains),
-                None => cut_ring(ring, &mut closed, &mut chains),
-            }
+        for ring in &densified_rings {
+            cut_ring(ring, &mut closed, &mut chains);
         }
         //a crossing-free face never separates the poles, so it contains both or neither. with both inside, the planar exterior is the full-world rectangle and the actual borders are its holes: the representation for an "ocean" face or the whole sphere according to RFC 7946
         if chains.is_empty() && contains_both_poles(&sphere_rings, probe) {
@@ -341,6 +351,26 @@ fn assign_hole(exteriors: &mut [(Ring2, Vec<Ring2>)], hole: Ring2) {
         }
         (None, None) => tracing::warn!("export: a hole ring found no exterior at all; dropping it"),
     }
+}
+
+//project a face's sphere rings into one planar polygon without cutting: the largest-area ring is the exterior, the rest are holes, with exteriors forced CCW and holes CW. returns None for a face with no border rings
+fn raw_polygon(sphere_rings: &[Vec<DVec3>]) -> Option<(Ring2, Vec<Ring2>)> {
+    let mut rings: Vec<Ring2> = sphere_rings.iter().map(|r| r.iter().map(|&p| project_deg(p)).collect()).collect();
+    let ext_idx = (0..rings.len()).max_by(|&i, &j| shoelace(&rings[i]).abs().total_cmp(&shoelace(&rings[j]).abs()))?;
+    let mut exterior = rings.remove(ext_idx);
+    if shoelace(&exterior) < 0.0 {
+        exterior.reverse();
+    }
+    let holes = rings
+        .into_iter()
+        .map(|mut h| {
+            if shoelace(&h) > 0.0 {
+                h.reverse();
+            }
+            h
+        })
+        .collect();
+    Some((exterior, holes))
 }
 
 //return the full-world rectangle, CCW (an exterior)
@@ -611,6 +641,32 @@ mod tests {
                 "crossing latitude {top} must be the great-circle apex, not interpolated"
             );
         }
+    }
+
+    #[test]
+    fn antimeridian_cut_disabled_keeps_one_uncut_ring() {
+        //the same antimeridian-straddling quad, but with cutting off: one polygon, no +-180 pins
+        let mut g = Graph::new();
+        let lon = PI - 0.2;
+        let a = g.add_vertex(lat_lon_to_unit(0.2, lon));
+        let b = g.add_vertex(lat_lon_to_unit(0.2, -lon));
+        let c = g.add_vertex(lat_lon_to_unit(-0.2, -lon));
+        let d = g.add_vertex(lat_lon_to_unit(-0.2, lon));
+        g.add_edge(a, b).unwrap();
+        g.add_edge(b, c).unwrap();
+        g.add_edge(c, d).unwrap();
+        g.add_edge(d, a).unwrap();
+        label_face_at(&mut g, lat_lon_to_unit(0.0, PI), "A");
+        let opts = GeoJsonExportOptions {
+            cut_antimeridian: false,
+            ..Default::default()
+        };
+        let fs = features(&g, &opts);
+        assert_eq!(fs.len(), 1);
+        let rings = polygon(&fs[0]);
+        assert_eq!(rings.len(), 1, "uncut: a single ring, not split into two pieces");
+        assert_eq!(rings[0].len(), 5, "the quad's four corners, closed");
+        assert!(!rings[0].iter().any(|p| p[0].abs() == 180.0), "no antimeridian pins when cutting is off");
     }
 
     #[test]

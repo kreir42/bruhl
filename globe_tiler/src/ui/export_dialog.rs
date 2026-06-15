@@ -21,6 +21,7 @@ pub struct ExportDialog {
     pub label_property: String, //the GeoJSON property key carrying the label
     pub limit_precision: bool,  //round exported coordinates to a fixed number of decimal places
     pub precision_digits: u8,   //decimal places kept when limit_precision is set
+    pub cut_antimeridian: bool, //split rings at the antimeridian/poles per RFC 7946
 }
 
 impl Default for ExportDialog {
@@ -32,6 +33,7 @@ impl Default for ExportDialog {
             label_property: "label".to_string(),
             limit_precision: false,
             precision_digits: 6,
+            cut_antimeridian: true,
         }
     }
 }
@@ -55,6 +57,8 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
                 ui.selectable_value(&mut dialog.format, ExportFormat::GeoJson, ExportFormat::GeoJson.name());
             });
         ui.separator();
+        ui.checkbox(&mut dialog.cut_antimeridian, "Cut at antimeridian")
+            .on_hover_text("Split rings crossing the antimeridian or poles per RFC 7946");
         ui.checkbox(&mut dialog.densify, "Densify arcs");
         ui.horizontal(|ui| {
             ui.add_enabled(
