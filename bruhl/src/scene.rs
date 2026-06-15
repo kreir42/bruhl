@@ -210,7 +210,8 @@ impl Scene {
 
     //bake every polyarea's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + filament flag), the (start, count) per cycle into them, and one FaceMeta per polyarea (proxy bounds + cycle range). view-independent: membership runs on unit-sphere points in both views, so this is keyed only on the scene revision. Bruhl resolves each face's colour and skips the transparent ones before drawing
     //each vertex's .w marks whether the directed edge leaving it is a filament edge (its reverse is also in the cycle: a spur woven into a real ring, or the bridge joining a hole to its outer ring). pip excludes those from its exterior-reference search; precomputing the flag here once per geometry change spares the shader an O(count) reverse-scan per edge per fragment, every frame
-    pub(crate) fn bake_faces(&self) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceMeta>) {
+    //offset is the embedder's probe nudge off a boundary edge (epsilon/4), used for the antipode containment test that flags an outer face
+    pub(crate) fn bake_faces(&self, offset: f64) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceMeta>) {
         let mut points: Vec<[f32; 4]> = Vec::new();
         let mut cycles: Vec<[u32; 2]> = Vec::new();
         let mut meta: Vec<FaceMeta> = Vec::with_capacity(self.polyareas.len());
@@ -239,7 +240,7 @@ impl Scene {
                 let outer = pa
                     .cycles
                     .iter()
-                    .all(|c| point_in_spherical_polygon_eps(antipode, &self.cycle_ring(c), 1e-4));
+                    .all(|c| point_in_spherical_polygon_eps(antipode, &self.cycle_ring(c), offset));
                 if outer {
                     flags |= GLOBE_FULL | FLAT_FULL;
                 }
@@ -587,7 +588,7 @@ mod tests {
     #[test]
     fn bake_faces_expands_each_polyarea_into_one_ring() {
         let (s, a, b, c, _) = two_triangles();
-        let (points, cycles, meta) = s.bake_faces();
+        let (points, cycles, meta) = s.bake_faces(1e-4);
         assert_eq!(meta.len(), 2, "two polyareas, two instances");
         let m1 = meta.iter().find(|m| m.tag == 1).expect("polyarea 1 baked");
         assert_eq!(m1.cycle_count, 1, "triangle abc has one boundary cycle");
@@ -630,7 +631,7 @@ mod tests {
         };
         let mut s = Scene::new();
         s.set_topology(vec![a, b, c], edges, vec![inside, outside]);
-        let (_pts, _cyc, meta) = s.bake_faces();
+        let (_pts, _cyc, meta) = s.bake_faces(1e-4);
         //exactly the outer face (whichever orientation it is) reaches its own antipode, so only it falls back to the full-screen proxies
         let full: Vec<u64> = meta.iter().filter(|m| m.flags & (GLOBE_FULL | FLAT_FULL) != 0).map(|m| m.tag).collect();
         assert_eq!(full.len(), 1, "exactly one face is the outer one");
@@ -656,7 +657,7 @@ mod tests {
         };
         let mut s = Scene::new();
         s.set_topology(vec![a, b, c, tip], edges, vec![pa]);
-        let (points, cycles, _meta) = s.bake_faces();
+        let (points, cycles, _meta) = s.bake_faces(1e-4);
         let [start, count] = cycles[0];
         let flags: Vec<f32> = (0..count).map(|i| points[(start + i) as usize][3]).collect();
         //ring is a->tip->a->b->c (start vertex of each oriented edge); edges 0 (a->tip) and 1 (tip->a) are the spur, rest are real

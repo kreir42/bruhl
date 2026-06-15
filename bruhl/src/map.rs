@@ -275,7 +275,7 @@ impl Bruhl {
             self.arc_static_count = self.arc_verts.len() as u32;
             self.vertex_static_count = self.point_insts.len() as u32;
             //face fill geometry is view-independent (membership runs on unit-sphere points), but re-baking on a view switch is cheap, so it rides along here
-            let (face_points, face_cycles, face_meta) = self.scene.bake_faces();
+            let (face_points, face_cycles, face_meta) = self.scene.bake_faces(self.epsilon * 0.25);
             self.face_meta = face_meta;
             self.faces.upload_geometry(queue, &face_points, &face_cycles);
             self.last_built = Some(key);
