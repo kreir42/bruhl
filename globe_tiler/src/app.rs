@@ -223,6 +223,7 @@ impl GlobeTilerApp {
                         coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
                         cut_antimeridian: dialog.cut_antimeridian,
                         pretty: dialog.pretty,
+                        include_unlabeled: dialog.include_unlabeled,
                     };
                     if let Err(e) = export_geojson(&path, &self.editor.graph, &opts) {
                         let msg = format!("{e:#}");

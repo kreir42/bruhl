@@ -18,6 +18,7 @@ pub struct GeoJsonExportOptions {
     pub coordinate_precision: Option<u8>, //None: full precision; Some(n): round lon/lat to n decimal places
     pub cut_antimeridian: bool,           //true: split rings at the antimeridian/poles per RFC 7946; false: project rings as-is
     pub pretty: bool,                     //true: pretty-print the JSON with indentation; false: compact single-line output
+    pub include_unlabeled: bool,          //true: emit each unlabeled face as its own Feature with a null label; false: omit unlabeled faces
 }
 
 impl Default for GeoJsonExportOptions {
@@ -28,6 +29,7 @@ impl Default for GeoJsonExportOptions {
             coordinate_precision: None,
             cut_antimeridian: true,
             pretty: true,
+            include_unlabeled: true,
         }
     }
 }
@@ -58,50 +60,62 @@ pub fn export_geojson(path: &Path, graph: &Graph, opts: &GeoJsonExportOptions) -
     Ok(())
 }
 
-//return FeatureCollection with one Feature per label that has faces, sorted by label name for deterministic output. unlabeled faces are excluded
+//return FeatureCollection with one Feature per label that has faces, sorted by label name for deterministic output. when opts.include_unlabeled is set, each unlabeled face follows as its own Feature with a null label, in deterministic slot order
 fn build_feature_collection(graph: &Graph, opts: &GeoJsonExportOptions) -> FeatureCollection {
     let mut by_label: HashMap<LabelId, Vec<FaceId>> = HashMap::new();
+    let mut unlabeled: Vec<FaceId> = Vec::new();
     for (fid, face) in graph.faces.iter() {
-        if let Some(l) = face.label {
-            by_label.entry(l).or_default().push(fid);
+        match face.label {
+            Some(l) => by_label.entry(l).or_default().push(fid),
+            None => unlabeled.push(fid),
         }
     }
     let mut labeled: Vec<(String, Vec<FaceId>)> = by_label.into_iter().map(|(l, faces)| (graph.labels[l].name.clone(), faces)).collect();
     labeled.sort_by(|a, b| a.0.cmp(&b.0));
-    let features = labeled
+    let mut features: Vec<Feature> = labeled
         .into_iter()
-        .map(|(name, faces)| {
-            let mut coords: Vec<Vec<Vec<Position>>> = polygons_for_label(graph, &faces, opts.densify_max_dev_rad, opts.cut_antimeridian)
-                .into_iter()
-                .map(|(exterior, holes)| {
-                    let mut rings = vec![closed_coords(&exterior, opts.coordinate_precision)];
-                    rings.extend(holes.iter().map(|h| closed_coords(h, opts.coordinate_precision)));
-                    rings
-                })
-                .collect();
-            let value = if coords.len() == 1 {
-                GeometryValue::Polygon {
-                    coordinates: coords.pop().unwrap(),
-                }
-            } else {
-                GeometryValue::MultiPolygon { coordinates: coords }
-            };
-            let mut properties = JsonObject::new();
-            properties.insert(opts.label_property.clone(), JsonValue::from(name));
-            Feature {
-                bbox: None,
-                geometry: Some(Geometry::new(value)),
-                id: None,
-                properties: Some(properties),
-                foreign_members: None,
-            }
-        })
+        .filter_map(|(name, faces)| faces_feature(graph, &faces, Some(&name), opts))
         .collect();
+    if opts.include_unlabeled {
+        features.extend(unlabeled.into_iter().filter_map(|f| faces_feature(graph, &[f], None, opts)));
+    }
     FeatureCollection {
         bbox: None,
         features,
         foreign_members: None,
     }
+}
+
+//build one Feature from faces sharing a label (Some(name)) or a single unlabeled face (None). returns None for faces that yield no geometry
+fn faces_feature(graph: &Graph, faces: &[FaceId], name: Option<&str>, opts: &GeoJsonExportOptions) -> Option<Feature> {
+    let mut coords: Vec<Vec<Vec<Position>>> = polygons_for_label(graph, faces, opts.densify_max_dev_rad, opts.cut_antimeridian)
+        .into_iter()
+        .map(|(exterior, holes)| {
+            let mut rings = vec![closed_coords(&exterior, opts.coordinate_precision)];
+            rings.extend(holes.iter().map(|h| closed_coords(h, opts.coordinate_precision)));
+            rings
+        })
+        .collect();
+    if coords.is_empty() {
+        return None;
+    }
+    let value = if coords.len() == 1 {
+        GeometryValue::Polygon {
+            coordinates: coords.pop().unwrap(),
+        }
+    } else {
+        GeometryValue::MultiPolygon { coordinates: coords }
+    };
+    let mut properties = JsonObject::new();
+    let label_value = name.map_or(JsonValue::Null, JsonValue::from);
+    properties.insert(opts.label_property.clone(), label_value);
+    Some(Feature {
+        bbox: None,
+        geometry: Some(Geometry::new(value)),
+        id: None,
+        properties: Some(properties),
+        foreign_members: None,
+    })
 }
 
 //return the label's polyarea as planar polygons: one per face (or several, if the antimeridian cut splits it), each an exterior ring plus its holes
@@ -422,6 +436,14 @@ mod tests {
         build_feature_collection(g, opts).features
     }
 
+    //most tests exercise labeled faces only; unlabeled inclusion (the default) has its own tests below
+    fn labeled_only() -> GeoJsonExportOptions {
+        GeoJsonExportOptions {
+            include_unlabeled: false,
+            ..Default::default()
+        }
+    }
+
     fn polygon(f: &Feature) -> Vec<Vec<Position>> {
         match &f.geometry.as_ref().unwrap().value {
             GeometryValue::Polygon { coordinates } => coordinates.clone(),
@@ -448,16 +470,16 @@ mod tests {
     #[test]
     fn empty_graph_exports_no_features() {
         let g = Graph::new();
-        assert!(features(&g, &GeoJsonExportOptions::default()).is_empty());
+        assert!(features(&g, &labeled_only()).is_empty());
     }
 
     #[test]
     fn unlabeled_faces_are_excluded() {
         let mut g = Graph::new();
         add_triangle(&mut g, 0.0, 0.0, 0.3);
-        assert!(features(&g, &GeoJsonExportOptions::default()).is_empty());
+        assert!(features(&g, &labeled_only()).is_empty());
         label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
-        assert_eq!(features(&g, &GeoJsonExportOptions::default()).len(), 1, "only the labeled face exports");
+        assert_eq!(features(&g, &labeled_only()).len(), 1, "only the labeled face exports");
     }
 
     #[test]
@@ -465,7 +487,7 @@ mod tests {
         let mut g = Graph::new();
         add_triangle(&mut g, 0.0, 0.0, 0.3);
         label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 1);
         assert_eq!(fs[0].properties.as_ref().unwrap()["label"], "A");
         let rings = polygon(&fs[0]);
@@ -494,7 +516,7 @@ mod tests {
         assert_ne!(upper, lower);
         g.set_face_label(upper, Some(l)).unwrap();
         g.set_face_label(lower, Some(l)).unwrap();
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 1);
         let polys = multipolygon(&fs[0]);
         assert_eq!(polys.len(), 2, "the two halves stay separate polygons");
@@ -535,7 +557,7 @@ mod tests {
         );
         let l = g.add_label("A");
         g.set_face_label(annulus, Some(l)).unwrap();
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         let rings = polygon(&fs[0]);
         assert_eq!(rings.len(), 2, "exterior plus hole, despite the keyhole cycle");
         assert_eq!(rings[0].len(), 4, "the outer triangle, closed, without the bridge");
@@ -551,7 +573,7 @@ mod tests {
         add_triangle(&mut g, 0.0, 0.0, 0.3);
         add_triangle(&mut g, 0.0, 0.0, 0.05);
         label_face_at(&mut g, lat_lon_to_unit(0.1, 0.0), "annulus");
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 1);
         let rings = polygon(&fs[0]);
         assert_eq!(rings.len(), 2, "an exterior plus one hole");
@@ -569,7 +591,7 @@ mod tests {
         let f2 = g.face_at(lat_lon_to_unit(0.0, 1.0));
         g.set_face_label(f1, Some(l)).unwrap();
         g.set_face_label(f2, Some(l)).unwrap();
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 1);
         let polys = multipolygon(&fs[0]);
         assert_eq!(polys.len(), 2, "two islands, one feature");
@@ -592,7 +614,7 @@ mod tests {
         assert_ne!(country, island);
         g.set_face_label(country, Some(l)).unwrap();
         g.set_face_label(island, Some(l)).unwrap();
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 1);
         let polys = multipolygon(&fs[0]);
         assert_eq!(polys.len(), 2, "country and island are separate components");
@@ -612,7 +634,7 @@ mod tests {
         let b = g.add_vertex(lat_lon_to_unit(0.02, 0.0));
         g.add_edge(a, b).unwrap();
         label_face_at(&mut g, lat_lon_to_unit(0.0, 0.1), "A");
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         let rings = polygon(&fs[0]);
         assert_eq!(rings.len(), 1, "the dangling edge contributes no ring");
         assert_eq!(rings[0].len(), 4, "just the triangle corners, closed");
@@ -632,7 +654,7 @@ mod tests {
         g.add_edge(c, d).unwrap();
         g.add_edge(d, a).unwrap();
         label_face_at(&mut g, lat_lon_to_unit(0.0, PI), "A");
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 1);
         let polys = multipolygon(&fs[0]);
         assert_eq!(polys.len(), 2, "the quad splits into an east and a west piece");
@@ -667,6 +689,7 @@ mod tests {
         label_face_at(&mut g, lat_lon_to_unit(0.0, PI), "A");
         let opts = GeoJsonExportOptions {
             cut_antimeridian: false,
+            include_unlabeled: false,
             ..Default::default()
         };
         let fs = features(&g, &opts);
@@ -688,7 +711,7 @@ mod tests {
         g.add_edge(b, c).unwrap();
         g.add_edge(c, a).unwrap();
         label_face_at(&mut g, lat_lon_to_unit(FRAC_PI_2, 0.0), "cap");
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 1);
         let rings = polygon(&fs[0]);
         assert_eq!(rings.len(), 1);
@@ -711,7 +734,7 @@ mod tests {
             g.add_edge(c, a).unwrap();
         }
         label_face_at(&mut g, lat_lon_to_unit(1.25, FRAC_PI_3), "band");
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 1);
         let rings = polygon(&fs[0]);
         assert_eq!(rings.len(), 1, "the band is a single ring, no holes");
@@ -726,7 +749,7 @@ mod tests {
         let mut g = Graph::new();
         add_triangle(&mut g, 0.0, 0.0, 0.3);
         label_face_at(&mut g, lat_lon_to_unit(0.0, PI), "ocean");
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 1);
         let rings = polygon(&fs[0]);
         assert_eq!(rings.len(), 2, "the world rectangle plus the island hole");
@@ -743,7 +766,7 @@ mod tests {
         let f = g.faces.keys().next().unwrap();
         let l = g.add_label("all");
         g.set_face_label(f, Some(l)).unwrap();
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 1);
         let rings = polygon(&fs[0]);
         assert_eq!(rings.len(), 1);
@@ -755,12 +778,13 @@ mod tests {
         let mut g = Graph::new();
         add_triangle(&mut g, 0.0, 0.0, 0.3);
         label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
-        let plain = polygon(&features(&g, &GeoJsonExportOptions::default())[0]);
+        let plain = polygon(&features(&g, &labeled_only())[0]);
         let densified = polygon(
             &features(
                 &g,
                 &GeoJsonExportOptions {
                     densify_max_dev_rad: Some(1e-6),
+                    include_unlabeled: false,
                     ..Default::default()
                 },
             )[0],
@@ -776,6 +800,7 @@ mod tests {
         label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
         let opts = GeoJsonExportOptions {
             coordinate_precision: Some(2),
+            include_unlabeled: false,
             ..Default::default()
         };
         let rings = polygon(&features(&g, &opts)[0]);
@@ -793,6 +818,7 @@ mod tests {
         label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
         let opts = GeoJsonExportOptions {
             label_property: "name".to_string(),
+            include_unlabeled: false,
             ..Default::default()
         };
         let fs = features(&g, &opts);
@@ -816,7 +842,7 @@ mod tests {
         g.add_edge(d, c).unwrap();
         label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
         label_face_at(&mut g, lat_lon_to_unit(-0.2, 0.0), "B");
-        let fs = features(&g, &GeoJsonExportOptions::default());
+        let fs = features(&g, &labeled_only());
         assert_eq!(fs.len(), 2);
         assert_eq!(fs[0].properties.as_ref().unwrap()["label"], "A", "features are sorted by label name");
         let ring_a = polygon(&fs[0]).remove(0);
@@ -836,7 +862,7 @@ mod tests {
         label_face_at(&mut g, lat_lon_to_unit(0.1, 0.0), "annulus");
         label_face_at(&mut g, lat_lon_to_unit(0.0, PI), "ocean");
         let path = std::env::temp_dir().join("globe_tiler_export_test.geojson");
-        export_geojson(&path, &g, &GeoJsonExportOptions::default()).unwrap();
+        export_geojson(&path, &g, &labeled_only()).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).ok();
         let parsed: GeoJson = text.parse().unwrap();
@@ -844,5 +870,31 @@ mod tests {
             panic!("expected a FeatureCollection")
         };
         assert_eq!(fc.features.len(), 2);
+    }
+
+    #[test]
+    fn unlabeled_faces_export_by_default_with_a_null_label() {
+        //a labeled triangle leaves the surrounding face unlabeled: by default both export, the surrounding one with a null label
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let fs = features(&g, &GeoJsonExportOptions::default());
+        assert_eq!(fs.len(), 2, "the labeled triangle plus the surrounding unlabeled face");
+        assert!(fs.iter().any(|f| f.properties.as_ref().unwrap()["label"] == "A"));
+        assert!(
+            fs.iter().any(|f| f.properties.as_ref().unwrap()["label"].is_null()),
+            "the unlabeled face carries a null label"
+        );
+    }
+
+    #[test]
+    fn empty_graph_exports_the_whole_sphere_face_when_unlabeled_included() {
+        //the lone whole-sphere face is unlabeled: by default it exports as the world rectangle
+        let g = Graph::new();
+        let fs = features(&g, &GeoJsonExportOptions::default());
+        assert_eq!(fs.len(), 1, "the whole-sphere unlabeled face");
+        assert!(fs[0].properties.as_ref().unwrap()["label"].is_null());
+        let rings = polygon(&fs[0]);
+        assert_eq!(rings[0].len(), 5, "the world rectangle, closed");
     }
 }

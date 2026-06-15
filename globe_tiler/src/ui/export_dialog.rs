@@ -16,13 +16,14 @@ impl ExportFormat {
 //the File>Export options dialog
 pub struct ExportDialog {
     pub format: ExportFormat,
-    pub densify: bool,          //subdivide exported arcs so 2D viewers approximate the great circles
-    pub max_dev_deg: f64,       //max angular deviation when densifying, in degrees
-    pub label_property: String, //the GeoJSON property key carrying the label
-    pub limit_precision: bool,  //round exported coordinates to a fixed number of decimal places
-    pub precision_digits: u8,   //decimal places kept when limit_precision is set
-    pub cut_antimeridian: bool, //split rings at the antimeridian/poles per RFC 7946
-    pub pretty: bool,           //pretty-print the JSON with indentation, vs compact single-line
+    pub densify: bool,           //subdivide exported arcs so 2D viewers approximate the great circles
+    pub max_dev_deg: f64,        //max angular deviation when densifying, in degrees
+    pub label_property: String,  //the GeoJSON property key carrying the label
+    pub limit_precision: bool,   //round exported coordinates to a fixed number of decimal places
+    pub precision_digits: u8,    //decimal places kept when limit_precision is set
+    pub cut_antimeridian: bool,  //split rings at the antimeridian/poles per RFC 7946
+    pub pretty: bool,            //pretty-print the JSON with indentation, vs compact single-line
+    pub include_unlabeled: bool, //export unlabeled faces as features with a null label
 }
 
 impl Default for ExportDialog {
@@ -36,6 +37,7 @@ impl Default for ExportDialog {
             precision_digits: 6,
             cut_antimeridian: true,
             pretty: true,
+            include_unlabeled: true,
         }
     }
 }
@@ -59,6 +61,8 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
                 ui.selectable_value(&mut dialog.format, ExportFormat::GeoJson, ExportFormat::GeoJson.name());
             });
         ui.separator();
+        ui.checkbox(&mut dialog.include_unlabeled, "Include unlabeled faces")
+            .on_hover_text("Export faces without a label as features with a null label property");
         ui.checkbox(&mut dialog.cut_antimeridian, "Cut at antimeridian")
             .on_hover_text("Split rings crossing the antimeridian or poles per RFC 7946");
         ui.checkbox(&mut dialog.densify, "Densify arcs");
