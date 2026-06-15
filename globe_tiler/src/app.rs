@@ -222,6 +222,7 @@ impl GlobeTilerApp {
                         label_property: dialog.label_property.trim().to_string(),
                         coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
                         cut_antimeridian: dialog.cut_antimeridian,
+                        pretty: dialog.pretty,
                     };
                     if let Err(e) = export_geojson(&path, &self.editor.graph, &opts) {
                         let msg = format!("{e:#}");

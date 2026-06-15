@@ -17,6 +17,7 @@ pub struct GeoJsonExportOptions {
     pub label_property: String,           //the Feature property key carrying the label name
     pub coordinate_precision: Option<u8>, //None: full precision; Some(n): round lon/lat to n decimal places
     pub cut_antimeridian: bool,           //true: split rings at the antimeridian/poles per RFC 7946; false: project rings as-is
+    pub pretty: bool,                     //true: pretty-print the JSON with indentation; false: compact single-line output
 }
 
 impl Default for GeoJsonExportOptions {
@@ -26,6 +27,7 @@ impl Default for GeoJsonExportOptions {
             label_property: "label".to_string(),
             coordinate_precision: None,
             cut_antimeridian: true,
+            pretty: true,
         }
     }
 }
@@ -46,7 +48,13 @@ type Ring2 = Vec<[f64; 2]>;
 
 pub fn export_geojson(path: &Path, graph: &Graph, opts: &GeoJsonExportOptions) -> anyhow::Result<()> {
     let fc = build_feature_collection(graph, opts);
-    std::fs::write(path, GeoJson::from(fc).to_string()).with_context(|| format!("writing {}", path.display()))?;
+    let geojson = GeoJson::from(fc);
+    let text = if opts.pretty {
+        serde_json::to_string_pretty(&geojson).context("serializing GeoJSON")?
+    } else {
+        geojson.to_string()
+    };
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 

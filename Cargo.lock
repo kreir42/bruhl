@@ -1063,6 +1063,7 @@ dependencies = [
  "rfd",
  "ron",
  "serde",
+ "serde_json",
  "slotmap",
  "thiserror 2.0.18",
  "tracing",

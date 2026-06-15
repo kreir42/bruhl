@@ -22,6 +22,7 @@ pub struct ExportDialog {
     pub limit_precision: bool,  //round exported coordinates to a fixed number of decimal places
     pub precision_digits: u8,   //decimal places kept when limit_precision is set
     pub cut_antimeridian: bool, //split rings at the antimeridian/poles per RFC 7946
+    pub pretty: bool,           //pretty-print the JSON with indentation, vs compact single-line
 }
 
 impl Default for ExportDialog {
@@ -34,6 +35,7 @@ impl Default for ExportDialog {
             limit_precision: false,
             precision_digits: 6,
             cut_antimeridian: true,
+            pretty: true,
         }
     }
 }
@@ -76,6 +78,8 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
             ui.add_enabled(dialog.limit_precision, egui::DragValue::new(&mut dialog.precision_digits).range(0..=15));
             ui.label("Decimal places");
         });
+        ui.checkbox(&mut dialog.pretty, "Pretty-print")
+            .on_hover_text("Indent the JSON for readability; uncheck for compact single-line output");
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let can_export = !dialog.label_property.trim().is_empty();
