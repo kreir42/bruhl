@@ -2,7 +2,6 @@
 name = "bruhl"
 version = "0.1.0"
 edition = "2024"
-description = "Map engine: rendering, projection, camera and picking for an interactable globe with flat projections."
 
 [dependencies]
 bytemuck = { version = "1.25.0", features = ["derive"] }
