@@ -105,6 +105,31 @@ pub fn point_on_arc(p: DVec3, a0: DVec3, a1: DVec3, eps: f64) -> bool {
     spherical_distance(p, nearest_point_on_arc(p, a0, a1)) < eps
 }
 
+//latitude extremes (radians, returned as (min, max)) reached along the shorter great-circle arc a->b, inclusive of its endpoints
+pub fn arc_lat_extremes(a: DVec3, b: DVec3) -> (f64, f64) {
+    let lat = |y: f64| y.clamp(-1.0, 1.0).asin();
+    let (mut lo, mut hi) = (lat(a.y).min(lat(b.y)), lat(a.y).max(lat(b.y)));
+    let cross = a.cross(b);
+    let cross_len = cross.length();
+    if cross_len < 1e-12 {
+        return (lo, hi); //endpoints coincident or antipodal: the arc is ill-defined, the endpoints are all we have; TODO debug_assert?
+    }
+    //p(t) = a*cos t + u*sin t traces the arc for t in [0, theta], u being the unit tangent at a pointing toward b
+    let u = (cross / cross_len).cross(a);
+    let theta = cross_len.atan2(a.dot(b)); //arc length in [0, PI]
+    //p(t).y = a.y*cos t + u.y*sin t is stationary at t = atan2(u.y, a.y) + k*PI; keep the stationary points lying on the arc
+    let phi = u.y.atan2(a.y);
+    for k in -1..=2 {
+        let t = phi + k as f64 * std::f64::consts::PI;
+        if (0.0..=theta).contains(&t) {
+            let l = lat(a.y * t.cos() + u.y * t.sin());
+            lo = lo.min(l);
+            hi = hi.max(l);
+        }
+    }
+    (lo, hi)
+}
+
 //test if p lies strictly inside the spherical polygon defined by boundary, via parity ray-casting
 //convention: boundary is a closed cycle, traversed with the polygon's interior on the LEFT, implicitly closed
 //algorithm: pick an exterior reference r (a small offset to the RIGHT of an edge midpoint), cast the great-circle arc p->r, and count how many boundary edges it crosses; odd => p inside
@@ -619,6 +644,40 @@ mod tests {
         let pole = DVec3::new(0.0, 1.0, 0.0);
         assert!(!point_on_arc(pole, a0, a1, 0.1));
         assert!(point_on_arc(pole, a0, a1, FRAC_PI_2 + 0.01)); //eps wider than PI/2
+    }
+
+    //arc_lat_extremes
+    #[test]
+    fn arc_lat_extremes_bows_toward_the_pole() {
+        //two points at the same northern latitude: the shorter arc bows north, so its max latitude exceeds theirs while the min stays at the endpoints
+        let lat0 = 55.0_f64.to_radians();
+        let a = lat_lon_to_unit(lat0, (-25.0_f64).to_radians());
+        let b = lat_lon_to_unit(lat0, 25.0_f64.to_radians());
+        let (lo, hi) = arc_lat_extremes(a, b);
+        assert!((lo - lat0).abs() < 1e-12, "min latitude sits at the endpoints");
+        assert!(hi > lat0 + 1e-3, "max latitude bows poleward, above the endpoints");
+        //the peak sits at the arc midpoint; verify against a direct sample there
+        let mid = slerp(a, b, 0.5);
+        assert!((hi - mid.y.asin()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn arc_lat_extremes_southern_arc_bows_south() {
+        let lat0 = (-40.0_f64).to_radians();
+        let a = lat_lon_to_unit(lat0, (-30.0_f64).to_radians());
+        let b = lat_lon_to_unit(lat0, 30.0_f64.to_radians());
+        let (lo, hi) = arc_lat_extremes(a, b);
+        assert!((hi - lat0).abs() < 1e-12, "max latitude sits at the endpoints");
+        assert!(lo < lat0 - 1e-3, "min latitude bows poleward (south), below the endpoints");
+    }
+
+    #[test]
+    fn arc_lat_extremes_meridian_is_monotonic() {
+        //a meridian arc (constant longitude) is monotonic in latitude: the extremes are exactly the endpoints
+        let a = lat_lon_to_unit(0.2, 1.0);
+        let b = lat_lon_to_unit(0.8, 1.0);
+        let (lo, hi) = arc_lat_extremes(a, b);
+        assert!((lo - 0.2).abs() < 1e-9 && (hi - 0.8).abs() < 1e-9);
     }
 
     //arc_densify

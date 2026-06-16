@@ -4,7 +4,7 @@ use crate::{
         flat::{ProjectionParams, View},
         vertices::{VertexInstance, push_instances},
     },
-    sphere::primitives::{nearest_point_on_arc, point_in_spherical_polygon_eps, spherical_distance},
+    sphere::primitives::{arc_lat_extremes, nearest_point_on_arc, point_in_spherical_polygon_eps, spherical_distance},
 };
 use glam::DVec3;
 use kiddo::{KdTree, SquaredEuclidean};
@@ -217,7 +217,7 @@ impl Scene {
         let mut meta: Vec<FaceMeta> = Vec::with_capacity(self.polyareas.len());
         for pa in &self.polyareas {
             let cycle_start = cycles.len() as u32;
-            let mut ring_dirs: Vec<DVec3> = Vec::new();
+            let mut rings: Vec<Vec<DVec3>> = Vec::new();
             for cycle in &pa.cycles {
                 let start = points.len() as u32;
                 let edge_set: HashSet<(u32, bool)> = cycle.iter().copied().collect();
@@ -226,12 +226,12 @@ impl Scene {
                     let (e, reversed) = cycle[i];
                     let filament = edge_set.contains(&(e, !reversed));
                     points.push([p.x as f32, p.y as f32, p.z as f32, if filament { 1.0 } else { 0.0 }]);
-                    ring_dirs.push(*p);
                 }
                 cycles.push([start, ring.len() as u32]);
+                rings.push(ring);
             }
             let cycle_count = cycles.len() as u32 - cycle_start;
-            let (cap_center, cap_radius, bbox, mut flags) = face_bounds(&ring_dirs);
+            let (cap_center, cap_radius, bbox, mut flags) = face_bounds(&rings);
             if pa.cycles.is_empty() {
                 flags |= GLOBE_FULL | FLAT_FULL; //whole-sphere polyarea: always inside, fill everywhere
             } else {
@@ -288,33 +288,37 @@ fn chord_sq_for_angle(angle: f64) -> f64 {
     2.0 - 2.0 * angle.cos()
 }
 
-//derive a face's render proxy bounds from its boundary vertices: the globe cap and the flat lon/lat bbox, plus flags for the cases the bounds can't capture, where the shader falls back to a full-screen proxy. coordinate convention matches lat_lon_to_unit
-fn face_bounds(ring: &[DVec3]) -> ([f32; 3], f32, [f32; 4], u32) {
-    if ring.is_empty() {
+//derive a face's render proxy bounds from its boundary cycles: the globe cap and the flat lon/lat bbox, plus flags for the cases the bounds can't capture, where the shader falls back to a full-screen proxy. coordinate convention matches lat_lon_to_unit. rings is one vertex ring per boundary cycle (consecutive vertices, wrapping, are great-circle arc edges)
+fn face_bounds(rings: &[Vec<DVec3>]) -> ([f32; 3], f32, [f32; 4], u32) {
+    let verts: Vec<DVec3> = rings.iter().flatten().copied().collect();
+    if verts.is_empty() {
         return ([0.0, 0.0, 1.0], 0.0, [0.0; 4], GLOBE_FULL | FLAT_FULL);
     }
     let mut flags = 0u32;
     //globe cap: centroid direction, radius = furthest boundary vertex
-    let sum: DVec3 = ring.iter().copied().sum();
+    let sum: DVec3 = verts.iter().copied().sum();
     let center = if sum.length() > 1e-9 {
         sum.normalize()
     } else {
         flags |= GLOBE_FULL;
         DVec3::Z
     };
-    let cap_radius = ring.iter().map(|d| center.dot(*d).clamp(-1.0, 1.0).acos()).fold(0.0_f64, f64::max);
+    let cap_radius = verts.iter().map(|d| center.dot(*d).clamp(-1.0, 1.0).acos()).fold(0.0_f64, f64::max);
     if cap_radius > CAP_FULL_RADIUS {
         flags |= GLOBE_FULL;
     }
-    //flat lat range
+    //flat lat range: each boundary edge is a great-circle arc that bows toward the nearer pole, so the extreme latitude can lie between two vertices, not at them. take it over every arc, or the flat fill quad falls short of the curved boundary
     let (mut lat_min, mut lat_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for d in ring {
-        let lat = d.y.clamp(-1.0, 1.0).asin();
-        lat_min = lat_min.min(lat);
-        lat_max = lat_max.max(lat);
+    for ring in rings {
+        let m = ring.len();
+        for i in 0..m {
+            let (lo, hi) = arc_lat_extremes(ring[i], ring[(i + 1) % m]);
+            lat_min = lat_min.min(lo);
+            lat_max = lat_max.max(hi);
+        }
     }
     //flat lon range: the minimal covering arc is the complement of the largest gap between sorted longitudes
-    let mut lons: Vec<f64> = ring.iter().map(|d| (-d.z).atan2(d.x)).collect();
+    let mut lons: Vec<f64> = verts.iter().map(|d| (-d.z).atan2(d.x)).collect();
     lons.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let n = lons.len();
     let mut gap = TAU - (lons[n - 1] - lons[0]); //wrap gap across the antimeridian
@@ -608,6 +612,61 @@ mod tests {
         //the cap centre points outward toward the faces' shared region near (lat 0, lon 0) ~ +X
         assert!(DVec3::new(m1.cap_center[0] as f64, m1.cap_center[1] as f64, m1.cap_center[2] as f64).dot(DVec3::X) > 0.9);
         assert_eq!(m1.flags, 0, "a small face needs neither full-disk nor full-map fallback");
+    }
+
+    //the flat proxy bbox must enclose the curved boundary, not just the corner vertices: a northern lat/lon quad's top edge bows poleward, so the baked lat_max must exceed the corner latitude or the flat fill stops at the chord
+    #[test]
+    fn bake_faces_bbox_latitude_covers_the_arc_bulge() {
+        let (lat0, lat1) = (25.0_f64.to_radians(), 55.0_f64.to_radians());
+        let (lon0, lon1) = ((-25.0_f64).to_radians(), 25.0_f64.to_radians());
+        //corners SW, SE, NE, NW wound interior-on-the-left, one cycle SW->SE->NE->NW
+        let vertices = vec![
+            lat_lon_to_unit(lat0, lon0),
+            lat_lon_to_unit(lat0, lon1),
+            lat_lon_to_unit(lat1, lon1),
+            lat_lon_to_unit(lat1, lon0),
+        ];
+        let edges = vec![
+            TopoEdge { v0: 0, v1: 1, tag: 500 },
+            TopoEdge { v0: 1, v1: 2, tag: 501 },
+            TopoEdge { v0: 2, v1: 3, tag: 502 },
+            TopoEdge { v0: 3, v1: 0, tag: 503 },
+        ];
+        let pa = PolyArea {
+            cycles: vec![vec![(0, false), (1, false), (2, false), (3, false)]],
+            tag: 1,
+        };
+        let mut s = Scene::new();
+        s.set_topology(vertices, edges, vec![pa]);
+        let offset = 1e-4;
+        let (_pts, _cyc, meta) = s.bake_faces(offset);
+        let bbox_lat_max = meta[0].bbox[3] as f64;
+        assert!(
+            bbox_lat_max > lat1 + 1e-3,
+            "lat_max {bbox_lat_max} must clear the corner latitude {lat1} to cover the north-bowing top edge"
+        );
+        //bottom edge bows north too, so its endpoints remain the southern extreme
+        assert!((meta[0].bbox[2] as f64 - lat0).abs() < 1e-4, "lat_min stays at the southern corners");
+        let ring = vec![
+            lat_lon_to_unit(lat0, lon0),
+            lat_lon_to_unit(lat0, lon1),
+            lat_lon_to_unit(lat1, lon1),
+            lat_lon_to_unit(lat1, lon0),
+        ];
+        let crescent_lat = 0.5 * (lat1 + bbox_lat_max); //strictly between the corner and the arc peak
+        let crescent = lat_lon_to_unit(crescent_lat, 0.5 * (lon0 + lon1));
+        assert!(
+            point_in_spherical_polygon_eps(crescent, &ring, offset),
+            "the crescent point is inside the face, so it must be filled"
+        );
+        assert!(
+            crescent_lat > lat1,
+            "the crescent sits above the corner latitude (outside a vertex-only bbox)"
+        );
+        assert!(
+            crescent_lat <= bbox_lat_max,
+            "the baked bbox now covers the crescent, so the proxy quad rasterizes it"
+        );
     }
 
     #[test]
