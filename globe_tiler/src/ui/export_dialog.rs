@@ -23,6 +23,8 @@ pub struct ExportDialog {
     pub label_property: String,  //the GeoJSON property key carrying the label
     pub limit_precision: bool,   //round exported coordinates to a fixed number of decimal places
     pub precision_digits: u8,    //decimal places kept when limit_precision is set
+    pub quantize: bool,          //encode arcs as integer deltas with a top-level transform (TopoJSON only; mutually exclusive with limit_precision)
+    pub quantize_steps: u32,     //grid steps per axis when quantize is set
     pub cut_antimeridian: bool,  //split rings at the antimeridian/poles per RFC 7946 (GeoJSON only; not yet supported for TopoJSON)
     pub pretty: bool,            //pretty-print the JSON with indentation, vs compact single-line
     pub include_unlabeled: bool, //export unlabeled faces as features with a null label
@@ -37,6 +39,8 @@ impl Default for ExportDialog {
             label_property: "label".to_string(),
             limit_precision: false,
             precision_digits: 6,
+            quantize: false,
+            quantize_steps: 100_000,
             cut_antimeridian: true,
             pretty: true,
             include_unlabeled: true,
@@ -86,10 +90,32 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
             ui.label("Label property");
             ui.text_edit_singleline(&mut dialog.label_property);
         });
-        ui.checkbox(&mut dialog.limit_precision, "Limit coordinate precision");
+        //precision rounding and quantization are mutually exclusive coordinate-fidelity reducers: enabling one clears the other
+        if ui.checkbox(&mut dialog.limit_precision, "Limit coordinate precision").changed() && dialog.limit_precision {
+            dialog.quantize = false;
+        }
         ui.horizontal(|ui| {
             ui.add_enabled(dialog.limit_precision, egui::DragValue::new(&mut dialog.precision_digits).range(0..=15));
             ui.label("Decimal places");
+        });
+        //quantization; TopoJSON only (integer-delta arc encoding has no GeoJSON analogue)
+        let quantize_enabled = dialog.format == ExportFormat::TopoJson;
+        let quantize_resp = ui
+            .add_enabled(quantize_enabled, egui::Checkbox::new(&mut dialog.quantize, "Quantize coordinates"))
+            .on_hover_text(if quantize_enabled {
+                "Encode arcs as integer deltas with a top-level transform (TopoJSON size reduction; lossy)"
+            } else {
+                "TopoJSON only"
+            });
+        if quantize_resp.changed() && dialog.quantize {
+            dialog.limit_precision = false;
+        }
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                quantize_enabled && dialog.quantize,
+                egui::DragValue::new(&mut dialog.quantize_steps).range(2..=1_000_000_000).speed(1000.0),
+            );
+            ui.label("Quantization steps");
         });
         ui.checkbox(&mut dialog.pretty, "Pretty-print")
             .on_hover_text("Indent the JSON for readability; uncheck for compact single-line output");

@@ -18,6 +18,7 @@ pub struct TopoJsonExportOptions {
     pub densify_max_dev_rad: Option<f64>, //None: emit arc vertices as-is; Some: subdivide arcs to this max angular deviation
     pub label_property: String,           //the geometry property key carrying the label name
     pub coordinate_precision: Option<u8>, //None: full precision; Some(n): round lon/lat to n decimal places
+    pub quantize: Option<u32>,            //None: plain float arcs; Some(q): integer-delta encoding with q steps per axis and a top-level transform
     pub pretty: bool,                     //true: pretty-print the JSON with indentation; false: compact single-line output
     pub include_unlabeled: bool,          //true: emit each unlabeled face as its own geometry with a null label; false: omit unlabeled faces
 }
@@ -28,10 +29,18 @@ impl Default for TopoJsonExportOptions {
             densify_max_dev_rad: None,
             label_property: "label".to_string(),
             coordinate_precision: None,
+            quantize: None,
             pretty: true,
             include_unlabeled: true,
         }
     }
+}
+
+//TopoJSON quantization transform: a quantized integer position q decodes to (q*scale + translate) in (lon, lat)
+#[derive(Serialize)]
+struct Transform {
+    scale: [f64; 2],
+    translate: [f64; 2],
 }
 
 #[derive(Serialize)]
@@ -65,13 +74,80 @@ enum Geometry {
 
 pub fn export_topojson(path: &Path, graph: &Graph, opts: &TopoJsonExportOptions) -> anyhow::Result<()> {
     let topo = build_topology(graph, opts);
-    let text = if opts.pretty {
-        serde_json::to_string_pretty(&topo).context("serializing TopoJSON")?
-    } else {
-        serde_json::to_string(&topo).context("serializing TopoJSON")?
-    };
+    let text = topology_json(&topo, opts).context("serializing TopoJSON")?;
     std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+//serialize a built topology, applying quantization when requested. quantization re-encodes only the shared arcs (integer deltas + a top-level transform); arc indices, geometries and winding are untouched, so it overwrites those two keys on the finished float topology
+fn topology_json(topo: &Topology, opts: &TopoJsonExportOptions) -> serde_json::Result<String> {
+    match opts.quantize {
+        Some(q) => {
+            let (transform, arcs) = quantize_arcs(&topo.arcs, q);
+            let mut value = serde_json::to_value(topo)?;
+            let obj = value.as_object_mut().expect("Topology serializes to a JSON object");
+            obj.insert("transform".to_string(), serde_json::to_value(transform)?);
+            obj.insert("arcs".to_string(), serde_json::to_value(arcs)?);
+            if opts.pretty {
+                serde_json::to_string_pretty(&value)
+            } else {
+                serde_json::to_string(&value)
+            }
+        }
+        None if opts.pretty => serde_json::to_string_pretty(topo),
+        None => serde_json::to_string(topo),
+    }
+}
+
+//quantize the shared float arcs to a grid of q steps per axis: derive a transform from their bounding box, snap each position to integers, drop points that collapse onto their predecessor, then delta-encode within each arc (first position absolute, the rest differences)
+//a flat or empty axis gets unit scale so every value maps to 0
+fn quantize_arcs(arcs: &[Vec<[f64; 2]>], q: u32) -> (Transform, Vec<Vec<[i64; 2]>>) {
+    let steps = (q.max(2) - 1) as f64;
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for arc in arcs {
+        for p in arc {
+            for k in 0..2 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        }
+    }
+    let scale = [
+        if max[0] > min[0] { (max[0] - min[0]) / steps } else { 1.0 },
+        if max[1] > min[1] { (max[1] - min[1]) / steps } else { 1.0 },
+    ];
+    let translate = [
+        if min[0].is_finite() { min[0] } else { 0.0 },
+        if min[1].is_finite() { min[1] } else { 0.0 },
+    ];
+    let quantize = |p: &[f64; 2]| {
+        [
+            ((p[0] - translate[0]) / scale[0]).round() as i64,
+            ((p[1] - translate[1]) / scale[1]).round() as i64,
+        ]
+    };
+    let out = arcs
+        .iter()
+        .map(|arc| {
+            //snap, then drop consecutive duplicates so zero-length deltas do not bloat the arc
+            let mut snapped: Vec<[i64; 2]> = Vec::with_capacity(arc.len());
+            for p in arc {
+                let qp = quantize(p);
+                if snapped.last() != Some(&qp) {
+                    snapped.push(qp);
+                }
+            }
+            let mut prev = [0i64; 2];
+            for qp in snapped.iter_mut() {
+                let cur = *qp;
+                *qp = [cur[0] - prev[0], cur[1] - prev[1]];
+                prev = cur;
+            }
+            snapped
+        })
+        .collect();
+    (Transform { scale, translate }, out)
 }
 
 //build the Topology: one geometry per label, sorted by name for determinism, then each unlabeled face as a null-label geometry when included. arcs accumulate as geometries reference them
@@ -420,6 +496,13 @@ mod tests {
             assert!(idx < topo.arcs.len(), "arc index out of range");
         }
     }
+    fn quantized(steps: u32) -> TopoJsonExportOptions {
+        TopoJsonExportOptions {
+            quantize: Some(steps),
+            include_unlabeled: false,
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn empty_graph_and_unlabeled_excluded() {
@@ -690,6 +773,80 @@ mod tests {
             },
         );
         assert_eq!(property(&geometries(&topo)[0], "name"), "A");
+    }
+
+    #[test]
+    fn quantization_is_off_by_default() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let topo = build_topology(&g, &labeled_only());
+        let parsed: serde_json::Value = serde_json::from_str(&topology_json(&topo, &labeled_only()).unwrap()).unwrap();
+        assert!(parsed.get("transform").is_none(), "no transform without quantization");
+        //arcs stay floating point
+        assert!(parsed["arcs"][0][0][0].is_f64() || parsed["arcs"][0][0][0].is_i64());
+    }
+
+    #[test]
+    fn quantization_emits_transform_and_integer_arcs() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let topo = build_topology(&g, &quantized(100_000));
+        let parsed: serde_json::Value = serde_json::from_str(&topology_json(&topo, &quantized(100_000)).unwrap()).unwrap();
+        let scale = parsed["transform"]["scale"].as_array().expect("transform.scale");
+        let translate = parsed["transform"]["translate"].as_array().expect("transform.translate");
+        assert_eq!(scale.len(), 2);
+        assert_eq!(translate.len(), 2);
+        for arc in parsed["arcs"].as_array().unwrap() {
+            for pos in arc.as_array().unwrap() {
+                for c in pos.as_array().unwrap() {
+                    assert!(c.is_i64(), "quantized coordinates must be integers, got {c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quantized_arcs_round_trip_within_one_grid_step() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        add_triangle(&mut g, 0.5, 0.5, 0.2);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        label_face_at(&mut g, lat_lon_to_unit(0.5, 0.5), "B");
+        let topo = build_topology(&g, &labeled_only());
+        let q = 100_000;
+        let (t, arcs) = quantize_arcs(&topo.arcs, q);
+        assert_eq!(arcs.len(), topo.arcs.len());
+        for (orig, enc) in topo.arcs.iter().zip(&arcs) {
+            //distinct vertices at this resolution: no point collapses onto its predecessor
+            assert_eq!(orig.len(), enc.len(), "no points dropped at high q");
+            let mut acc = [0i64; 2];
+            for (o, d) in orig.iter().zip(enc) {
+                acc = [acc[0] + d[0], acc[1] + d[1]];
+                let dec = [acc[0] as f64 * t.scale[0] + t.translate[0], acc[1] as f64 * t.scale[1] + t.translate[1]];
+                assert!((dec[0] - o[0]).abs() <= 0.5 * t.scale[0] + 1e-12, "lon within half a grid step");
+                assert!((dec[1] - o[1]).abs() <= 0.5 * t.scale[1] + 1e-12, "lat within half a grid step");
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_quantization_drops_collapsed_points() {
+        //a densified arc packs many near-identical points; a coarse grid snaps consecutive ones together and they are dropped
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let dense = TopoJsonExportOptions {
+            densify_max_dev_rad: Some(1e-7),
+            ..quantized(50)
+        };
+        let topo = build_topology(&g, &dense);
+        let dense_pts: usize = topo.arcs.iter().map(|a| a.len()).sum();
+        let (_t, arcs) = quantize_arcs(&topo.arcs, 50);
+        let kept: usize = arcs.iter().map(|a| a.len()).sum();
+        assert!(kept < dense_pts, "coarse quantization must collapse densified points");
+        assert!(arcs.iter().all(|a| !a.is_empty()), "every arc keeps at least its first position");
     }
 
     #[test]

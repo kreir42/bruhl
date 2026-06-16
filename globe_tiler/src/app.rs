@@ -241,6 +241,7 @@ impl GlobeTilerApp {
                                 densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
                                 label_property: dialog.label_property.trim().to_string(),
                                 coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
+                                quantize: dialog.quantize.then_some(dialog.quantize_steps),
                                 pretty: dialog.pretty,
                                 include_unlabeled: dialog.include_unlabeled,
                             };
