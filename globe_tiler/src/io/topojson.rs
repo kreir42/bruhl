@@ -2,7 +2,7 @@
 //arcs are built from the DCEL so a border between two faces is stored once and referenced (forward, or reversed via the one's-complement) by both sides. consecutive border edges separating the same face-pair are merged into one arc, cutting only at junctions (border-degree != 2). a border ring with no junction becomes a single closed arc
 //TODO antimeridian/pole cutting
 
-use super::export::{project_deg, round_coord, shoelace};
+use super::export::{CommonExportOptions, project_deg, round_coord, shoelace};
 use crate::topo::graph::{FaceId, Graph, HalfEdgeId, LabelId, VertexId};
 use anyhow::Context;
 use bruhl::arc_densify;
@@ -14,26 +14,10 @@ use std::{
 
 const OBJECT_NAME: &str = "faces"; //the single object name carrying every label's geometry
 
+#[derive(Default)]
 pub struct TopoJsonExportOptions {
-    pub densify_max_dev_rad: Option<f64>, //None: emit arc vertices as-is; Some: subdivide arcs to this max angular deviation
-    pub label_property: String,           //the geometry property key carrying the label name
-    pub coordinate_precision: Option<u8>, //None: full precision; Some(n): round lon/lat to n decimal places
-    pub quantize: Option<u32>,            //None: plain float arcs; Some(q): integer-delta encoding with q steps per axis and a top-level transform
-    pub pretty: bool,                     //true: pretty-print the JSON with indentation; false: compact single-line output
-    pub include_unlabeled: bool,          //true: emit each unlabeled face as its own geometry with a null label; false: omit unlabeled faces
-}
-
-impl Default for TopoJsonExportOptions {
-    fn default() -> Self {
-        Self {
-            densify_max_dev_rad: None,
-            label_property: "label".to_string(),
-            coordinate_precision: None,
-            quantize: None,
-            pretty: true,
-            include_unlabeled: true,
-        }
-    }
+    pub common: CommonExportOptions,
+    pub quantize: Option<u32>, //None: plain float arcs; Some(q): integer-delta encoding with q steps per axis and a top-level transform
 }
 
 //TopoJSON quantization transform: a quantized integer position q decodes to (q*scale + translate) in (lon, lat)
@@ -88,13 +72,13 @@ fn topology_json(topo: &Topology, opts: &TopoJsonExportOptions) -> serde_json::R
             let obj = value.as_object_mut().expect("Topology serializes to a JSON object");
             obj.insert("transform".to_string(), serde_json::to_value(transform)?);
             obj.insert("arcs".to_string(), serde_json::to_value(arcs)?);
-            if opts.pretty {
+            if opts.common.pretty {
                 serde_json::to_string_pretty(&value)
             } else {
                 serde_json::to_string(&value)
             }
         }
-        None if opts.pretty => serde_json::to_string_pretty(topo),
+        None if opts.common.pretty => serde_json::to_string_pretty(topo),
         None => serde_json::to_string(topo),
     }
 }
@@ -154,7 +138,7 @@ fn quantize_arcs(arcs: &[Vec<[f64; 2]>], q: u32) -> (Transform, Vec<Vec<[i64; 2]
 pub fn build_topology(graph: &Graph, opts: &TopoJsonExportOptions) -> Topology {
     let mut builder = ArcBuilder {
         graph,
-        densify: opts.densify_max_dev_rad,
+        densify: opts.common.densify_max_dev_rad,
         junctions: border_junctions(graph),
         arcs: Vec::new(),
         arc_keys: HashMap::new(),
@@ -171,13 +155,13 @@ pub fn build_topology(graph: &Graph, opts: &TopoJsonExportOptions) -> Topology {
     labeled.sort_by(|a, b| a.0.cmp(&b.0));
     let mut geometries: Vec<Geometry> = Vec::new();
     for (name, faces) in labeled {
-        if let Some(g) = builder.label_geometry(&faces, Some(&name), &opts.label_property) {
+        if let Some(g) = builder.label_geometry(&faces, Some(&name), &opts.common.label_property) {
             geometries.push(g);
         }
     }
-    if opts.include_unlabeled {
+    if opts.common.include_unlabeled {
         for f in unlabeled {
-            if let Some(g) = builder.label_geometry(&[f], None, &opts.label_property) {
+            if let Some(g) = builder.label_geometry(&[f], None, &opts.common.label_property) {
                 geometries.push(g);
             }
         }
@@ -188,7 +172,12 @@ pub fn build_topology(graph: &Graph, opts: &TopoJsonExportOptions) -> Topology {
         .into_iter()
         .map(|arc| {
             arc.into_iter()
-                .map(|[lon, lat]| [round_coord(lon, opts.coordinate_precision), round_coord(lat, opts.coordinate_precision)])
+                .map(|[lon, lat]| {
+                    [
+                        round_coord(lon, opts.common.coordinate_precision),
+                        round_coord(lat, opts.common.coordinate_precision),
+                    ]
+                })
                 .collect()
         })
         .collect();
@@ -460,7 +449,10 @@ mod tests {
     }
     fn labeled_only() -> TopoJsonExportOptions {
         TopoJsonExportOptions {
-            include_unlabeled: false,
+            common: CommonExportOptions {
+                include_unlabeled: false,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -498,9 +490,11 @@ mod tests {
     }
     fn quantized(steps: u32) -> TopoJsonExportOptions {
         TopoJsonExportOptions {
+            common: CommonExportOptions {
+                include_unlabeled: false,
+                ..Default::default()
+            },
             quantize: Some(steps),
-            include_unlabeled: false,
-            ..Default::default()
         }
     }
 
@@ -727,8 +721,11 @@ mod tests {
         let dense = build_topology(
             &g,
             &TopoJsonExportOptions {
-                densify_max_dev_rad: Some(1e-6),
-                include_unlabeled: false,
+                common: CommonExportOptions {
+                    densify_max_dev_rad: Some(1e-6),
+                    include_unlabeled: false,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );
@@ -745,8 +742,11 @@ mod tests {
         let topo = build_topology(
             &g,
             &TopoJsonExportOptions {
-                coordinate_precision: Some(2),
-                include_unlabeled: false,
+                common: CommonExportOptions {
+                    coordinate_precision: Some(2),
+                    include_unlabeled: false,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );
@@ -767,8 +767,11 @@ mod tests {
         let topo = build_topology(
             &g,
             &TopoJsonExportOptions {
-                label_property: "name".to_string(),
-                include_unlabeled: false,
+                common: CommonExportOptions {
+                    label_property: "name".to_string(),
+                    include_unlabeled: false,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );
@@ -837,10 +840,8 @@ mod tests {
         let mut g = Graph::new();
         add_triangle(&mut g, 0.0, 0.0, 0.3);
         label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
-        let dense = TopoJsonExportOptions {
-            densify_max_dev_rad: Some(1e-7),
-            ..quantized(50)
-        };
+        let mut dense = quantized(50);
+        dense.common.densify_max_dev_rad = Some(1e-7);
         let topo = build_topology(&g, &dense);
         let dense_pts: usize = topo.arcs.iter().map(|a| a.len()).sum();
         let (_t, arcs) = quantize_arcs(&topo.arcs, 50);

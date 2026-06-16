@@ -12,24 +12,37 @@ use std::{
     path::Path,
 };
 
-pub struct GeoJsonExportOptions {
+//export options common to GeoJSON and TopoJSON; the format-specific option structs embed this so the shared knobs live in one place
+pub struct CommonExportOptions {
     pub densify_max_dev_rad: Option<f64>, //None: emit ring vertices as-is; Some: subdivide arcs to this max angular deviation
-    pub label_property: String,           //the Feature property key carrying the label name
+    pub label_property: String,           //the Feature/geometry property key carrying the label name
     pub coordinate_precision: Option<u8>, //None: full precision; Some(n): round lon/lat to n decimal places
-    pub cut_antimeridian: bool,           //true: split rings at the antimeridian/poles per RFC 7946; false: project rings as-is
     pub pretty: bool,                     //true: pretty-print the JSON with indentation; false: compact single-line output
-    pub include_unlabeled: bool,          //true: emit each unlabeled face as its own Feature with a null label; false: omit unlabeled faces
+    pub include_unlabeled: bool,          //true: emit each unlabeled face as its own feature with a null label; false: omit unlabeled faces
 }
 
-impl Default for GeoJsonExportOptions {
+impl Default for CommonExportOptions {
     fn default() -> Self {
         Self {
             densify_max_dev_rad: None,
             label_property: "label".to_string(),
             coordinate_precision: None,
-            cut_antimeridian: true,
             pretty: true,
             include_unlabeled: true,
+        }
+    }
+}
+
+pub struct GeoJsonExportOptions {
+    pub common: CommonExportOptions,
+    pub cut_antimeridian: bool, //true: split rings at the antimeridian/poles per RFC 7946; false: project rings as-is
+}
+
+impl Default for GeoJsonExportOptions {
+    fn default() -> Self {
+        Self {
+            common: CommonExportOptions::default(),
+            cut_antimeridian: true,
         }
     }
 }
@@ -51,7 +64,7 @@ type Ring2 = Vec<[f64; 2]>;
 pub fn export_geojson(path: &Path, graph: &Graph, opts: &GeoJsonExportOptions) -> anyhow::Result<()> {
     let fc = build_feature_collection(graph, opts);
     let geojson = GeoJson::from(fc);
-    let text = if opts.pretty {
+    let text = if opts.common.pretty {
         serde_json::to_string_pretty(&geojson).context("serializing GeoJSON")?
     } else {
         geojson.to_string()
@@ -76,7 +89,7 @@ fn build_feature_collection(graph: &Graph, opts: &GeoJsonExportOptions) -> Featu
         .into_iter()
         .filter_map(|(name, faces)| faces_feature(graph, &faces, Some(&name), opts))
         .collect();
-    if opts.include_unlabeled {
+    if opts.common.include_unlabeled {
         features.extend(unlabeled.into_iter().filter_map(|f| faces_feature(graph, &[f], None, opts)));
     }
     FeatureCollection {
@@ -88,11 +101,11 @@ fn build_feature_collection(graph: &Graph, opts: &GeoJsonExportOptions) -> Featu
 
 //build one Feature from faces sharing a label (Some(name)) or a single unlabeled face (None). returns None for faces that yield no geometry
 fn faces_feature(graph: &Graph, faces: &[FaceId], name: Option<&str>, opts: &GeoJsonExportOptions) -> Option<Feature> {
-    let mut coords: Vec<Vec<Vec<Position>>> = polygons_for_label(graph, faces, opts.densify_max_dev_rad, opts.cut_antimeridian)
+    let mut coords: Vec<Vec<Vec<Position>>> = polygons_for_label(graph, faces, opts.common.densify_max_dev_rad, opts.cut_antimeridian)
         .into_iter()
         .map(|(exterior, holes)| {
-            let mut rings = vec![closed_coords(&exterior, opts.coordinate_precision)];
-            rings.extend(holes.iter().map(|h| closed_coords(h, opts.coordinate_precision)));
+            let mut rings = vec![closed_coords(&exterior, opts.common.coordinate_precision)];
+            rings.extend(holes.iter().map(|h| closed_coords(h, opts.common.coordinate_precision)));
             rings
         })
         .collect();
@@ -108,7 +121,7 @@ fn faces_feature(graph: &Graph, faces: &[FaceId], name: Option<&str>, opts: &Geo
     };
     let mut properties = JsonObject::new();
     let label_value = name.map_or(JsonValue::Null, JsonValue::from);
-    properties.insert(opts.label_property.clone(), label_value);
+    properties.insert(opts.common.label_property.clone(), label_value);
     Some(Feature {
         bbox: None,
         geometry: Some(Geometry::new(value)),
@@ -439,7 +452,10 @@ mod tests {
     //most tests exercise labeled faces only; unlabeled inclusion (the default) has its own tests below
     fn labeled_only() -> GeoJsonExportOptions {
         GeoJsonExportOptions {
-            include_unlabeled: false,
+            common: CommonExportOptions {
+                include_unlabeled: false,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -688,9 +704,11 @@ mod tests {
         g.add_edge(d, a).unwrap();
         label_face_at(&mut g, lat_lon_to_unit(0.0, PI), "A");
         let opts = GeoJsonExportOptions {
+            common: CommonExportOptions {
+                include_unlabeled: false,
+                ..Default::default()
+            },
             cut_antimeridian: false,
-            include_unlabeled: false,
-            ..Default::default()
         };
         let fs = features(&g, &opts);
         assert_eq!(fs.len(), 1);
@@ -783,8 +801,11 @@ mod tests {
             &features(
                 &g,
                 &GeoJsonExportOptions {
-                    densify_max_dev_rad: Some(1e-6),
-                    include_unlabeled: false,
+                    common: CommonExportOptions {
+                        densify_max_dev_rad: Some(1e-6),
+                        include_unlabeled: false,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             )[0],
@@ -799,8 +820,11 @@ mod tests {
         add_triangle(&mut g, 0.0, 0.0, 0.3);
         label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
         let opts = GeoJsonExportOptions {
-            coordinate_precision: Some(2),
-            include_unlabeled: false,
+            common: CommonExportOptions {
+                coordinate_precision: Some(2),
+                include_unlabeled: false,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let rings = polygon(&features(&g, &opts)[0]);
@@ -817,8 +841,11 @@ mod tests {
         add_triangle(&mut g, 0.0, 0.0, 0.3);
         label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
         let opts = GeoJsonExportOptions {
-            label_property: "name".to_string(),
-            include_unlabeled: false,
+            common: CommonExportOptions {
+                label_property: "name".to_string(),
+                include_unlabeled: false,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let fs = features(&g, &opts);

@@ -2,7 +2,7 @@ use crate::{
     editor::{Editor, Tool},
     input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, Viewport, cursor_to_surface, pixel_radius_to_rad},
     io::{
-        export::{GeoJsonExportOptions, export_geojson},
+        export::{CommonExportOptions, GeoJsonExportOptions, export_geojson},
         project::{self, BackgroundConfig, BackgroundImage},
         topojson::{TopoJsonExportOptions, export_topojson},
     },
@@ -227,23 +227,27 @@ impl GlobeTilerApp {
                     let result = match dialog.format {
                         ui::ExportFormat::GeoJson => {
                             let opts = GeoJsonExportOptions {
-                                densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
-                                label_property: dialog.label_property.trim().to_string(),
-                                coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
+                                common: CommonExportOptions {
+                                    densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
+                                    label_property: dialog.label_property.trim().to_string(),
+                                    coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
+                                    pretty: dialog.pretty,
+                                    include_unlabeled: dialog.include_unlabeled,
+                                },
                                 cut_antimeridian: dialog.cut_antimeridian,
-                                pretty: dialog.pretty,
-                                include_unlabeled: dialog.include_unlabeled,
                             };
                             export_geojson(&path, &self.editor.graph, &opts)
                         }
                         ui::ExportFormat::TopoJson => {
                             let opts = TopoJsonExportOptions {
-                                densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
-                                label_property: dialog.label_property.trim().to_string(),
-                                coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
+                                common: CommonExportOptions {
+                                    densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
+                                    label_property: dialog.label_property.trim().to_string(),
+                                    coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
+                                    pretty: dialog.pretty,
+                                    include_unlabeled: dialog.include_unlabeled,
+                                },
                                 quantize: dialog.quantize.then_some(dialog.quantize_steps),
-                                pretty: dialog.pretty,
-                                include_unlabeled: dialog.include_unlabeled,
                             };
                             export_topojson(&path, &self.editor.graph, &opts)
                         }
