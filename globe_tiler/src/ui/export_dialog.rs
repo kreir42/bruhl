@@ -3,12 +3,14 @@ use eframe::egui;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
     GeoJson,
+    TopoJson,
 }
 
 impl ExportFormat {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             ExportFormat::GeoJson => "GeoJSON",
+            ExportFormat::TopoJson => "TopoJSON",
         }
     }
 }
@@ -21,7 +23,7 @@ pub struct ExportDialog {
     pub label_property: String,  //the GeoJSON property key carrying the label
     pub limit_precision: bool,   //round exported coordinates to a fixed number of decimal places
     pub precision_digits: u8,    //decimal places kept when limit_precision is set
-    pub cut_antimeridian: bool,  //split rings at the antimeridian/poles per RFC 7946
+    pub cut_antimeridian: bool,  //split rings at the antimeridian/poles per RFC 7946 (GeoJSON only; not yet supported for TopoJSON)
     pub pretty: bool,            //pretty-print the JSON with indentation, vs compact single-line
     pub include_unlabeled: bool, //export unlabeled faces as features with a null label
 }
@@ -59,12 +61,19 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
             .selected_text(dialog.format.name())
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut dialog.format, ExportFormat::GeoJson, ExportFormat::GeoJson.name());
+                ui.selectable_value(&mut dialog.format, ExportFormat::TopoJson, ExportFormat::TopoJson.name());
             });
         ui.separator();
         ui.checkbox(&mut dialog.include_unlabeled, "Include unlabeled faces")
             .on_hover_text("Export faces without a label as features with a null label property");
-        ui.checkbox(&mut dialog.cut_antimeridian, "Cut at antimeridian")
-            .on_hover_text("Split rings crossing the antimeridian or poles per RFC 7946");
+        //antimeridian cutting; TODO TopoJSON
+        let cut_enabled = dialog.format == ExportFormat::GeoJson;
+        ui.add_enabled(cut_enabled, egui::Checkbox::new(&mut dialog.cut_antimeridian, "Cut at antimeridian"))
+            .on_hover_text(if cut_enabled {
+                "Split rings crossing the antimeridian or poles per RFC 7946"
+            } else {
+                "Not yet supported for TopoJSON; rings are projected as-is"
+            });
         ui.checkbox(&mut dialog.densify, "Densify arcs");
         ui.horizontal(|ui| {
             ui.add_enabled(

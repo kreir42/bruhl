@@ -4,6 +4,7 @@ use crate::{
     io::{
         export::{GeoJsonExportOptions, export_geojson},
         project::{self, BackgroundConfig, BackgroundImage},
+        topojson::{TopoJsonExportOptions, export_topojson},
     },
     scene::{arcs, vertices},
     ui,
@@ -210,24 +211,45 @@ impl GlobeTilerApp {
             ui::ExportDialogAction::None => self.export_dialog = Some(dialog), //still open: keep editing
             ui::ExportDialogAction::Cancel => {}
             ui::ExportDialogAction::Export => {
-                if let Some(path) = file_dialog()
-                    .add_filter("GeoJSON (.geojson)", &["geojson", "json"])
-                    .add_filter("All files", &["*"])
-                    .set_file_name("map.geojson")
-                    .set_can_create_directories(true)
-                    .save_file()
-                {
-                    let opts = GeoJsonExportOptions {
-                        densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
-                        label_property: dialog.label_property.trim().to_string(),
-                        coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
-                        cut_antimeridian: dialog.cut_antimeridian,
-                        pretty: dialog.pretty,
-                        include_unlabeled: dialog.include_unlabeled,
+                let picked = match dialog.format {
+                    ui::ExportFormat::GeoJson => file_dialog()
+                        .add_filter("GeoJSON (.geojson)", &["geojson", "json"])
+                        .add_filter("All files", &["*"])
+                        .set_file_name("map.geojson"),
+                    ui::ExportFormat::TopoJson => file_dialog()
+                        .add_filter("TopoJSON (.topojson)", &["topojson", "json"])
+                        .add_filter("All files", &["*"])
+                        .set_file_name("map.topojson"),
+                }
+                .set_can_create_directories(true)
+                .save_file();
+                if let Some(path) = picked {
+                    let result = match dialog.format {
+                        ui::ExportFormat::GeoJson => {
+                            let opts = GeoJsonExportOptions {
+                                densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
+                                label_property: dialog.label_property.trim().to_string(),
+                                coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
+                                cut_antimeridian: dialog.cut_antimeridian,
+                                pretty: dialog.pretty,
+                                include_unlabeled: dialog.include_unlabeled,
+                            };
+                            export_geojson(&path, &self.editor.graph, &opts)
+                        }
+                        ui::ExportFormat::TopoJson => {
+                            let opts = TopoJsonExportOptions {
+                                densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
+                                label_property: dialog.label_property.trim().to_string(),
+                                coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
+                                pretty: dialog.pretty,
+                                include_unlabeled: dialog.include_unlabeled,
+                            };
+                            export_topojson(&path, &self.editor.graph, &opts)
+                        }
                     };
-                    if let Err(e) = export_geojson(&path, &self.editor.graph, &opts) {
+                    if let Err(e) = result {
                         let msg = format!("{e:#}");
-                        tracing::error!("failed to export GeoJSON: {msg}");
+                        tracing::error!("failed to export {}: {msg}", dialog.format.name());
                         self.error_dialog = Some(msg);
                     }
                 } else {

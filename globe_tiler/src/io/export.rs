@@ -35,7 +35,7 @@ impl Default for GeoJsonExportOptions {
 }
 
 //round to "places" decimal digits, or pass through unchanged if "places" is None
-fn round_coord(v: f64, places: Option<u8>) -> f64 {
+pub(crate) fn round_coord(v: f64, places: Option<u8>) -> f64 {
     match places {
         Some(p) => {
             let f = 10f64.powi(p as i32);
@@ -221,7 +221,7 @@ fn densify_ring(ring: &[DVec3], max_dev_rad: f64) -> Vec<DVec3> {
 }
 
 //project a unit vector to (lon, lat) in degrees
-fn project_deg(p: DVec3) -> [f64; 2] {
+pub(crate) fn project_deg(p: DVec3) -> [f64; 2] {
     let (lat, lon) = unit_to_lat_lon(p);
     [lon.to_degrees(), lat.to_degrees()]
 }
@@ -332,7 +332,7 @@ fn stitch_chains(mut chains: Vec<Ring2>) -> Vec<Ring2> {
 }
 
 //return twice the signed area of a planar ring (open list); positive means counterclockwise. see https://en.wikipedia.org/wiki/Shoelace_formula
-fn shoelace(ring: &Ring2) -> f64 {
+pub(crate) fn shoelace(ring: &Ring2) -> f64 {
     let n = ring.len();
     let mut sum = 0.0;
     for i in 0..n {

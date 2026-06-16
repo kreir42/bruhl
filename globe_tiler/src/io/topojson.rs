@@ -1,0 +1,709 @@
+//TopoJSON export: one GeometryCollection object, one geometry per label (Polygon or MultiPolygon), sharing a single global arc array
+//arcs are built from the DCEL so a border between two faces is stored once and referenced (forward, or reversed via the one's-complement) by both sides. consecutive border edges separating the same face-pair are merged into one arc, cutting only at junctions (border-degree != 2). a border ring with no junction becomes a single closed arc
+//TODO antimeridian/pole cutting
+
+use super::export::{project_deg, round_coord, shoelace};
+use crate::topo::graph::{FaceId, Graph, HalfEdgeId, LabelId, VertexId};
+use anyhow::Context;
+use bruhl::arc_densify;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+};
+
+const OBJECT_NAME: &str = "faces"; //the single object name carrying every label's geometry
+
+pub struct TopoJsonExportOptions {
+    pub densify_max_dev_rad: Option<f64>, //None: emit arc vertices as-is; Some: subdivide arcs to this max angular deviation
+    pub label_property: String,           //the geometry property key carrying the label name
+    pub coordinate_precision: Option<u8>, //None: full precision; Some(n): round lon/lat to n decimal places
+    pub pretty: bool,                     //true: pretty-print the JSON with indentation; false: compact single-line output
+    pub include_unlabeled: bool,          //true: emit each unlabeled face as its own geometry with a null label; false: omit unlabeled faces
+}
+
+impl Default for TopoJsonExportOptions {
+    fn default() -> Self {
+        Self {
+            densify_max_dev_rad: None,
+            label_property: "label".to_string(),
+            coordinate_precision: None,
+            pretty: true,
+            include_unlabeled: true,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct Topology {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    objects: BTreeMap<String, ObjectCollection>,
+    arcs: Vec<Vec<[f64; 2]>>, //each arc a list of [lon, lat] positions
+}
+
+#[derive(Serialize)]
+struct ObjectCollection {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    geometries: Vec<Geometry>,
+}
+
+//a TopoJSON geometry. "arcs" carry arc indices (rings of indices), not coordinates
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum Geometry {
+    Polygon {
+        arcs: Vec<Vec<i32>>,
+        properties: serde_json::Map<String, serde_json::Value>,
+    },
+    MultiPolygon {
+        arcs: Vec<Vec<Vec<i32>>>,
+        properties: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+pub fn export_topojson(path: &Path, graph: &Graph, opts: &TopoJsonExportOptions) -> anyhow::Result<()> {
+    let topo = build_topology(graph, opts);
+    let text = if opts.pretty {
+        serde_json::to_string_pretty(&topo).context("serializing TopoJSON")?
+    } else {
+        serde_json::to_string(&topo).context("serializing TopoJSON")?
+    };
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+//build the Topology: one geometry per label, sorted by name for determinism, then each unlabeled face as a null-label geometry when included. arcs accumulate as geometries reference them
+pub fn build_topology(graph: &Graph, opts: &TopoJsonExportOptions) -> Topology {
+    let mut builder = ArcBuilder {
+        graph,
+        densify: opts.densify_max_dev_rad,
+        junctions: border_junctions(graph),
+        arcs: Vec::new(),
+        arc_keys: HashMap::new(),
+    };
+    let mut by_label: HashMap<LabelId, Vec<FaceId>> = HashMap::new();
+    let mut unlabeled: Vec<FaceId> = Vec::new();
+    for (fid, face) in graph.faces.iter() {
+        match face.label {
+            Some(l) => by_label.entry(l).or_default().push(fid),
+            None => unlabeled.push(fid),
+        }
+    }
+    let mut labeled: Vec<(String, Vec<FaceId>)> = by_label.into_iter().map(|(l, faces)| (graph.labels[l].name.clone(), faces)).collect();
+    labeled.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut geometries: Vec<Geometry> = Vec::new();
+    for (name, faces) in labeled {
+        if let Some(g) = builder.label_geometry(&faces, Some(&name), &opts.label_property) {
+            geometries.push(g);
+        }
+    }
+    if opts.include_unlabeled {
+        for f in unlabeled {
+            if let Some(g) = builder.label_geometry(&[f], None, &opts.label_property) {
+                geometries.push(g);
+            }
+        }
+    }
+    //round the shared arcs
+    let arcs = builder
+        .arcs
+        .into_iter()
+        .map(|arc| {
+            arc.into_iter()
+                .map(|[lon, lat]| [round_coord(lon, opts.coordinate_precision), round_coord(lat, opts.coordinate_precision)])
+                .collect()
+        })
+        .collect();
+    let mut objects = BTreeMap::new();
+    objects.insert(
+        OBJECT_NAME.to_string(),
+        ObjectCollection {
+            kind: "GeometryCollection",
+            geometries,
+        },
+    );
+    Topology {
+        kind: "Topology",
+        objects,
+        arcs,
+    }
+}
+
+//builds and deduplicates the shared arc array as faces reference it. arc_keys maps an arc's canonical vertex-id sequence to its index. since the graph forbids multi-edges, that sequence uniquely identifies the arc and the orientation each face references it in
+struct ArcBuilder<'g> {
+    graph: &'g Graph,
+    densify: Option<f64>,
+    junctions: HashSet<VertexId>,
+    arcs: Vec<Vec<[f64; 2]>>,
+    arc_keys: HashMap<Vec<VertexId>, usize>,
+}
+
+impl ArcBuilder<'_> {
+    //build one geometry from faces sharing a label (Some(name)) or a single unlabeled face (None). returns None when no face yields geometry
+    fn label_geometry(&mut self, faces: &[FaceId], name: Option<&str>, label_property: &str) -> Option<Geometry> {
+        let polygons: Vec<Vec<Vec<i32>>> = faces.iter().filter_map(|&f| self.face_polygon(f)).collect();
+        if polygons.is_empty() {
+            return None;
+        }
+        let mut properties = serde_json::Map::new();
+        let label_value = name.map_or(serde_json::Value::Null, |n| serde_json::Value::String(n.to_string()));
+        properties.insert(label_property.to_string(), label_value);
+        Some(if polygons.len() == 1 {
+            Geometry::Polygon {
+                arcs: polygons.into_iter().next().unwrap(),
+                properties,
+            }
+        } else {
+            Geometry::MultiPolygon { arcs: polygons, properties }
+        })
+    }
+
+    //return one face's polygon: its border rings as arc-index rings, exterior first (largest |area|, forced CCW) then holes (forced CW). None for a face with no border rings
+    fn face_polygon(&mut self, f: FaceId) -> Option<Vec<Vec<i32>>> {
+        let he_rings = face_border_he_rings(self.graph, f);
+        if he_rings.is_empty() {
+            return None;
+        }
+        let mut rings: Vec<Vec<i32>> = Vec::new();
+        for he_ring in &he_rings {
+            rings.push(self.ring_arcs(he_ring));
+        }
+        Some(self.finalize_polygon(rings))
+    }
+
+    //decompose one border ring (ordered half-edges) into a sequence of arc references, splitting at junctions. a junction-free ring returns one closed arc
+    fn ring_arcs(&mut self, he_ring: &[HalfEdgeId]) -> Vec<i32> {
+        let g = self.graph;
+        let vids: Vec<VertexId> = he_ring.iter().map(|&h| g.half_edges[h].origin).collect();
+        let n = vids.len();
+        let first_junction = (0..n).find(|&i| self.junctions.contains(&vids[i]));
+        let Some(start) = first_junction else {
+            return vec![self.closed_arc(&vids)];
+        };
+        //walk the n edges from the starting junction, cutting a new segment at each junction reached
+        let mut refs: Vec<i32> = Vec::new();
+        let mut seg: Vec<VertexId> = vec![vids[start]];
+        let mut i = start;
+        for _ in 0..n {
+            let next = (i + 1) % n;
+            seg.push(vids[next]);
+            if self.junctions.contains(&vids[next]) {
+                refs.push(self.open_arc(&seg));
+                seg = vec![vids[next]];
+            }
+            i = next;
+        }
+        refs
+    }
+
+    //intern an open (junction-to-junction) arc by its vertex sequence; returns the forward index or its one's-complement when this traversal runs opposite the stored canonical orientation
+    fn open_arc(&mut self, vids: &[VertexId]) -> i32 {
+        let fwd = vids.to_vec();
+        let mut rev = fwd.clone();
+        rev.reverse();
+        let forward = fwd <= rev;
+        let canon = if forward { fwd } else { rev };
+        let idx = self.intern(&canon, &canon);
+        if forward { idx as i32 } else { !(idx as i32) }
+    }
+
+    //intern a closed (junction-free) ring arc and return index. canonicalized by rotating to its minimum vertex and choosing the lexicographically smaller direction, so both adjacent faces resolve the same arc with opposite orientation
+    fn closed_arc(&mut self, ring_vids: &[VertexId]) -> i32 {
+        let k = ring_vids.len();
+        let m = (0..k).min_by_key(|&i| ring_vids[i]).unwrap();
+        let fwd: Vec<VertexId> = (0..k).map(|j| ring_vids[(m + j) % k]).collect();
+        let rev: Vec<VertexId> = (0..k).map(|j| ring_vids[(m + k - j) % k]).collect();
+        let forward = fwd <= rev;
+        let canon = if forward { fwd } else { rev };
+        let mut closed = canon.clone(); //store the arc closed: first position repeated last
+        closed.push(canon[0]);
+        let idx = self.intern(&canon, &closed);
+        if forward { idx as i32 } else { !(idx as i32) }
+    }
+
+    //look up an arc by its canonical key, or build its positions (over position_vids) and store it
+    fn intern(&mut self, key: &[VertexId], position_vids: &[VertexId]) -> usize {
+        if let Some(&i) = self.arc_keys.get(key) {
+            return i;
+        }
+        let positions = self.arc_positions(position_vids);
+        let i = self.arcs.len();
+        self.arcs.push(positions);
+        self.arc_keys.insert(key.to_vec(), i);
+        i
+    }
+
+    //project a vertex sequence to (lon, lat), densifying each leg as a great-circle arc when enabled
+    fn arc_positions(&self, vids: &[VertexId]) -> Vec<[f64; 2]> {
+        let g = self.graph;
+        match self.densify {
+            Some(max_dev) => {
+                let mut pts: Vec<glam::DVec3> = Vec::new();
+                for w in vids.windows(2) {
+                    let leg = arc_densify(g.vertex_position(w[0]), g.vertex_position(w[1]), max_dev);
+                    if pts.is_empty() {
+                        pts.extend_from_slice(&leg);
+                    } else {
+                        pts.extend_from_slice(&leg[1..]);
+                    }
+                }
+                pts.iter().map(|&p| project_deg(p)).collect()
+            }
+            None => vids.iter().map(|&v| project_deg(g.vertex_position(v))).collect(),
+        }
+    }
+
+    //order a face's rings as a polygon: the largest-|area| ring is the exterior (forced CCW), the rest are holes (forced CW)
+    fn finalize_polygon(&self, rings: Vec<Vec<i32>>) -> Vec<Vec<i32>> {
+        let areas: Vec<f64> = rings.iter().map(|r| shoelace(&ring_positions(r, &self.arcs))).collect();
+        let ext = (0..rings.len()).max_by(|&a, &b| areas[a].abs().total_cmp(&areas[b].abs())).unwrap();
+        let mut out: Vec<Vec<i32>> = Vec::with_capacity(rings.len());
+        for (i, mut ring) in rings.into_iter().enumerate() {
+            let want_ccw = i == ext;
+            let is_ccw = areas[i] > 0.0;
+            if want_ccw != is_ccw {
+                reverse_ring(&mut ring);
+            }
+            if i == ext {
+                out.insert(0, ring);
+            } else {
+                out.push(ring);
+            }
+        }
+        out
+    }
+}
+
+//reverse a ring of arc references: flip the order and complement each index
+fn reverse_ring(ring: &mut [i32]) {
+    ring.reverse();
+    for a in ring.iter_mut() {
+        *a = !*a;
+    }
+}
+
+//materialize a ring's (lon, lat) positions by following its arcs, reversing for complemented indices and dropping the shared joint between consecutive arcs. the closing duplicate is trimmed so shoelace sees an open ring
+fn ring_positions(ring: &[i32], arcs: &[Vec<[f64; 2]>]) -> Vec<[f64; 2]> {
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    for &a in ring {
+        let (idx, reversed) = if a < 0 { ((!a) as usize, true) } else { (a as usize, false) };
+        let arc = &arcs[idx];
+        let mut push = |p: [f64; 2]| {
+            if pts.last() != Some(&p) {
+                pts.push(p);
+            }
+        };
+        if reversed {
+            for &p in arc.iter().rev() {
+                push(p);
+            }
+        } else {
+            for &p in arc.iter() {
+                push(p);
+            }
+        }
+    }
+    if pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    pts
+}
+
+//extract a face's boundary rings as ordered border half-edges (interior on the left), mirroring export::face_border_rings: a half-edge is a border iff its twin belongs to a different face. spurs and bridges (same face on both sides) are hopped by rotating around the end vertex, so they never enter a ring
+fn face_border_he_rings(graph: &Graph, f: FaceId) -> Vec<Vec<HalfEdgeId>> {
+    let is_border = |h: HalfEdgeId| {
+        let he = &graph.half_edges[h];
+        he.face == f && graph.half_edges[he.twin].face != f
+    };
+    let mut visited: HashSet<HalfEdgeId> = HashSet::new();
+    let mut rings = Vec::new();
+    for &seed in &graph.faces[f].boundaries {
+        for start in graph.collect_cycle(seed) {
+            if !is_border(start) || visited.contains(&start) {
+                continue;
+            }
+            let mut ring = Vec::new();
+            let mut h = start;
+            loop {
+                visited.insert(h);
+                ring.push(h);
+                let mut c = graph.half_edges[h].next;
+                let mut steps = 0;
+                while !is_border(c) {
+                    c = graph.half_edges[graph.half_edges[c].twin].next;
+                    steps += 1;
+                    debug_assert!(steps <= graph.half_edges.len(), "border successor rotation did not terminate");
+                }
+                h = c;
+                if h == start {
+                    break;
+                }
+            }
+            rings.push(ring);
+        }
+    }
+    rings
+}
+
+//vertices where the border subgraph is not 2-regular: arc endpoints. a degree-2 border vertex always separates the same face-pair on both incident edges, so it is interior to an arc and never a junction
+fn border_junctions(graph: &Graph) -> HashSet<VertexId> {
+    let mut degree: HashMap<VertexId, u32> = HashMap::new();
+    for (_eid, edge) in graph.edges.iter() {
+        let [h0, h1] = edge.half_edges;
+        if graph.half_edges[h0].face != graph.half_edges[h1].face {
+            *degree.entry(graph.half_edges[h0].origin).or_default() += 1;
+            *degree.entry(graph.half_edges[h1].origin).or_default() += 1;
+        }
+    }
+    degree.into_iter().filter(|&(_, d)| d != 2).map(|(v, _)| v).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bruhl::lat_lon_to_unit;
+    use glam::DVec3;
+    use std::f64::consts::PI;
+
+    //helpers
+    fn add_triangle(g: &mut Graph, clat: f64, clon: f64, size: f64) {
+        let a = g.add_vertex(lat_lon_to_unit(clat + size, clon));
+        let b = g.add_vertex(lat_lon_to_unit(clat - 0.5 * size, clon - 0.9 * size));
+        let c = g.add_vertex(lat_lon_to_unit(clat - 0.5 * size, clon + 0.9 * size));
+        g.add_edge(a, b).unwrap();
+        g.add_edge(b, c).unwrap();
+        g.add_edge(c, a).unwrap();
+    }
+    fn label_face_at(g: &mut Graph, p: DVec3, name: &str) -> LabelId {
+        let f = g.face_at(p);
+        let l = g.add_label(name);
+        g.set_face_label(f, Some(l)).unwrap();
+        l
+    }
+    fn labeled_only() -> TopoJsonExportOptions {
+        TopoJsonExportOptions {
+            include_unlabeled: false,
+            ..Default::default()
+        }
+    }
+    fn geometries(topo: &Topology) -> &[Geometry] {
+        &topo.objects[OBJECT_NAME].geometries
+    }
+    fn property<'a>(g: &'a Geometry, key: &str) -> &'a serde_json::Value {
+        let props = match g {
+            Geometry::Polygon { properties, .. } | Geometry::MultiPolygon { properties, .. } => properties,
+        };
+        &props[key]
+    }
+    fn polygon_rings(g: &Geometry) -> &Vec<Vec<i32>> {
+        match g {
+            Geometry::Polygon { arcs, .. } => arcs,
+            Geometry::MultiPolygon { .. } => panic!("expected Polygon"),
+        }
+    }
+    fn multipolygon(g: &Geometry) -> &Vec<Vec<Vec<i32>>> {
+        match g {
+            Geometry::MultiPolygon { arcs, .. } => arcs,
+            Geometry::Polygon { .. } => panic!("expected MultiPolygon"),
+        }
+    }
+    //signed area (positive => CCW) of a materialized ring
+    fn ring_area(ring: &[i32], topo: &Topology) -> f64 {
+        shoelace(&ring_positions(ring, &topo.arcs))
+    }
+    //every arc index a ring references must be in range
+    fn assert_refs_valid(ring: &[i32], topo: &Topology) {
+        for &a in ring {
+            let idx = if a < 0 { (!a) as usize } else { a as usize };
+            assert!(idx < topo.arcs.len(), "arc index out of range");
+        }
+    }
+
+    #[test]
+    fn empty_graph_and_unlabeled_excluded() {
+        let g = Graph::new();
+        assert!(geometries(&build_topology(&g, &labeled_only())).is_empty());
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        assert!(geometries(&build_topology(&g, &labeled_only())).is_empty(), "no labels => nothing");
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        assert_eq!(geometries(&build_topology(&g, &labeled_only())).len(), 1);
+    }
+
+    #[test]
+    fn single_triangle_is_a_ccw_polygon_with_label() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let topo = build_topology(&g, &labeled_only());
+        let geom = &geometries(&topo)[0];
+        assert_eq!(property(geom, "label"), "A");
+        let rings = polygon_rings(geom);
+        assert_eq!(rings.len(), 1);
+        assert_refs_valid(&rings[0], &topo);
+        assert!(ring_area(&rings[0], &topo) > 0.0, "exterior must be CCW");
+        //three border edges, all between the triangle and the outer face, none shared with a third face => merged into one arc
+        assert_eq!(topo.arcs.len(), 1, "the whole triangle is one closed arc");
+    }
+
+    #[test]
+    fn adjacent_same_label_share_one_arc_with_opposite_orientation() {
+        //a square split by a diagonal, both halves labeled A: a MultiPolygon whose two triangles reference the shared diagonal as the same arc, one forward, one complemented
+        let mut g = Graph::new();
+        let nw = g.add_vertex(lat_lon_to_unit(0.2, -0.2));
+        let ne = g.add_vertex(lat_lon_to_unit(0.2, 0.2));
+        let se = g.add_vertex(lat_lon_to_unit(-0.2, 0.2));
+        let sw = g.add_vertex(lat_lon_to_unit(-0.2, -0.2));
+        g.add_edge(nw, ne).unwrap();
+        g.add_edge(ne, se).unwrap();
+        g.add_edge(se, sw).unwrap();
+        g.add_edge(sw, nw).unwrap();
+        g.add_edge(nw, se).unwrap();
+        let l = g.add_label("A");
+        g.set_face_label(g.face_at(lat_lon_to_unit(0.1, 0.1)), Some(l)).unwrap();
+        g.set_face_label(g.face_at(lat_lon_to_unit(-0.1, -0.1)), Some(l)).unwrap();
+        let topo = build_topology(&g, &labeled_only());
+        assert_eq!(geometries(&topo).len(), 1);
+        let polys = multipolygon(&geometries(&topo)[0]);
+        assert_eq!(polys.len(), 2, "the two halves stay separate polygons");
+        //collect every arc index (normalized) each half references; the diagonal is the one they share
+        let used: Vec<HashSet<usize>> = polys
+            .iter()
+            .map(|poly| poly[0].iter().map(|&a| if a < 0 { (!a) as usize } else { a as usize }).collect())
+            .collect();
+        let shared: Vec<&usize> = used[0].intersection(&used[1]).collect();
+        assert_eq!(shared.len(), 1, "exactly the diagonal arc is shared");
+        let diag = *shared[0] as i32;
+        //one half references it forward, the other complemented
+        let in0_fwd = polys[0][0].contains(&diag);
+        let in1_fwd = polys[1][0].contains(&diag);
+        assert_ne!(in0_fwd, in1_fwd, "the shared diagonal is referenced in opposite orientations");
+    }
+
+    #[test]
+    fn shared_border_between_two_labels_is_one_arc() {
+        //two triangles sharing edge b-c, labeled A and B: the border is a single arc referenced by both, in opposite orientations
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.2, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(-0.1, -0.2));
+        let c = g.add_vertex(lat_lon_to_unit(-0.1, 0.2));
+        let d = g.add_vertex(lat_lon_to_unit(-0.4, 0.0));
+        g.add_edge(a, b).unwrap();
+        g.add_edge(b, c).unwrap();
+        g.add_edge(c, a).unwrap();
+        g.add_edge(b, d).unwrap();
+        g.add_edge(d, c).unwrap();
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        label_face_at(&mut g, lat_lon_to_unit(-0.2, 0.0), "B");
+        let topo = build_topology(&g, &labeled_only());
+        assert_eq!(geometries(&topo).len(), 2);
+        let ring_a = &polygon_rings(&geometries(&topo)[0])[0];
+        let ring_b = &polygon_rings(&geometries(&topo)[1])[0];
+        let norm = |a: i32| if a < 0 { (!a) as usize } else { a as usize };
+        let set_a: HashSet<usize> = ring_a.iter().map(|&a| norm(a)).collect();
+        let set_b: HashSet<usize> = ring_b.iter().map(|&a| norm(a)).collect();
+        let shared: Vec<&usize> = set_a.intersection(&set_b).collect();
+        assert_eq!(shared.len(), 1, "A and B share exactly the b-c border arc");
+        let s = *shared[0] as i32;
+        assert_ne!(
+            ring_a.contains(&s),
+            ring_b.contains(&s),
+            "shared border referenced in opposite orientations"
+        );
+    }
+
+    #[test]
+    fn collinear_shared_border_merges_at_junctions_only() {
+        //two faces share a vertical chain U-M-Lo; M has border-degree 2 so the chain is one merged arc of three vertices, not two
+        let mut g = Graph::new();
+        let u = g.add_vertex(lat_lon_to_unit(0.2, 0.0));
+        let m = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        let lo = g.add_vertex(lat_lon_to_unit(-0.2, 0.0));
+        let left = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        let right = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        g.add_edge(u, m).unwrap();
+        g.add_edge(m, lo).unwrap();
+        g.add_edge(u, left).unwrap();
+        g.add_edge(left, lo).unwrap();
+        g.add_edge(u, right).unwrap();
+        g.add_edge(right, lo).unwrap();
+        label_face_at(&mut g, lat_lon_to_unit(0.0, -0.05), "L");
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.05), "R");
+        let topo = build_topology(&g, &labeled_only());
+        //the shared chain arc must include the midpoint M: an arc with three positions
+        let has_three = topo.arcs.iter().any(|arc| arc.len() == 3);
+        assert!(
+            has_three,
+            "the U-M-Lo chain must merge into one 3-vertex arc, not split at the degree-2 midpoint M"
+        );
+    }
+
+    #[test]
+    fn annulus_exports_exterior_plus_cw_hole() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        add_triangle(&mut g, 0.0, 0.0, 0.05);
+        label_face_at(&mut g, lat_lon_to_unit(0.1, 0.0), "annulus");
+        let topo = build_topology(&g, &labeled_only());
+        let rings = polygon_rings(&geometries(&topo)[0]);
+        assert_eq!(rings.len(), 2, "exterior plus hole");
+        assert!(ring_area(&rings[0], &topo) > 0.0, "exterior CCW");
+        assert!(ring_area(&rings[1], &topo) < 0.0, "hole CW");
+    }
+
+    #[test]
+    fn island_in_lake_nests_as_multipolygon() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.5);
+        add_triangle(&mut g, 0.0, 0.0, 0.2);
+        add_triangle(&mut g, 0.0, 0.0, 0.05);
+        let l = g.add_label("A");
+        g.set_face_label(g.face_at(lat_lon_to_unit(0.3, 0.0)), Some(l)).unwrap();
+        g.set_face_label(g.face_at(lat_lon_to_unit(0.0, 0.0)), Some(l)).unwrap();
+        let topo = build_topology(&g, &labeled_only());
+        let polys = multipolygon(&geometries(&topo)[0]);
+        assert_eq!(polys.len(), 2, "country (with lake hole) and island");
+        let country = polys.iter().find(|p| p.len() == 2).expect("country has a hole");
+        let island = polys.iter().find(|p| p.len() == 1).expect("island is plain");
+        assert!(ring_area(&country[0], &topo) > 0.0);
+        assert!(ring_area(&country[1], &topo) < 0.0, "the lake is a CW hole");
+        assert!(ring_area(&island[0], &topo) > 0.0);
+    }
+
+    #[test]
+    fn disjoint_same_label_is_multipolygon() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.1);
+        add_triangle(&mut g, 0.0, 1.0, 0.1);
+        let l = g.add_label("A");
+        g.set_face_label(g.face_at(lat_lon_to_unit(0.0, 0.0)), Some(l)).unwrap();
+        g.set_face_label(g.face_at(lat_lon_to_unit(0.0, 1.0)), Some(l)).unwrap();
+        let topo = build_topology(&g, &labeled_only());
+        assert_eq!(multipolygon(&geometries(&topo)[0]).len(), 2);
+    }
+
+    #[test]
+    fn spur_is_excluded() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        let a = g.add_vertex(lat_lon_to_unit(-0.02, 0.0));
+        let b = g.add_vertex(lat_lon_to_unit(0.02, 0.0));
+        g.add_edge(a, b).unwrap();
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.1), "A");
+        let topo = build_topology(&g, &labeled_only());
+        let rings = polygon_rings(&geometries(&topo)[0]);
+        assert_eq!(rings.len(), 1, "the dangling edge contributes no ring");
+        assert_eq!(topo.arcs.len(), 1, "and no extra arc");
+    }
+
+    #[test]
+    fn bridged_hole_still_exports_as_a_hole() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        add_triangle(&mut g, 0.0, 0.0, 0.05);
+        let verts: Vec<_> = g.vertices.keys().collect();
+        let outer_apex = *verts
+            .iter()
+            .find(|&&v| (g.vertex_position(v) - lat_lon_to_unit(0.3, 0.0)).length() < 1e-9)
+            .unwrap();
+        let inner_apex = *verts
+            .iter()
+            .find(|&&v| (g.vertex_position(v) - lat_lon_to_unit(0.05, 0.0)).length() < 1e-9)
+            .unwrap();
+        g.add_edge(outer_apex, inner_apex).unwrap();
+        let annulus = g.face_at(lat_lon_to_unit(0.0, -0.15));
+        let l = g.add_label("A");
+        g.set_face_label(annulus, Some(l)).unwrap();
+        let topo = build_topology(&g, &labeled_only());
+        let rings = polygon_rings(&geometries(&topo)[0]);
+        assert_eq!(rings.len(), 2, "exterior plus hole, despite the keyhole cycle");
+        assert!(ring_area(&rings[0], &topo) > 0.0);
+        assert!(ring_area(&rings[1], &topo) < 0.0);
+    }
+
+    #[test]
+    fn unlabeled_faces_export_by_default_with_null_label() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let topo = build_topology(&g, &TopoJsonExportOptions::default());
+        let geoms = geometries(&topo);
+        assert_eq!(geoms.len(), 2, "the triangle plus the surrounding unlabeled face");
+        assert!(geoms.iter().any(|g| property(g, "label") == "A"));
+        assert!(geoms.iter().any(|g| property(g, "label").is_null()));
+    }
+
+    #[test]
+    fn densification_adds_arc_points() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let plain = build_topology(&g, &labeled_only());
+        let dense = build_topology(
+            &g,
+            &TopoJsonExportOptions {
+                densify_max_dev_rad: Some(1e-6),
+                include_unlabeled: false,
+                ..Default::default()
+            },
+        );
+        let plain_pts: usize = plain.arcs.iter().map(|a| a.len()).sum();
+        let dense_pts: usize = dense.arcs.iter().map(|a| a.len()).sum();
+        assert!(dense_pts > plain_pts, "densification must subdivide the arcs");
+    }
+
+    #[test]
+    fn coordinate_precision_rounds_arcs() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let topo = build_topology(
+            &g,
+            &TopoJsonExportOptions {
+                coordinate_precision: Some(2),
+                include_unlabeled: false,
+                ..Default::default()
+            },
+        );
+        for arc in &topo.arcs {
+            for p in arc {
+                for c in [p[0], p[1]] {
+                    assert_eq!(c, (c * 100.0).round() / 100.0, "coordinate must round to 2 places");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn label_property_key_is_configurable() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let topo = build_topology(
+            &g,
+            &TopoJsonExportOptions {
+                label_property: "name".to_string(),
+                include_unlabeled: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(property(&geometries(&topo)[0], "name"), "A");
+    }
+
+    #[test]
+    fn output_serializes_as_a_topology() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        add_triangle(&mut g, 0.0, 0.0, 0.05);
+        label_face_at(&mut g, lat_lon_to_unit(0.1, 0.0), "annulus");
+        label_face_at(&mut g, lat_lon_to_unit(0.0, PI), "ocean");
+        let topo = build_topology(&g, &labeled_only());
+        let text = serde_json::to_string(&topo).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["type"], "Topology");
+        assert_eq!(parsed["objects"][OBJECT_NAME]["type"], "GeometryCollection");
+        assert!(parsed["arcs"].as_array().unwrap().len() >= 2);
+    }
+}
