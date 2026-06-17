@@ -15,7 +15,8 @@ use std::{
 //export options common to GeoJSON and TopoJSON; the format-specific option structs embed this so the shared knobs live in one place
 pub struct CommonExportOptions {
     pub densify_max_dev_rad: Option<f64>, //None: emit ring vertices as-is; Some: subdivide arcs to this max angular deviation
-    pub label_property: String,           //the Feature/geometry property key carrying the label name
+    pub emit_labels: bool,                //true: carry each feature/geometry's label name in a property; false: omit the label property entirely
+    pub label_property: String,           //the Feature/geometry property key carrying the label name (ignored when emit_labels is false)
     pub coordinate_precision: Option<u8>, //None: full precision; Some(n): round lon/lat to n decimal places
     pub pretty: bool,                     //true: pretty-print the JSON with indentation; false: compact single-line output
     pub include_unlabeled: bool,          //true: emit each unlabeled face as its own feature with a null label; false: omit unlabeled faces
@@ -25,6 +26,7 @@ impl Default for CommonExportOptions {
     fn default() -> Self {
         Self {
             densify_max_dev_rad: None,
+            emit_labels: true,
             label_property: "label".to_string(),
             coordinate_precision: None,
             pretty: true,
@@ -120,8 +122,10 @@ fn faces_feature(graph: &Graph, faces: &[FaceId], name: Option<&str>, opts: &Geo
         GeometryValue::MultiPolygon { coordinates: coords }
     };
     let mut properties = JsonObject::new();
-    let label_value = name.map_or(JsonValue::Null, JsonValue::from);
-    properties.insert(opts.common.label_property.clone(), label_value);
+    if opts.common.emit_labels {
+        let label_value = name.map_or(JsonValue::Null, JsonValue::from);
+        properties.insert(opts.common.label_property.clone(), label_value);
+    }
     Some(Feature {
         bbox: None,
         geometry: Some(Geometry::new(value)),
@@ -511,6 +515,24 @@ mod tests {
         assert_eq!(rings[0].len(), 4, "3 vertices, closed");
         assert_eq!(rings[0].first(), rings[0].last());
         assert!(closed_shoelace(&rings[0]) > 0.0, "exterior must be CCW");
+    }
+
+    #[test]
+    fn emit_labels_off_omits_the_label_property() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let opts = GeoJsonExportOptions {
+            common: CommonExportOptions {
+                include_unlabeled: false,
+                emit_labels: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fs = features(&g, &opts);
+        assert_eq!(fs.len(), 1, "the geometry is still exported");
+        assert!(fs[0].properties.as_ref().unwrap().is_empty(), "no label property when labels are off");
     }
 
     #[test]

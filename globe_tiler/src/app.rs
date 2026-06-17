@@ -229,6 +229,7 @@ impl GlobeTilerApp {
                             let opts = GeoJsonExportOptions {
                                 common: CommonExportOptions {
                                     densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
+                                    emit_labels: dialog.emit_labels,
                                     label_property: dialog.label_property.trim().to_string(),
                                     coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
                                     pretty: dialog.pretty,
@@ -242,6 +243,7 @@ impl GlobeTilerApp {
                             let opts = TopoJsonExportOptions {
                                 common: CommonExportOptions {
                                     densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
+                                    emit_labels: dialog.emit_labels,
                                     label_property: dialog.label_property.trim().to_string(),
                                     coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
                                     pretty: dialog.pretty,

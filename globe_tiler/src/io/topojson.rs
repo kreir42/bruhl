@@ -48,10 +48,12 @@ struct ObjectCollection {
 enum Geometry {
     Polygon {
         arcs: Vec<Vec<i32>>,
+        #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
         properties: serde_json::Map<String, serde_json::Value>,
     },
     MultiPolygon {
         arcs: Vec<Vec<Vec<i32>>>,
+        #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
         properties: serde_json::Map<String, serde_json::Value>,
     },
 }
@@ -155,13 +157,13 @@ pub fn build_topology(graph: &Graph, opts: &TopoJsonExportOptions) -> Topology {
     labeled.sort_by(|a, b| a.0.cmp(&b.0));
     let mut geometries: Vec<Geometry> = Vec::new();
     for (name, faces) in labeled {
-        if let Some(g) = builder.label_geometry(&faces, Some(&name), &opts.common.label_property) {
+        if let Some(g) = builder.label_geometry(&faces, Some(&name), &opts.common) {
             geometries.push(g);
         }
     }
     if opts.common.include_unlabeled {
         for f in unlabeled {
-            if let Some(g) = builder.label_geometry(&[f], None, &opts.common.label_property) {
+            if let Some(g) = builder.label_geometry(&[f], None, &opts.common) {
                 geometries.push(g);
             }
         }
@@ -207,14 +209,16 @@ struct ArcBuilder<'g> {
 
 impl ArcBuilder<'_> {
     //build one geometry from faces sharing a label (Some(name)) or a single unlabeled face (None). returns None when no face yields geometry
-    fn label_geometry(&mut self, faces: &[FaceId], name: Option<&str>, label_property: &str) -> Option<Geometry> {
+    fn label_geometry(&mut self, faces: &[FaceId], name: Option<&str>, common: &CommonExportOptions) -> Option<Geometry> {
         let polygons: Vec<Vec<Vec<i32>>> = faces.iter().filter_map(|&f| self.face_polygon(f)).collect();
         if polygons.is_empty() {
             return None;
         }
         let mut properties = serde_json::Map::new();
-        let label_value = name.map_or(serde_json::Value::Null, |n| serde_json::Value::String(n.to_string()));
-        properties.insert(label_property.to_string(), label_value);
+        if common.emit_labels {
+            let label_value = name.map_or(serde_json::Value::Null, |n| serde_json::Value::String(n.to_string()));
+            properties.insert(common.label_property.clone(), label_value);
+        }
         Some(if polygons.len() == 1 {
             Geometry::Polygon {
                 arcs: polygons.into_iter().next().unwrap(),
@@ -776,6 +780,25 @@ mod tests {
             },
         );
         assert_eq!(property(&geometries(&topo)[0], "name"), "A");
+    }
+
+    #[test]
+    fn emit_labels_off_omits_the_properties_object() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        let opts = TopoJsonExportOptions {
+            common: CommonExportOptions {
+                emit_labels: false,
+                include_unlabeled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let topo = build_topology(&g, &opts);
+        let parsed: serde_json::Value = serde_json::from_str(&topology_json(&topo, &opts).unwrap()).unwrap();
+        let geom = &parsed["objects"][OBJECT_NAME]["geometries"][0];
+        assert!(geom.get("properties").is_none(), "no properties object when labels are off");
     }
 
     #[test]

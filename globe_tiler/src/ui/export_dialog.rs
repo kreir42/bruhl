@@ -20,6 +20,7 @@ pub struct ExportDialog {
     pub format: ExportFormat,
     pub densify: bool,           //subdivide exported arcs so 2D viewers approximate the great circles
     pub max_dev_deg: f64,        //max angular deviation when densifying, in degrees
+    pub emit_labels: bool,       //carry each feature's label name in a property; off omits the label property entirely
     pub label_property: String,  //the GeoJSON property key carrying the label
     pub limit_precision: bool,   //round exported coordinates to a fixed number of decimal places
     pub precision_digits: u8,    //decimal places kept when limit_precision is set
@@ -36,6 +37,7 @@ impl Default for ExportDialog {
             format: ExportFormat::GeoJson,
             densify: false,
             max_dev_deg: 0.5,
+            emit_labels: true,
             label_property: "label".to_string(),
             limit_precision: false,
             precision_digits: 6,
@@ -86,9 +88,11 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
             );
             ui.label("Max deviation");
         });
+        ui.checkbox(&mut dialog.emit_labels, "Emit labels")
+            .on_hover_text("Carry each feature's label name in a property; uncheck to omit the label property entirely");
         ui.horizontal(|ui| {
             ui.label("Label property");
-            ui.text_edit_singleline(&mut dialog.label_property);
+            ui.add_enabled(dialog.emit_labels, egui::TextEdit::singleline(&mut dialog.label_property));
         });
         //precision rounding and quantization are mutually exclusive coordinate-fidelity reducers: enabling one clears the other
         if ui.checkbox(&mut dialog.limit_precision, "Limit coordinate precision").changed() && dialog.limit_precision {
@@ -121,7 +125,7 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
             .on_hover_text("Indent the JSON for readability; uncheck for compact single-line output");
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let can_export = !dialog.label_property.trim().is_empty();
+            let can_export = !dialog.emit_labels || !dialog.label_property.trim().is_empty();
             if ui.add_enabled(can_export, egui::Button::new("Export…")).clicked() {
                 action = ExportDialogAction::Export;
             }
