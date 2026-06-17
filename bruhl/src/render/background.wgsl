@@ -87,5 +87,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let v_bot = flat_lat_to_y(u.image_mode, u.bottom_lat, 1.0);
     let vv = (v_top - flat_lat_to_y(u.image_mode, lat, 1.0)) / (v_top - v_bot); //within the band by the test above, so vv is in [0,1]
     let color = textureSample(bg_tex, bg_samp, vec2<f32>(uu, vv));
-    return vec4<f32>(color.rgb, 1.0); //unlit: show the reference image in true colors
+    return color; //unlit: show the reference image in true colors, honoring its alpha (blended over the globe)
 }

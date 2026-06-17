@@ -130,7 +130,7 @@ impl BackgroundRenderResources {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
-                    blend: None,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING), //honor the reference image's alpha, compositing it over the globe drawn underneath
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
