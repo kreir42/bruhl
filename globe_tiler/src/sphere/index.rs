@@ -1,24 +1,26 @@
-use crate::topo::graph::{Graph, VertexId};
+use crate::topo::graph::VertexId;
 use bruhl::{antipodal, slerp, spherical_distance};
 use glam::DVec3;
 use kiddo::{KdTree, SquaredEuclidean};
 use slotmap::{Key, KeyData};
-use std::{
-    collections::{HashMap, HashSet},
-    f64::consts::PI,
-};
+use std::{collections::HashSet, f64::consts::PI};
 
 //3D k-d tree over vertex positions, kept in sync with the graph's set of vertices
 //euclidean distance on unit vectors is monotonic with angular distance, so nearest-neighbour and radius queries correspond to the spherical ones
+//the tree is the sole copy of positions: removals/moves take the as-indexed position from the caller (the graph reads it before mutating), and queries recover angular distance from the squared chord length kiddo returns
 #[derive(Clone, Debug, Default)]
 pub struct VertexIndex {
     tree: KdTree<f64, 3>,
-    positions: HashMap<VertexId, [f64; 3]>, //duplicated positions so removals don't need the caller to supply the position
 }
 
 //return the euclidean distance squared between two unit vectors separated by angle radians
 fn chord_sq_for_angle(angle: f64) -> f64 {
     2.0 - 2.0 * angle.cos()
+}
+
+//invert chord_sq_for_angle: recover the angular distance (radians) from a squared chord length kiddo returns. the asin form stays precise for the small distances these queries deal in
+fn angle_from_chord_sq(chord_sq: f64) -> f64 {
+    2.0 * (chord_sq.max(0.0).sqrt() * 0.5).min(1.0).asin()
 }
 
 const TUBE_STEP_RAD: f64 = 0.2; //ball-center spacing when covering an arc with candidate queries (<= ~16 queries for the longest legal arc)
@@ -30,46 +32,36 @@ impl VertexIndex {
     }
 
     pub fn len(&self) -> usize {
-        self.positions.len()
+        self.tree.size() as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.positions.is_empty()
+        self.tree.size() == 0
     }
 
     pub fn clear(&mut self) {
         self.tree = KdTree::new();
-        self.positions.clear();
-    }
-
-    //rebuild the index from scratch over every graph vertex (including derived ones created by an auto-split)
-    pub fn rebuild(&mut self, graph: &Graph) {
-        self.clear();
-        for v in graph.vertices.keys() {
-            self.insert(v, graph.vertex_position(v));
-        }
     }
 
     //index a vertex at pos
     pub fn insert(&mut self, id: VertexId, pos: DVec3) {
         //TODO? debug_assert pos unit vector?
-        let arr = [pos.x, pos.y, pos.z];
-        debug_assert!(!self.positions.contains_key(&id), "vertex already indexed");
-        self.tree.add(&arr, id.data().as_ffi());
-        self.positions.insert(id, arr);
+        self.tree.add(&[pos.x, pos.y, pos.z], id.data().as_ffi());
     }
 
-    //drop a vertex from the index
-    pub fn remove(&mut self, id: VertexId) {
-        if let Some(arr) = self.positions.remove(&id) {
-            self.tree.remove(&arr, id.data().as_ffi());
-        }
+    //drop a vertex from the index. pos must be the position the vertex was indexed at: kiddo locates the node by position, so the caller (the graph) reads it before mutating. for a derived vertex this means before any anchor moves
+    pub fn remove(&mut self, id: VertexId, pos: DVec3) {
+        let removed = self.tree.remove(&[pos.x, pos.y, pos.z], id.data().as_ffi());
+        debug_assert_eq!(
+            removed, 1,
+            "removal position did not match the indexed one (vertex moved without an index update?)"
+        );
     }
 
-    //move an already-indexed vertex to a new position
-    pub fn update(&mut self, id: VertexId, pos: DVec3) {
-        self.remove(id);
-        self.insert(id, pos);
+    //move an already-indexed vertex from old_pos to new_pos
+    pub fn update(&mut self, id: VertexId, old_pos: DVec3, new_pos: DVec3) {
+        self.remove(id, old_pos);
+        self.insert(id, new_pos);
     }
 
     //return nearest indexed vertex to p, with its angular distance in radians
@@ -79,7 +71,7 @@ impl VertexIndex {
         }
         let nn = self.tree.nearest_one::<SquaredEuclidean>(&[p.x, p.y, p.z]);
         let id = VertexId::from(KeyData::from_ffi(nn.item));
-        Some((id, self.angular_to(p, id)))
+        Some((id, angle_from_chord_sq(nn.distance)))
     }
 
     //return all indexed vertices within radius_rad of p, paired with their angular distances, nearest first
@@ -93,15 +85,9 @@ impl VertexIndex {
             .into_iter()
             .map(|nn| {
                 let id = VertexId::from(KeyData::from_ffi(nn.item));
-                (id, self.angular_to(p, id))
+                (id, angle_from_chord_sq(nn.distance))
             })
             .collect()
-    }
-
-    //return angular distance between p and id
-    fn angular_to(&self, p: DVec3, id: VertexId) -> f64 {
-        let arr = self.positions[&id];
-        spherical_distance(p, DVec3::new(arr[0], arr[1], arr[2]))
     }
 
     //return a conservative superset of the indexed vertices within radius_rad of p, in no particular order
@@ -196,7 +182,7 @@ mod tests {
         let b = g.add_vertex(lat_lon_to_unit(0.01, 0.0));
         index.insert(a, g.vertex_position(a));
         index.insert(b, g.vertex_position(b));
-        index.remove(a);
+        index.remove(a, g.vertex_position(a));
         let (id, _) = index.nearest(lat_lon_to_unit(0.0, 0.0)).unwrap();
         assert_eq!(id, b, "after removing a, b is nearest");
         assert_eq!(index.len(), 1);
@@ -282,7 +268,7 @@ mod tests {
                 //drop a random live vertex from both the graph and the index
                 let i = (rng.next_u64() as usize) % live.len();
                 let id = live.swap_remove(i);
-                index.remove(id);
+                index.remove(id, g.vertex_position(id)); //read the position before the graph drops the vertex
                 g.remove_vertex(id).unwrap();
             }
             assert_eq!(index.len(), live.len()); //no entry leaked or double-counted

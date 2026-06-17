@@ -250,8 +250,9 @@ impl Graph {
             return Err(TopoError::VertexHasEdges);
         }
         self.promote_dependents(v); //any derived vertex pinned by v must be frozen before v disappears
+        let pos = self.vertex_position(v); //read the indexed position before v leaves the graph
         self.vertices.remove(v);
-        self.vertex_index.remove(v);
+        self.vertex_index.remove(v, pos);
         self.pending.vertices_removed.push(v);
         Ok(())
     }
@@ -829,7 +830,7 @@ impl Graph {
             }
         }
         self.vertices[v].kind = VertexKind::Regular(pos);
-        self.vertex_index.update(v, pos);
+        self.vertex_index.update(v, old_pos, pos);
         true
     }
 
@@ -983,8 +984,9 @@ impl Graph {
         if let Some(slot) = self.faces[fr].boundaries.iter_mut().find(|s| **s == h_1v || **s == h_v0) {
             *slot = g1;
         }
+        let pos = self.vertex_position(v); //read the indexed position before v leaves the graph
         self.vertices.remove(v);
-        self.vertex_index.remove(v);
+        self.vertex_index.remove(v, pos);
         self.pending.vertices_removed.push(v);
         true
     }
