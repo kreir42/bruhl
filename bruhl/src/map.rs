@@ -277,14 +277,15 @@ impl Bruhl {
             //face fill geometry is view-independent (membership runs on unit-sphere points), but re-baking on a view switch is cheap, so it rides along here
             let (face_points, face_cycles, face_meta) = self.scene.bake_faces(self.epsilon * 0.25);
             self.face_meta = face_meta;
-            self.faces.upload_geometry(queue, &face_points, &face_cycles);
+            self.faces.upload_geometry(device, queue, &face_points, &face_cycles);
             self.last_built = Some(key);
         }
         if geometry_changed || self.color_dirty {
             self.apply_colors();
-            self.arcs.upload_static(queue, &self.arc_verts);
-            self.vertices.upload_static(queue, &self.point_insts);
-            self.face_instance_count = self.faces.upload_instances(queue, &self.face_instances());
+            self.arcs.upload_static(device, queue, &self.arc_verts);
+            self.vertices.upload_static(device, queue, &self.point_insts);
+            let instances = self.face_instances();
+            self.face_instance_count = self.faces.upload_instances(device, queue, &instances);
             self.color_dirty = false;
         }
         self.globe.prepare(queue, &cam, self.colors.background);
@@ -304,8 +305,8 @@ impl Bruhl {
         for o in point_overlay {
             push_instances(&mut point_verts, o.pos, o.color, o.radius, view, params);
         }
-        self.arc_dynamic_count = self.arcs.prepare(queue, &cam, &arc_verts);
-        self.vertex_dynamic_count = self.vertices.prepare(queue, &cam, &point_verts);
+        self.arc_dynamic_count = self.arcs.prepare(device, queue, &cam, &arc_verts);
+        self.vertex_dynamic_count = self.vertices.prepare(device, queue, &cam, &point_verts);
     }
 
     //draw order: shaded globe, background image, face fills, graticule, edges, vertex sprites

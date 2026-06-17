@@ -1,12 +1,10 @@
-use crate::{map::CameraFrame, render::globe::LIMB_VERTEX_COUNT};
+use crate::{
+    map::CameraFrame,
+    render::{buffer::GrowableBuffer, globe::LIMB_VERTEX_COUNT},
+};
 use bytemuck::{Pod, Zeroable};
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("faces.wgsl")); //shared projection math prepended to this pass's own source
-
-//generous fixed capacities, mirroring arcs/vertices; truncate-with-warn rather than reallocate
-const POINTS_CAPACITY: u64 = 400_000; //all boundary vertices of all baked faces
-const CYCLES_CAPACITY: u64 = 64_000; //all boundary cycles of all baked faces
-const INSTANCE_CAPACITY: u64 = 8_000; //one per non-transparent face drawn this frame
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -31,10 +29,39 @@ pub(crate) struct FaceInstance {
 pub(crate) struct FacesRenderResources {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
-    points_buffer: wgpu::Buffer,
-    cycles_buffer: wgpu::Buffer,
-    instance_buffer: wgpu::Buffer,
+    points_buffer: GrowableBuffer,            //all baked boundary vertices; edits-only, sized to an exact fit
+    cycles_buffer: GrowableBuffer,            //all baked boundary cycles; edits-only, sized to an exact fit
+    instance_buffer: GrowableBuffer,          //one per drawn face; rebuilt on a scene/colour change, sized to an exact fit
+    bind_group_layout: wgpu::BindGroupLayout, //kept so the bind group can be rebuilt when a storage buffer reallocates
     bind_group: wgpu::BindGroup,
+}
+
+//rebuild the bind group from the current uniform + storage buffers. called at construction and whenever upload_geometry may have reallocated a storage buffer (an overflow swaps the wgpu::Buffer, invalidating the old bind group)
+fn make_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    points: &GrowableBuffer,
+    cycles: &GrowableBuffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("faces.bind_group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: points.buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: cycles.buffer().as_entire_binding(),
+            },
+        ],
+    })
 }
 
 impl FacesRenderResources {
@@ -46,25 +73,9 @@ impl FacesRenderResources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let points_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("faces.points"),
-            size: POINTS_CAPACITY * std::mem::size_of::<[f32; 4]>() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let cycles_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("faces.cycles"),
-            size: CYCLES_CAPACITY * std::mem::size_of::<[u32; 2]>() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("faces.instances"),
-            size: INSTANCE_CAPACITY * std::mem::size_of::<FaceInstance>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
+        let points_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, 1.0, "faces.points");
+        let cycles_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, 1.0, "faces.cycles");
+        let instance_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "faces.instances");
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("faces.bgl"),
             entries: &[
@@ -100,24 +111,7 @@ impl FacesRenderResources {
                 },
             ],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("faces.bind_group"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: points_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cycles_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let bind_group = make_bind_group(device, &bind_group_layout, &uniform_buffer, &points_buffer, &cycles_buffer);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("faces.shader"),
@@ -173,38 +167,27 @@ impl FacesRenderResources {
             points_buffer,
             cycles_buffer,
             instance_buffer,
+            bind_group_layout,
             bind_group,
         }
     }
 
-    //replace the baked face geometry (all faces, view-independent). Bruhl calls this only when the scene changed
-    pub(crate) fn upload_geometry(&self, queue: &wgpu::Queue, points: &[[f32; 4]], cycles: &[[u32; 2]]) {
-        if points.len() as u64 > POINTS_CAPACITY {
-            tracing::warn!("faces.points: {} exceeds capacity {POINTS_CAPACITY}, truncating", points.len()); //TODO remove limits
-        }
-        if cycles.len() as u64 > CYCLES_CAPACITY {
-            tracing::warn!("faces.cycles: {} exceeds capacity {CYCLES_CAPACITY}, truncating", cycles.len()); //TODO remove limits
-        }
-        let np = (points.len() as u64).min(POINTS_CAPACITY) as usize;
-        let nc = (cycles.len() as u64).min(CYCLES_CAPACITY) as usize;
-        if np > 0 {
-            queue.write_buffer(&self.points_buffer, 0, bytemuck::cast_slice(&points[..np]));
-        }
-        if nc > 0 {
-            queue.write_buffer(&self.cycles_buffer, 0, bytemuck::cast_slice(&cycles[..nc]));
-        }
+    //replace the baked face geometry. bruhl calls this only when the scene changed
+    pub(crate) fn upload_geometry(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, points: &[[f32; 4]], cycles: &[[u32; 2]]) {
+        self.points_buffer.upload(device, queue, points);
+        self.cycles_buffer.upload(device, queue, cycles);
+        self.bind_group = make_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform_buffer,
+            &self.points_buffer,
+            &self.cycles_buffer,
+        );
     }
 
     //replace the per-frame instance list (one per non-transparent face). returns the count to draw
-    pub(crate) fn upload_instances(&self, queue: &wgpu::Queue, instances: &[FaceInstance]) -> u32 {
-        if instances.len() as u64 > INSTANCE_CAPACITY {
-            tracing::warn!("faces.instances: {} exceeds capacity {INSTANCE_CAPACITY}, truncating", instances.len()); //TODO remove limits
-        }
-        let n = (instances.len() as u64).min(INSTANCE_CAPACITY) as usize;
-        if n > 0 {
-            queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances[..n]));
-        }
-        n as u32
+    pub(crate) fn upload_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[FaceInstance]) -> u32 {
+        self.instance_buffer.upload(device, queue, instances)
     }
 
     //write the per-frame camera uniform. reference_offset is the exterior-reference nudge off a boundary edge (graph.probe_offset(), epsilon/4), matching CPU picking
@@ -220,13 +203,12 @@ impl FacesRenderResources {
     }
 
     pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, instance_count: u32) {
-        let instance_count = instance_count.min(INSTANCE_CAPACITY as u32);
         if instance_count == 0 {
             return;
         }
         render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
-        render_pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+        render_pass.set_vertex_buffer(0, self.instance_buffer.buffer().slice(..));
         render_pass.draw(0..LIMB_VERTEX_COUNT, 0..instance_count);
     }
 }

@@ -1,5 +1,6 @@
 pub mod arcs;
 pub mod background;
+pub(crate) mod buffer;
 pub mod camera;
 pub mod faces;
 pub mod flat;

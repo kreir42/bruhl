@@ -1,6 +1,9 @@
 use crate::{
     map::CameraFrame,
-    render::flat::{ProjectionParams, View},
+    render::{
+        buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
+        flat::{ProjectionParams, View},
+    },
 };
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
@@ -13,9 +16,6 @@ pub const GHOST_VERTEX_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.65];
 pub const GHOST_VERTEX_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.8]; //a click/release that the committer would refuse
 pub const VERTEX_RADIUS: f32 = 5.0;
 pub const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
-
-const STATIC_CAPACITY: u64 = 200_000; //all vertices, updated on add/remove
-const DYNAMIC_CAPACITY: u64 = 64; //hover/ghost, updated every frame
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -66,24 +66,19 @@ pub(crate) struct VertexRenderResources {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    static_buffer: wgpu::Buffer,
-    dynamic_buffer: wgpu::Buffer,
+    static_buffer: GrowableBuffer,  //all vertex sprites; edits-only, sized to an exact fit
+    dynamic_buffer: GrowableBuffer, //per-frame hover/ghost overlay; grows with DYNAMIC_BUFFER_GROWTH_FACTOR headroom
 }
 
 impl VertexRenderResources {
     pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let static_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vertices.static"),
-            size: STATIC_CAPACITY * std::mem::size_of::<VertexInstance>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dynamic_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vertices.dynamic"),
-            size: DYNAMIC_CAPACITY * std::mem::size_of::<VertexInstance>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let static_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "vertices.static");
+        let dynamic_buffer = GrowableBuffer::new(
+            device,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            DYNAMIC_BUFFER_GROWTH_FACTOR,
+            "vertices.dynamic",
+        );
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vertices.uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -167,24 +162,14 @@ impl VertexRenderResources {
     }
 
     //replace the retained vertex sprites. Map calls this only when the scene/view/params changed
-    pub(crate) fn upload_static(&self, queue: &wgpu::Queue, instances: &[VertexInstance]) {
-        upload(queue, &self.static_buffer, instances, STATIC_CAPACITY, "vertices.static");
-    }
-}
-
-fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[VertexInstance], capacity: u64, what: &str) {
-    let n = (data.len() as u64).min(capacity) as usize;
-    if data.len() as u64 > capacity {
-        tracing::warn!("{what}: {} vertex instances exceeds capacity {capacity}, truncating", data.len()); //TODO remove limits
-    }
-    if n > 0 {
-        queue.write_buffer(buffer, 0, bytemuck::cast_slice(&data[..n]));
+    pub(crate) fn upload_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[VertexInstance]) {
+        self.static_buffer.upload(device, queue, instances);
     }
 }
 
 impl VertexRenderResources {
     //write the camera uniforms and upload the ephemeral overlay. returns the ephemeral sprite count to draw. the retained sprites live in Map
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, ephemeral: &[VertexInstance]) -> u32 {
+    pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: &CameraFrame, ephemeral: &[VertexInstance]) -> u32 {
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             eye_dir: cam.eye_dir.normalize().into(),
@@ -194,21 +179,19 @@ impl VertexRenderResources {
             mode: cam.view.shader_mode(),
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        upload(queue, &self.dynamic_buffer, ephemeral, DYNAMIC_CAPACITY, "vertices.dynamic");
-        (ephemeral.len() as u64).min(DYNAMIC_CAPACITY) as u32
+        self.dynamic_buffer.upload(device, queue, ephemeral)
     }
 
     //static_count is the retained sprite count Map last uploaded; dynamic_count is this frame's ephemeral count from prepare
     pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, static_count: u32, dynamic_count: u32) {
         render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
-        let static_count = static_count.min(STATIC_CAPACITY as u32);
         if static_count > 0 {
-            render_pass.set_vertex_buffer(0, self.static_buffer.slice(..));
+            render_pass.set_vertex_buffer(0, self.static_buffer.buffer().slice(..));
             render_pass.draw(0..6, 0..static_count);
         }
         if dynamic_count > 0 {
-            render_pass.set_vertex_buffer(0, self.dynamic_buffer.slice(..));
+            render_pass.set_vertex_buffer(0, self.dynamic_buffer.buffer().slice(..));
             render_pass.draw(0..6, 0..dynamic_count);
         }
     }

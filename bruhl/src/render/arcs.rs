@@ -1,6 +1,9 @@
 use crate::{
     map::CameraFrame,
-    render::flat::{FLAT_RENDER_MAX_DEV, FlatChord, ProjectionParams, View},
+    render::{
+        buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
+        flat::{FLAT_RENDER_MAX_DEV, FlatChord, ProjectionParams, View},
+    },
     sphere::primitives::arc_densify,
 };
 use bytemuck::{Pod, Zeroable};
@@ -13,10 +16,6 @@ pub(crate) const EDGE_COLOR: [f32; 4] = [0.78, 0.84, 0.92, 1.0];
 pub const EDGE_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
 pub const GHOST_ARC_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.55];
 pub const GHOST_ARC_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.65]; //a click/release that the committer would refuse
-
-//fixed capacities so buffers never reallocate
-const STATIC_CAPACITY: u64 = 400_000; //all edges, updated on topology change
-const DYNAMIC_CAPACITY: u64 = 50_000; //hover/ghosted edges, updated every frame
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -41,24 +40,19 @@ pub(crate) struct ArcRenderResources {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    static_buffer: wgpu::Buffer,
-    dynamic_buffer: wgpu::Buffer,
+    static_buffer: GrowableBuffer,  //all edges; edits-only, sized to an exact fit
+    dynamic_buffer: GrowableBuffer, //per-frame hover/ghost overlay; grows with DYNAMIC_BUFFER_GROWTH_FACTOR headroom
 }
 
 impl ArcRenderResources {
     pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let static_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("arcs.static"),
-            size: STATIC_CAPACITY * std::mem::size_of::<ArcVertex>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dynamic_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("arcs.dynamic"),
-            size: DYNAMIC_CAPACITY * std::mem::size_of::<ArcVertex>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let static_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "arcs.static");
+        let dynamic_buffer = GrowableBuffer::new(
+            device,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            DYNAMIC_BUFFER_GROWTH_FACTOR,
+            "arcs.dynamic",
+        );
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("arcs.uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -142,24 +136,14 @@ impl ArcRenderResources {
     }
 
     //replace the retained edge geometry. Map calls this only when the scene/view/params changed
-    pub(crate) fn upload_static(&self, queue: &wgpu::Queue, verts: &[ArcVertex]) {
-        upload(queue, &self.static_buffer, verts, STATIC_CAPACITY, "arcs.static");
-    }
-}
-
-fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, data: &[ArcVertex], capacity: u64, what: &str) {
-    let n = (data.len() as u64).min(capacity) as usize;
-    if data.len() as u64 > capacity {
-        tracing::warn!("{what}: {} arc vertices exceeds capacity {capacity}, truncating", data.len()); //TODO remove limits
-    }
-    if n > 0 {
-        queue.write_buffer(buffer, 0, bytemuck::cast_slice(&data[..n]));
+    pub(crate) fn upload_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, verts: &[ArcVertex]) {
+        self.static_buffer.upload(device, queue, verts);
     }
 }
 
 impl ArcRenderResources {
     //write the camera uniforms and upload the ephemeral overlay; returns the ephemeral vertex count to draw. the retained edges live in Map
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, ephemeral: &[ArcVertex]) -> u32 {
+    pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: &CameraFrame, ephemeral: &[ArcVertex]) -> u32 {
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             eye_dir: cam.eye_dir.normalize().into(),
@@ -169,21 +153,19 @@ impl ArcRenderResources {
             _pad: [0.0, 0.0],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        upload(queue, &self.dynamic_buffer, ephemeral, DYNAMIC_CAPACITY, "arcs.dynamic");
-        (ephemeral.len() as u64).min(DYNAMIC_CAPACITY) as u32
+        self.dynamic_buffer.upload(device, queue, ephemeral)
     }
 
     //actual drawing. static_count is the retained edge vertex count Map last uploaded. dynamic_count is this frame's ephemeral count from prepare
     pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, static_count: u32, dynamic_count: u32) {
         render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
-        let static_count = static_count.min(STATIC_CAPACITY as u32);
         if static_count > 0 {
-            render_pass.set_vertex_buffer(0, self.static_buffer.slice(..));
+            render_pass.set_vertex_buffer(0, self.static_buffer.buffer().slice(..));
             render_pass.draw(0..static_count, 0..1);
         }
         if dynamic_count > 0 {
-            render_pass.set_vertex_buffer(0, self.dynamic_buffer.slice(..));
+            render_pass.set_vertex_buffer(0, self.dynamic_buffer.buffer().slice(..));
             render_pass.draw(0..dynamic_count, 0..1);
         }
     }
