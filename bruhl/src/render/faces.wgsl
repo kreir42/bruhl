@@ -15,10 +15,11 @@ struct Uniforms {
     params: vec4<f32>, //.x = flat-mode projection tunable (see projection.wgsl flat_half_height)
 };
 
+//the per-view camera uniform, owned by each view's FacesLayer
 @group(0) @binding(0) var<uniform> u: Uniforms;
-//boundary geometry of every baked face, view-independent (the membership test runs on unit-sphere points in both views). instances index into these
-@group(0) @binding(1) var<storage, read> points: array<vec4<f32>>; //.xyz = unit boundary vertex
-@group(0) @binding(2) var<storage, read> cycles: array<vec2<u32>>;  //.x = start index into points, .y = vertex count
+//boundary geometry of every baked face, view-independent, shared across views by the FacesProgram. instances index into these
+@group(1) @binding(0) var<storage, read> points: array<vec4<f32>>; //.xyz = unit boundary vertex
+@group(1) @binding(1) var<storage, read> cycles: array<vec2<u32>>;  //.x = start index into points, .y = vertex count
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,

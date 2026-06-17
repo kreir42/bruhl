@@ -24,21 +24,14 @@ struct Uniforms {
     base_color: [f32; 4], //the unlit globe/map surface colour (rgb used; a ignored)
 }
 
-pub(crate) struct GlobeRenderResources {
+//shared GPU program for the globe pass: the pipeline + its bind-group layout, created once and reused by every view's GlobeLayer
+pub(crate) struct GlobeProgram {
     pipeline: wgpu::RenderPipeline,
-    uniform_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    bind_group_layout: wgpu::BindGroupLayout,
 }
 
-impl GlobeRenderResources {
+impl GlobeProgram {
     pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globe.uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         //make uniform buffer visible to both vertex and fragment stages
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globe.bgl"),
@@ -51,14 +44,6 @@ impl GlobeRenderResources {
                     min_binding_size: None,
                 },
                 count: None,
-            }],
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globe.bind_group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
             }],
         });
 
@@ -106,15 +91,35 @@ impl GlobeRenderResources {
             cache: None,
         });
 
-        Self {
-            pipeline,
-            uniform_buffer,
-            bind_group,
-        }
+        Self { pipeline, bind_group_layout }
     }
 }
 
-impl GlobeRenderResources {
+//one view's globe-pass state: its own camera uniform buffer + bind group. created from the shared GlobeProgram, drawn with it
+pub(crate) struct GlobeLayer {
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+impl GlobeLayer {
+    pub(crate) fn new(device: &wgpu::Device, program: &GlobeProgram) -> Self {
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globe.uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globe.bind_group"),
+            layout: &program.bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        Self { uniform_buffer, bind_group }
+    }
+
     //write the shared camera uniforms (view_proj, light_dir, eye, mode) plus the surface colour into the buffer
     pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, base_color: [f32; 4]) {
         let uniforms = Uniforms {
@@ -130,9 +135,9 @@ impl GlobeRenderResources {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    //actual drawing
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>) {
-        render_pass.set_pipeline(&self.pipeline);
+    //actual drawing, using the shared program's pipeline
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &GlobeProgram) {
+        render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
         render_pass.draw(0..LIMB_VERTEX_COUNT, 0..1);
     }

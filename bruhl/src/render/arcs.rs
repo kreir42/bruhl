@@ -36,29 +36,14 @@ struct Uniforms {
     _pad: [f32; 2],
 }
 
-pub(crate) struct ArcRenderResources {
+//shared GPU program for the arcs pass: the pipeline + its bind-group layout, reused by every view's ArcLayer
+pub(crate) struct ArcProgram {
     pipeline: wgpu::RenderPipeline,
-    uniform_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
-    static_buffer: GrowableBuffer,  //all edges; edits-only, sized to an exact fit
-    dynamic_buffer: GrowableBuffer, //per-frame hover/ghost overlay; grows with DYNAMIC_BUFFER_GROWTH_FACTOR headroom
+    bind_group_layout: wgpu::BindGroupLayout,
 }
 
-impl ArcRenderResources {
+impl ArcProgram {
     pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let static_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "arcs.static");
-        let dynamic_buffer = GrowableBuffer::new(
-            device,
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            DYNAMIC_BUFFER_GROWTH_FACTOR,
-            "arcs.dynamic",
-        );
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("arcs.uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("arcs.bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -70,14 +55,6 @@ impl ArcRenderResources {
                     min_binding_size: None,
                 },
                 count: None,
-            }],
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("arcs.bind_group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
             }],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -126,8 +103,42 @@ impl ArcRenderResources {
             multiview_mask: None,
             cache: None,
         });
+        Self { pipeline, bind_group_layout }
+    }
+}
+
+//one view's arcs-pass state: its camera uniform + bind group plus the view-dependent retained (static) and per-frame (dynamic) line buffers. arcs are densified per projection, so each view holds its own tessellation
+pub(crate) struct ArcLayer {
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    static_buffer: GrowableBuffer,  //all edges; edits-only, sized to an exact fit
+    dynamic_buffer: GrowableBuffer, //per-frame hover/ghost overlay; grows with DYNAMIC_BUFFER_GROWTH_FACTOR headroom
+}
+
+impl ArcLayer {
+    pub(crate) fn new(device: &wgpu::Device, program: &ArcProgram) -> Self {
+        let static_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "arcs.static");
+        let dynamic_buffer = GrowableBuffer::new(
+            device,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            DYNAMIC_BUFFER_GROWTH_FACTOR,
+            "arcs.dynamic",
+        );
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("arcs.uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("arcs.bind_group"),
+            layout: &program.bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
         Self {
-            pipeline,
             uniform_buffer,
             bind_group,
             static_buffer,
@@ -135,14 +146,12 @@ impl ArcRenderResources {
         }
     }
 
-    //replace the retained edge geometry. Map calls this only when the scene/view/params changed
+    //replace the retained edge geometry. the owning MapView calls this only when the scene/view/params changed
     pub(crate) fn upload_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, verts: &[ArcVertex]) {
         self.static_buffer.upload(device, queue, verts);
     }
-}
 
-impl ArcRenderResources {
-    //write the camera uniforms and upload the ephemeral overlay; returns the ephemeral vertex count to draw. the retained edges live in Map
+    //write the camera uniforms and upload the ephemeral overlay; returns the ephemeral vertex count to draw. the retained edges live in the MapView
     pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: &CameraFrame, ephemeral: &[ArcVertex]) -> u32 {
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
@@ -156,9 +165,9 @@ impl ArcRenderResources {
         self.dynamic_buffer.upload(device, queue, ephemeral)
     }
 
-    //actual drawing. static_count is the retained edge vertex count Map last uploaded. dynamic_count is this frame's ephemeral count from prepare
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, static_count: u32, dynamic_count: u32) {
-        render_pass.set_pipeline(&self.pipeline);
+    //actual drawing. static_count is the retained edge vertex count last uploaded. dynamic_count is this frame's ephemeral count from prepare
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &ArcProgram, static_count: u32, dynamic_count: u32) {
+        render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
         if static_count > 0 {
             render_pass.set_vertex_buffer(0, self.static_buffer.buffer().slice(..));

@@ -10,9 +10,11 @@ struct Uniforms {
     proj_param: f32, //flat mode: view projection tunable (see projection.wgsl flat_half_height)
 };
 
+//the per-view camera uniform (owned by each view's BackgroundLayer)
 @group(0) @binding(0) var<uniform> u: Uniforms;
-@group(0) @binding(1) var bg_tex: texture_2d<f32>;
-@group(0) @binding(2) var bg_samp: sampler;
+//the reference image texture + sampler, shared across views by the BackgroundProgram
+@group(1) @binding(0) var bg_tex: texture_2d<f32>;
+@group(1) @binding(1) var bg_samp: sampler;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,

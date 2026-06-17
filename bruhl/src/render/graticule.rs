@@ -23,16 +23,15 @@ struct Uniforms {
 
 const FLAT_CAPACITY: u64 = 4096; //capacity (in vertices) of the flat-map line buffer
 
-pub(crate) struct GraticuleRenderResources {
+//shared GPU program for the graticule pass: the pipeline, its bind-group layout, and the fixed 3D globe lines (view-independent unit-sphere geometry). the projection-dependent flat lines live per view in GraticuleLayer
+pub(crate) struct GraticuleProgram {
     pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
     vertex_buffer: wgpu::Buffer, //3D globe lines, fixed
     vertex_count: u32,
-    vertex_buffer_flat: wgpu::Buffer, //current 2D map lines, re-uploaded when the projection or its params change
-    uniform_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
 }
 
-impl GraticuleRenderResources {
+impl GraticuleProgram {
     pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let verts = build_graticule_vertices();
 
@@ -40,18 +39,6 @@ impl GraticuleRenderResources {
             label: Some("graticule.vertices"),
             contents: bytemuck::cast_slice(&verts),
             usage: wgpu::BufferUsages::VERTEX,
-        });
-        let vertex_buffer_flat = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("graticule.vertices_flat"),
-            size: FLAT_CAPACITY * std::mem::size_of::<[f32; 3]>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("graticule.uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
 
         //make uniform buffer visible to both vertex and fragment stages
@@ -66,14 +53,6 @@ impl GraticuleRenderResources {
                     min_binding_size: None,
                 },
                 count: None,
-            }],
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graticule.bind_group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
             }],
         });
 
@@ -127,17 +106,50 @@ impl GraticuleRenderResources {
 
         Self {
             pipeline,
+            bind_group_layout,
             vertex_buffer,
             vertex_count: verts.len() as u32,
-            vertex_buffer_flat,
-            uniform_buffer,
-            bind_group,
         }
     }
 }
 
-impl GraticuleRenderResources {
-    //write the camera uniforms and colour. in the flat view rebuild and upload the projection-dependent lines, returning their vertex count (0 on the globe, which uses the static buffer)
+//one view's graticule-pass state: its camera/colour uniform + bind group plus the projection-dependent flat lines (rebuilt when its projection/params change)
+pub(crate) struct GraticuleLayer {
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    vertex_buffer_flat: wgpu::Buffer, //current 2D map lines, re-uploaded when the projection or its params change
+}
+
+impl GraticuleLayer {
+    pub(crate) fn new(device: &wgpu::Device, program: &GraticuleProgram) -> Self {
+        let vertex_buffer_flat = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("graticule.vertices_flat"),
+            size: FLAT_CAPACITY * std::mem::size_of::<[f32; 3]>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("graticule.uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("graticule.bind_group"),
+            layout: &program.bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        Self {
+            uniform_buffer,
+            bind_group,
+            vertex_buffer_flat,
+        }
+    }
+
+    //write the camera uniforms and colour. in the flat view rebuild and upload the projection-dependent lines, returning their vertex count (0 on the globe, which uses the program's static buffer)
     pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, color: [f32; 4], params: ProjectionParams) -> u32 {
         let horizon = match cam.view {
             View::Globe => 1.0 / cam.eye.length().max(1.001), //geometric horizon constant; 1.001 to avoid division by 0
@@ -164,11 +176,11 @@ impl GraticuleRenderResources {
     }
 
     //actual drawing. flat_count is this frame's flat-line vertex count from prepare (ignored on the globe)
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, view: View, flat_count: u32) {
-        render_pass.set_pipeline(&self.pipeline);
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &GraticuleProgram, view: View, flat_count: u32) {
+        render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
         let (buffer, count) = match view {
-            View::Globe => (&self.vertex_buffer, self.vertex_count),
+            View::Globe => (&program.vertex_buffer, program.vertex_count),
             View::Flat(_) => (&self.vertex_buffer_flat, flat_count.min(FLAT_CAPACITY as u32)),
         };
         render_pass.set_vertex_buffer(0, buffer.slice(..));

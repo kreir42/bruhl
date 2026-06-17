@@ -11,14 +11,20 @@ use crate::{
     ui::MenuAction,
 };
 use bruhl::{
-    BackgroundFrame, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection, View, mercator_max_lat,
-    unit_to_lat_lon,
+    BackgroundFrame, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, MapView, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection, View,
+    mercator_max_lat, unit_to_lat_lon,
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use std::sync::Arc;
 
-//the per-frame ephemeral overlays handed to the Bruhl renderer. the retained state is pushed via Bruhl's setters before the callback is queued; these hover/ghost overlays are rebuilt every frame, so they ride the callback to satisfy its 'static bound
+//the shared Bruhl (scene, appearance, pipelines, baked faces) plus this app's single MapView (its camera + view-dependent buffers). globe_tiler is single-viewport, so it holds exactly one view
+struct MapRenderer {
+    core: Bruhl,
+    view: MapView,
+}
+
+//the per-frame ephemeral overlays handed to the renderer. the retained state is pushed via Bruhl/MapView setters before the callback is queued
 struct BruhlShim {
     viewport_px: glam::Vec2, //render target size, physical pixels
     arc_overlay: Vec<OverlayArc>,
@@ -34,15 +40,16 @@ impl CallbackTrait for BruhlShim {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(bruhl) = callback_resources.get_mut::<Bruhl>() {
-            bruhl.prepare(device, queue, self.viewport_px, &self.arc_overlay, &self.vertex_overlay);
+        if let Some(MapRenderer { core, view }) = callback_resources.get_mut::<MapRenderer>() {
+            core.prepare(device, queue);
+            view.prepare(core, device, queue, self.viewport_px, &self.arc_overlay, &self.vertex_overlay);
         }
         Vec::new()
     }
 
     fn paint(&self, _info: egui::PaintCallbackInfo, render_pass: &mut wgpu::RenderPass<'static>, callback_resources: &CallbackResources) {
-        if let Some(bruhl) = callback_resources.get::<Bruhl>() {
-            bruhl.paint(render_pass);
+        if let Some(r) = callback_resources.get::<MapRenderer>() {
+            r.view.paint(&r.core, render_pass);
         }
     }
 }
@@ -123,7 +130,9 @@ impl GlobeTilerApp {
         let wgpu = cc.wgpu_render_state.clone().expect("eframe was started without the wgpu backend");
         let mut renderer = wgpu.renderer.write();
         //the whole map renderer lives in egui's callback-resource map; the per-frame shim fetches it by type, and update() reaches it through the cloned render state to push its retained draw state
-        renderer.callback_resources.insert(Bruhl::new(&wgpu.device, wgpu.target_format));
+        let core = Bruhl::new(&wgpu.device, wgpu.target_format);
+        let view = MapView::new(&wgpu.device, &core);
+        renderer.callback_resources.insert(MapRenderer { core, view });
         let max_texture_size = wgpu.device.limits().max_texture_dimension_2d;
         drop(renderer);
         Self {
@@ -672,18 +681,16 @@ impl eframe::App for GlobeTilerApp {
                 }
                 _ => None,
             };
-            //push the retained draw state into the resident Bruhl, then queue the callback carrying only this frame's ephemeral overlays. bruhl builds the shared camera uniforms, then draws the globe, background, faces, graticule, edges and vertex sprites in that order
-            {
-                let mut renderer = self.render_state.renderer.write();
-                if let Some(bruhl) = renderer.callback_resources.get_mut::<Bruhl>() {
-                    bruhl.set_scene(self.editor.scene());
-                    bruhl.set_point_overrides(self.editor.point_overrides()); //idempotent; only re-resolves colours when they actually change
-                    bruhl.set_viewport(self.viewport);
-                    bruhl.set_epsilon(self.editor.graph.epsilon());
-                    bruhl.set_background(background);
-                    bruhl.set_face_overrides(self.editor.face_overrides()); //idempotent; the default face colour stays transparent
-                    bruhl.set_graticule(self.show_graticule.then_some(GRATICULE_COLOR));
-                }
+            //push the retained draw state into the renderer, then queue the callback carrying only this frame's ephemeral overlays
+            let mut renderer = self.render_state.renderer.write();
+            if let Some(MapRenderer { core, view }) = renderer.callback_resources.get_mut::<MapRenderer>() {
+                core.set_scene(self.editor.scene());
+                core.set_point_overrides(self.editor.point_overrides()); //idempotent; only re-resolves colours when they actually change
+                view.set_viewport(self.viewport);
+                core.set_epsilon(self.editor.graph.epsilon());
+                core.set_background(background);
+                core.set_face_overrides(self.editor.face_overrides()); //idempotent; the default face colour stays transparent
+                core.set_graticule(self.show_graticule.then_some(GRATICULE_COLOR));
             }
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,

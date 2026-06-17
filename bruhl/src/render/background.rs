@@ -27,47 +27,45 @@ struct Uniforms {
     _pad: [u32; 2],  //pad to a 16-byte multiple, required for a uniform buffer
 }
 
-//the texture currently on the GPU; Arc identity tracks whether re-upload is needed
+//the texture currently on the GPU; Arc identity tracks whether re-upload is needed. shared across views (the image is view-independent), so it lives in the BackgroundProgram
 struct TextureBundle {
-    bind_group: wgpu::BindGroup,
-    image: Arc<DecodedImage>, //pointer used for staleness check; also keeps texture alive via the bind group's view
+    bind_group: wgpu::BindGroup, //group 1: texture + sampler
+    image: Arc<DecodedImage>,    //pointer used for staleness check; also keeps texture alive via the bind group's view
     #[allow(dead_code)] //kept alive for the bind group's texture view
     texture: wgpu::Texture,
 }
 
-pub(crate) struct BackgroundRenderResources {
+//shared GPU program for the background pass: the pipeline, the sampler, and the (view-independent) reference image texture + its group-1 bind group. every view's BackgroundLayer draws this with its own camera uniform
+pub(crate) struct BackgroundProgram {
     pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    uniform_buffer: wgpu::Buffer,
+    uniform_bgl: wgpu::BindGroupLayout, //group 0: per-view camera uniform
+    tex_bgl: wgpu::BindGroupLayout,     //group 1: shared texture + sampler
     sampler: wgpu::Sampler,
     image_format: wgpu::TextureFormat, //sRGB-aware iff the render target is, so the image reproduces 1:1
     current: Mutex<Option<TextureBundle>>,
 }
 
-impl BackgroundRenderResources {
+impl BackgroundProgram {
     pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("background.uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("background.uniform_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("background.bgl"),
+        let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("background.tex_bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -77,7 +75,7 @@ impl BackgroundRenderResources {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 2,
+                    binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -101,7 +99,7 @@ impl BackgroundRenderResources {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("background.pl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&uniform_bgl), Some(&tex_bgl)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -146,8 +144,8 @@ impl BackgroundRenderResources {
 
         Self {
             pipeline,
-            bind_group_layout,
-            uniform_buffer,
+            uniform_bgl,
+            tex_bgl,
             sampler,
             image_format,
             current: Mutex::new(None),
@@ -183,24 +181,29 @@ impl BackgroundRenderResources {
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("background.bind_group"),
-            layout: &self.bind_group_layout,
+            label: Some("background.tex_bind_group"),
+            layout: &self.tex_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
                     resource: wgpu::BindingResource::TextureView(&view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
         });
         TextureBundle { bind_group, image, texture }
+    }
+
+    //ensure the GPU texture matches the given image, re-uploading only when the Arc pointer changed. shared work, called once per frame by the core before any view draws
+    pub(crate) fn ensure_texture(&self, device: &wgpu::Device, queue: &wgpu::Queue, image: &Arc<DecodedImage>) {
+        let mut current = self.current.lock().unwrap();
+        let stale = current.as_ref().is_none_or(|b| !Arc::ptr_eq(&b.image, image));
+        if stale {
+            *current = Some(self.upload(device, queue, image.clone()));
+        }
     }
 }
 
@@ -213,9 +216,36 @@ pub struct BackgroundFrame {
     pub image_mode: u32, //source image projection mode (View::Flat(proj).shader_mode())
 }
 
-impl BackgroundRenderResources {
-    //needs the device because a changed image re-creates the GPU texture
-    pub(crate) fn prepare(&self, device: &wgpu::Device, queue: &wgpu::Queue, cam: &CameraFrame, frame: &BackgroundFrame) {
+//one view's background-pass state: its camera uniform + the group-0 bind group. the shared texture lives in the BackgroundProgram
+pub(crate) struct BackgroundLayer {
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+}
+
+impl BackgroundLayer {
+    pub(crate) fn new(device: &wgpu::Device, program: &BackgroundProgram) -> Self {
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("background.uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("background.uniform_bind_group"),
+            layout: &program.uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        Self {
+            uniform_buffer,
+            uniform_bind_group,
+        }
+    }
+
+    //write this view's per-frame camera uniform
+    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, frame: &BackgroundFrame) {
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             eye: cam.eye.into(),
@@ -229,21 +259,16 @@ impl BackgroundRenderResources {
             _pad: [0; 2],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-
-        let mut current = self.current.lock().unwrap();
-        let stale = current.as_ref().is_none_or(|b| !Arc::ptr_eq(&b.image, &frame.image));
-        if stale {
-            *current = Some(self.upload(device, queue, frame.image.clone()));
-        }
     }
 
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>) {
-        let current = self.current.lock().unwrap();
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &BackgroundProgram) {
+        let current = program.current.lock().unwrap();
         let Some(bundle) = current.as_ref() else {
             return;
         };
-        render_pass.set_pipeline(&self.pipeline);
-        render_pass.set_bind_group(0, &bundle.bind_group, &[]);
+        render_pass.set_pipeline(&program.pipeline);
+        render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+        render_pass.set_bind_group(1, &bundle.bind_group, &[]);
         render_pass.draw(0..LIMB_VERTEX_COUNT, 0..1);
     }
 }

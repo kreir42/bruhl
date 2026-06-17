@@ -16,13 +16,13 @@ pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
 pub use vertices::OverlayPoint;
 pub use viewport::Viewport;
 
-//internal to Map; not part of the public surface
-pub(crate) use arcs::ArcRenderResources;
-pub(crate) use background::BackgroundRenderResources;
-pub(crate) use faces::FacesRenderResources;
-pub(crate) use globe::{GlobeRenderResources, default_light_dir};
-pub(crate) use graticule::GraticuleRenderResources;
-pub(crate) use vertices::VertexRenderResources;
+//internal to Bruhl/MapView; not part of the public surface
+pub(crate) use arcs::{ArcLayer, ArcProgram};
+pub(crate) use background::{BackgroundLayer, BackgroundProgram};
+pub(crate) use faces::{FacesLayer, FacesProgram};
+pub(crate) use globe::{GlobeLayer, GlobeProgram, default_light_dir};
+pub(crate) use graticule::{GraticuleLayer, GraticuleProgram};
+pub(crate) use vertices::{VertexLayer, VertexProgram};
 
 #[cfg(test)]
 mod projection_parity;

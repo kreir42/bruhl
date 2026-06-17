@@ -1,4 +1,4 @@
-use bruhl::{BackgroundFrame, Bruhl, DecodedImage, PolyArea, Projection, Scene, TopoEdge, View, Viewport, lat_lon_to_unit};
+use bruhl::{BackgroundFrame, Bruhl, DecodedImage, MapView, PolyArea, Projection, Scene, TopoEdge, View, Viewport, lat_lon_to_unit};
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use std::{
@@ -16,7 +16,11 @@ const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(8, 10, 16); //dark fill 
 const VIEWS: [View; PANEL_COUNT] = [View::Globe, View::Flat(Projection::Equirectangular), View::Flat(Projection::Mercator)];
 const VIEW_NAMES: [&str; PANEL_COUNT] = ["Globe", "Equirectangular", "Mercator"];
 
-struct Panels(Vec<Bruhl>);
+//the renderer for all panels: one shared Bruhl (scene, appearance, pipelines, baked faces) and one MapView per panel
+struct Showcase {
+    core: Bruhl,
+    views: Vec<MapView>,
+}
 
 //per-frame callback for one panel
 struct ShowcaseShim {
@@ -33,19 +37,20 @@ impl CallbackTrait for ShowcaseShim {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(panels) = callback_resources.get_mut::<Panels>()
-            && let Some(bruhl) = panels.0.get_mut(self.index)
-        {
-            bruhl.prepare(device, queue, self.viewport_px, &[], &[]); //no ephemeral overlays in the showcase
+        if let Some(Showcase { core, views }) = callback_resources.get_mut::<Showcase>() {
+            core.prepare(device, queue); //bakes the shared faces/texture once; cheap no-op on the later panels of the same frame
+            if let Some(view) = views.get_mut(self.index) {
+                view.prepare(core, device, queue, self.viewport_px, &[], &[]); //no ephemeral overlays in the showcase
+            }
         }
         Vec::new()
     }
 
     fn paint(&self, _info: egui::PaintCallbackInfo, render_pass: &mut wgpu::RenderPass<'static>, callback_resources: &CallbackResources) {
-        if let Some(panels) = callback_resources.get::<Panels>()
-            && let Some(bruhl) = panels.0.get(self.index)
+        if let Some(showcase) = callback_resources.get::<Showcase>()
+            && let Some(view) = showcase.views.get(self.index)
         {
-            bruhl.paint(render_pass);
+            view.paint(&showcase.core, render_pass);
         }
     }
 }
@@ -160,7 +165,7 @@ fn decode_world_map() -> DecodedImage {
 }
 
 struct ShowcaseApp {
-    render_state: egui_wgpu::RenderState, //handle to egui's renderer; reaches the resident Panels each frame
+    render_state: egui_wgpu::RenderState, //handle to egui's renderer; reaches the Showcase (core + views) each frame
     current: usize,                       //active showcase, 0-based
     start: Instant,                       //animation clock
     last_recolor: Instant,
@@ -177,8 +182,9 @@ impl ShowcaseApp {
         let wgpu = cc.wgpu_render_state.clone().expect("eframe was started without the wgpu backend");
         {
             let mut renderer = wgpu.renderer.write();
-            let panels = (0..PANEL_COUNT).map(|_| Bruhl::new(&wgpu.device, wgpu.target_format)).collect();
-            renderer.callback_resources.insert(Panels(panels));
+            let core = Bruhl::new(&wgpu.device, wgpu.target_format);
+            let views = (0..PANEL_COUNT).map(|_| MapView::new(&wgpu.device, &core)).collect();
+            renderer.callback_resources.insert(Showcase { core, views });
         }
         let (poly_scene, face_tags) = build_polyarea_scene();
         let mut rng = Rng::from_time();
@@ -267,28 +273,26 @@ impl eframe::App for ShowcaseApp {
                     egui::Rect::from_min_size(egui::pos2(x0, rect.min.y), egui::vec2(col_w, height))
                 })
                 .collect();
-            //push the retained draw state into every resident panel before queuing the callbacks
-            {
-                let mut renderer = self.render_state.renderer.write();
-                if let Some(panels) = renderer.callback_resources.get_mut::<Panels>() {
-                    for (i, bruhl) in panels.0.iter_mut().enumerate() {
-                        let mut vp = Viewport {
-                            view: VIEWS[i],
-                            ..Viewport::default()
-                        };
-                        vp.set_anchor(lat, lon, span);
-                        vp.clamp(aspect);
-                        bruhl.set_viewport(vp);
-                        if self.current == 0 {
-                            bruhl.set_scene(self.empty_scene.clone());
-                            bruhl.set_background(Some(self.world_map_frame()));
-                            bruhl.set_face_overrides(HashMap::new());
-                        } else {
-                            bruhl.set_scene(self.poly_scene.clone());
-                            bruhl.set_background(None);
-                            bruhl.set_face_overrides(self.face_colors.clone());
-                        }
-                    }
+            //push the retained draw state before queuing the callbacks. scene + appearance are shared, so they go on the core once. only the per-view camera differs across panels
+            let mut renderer = self.render_state.renderer.write();
+            if let Some(Showcase { core, views }) = renderer.callback_resources.get_mut::<Showcase>() {
+                if self.current == 0 {
+                    core.set_scene(self.empty_scene.clone());
+                    core.set_background(Some(self.world_map_frame()));
+                    core.set_face_overrides(HashMap::new());
+                } else {
+                    core.set_scene(self.poly_scene.clone());
+                    core.set_background(None);
+                    core.set_face_overrides(self.face_colors.clone());
+                }
+                for (i, view) in views.iter_mut().enumerate() {
+                    let mut vp = Viewport {
+                        view: VIEWS[i],
+                        ..Viewport::default()
+                    };
+                    vp.set_anchor(lat, lon, span);
+                    vp.clamp(aspect);
+                    view.set_viewport(vp);
                 }
             }
             //draw each panel: dark fill, the bruhl callback scoped to the sub-rect, and a label
