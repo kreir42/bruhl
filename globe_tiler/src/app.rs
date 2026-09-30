@@ -11,18 +11,21 @@ use crate::{
     ui::MenuAction,
 };
 use bruhl::{
-    BackgroundFrame, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, MapView, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection, View,
-    mercator_max_lat, unit_to_lat_lon,
+    BackgroundFrame, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT, Projection,
+    View, mercator_max_lat, unit_to_lat_lon,
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use std::sync::Arc;
 
-//the shared Bruhl (scene, appearance, pipelines, baked faces) plus this app's single MapView (its camera + view-dependent buffers). globe_tiler is single-viewport, so it holds exactly one view
+//the shared Bruhl. globe_tiler is single-viewport, so it holds exactly one mode and one view
 struct MapRenderer {
     core: Bruhl,
+    mode: MapMode,
     view: MapView,
 }
+
+const BACKGROUND_ID: u32 = 0; //the single reference-image slot in the Bruhl pool this editor uses
 
 //the per-frame ephemeral overlays handed to the renderer. the retained state is pushed via Bruhl/MapView setters before the callback is queued
 struct BruhlShim {
@@ -40,9 +43,19 @@ impl CallbackTrait for BruhlShim {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(MapRenderer { core, view }) = callback_resources.get_mut::<MapRenderer>() {
+        if let Some(MapRenderer { core, mode, view }) = callback_resources.get_mut::<MapRenderer>() {
             core.prepare(device, queue);
-            view.prepare(core, device, queue, self.viewport_px, &self.arc_overlay, &self.vertex_overlay);
+            view.prepare(
+                core,
+                mode,
+                device,
+                queue,
+                self.viewport_px,
+                Overlays {
+                    arcs: &self.arc_overlay,
+                    points: &self.vertex_overlay,
+                },
+            );
         }
         Vec::new()
     }
@@ -132,7 +145,11 @@ impl GlobeTilerApp {
         //the whole map renderer lives in egui's callback-resource map; the per-frame shim fetches it by type, and update() reaches it through the cloned render state to push its retained draw state
         let core = Bruhl::new(&wgpu.device, wgpu.target_format);
         let view = MapView::new(&wgpu.device, &core);
-        renderer.callback_resources.insert(MapRenderer { core, view });
+        renderer.callback_resources.insert(MapRenderer {
+            core,
+            mode: MapMode::new(),
+            view,
+        });
         let max_texture_size = wgpu.device.limits().max_texture_dimension_2d;
         drop(renderer);
         Self {
@@ -683,14 +700,24 @@ impl eframe::App for GlobeTilerApp {
             };
             //push the retained draw state into the renderer, then queue the callback carrying only this frame's ephemeral overlays
             let mut renderer = self.render_state.renderer.write();
-            if let Some(MapRenderer { core, view }) = renderer.callback_resources.get_mut::<MapRenderer>() {
+            if let Some(MapRenderer { core, mode, view }) = renderer.callback_resources.get_mut::<MapRenderer>() {
                 core.set_scene(self.editor.scene());
-                core.set_point_overrides(self.editor.point_overrides()); //idempotent; only re-resolves colours when they actually change
-                view.set_viewport(self.viewport);
                 core.set_epsilon(self.editor.graph.epsilon());
-                core.set_background(background);
-                core.set_face_overrides(self.editor.face_overrides()); //idempotent; the default face colour stays transparent
-                core.set_graticule(self.show_graticule.then_some(GRATICULE_COLOR));
+                view.set_viewport(self.viewport);
+                mode.set_point_overrides(self.editor.point_overrides()); //idempotent; only re-resolves colours when they actually change
+                mode.set_face_overrides(self.editor.face_overrides()); //idempotent; the default face colour stays transparent
+                mode.set_graticule(self.show_graticule.then_some(GRATICULE_COLOR));
+                //one reference image slot: upload it if present and point the mode at it, else clear both
+                match background {
+                    Some(frame) => {
+                        core.set_background(BACKGROUND_ID, frame);
+                        mode.set_background(Some(BACKGROUND_ID));
+                    }
+                    None => {
+                        core.remove_background(BACKGROUND_ID);
+                        mode.set_background(None);
+                    }
+                }
             }
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,

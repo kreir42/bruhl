@@ -26,14 +26,13 @@ pub(crate) struct FaceInstance {
     pub meta: [u32; 4],  //.0 = first cycle index, .1 = cycle count, .2 = flags, .3 = padding
 }
 
-//shared GPU program for the faces pass: the pipeline, the baked boundary geometry (points/cycles, view-independent), and the per-face instance list (one per coloured face, view-independent, only the colour and proxy bounds, no camera). every view's FacesLayer draws these with its own camera uniform
+//shared GPU program for the faces pass: the pipeline and the baked boundary geometry
 pub(crate) struct FacesProgram {
     pipeline: wgpu::RenderPipeline,
     uniform_bgl: wgpu::BindGroupLayout,  //group 0: per-view camera uniform
     storage_bgl: wgpu::BindGroupLayout,  //group 1: shared boundary storage
     points_buffer: GrowableBuffer,       //all baked boundary vertices; edits-only, sized to an exact fit
     cycles_buffer: GrowableBuffer,       //all baked boundary cycles; edits-only, sized to an exact fit
-    instance_buffer: GrowableBuffer,     //one per drawn face; rebuilt on a scene/colour change, sized to an exact fit
     storage_bind_group: wgpu::BindGroup, //group 1, rebuilt when upload_geometry reallocates a storage buffer
 }
 
@@ -65,7 +64,6 @@ impl FacesProgram {
         //the proxy geometry is generated in the vertex shader; fs_main ray-casts the true sphere per fragment
         let points_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, 1.0, "faces.points");
         let cycles_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, 1.0, "faces.cycles");
-        let instance_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "faces.instances");
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("faces.uniform_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -160,7 +158,6 @@ impl FacesProgram {
             storage_bgl,
             points_buffer,
             cycles_buffer,
-            instance_buffer,
             storage_bind_group,
         }
     }
@@ -171,17 +168,14 @@ impl FacesProgram {
         self.cycles_buffer.upload(device, queue, cycles);
         self.storage_bind_group = make_storage_bind_group(device, &self.storage_bgl, &self.points_buffer, &self.cycles_buffer);
     }
-
-    //replace the per-frame instance list (one per non-transparent face). returns the count to draw
-    pub(crate) fn upload_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[FaceInstance]) -> u32 {
-        self.instance_buffer.upload(device, queue, instances)
-    }
 }
 
-//one view's faces-pass state: its camera uniform + the group-0 bind group. the shared boundary storage and instances live in the FacesProgram
+//one view's faces-pass state: its camera uniform + group-0 bind group, plus its own per-face instance list. the instances are colour-dependent (so they vary by MapMode), but the boundary storage they index lives shared in the FacesProgram
 pub(crate) struct FacesLayer {
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
+    instance_buffer: GrowableBuffer, //one per drawn face; rebuilt on a scene/colour change, sized to an exact fit
+    instance_count: u32,
 }
 
 impl FacesLayer {
@@ -200,10 +194,18 @@ impl FacesLayer {
                 resource: uniform_buffer.as_entire_binding(),
             }],
         });
+        let instance_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "faces.instances");
         Self {
             uniform_buffer,
             uniform_bind_group,
+            instance_buffer,
+            instance_count: 0,
         }
+    }
+
+    //replace this view's instance list (one per non-transparent face under the active MapMode). rebuilt only on a scene/colour change
+    pub(crate) fn upload_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[FaceInstance]) {
+        self.instance_count = self.instance_buffer.upload(device, queue, instances);
     }
 
     //write the per-frame camera uniform. reference_offset is the exterior-reference nudge off a boundary edge (graph.probe_offset(), epsilon/4), matching CPU picking
@@ -218,14 +220,14 @@ impl FacesLayer {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &FacesProgram, instance_count: u32) {
-        if instance_count == 0 {
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &FacesProgram) {
+        if self.instance_count == 0 {
             return;
         }
         render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
         render_pass.set_bind_group(1, &program.storage_bind_group, &[]);
-        render_pass.set_vertex_buffer(0, program.instance_buffer.buffer().slice(..));
-        render_pass.draw(0..LIMB_VERTEX_COUNT, 0..instance_count);
+        render_pass.set_vertex_buffer(0, self.instance_buffer.buffer().slice(..));
+        render_pass.draw(0..LIMB_VERTEX_COUNT, 0..self.instance_count);
     }
 }

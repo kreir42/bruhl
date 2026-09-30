@@ -1,4 +1,6 @@
-use bruhl::{BackgroundFrame, Bruhl, DecodedImage, MapView, PolyArea, Projection, Scene, TopoEdge, View, Viewport, lat_lon_to_unit};
+use bruhl::{
+    BackgroundFrame, Bruhl, DecodedImage, MapMode, MapView, Overlays, PolyArea, Projection, Scene, TopoEdge, View, Viewport, lat_lon_to_unit,
+};
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use std::{
@@ -16,11 +18,14 @@ const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(8, 10, 16); //dark fill 
 const VIEWS: [View; PANEL_COUNT] = [View::Globe, View::Flat(Projection::Equirectangular), View::Flat(Projection::Mercator)];
 const VIEW_NAMES: [&str; PANEL_COUNT] = ["Globe", "Equirectangular", "Mercator"];
 
-//the renderer for all panels: one shared Bruhl (scene, appearance, pipelines, baked faces) and one MapView per panel
+//the renderer for all panels: one shared Bruhl (scene, pipelines, baked faces, background pool), one MapMode styling them all this frame, and one MapView per panel (the panels differ only in projection)
 struct Showcase {
     core: Bruhl,
+    mode: MapMode,
     views: Vec<MapView>,
 }
+
+const BG_ID: u32 = 0; //the world-map slot in the Bruhl background pool
 
 //per-frame callback for one panel
 struct ShowcaseShim {
@@ -37,10 +42,10 @@ impl CallbackTrait for ShowcaseShim {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(Showcase { core, views }) = callback_resources.get_mut::<Showcase>() {
+        if let Some(Showcase { core, mode, views }) = callback_resources.get_mut::<Showcase>() {
             core.prepare(device, queue); //bakes the shared faces/texture once; cheap no-op on the later panels of the same frame
             if let Some(view) = views.get_mut(self.index) {
-                view.prepare(core, device, queue, self.viewport_px, &[], &[]); //no ephemeral overlays in the showcase
+                view.prepare(core, mode, device, queue, self.viewport_px, Overlays::default()); //no ephemeral overlays in the showcase
             }
         }
         Vec::new()
@@ -184,7 +189,11 @@ impl ShowcaseApp {
             let mut renderer = wgpu.renderer.write();
             let core = Bruhl::new(&wgpu.device, wgpu.target_format);
             let views = (0..PANEL_COUNT).map(|_| MapView::new(&wgpu.device, &core)).collect();
-            renderer.callback_resources.insert(Showcase { core, views });
+            renderer.callback_resources.insert(Showcase {
+                core,
+                mode: MapMode::new(),
+                views,
+            });
         }
         let (poly_scene, face_tags) = build_polyarea_scene();
         let mut rng = Rng::from_time();
@@ -273,17 +282,18 @@ impl eframe::App for ShowcaseApp {
                     egui::Rect::from_min_size(egui::pos2(x0, rect.min.y), egui::vec2(col_w, height))
                 })
                 .collect();
-            //push the retained draw state before queuing the callbacks. scene + appearance are shared, so they go on the core once. only the per-view camera differs across panels
+            //push the retained draw state before queuing the callbacks. the scene lives on the shared core; what to show (background choice, face colours) lives on the mode; only the per-view camera differs across panels
             let mut renderer = self.render_state.renderer.write();
-            if let Some(Showcase { core, views }) = renderer.callback_resources.get_mut::<Showcase>() {
+            if let Some(Showcase { core, mode, views }) = renderer.callback_resources.get_mut::<Showcase>() {
+                core.set_background(BG_ID, self.world_map_frame()); //the static world map; sync dedups by Arc identity, so this re-uploads nothing
                 if self.current == 0 {
                     core.set_scene(self.empty_scene.clone());
-                    core.set_background(Some(self.world_map_frame()));
-                    core.set_face_overrides(HashMap::new());
+                    mode.set_background(Some(BG_ID));
+                    mode.set_face_overrides(HashMap::new());
                 } else {
                     core.set_scene(self.poly_scene.clone());
-                    core.set_background(None);
-                    core.set_face_overrides(self.face_colors.clone());
+                    mode.set_background(None);
+                    mode.set_face_overrides(self.face_colors.clone());
                 }
                 for (i, view) in views.iter_mut().enumerate() {
                     let mut vp = Viewport {

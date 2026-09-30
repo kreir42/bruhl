@@ -1,7 +1,10 @@
 use super::globe::LIMB_VERTEX_COUNT;
 use crate::map::CameraFrame;
 use bytemuck::{Pod, Zeroable};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("background.wgsl")); //shared projection math prepended to this pass's own source
 
@@ -27,7 +30,7 @@ struct Uniforms {
     _pad: [u32; 2],  //pad to a 16-byte multiple, required for a uniform buffer
 }
 
-//the texture currently on the GPU; Arc identity tracks whether re-upload is needed. shared across views (the image is view-independent), so it lives in the BackgroundProgram
+//a texture currently on the GPU; Arc identity tracks whether re-upload is needed. shared across views (the image is view-independent), so it lives in the BackgroundProgram's pool keyed by background id
 struct TextureBundle {
     bind_group: wgpu::BindGroup, //group 1: texture + sampler
     image: Arc<DecodedImage>,    //pointer used for staleness check; also keeps texture alive via the bind group's view
@@ -35,14 +38,14 @@ struct TextureBundle {
     texture: wgpu::Texture,
 }
 
-//shared GPU program for the background pass: the pipeline, the sampler, and the (view-independent) reference image texture + its group-1 bind group. every view's BackgroundLayer draws this with its own camera uniform
+//shared GPU program for the background pass: the pipeline, the sampler, and a pool of reference image textures keyed by background id, each with its group-1 bind group. a MapMode selects which id to draw; every view's BackgroundLayer draws it with its own camera uniform
 pub(crate) struct BackgroundProgram {
     pipeline: wgpu::RenderPipeline,
     uniform_bgl: wgpu::BindGroupLayout, //group 0: per-view camera uniform
     tex_bgl: wgpu::BindGroupLayout,     //group 1: shared texture + sampler
     sampler: wgpu::Sampler,
-    image_format: wgpu::TextureFormat, //sRGB-aware iff the render target is, so the image reproduces 1:1
-    current: Mutex<Option<TextureBundle>>,
+    image_format: wgpu::TextureFormat,        //sRGB-aware iff the render target is, so the image reproduces 1:1
+    pool: Mutex<HashMap<u32, TextureBundle>>, //background id -> uploaded texture; kept in sync with Bruhl's background pool
 }
 
 impl BackgroundProgram {
@@ -148,7 +151,7 @@ impl BackgroundProgram {
             tex_bgl,
             sampler,
             image_format,
-            current: Mutex::new(None),
+            pool: Mutex::new(HashMap::new()),
         }
     }
 
@@ -197,12 +200,15 @@ impl BackgroundProgram {
         TextureBundle { bind_group, image, texture }
     }
 
-    //ensure the GPU texture matches the given image, re-uploading only when the Arc pointer changed. shared work, called once per frame by the core before any view draws
-    pub(crate) fn ensure_texture(&self, device: &wgpu::Device, queue: &wgpu::Queue, image: &Arc<DecodedImage>) {
-        let mut current = self.current.lock().unwrap();
-        let stale = current.as_ref().is_none_or(|b| !Arc::ptr_eq(&b.image, image));
-        if stale {
-            *current = Some(self.upload(device, queue, image.clone()));
+    //reconcile the GPU texture pool with Bruhl's background pool: upload ids that are new or whose image Arc changed, drop ids no longer present. called once per frame by the core before any view draws
+    pub(crate) fn sync(&self, device: &wgpu::Device, queue: &wgpu::Queue, pool: &HashMap<u32, BackgroundFrame>) {
+        let mut current = self.pool.lock().unwrap();
+        current.retain(|id, _| pool.contains_key(id));
+        for (id, frame) in pool {
+            let stale = current.get(id).is_none_or(|b| !Arc::ptr_eq(&b.image, &frame.image));
+            if stale {
+                current.insert(*id, self.upload(device, queue, frame.image.clone()));
+            }
         }
     }
 }
@@ -261,9 +267,9 @@ impl BackgroundLayer {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &BackgroundProgram) {
-        let current = program.current.lock().unwrap();
-        let Some(bundle) = current.as_ref() else {
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &BackgroundProgram, id: u32) {
+        let current = program.pool.lock().unwrap();
+        let Some(bundle) = current.get(&id) else {
             return;
         };
         render_pass.set_pipeline(&program.pipeline);
