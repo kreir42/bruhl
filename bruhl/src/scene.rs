@@ -13,7 +13,7 @@ use std::{
     f64::consts::{PI, TAU},
 };
 
-const PLACEHOLDER_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.0]; //placeholder written into tessellated geometry; Bruhl overwrites it before upload, so it never reaches the GPU
+const PLACEHOLDER_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.0]; //placeholder written into tessellated geometry; each MapView overwrites it before upload, so it never reaches the GPU
 const EDGE_LONG_ARC_RAD: f64 = 0.3; //arcs longer than this also index quarter points
 const EDGE_QUERY_MARGIN_RAD: f64 = 0.2; //edge candidate search radius beyond the snap radius
 
@@ -22,7 +22,7 @@ const GLOBE_FULL: u32 = 1; //cap too large (or whole-sphere face): use the full 
 const FLAT_FULL: u32 = 2; //face wraps the antimeridian / a pole (or is whole-sphere): use the full map quad on the flat view
 const CAP_FULL_RADIUS: f64 = 1.4; //cap angular radius beyond which the globe proxy falls back to the full silhouette disk
 
-pub(crate) type ColorSpan = (u64, usize, usize); //(feature tag, start, len) into a tessellated vertex/instance list, so Bruhl can recolour one feature's range without re-tessellating
+pub(crate) type ColorSpan = (u64, usize, usize); //(feature tag, start, len) into a tessellated vertex/instance list, so a MapView can recolour one feature's range without re-tessellating
 
 //per-face render metadata baked from the topology, view-independent. the faces pass turns the non-transparent ones into instances. cycle_start/count index Scene::bake_faces's flat cycles list
 #[derive(Clone, Copy, Debug)]
@@ -118,13 +118,13 @@ impl Scene {
         Self::default()
     }
 
-    //whole-replace: re-tessellation is whole-buffer, so there is no per-feature dirty tracking to maintain. each set bumps the revision Map watches
+    //whole-replace: re-tessellation is whole-buffer, so there is no per-feature dirty tracking to maintain. each set bumps the revision each MapView watches
     pub fn set_points(&mut self, points: Vec<Point>) {
         self.points = points;
         self.revision += 1;
     }
 
-    //replace the baked static topology and rebuild its adjacency tables. whole-replace like the other setters (edits only), bumping the revision Map watches
+    //replace the baked static topology and rebuild its adjacency tables. whole-replace like the other setters (edits only), bumping the revision each MapView watches
     pub fn set_topology(&mut self, vertices: Vec<DVec3>, edges: Vec<TopoEdge>, mut polyareas: Vec<PolyArea>) {
         //drop whole-filament cycles (dangling chains that enclose no area). their edges still render via topo_edges
         for pa in &mut polyareas {
@@ -173,7 +173,7 @@ impl Scene {
         &self.polyareas
     }
 
-    //densify every baked topology border into the GPU line-list (unit vectors on the globe, map-plane positions split at the antimeridian on the flat view). vertices carry a placeholder colour, bruhl fills it from its defaults + per-tag overrides in a separate pass, so a recolour never re-tessellates. the returned spans map each edge tag to its (start, len) range into the vertex list. called by Map only when the scene/view/params changed
+    //densify every baked topology border into the GPU line-list (unit vectors on the globe, map-plane positions split at the antimeridian on the flat view). vertices carry a placeholder colour, bruhl fills it from its defaults + per-tag overrides in a separate pass, so a recolour never re-tessellates. the returned spans map each edge tag to its (start, len) range into the vertex list. called by MapView only when the scene/view/params changed
     pub(crate) fn tessellate_arcs(&self, view: View, params: ProjectionParams) -> (Vec<ArcVertex>, Vec<ColorSpan>) {
         let mut out = Vec::new();
         let mut spans = Vec::with_capacity(self.topo_edges.len());
@@ -208,7 +208,7 @@ impl Scene {
         cycle.iter().all(|&(e, r)| cycle.contains(&(e, !r)))
     }
 
-    //bake every polyarea's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + filament flag), the (start, count) per cycle into them, and one FaceMeta per polyarea (proxy bounds + cycle range). view-independent: membership runs on unit-sphere points in both views, so this is keyed only on the scene revision. Bruhl resolves each face's colour and skips the transparent ones before drawing
+    //bake every polyarea's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + filament flag), the (start, count) per cycle into them, and one FaceMeta per polyarea (proxy bounds + cycle range). view-independent: membership runs on unit-sphere points in both views, so this is keyed only on the scene revision. each MapView resolves each face's colour and skips the transparent ones before drawing
     //each vertex's .w marks whether the directed edge leaving it is a filament edge (its reverse is also in the cycle: a spur woven into a real ring, or the bridge joining a hole to its outer ring). pip excludes those from its exterior-reference search; precomputing the flag here once per geometry change spares the shader an O(count) reverse-scan per edge per fragment, every frame
     //offset is the embedder's probe nudge off a boundary edge (epsilon/4), used for the antipode containment test that flags an outer face
     pub(crate) fn bake_faces(&self, offset: f64) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceMeta>) {

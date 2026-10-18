@@ -66,7 +66,7 @@ pub struct Editor {
     geometry_dirty: bool,                    //set whenever the geometry changed; drained by sync into the baked scene
     scene: Arc<Scene>, //bruhl's baked runtime model, re-projected from the graph after every edit. Arc so the editor and the resident Bruhl share one copy
     scene_index: SceneIndex, //spatial index over the baked scene (vertex/edge tags), rebuilt with it; cursor picking queries this
-    point_overrides: HashMap<u64, [f32; 4]>, //per-tag vertex colours (derived vertices), re-derived with the scene; pushed to Bruhl::set_point_overrides
+    point_overrides: HashMap<u64, [f32; 4]>, //per-tag vertex colours (derived vertices), re-derived with the scene; pushed to MapMode::set_point_overrides
 }
 
 impl Default for Editor {
@@ -126,7 +126,7 @@ impl Editor {
         self.scene.clone()
     }
 
-    //per-tag vertex colour overrides for the current scene; pushed to Bruhl alongside the scene
+    //per-tag vertex colour overrides for the current scene; pushed to the MapMode alongside the scene
     pub fn point_overrides(&self) -> HashMap<u64, [f32; 4]> {
         self.point_overrides.clone()
     }
@@ -198,7 +198,7 @@ impl Editor {
             .map(|tag| FaceId::from(KeyData::from_ffi(tag)));
     }
 
-    //per-tag face colour overrides pushed to Bruhl: the picked face tinted, every other polyarea left at Bruhl's transparent default. empty with no pick (a stale tag simply matches no baked face)
+    //per-tag face colour overrides pushed to the MapMode: the picked face tinted, every other polyarea left at the MapMode's transparent default. empty with no pick (a stale tag simply matches no baked face)
     pub fn face_overrides(&self) -> HashMap<u64, [f32; 4]> {
         self.selected_face
             .map(|f| HashMap::from([(f.data().as_ffi(), FACE_HIGHLIGHT_COLOR)]))

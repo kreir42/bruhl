@@ -27,7 +27,7 @@ struct MapRenderer {
 
 const BACKGROUND_ID: u32 = 0; //the single reference-image slot in the Bruhl pool this editor uses
 
-//the per-frame ephemeral overlays handed to the renderer. the retained state is pushed via Bruhl/MapView setters before the callback is queued
+//the per-frame ephemeral overlays handed to the renderer. the retained state is pushed via Bruhl/MapMode/MapView setters before the callback is queued
 struct BruhlShim {
     viewport_px: glam::Vec2, //render target size, physical pixels
     arc_overlay: Vec<OverlayArc>,

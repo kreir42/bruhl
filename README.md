@@ -8,5 +8,6 @@ Place vertices, connect them with great-circle edges, label the resulting closed
 
 ```
 cargo build
-cargo run
+cargo run -p globe_tiler      # the editor
+cargo run -p bruhl_showcase   # the bruhl engine demo
 ```

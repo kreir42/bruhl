@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 //turn the DCEL into bruhl's runtime model: shared vertices + TopoEdges + one PolyArea per face, plus one Point per vertex. picking indexes the points and topo edges
 //tags carry the graph ids so a picking query maps a hit back to the topology
-//returns the per-tag point colour overrides (derived vertices); regular vertices take Bruhl's default point colour. handed to Bruhl::set_point_overrides, decoupled from the geometry so a recolour never re-tessellates
+//returns the per-tag point colour overrides (derived vertices); regular vertices take the MapMode's default point colour. handed to MapMode::set_point_overrides, decoupled from the geometry so a recolour never re-tessellates
 pub fn project(graph: &Graph, scene: &mut Scene) -> HashMap<u64, [f32; 4]> {
     //stable index for every vertex/edge, so cycles can reference them positionally
     let vertex_idx: HashMap<VertexId, u32> = graph.vertices.keys().enumerate().map(|(i, v)| (v, i as u32)).collect();
