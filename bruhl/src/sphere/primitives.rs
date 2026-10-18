@@ -4,6 +4,18 @@ use glam::DVec3;
 //+Y = north pole; (lat=0, lon=0) = +X; 90 deg west = +Z
 //in the default orbit-camera view at yaw=pitch=0 and eye on +X, screen-right = world -Z: puts east on the right of the screen
 
+const UNIT_TOL: f64 = 1e-9; //tolerance on |p|^2 - 1 for a vector to count as a point on the unit sphere; f64 normalization error is ~1e-16, so this only catches real misuse
+
+//true if p is a unit vector, within UNIT_TOL. backs the debug_asserts at bruhl's public entry points
+pub(crate) fn is_unit(p: DVec3) -> bool {
+    (p.length_squared() - 1.0).abs() <= UNIT_TOL
+}
+
+//true if the shorter great-circle arc a->b is well-defined: its endpoints are neither coincident nor antipodal. the same |a x b| ~ 0 test the arc primitives guard on, so an arc that passes never takes their degenerate fallbacks
+pub(crate) fn arc_is_well_defined(a: DVec3, b: DVec3) -> bool {
+    a.cross(b).length_squared() > f64::EPSILON * f64::EPSILON
+}
+
 //convert (latitude, longitude) in radians to a unit vector on the sphere
 pub fn lat_lon_to_unit(lat_rad: f64, lon_rad: f64) -> DVec3 {
     let (sin_lat, cos_lat) = lat_rad.sin_cos();
@@ -14,6 +26,7 @@ pub fn lat_lon_to_unit(lat_rad: f64, lon_rad: f64) -> DVec3 {
 //inverse of lat_lon_to_unit, returns (lat, lon) in radians
 //longitude at the poles is 0
 pub fn unit_to_lat_lon(p: DVec3) -> (f64, f64) {
+    debug_assert!(is_unit(p), "unit_to_lat_lon: {p:?} is not a unit vector");
     let lat = p.y.clamp(-1.0, 1.0).asin();
     let lon = (-p.z).atan2(p.x);
     (lat, lon)
@@ -21,17 +34,20 @@ pub fn unit_to_lat_lon(p: DVec3) -> (f64, f64) {
 
 //great-circle distance in radians
 pub fn spherical_distance(a: DVec3, b: DVec3) -> f64 {
+    debug_assert!(is_unit(a) && is_unit(b), "spherical_distance: {a:?} / {b:?} is not a unit vector");
     a.cross(b).length().atan2(a.dot(b))
 }
 
 //returns true if two points are antipodal
 pub fn antipodal(a: DVec3, b: DVec3, eps: f64) -> bool {
+    debug_assert!(is_unit(a) && is_unit(b), "antipodal: {a:?} / {b:?} is not a unit vector");
     a.dot(b) < -1.0 + eps
 }
 
 //Spherical Linear intERPolation: interpolate along the shorter great-circle arc a->b: t=0 -> a, t=1 -> b
 //endpoints must not be antipodal; ~coincident endpoints fall back to a normalized linear blend
 pub fn slerp(a: DVec3, b: DVec3, t: f64) -> DVec3 {
+    debug_assert!(is_unit(a) && is_unit(b), "slerp: {a:?} / {b:?} is not a unit vector");
     debug_assert!(!antipodal(a, b, 1e-9), "slerp endpoints must not be antipodal");
     let l = spherical_distance(a, b);
     let s = l.sin();
@@ -43,6 +59,10 @@ pub fn slerp(a: DVec3, b: DVec3, t: f64) -> DVec3 {
 
 //compute the intersection of two shorter great-circle arcs, returns None if there's no unique crossing
 pub fn arc_arc_intersect(a0: DVec3, a1: DVec3, b0: DVec3, b1: DVec3) -> Option<DVec3> {
+    debug_assert!(
+        [a0, a1, b0, b1].into_iter().all(is_unit),
+        "arc_arc_intersect: an endpoint is not a unit vector"
+    );
     //calculate |n| = sin(arc_length)
     let na = a0.cross(a1);
     let nb = b0.cross(b1);
@@ -77,10 +97,15 @@ fn point_on_short_arc(p: DVec3, a0: DVec3, a1: DVec3) -> bool {
 
 //returns the nearest point of the shorter great-circle arc a0->a1 to point p
 pub fn nearest_point_on_arc(p: DVec3, a0: DVec3, a1: DVec3) -> DVec3 {
+    debug_assert!(
+        is_unit(p) && is_unit(a0) && is_unit(a1),
+        "nearest_point_on_arc: an input is not a unit vector"
+    );
+    debug_assert!(arc_is_well_defined(a0, a1), "nearest_point_on_arc: coincident or antipodal endpoints");
     let na = a0.cross(a1);
     let eps_sq = f64::EPSILON * f64::EPSILON;
     if na.length_squared() <= eps_sq {
-        return a0; //arc ill-defined (endpoints coincident or antipodal); TODO? debug_assert?
+        return a0; //arc ill-defined (endpoints coincident or antipodal): release builds fall back to an endpoint
     }
     let n_hat = na.normalize();
     //project p onto the plane of the great circle
@@ -102,17 +127,23 @@ pub fn nearest_point_on_arc(p: DVec3, a0: DVec3, a1: DVec3) -> DVec3 {
 //for ~coincident endpoints, falls back to a distance test
 //for antipodal endpoints the arc is undefined and behavior is unspecified
 pub fn point_on_arc(p: DVec3, a0: DVec3, a1: DVec3, eps: f64) -> bool {
+    debug_assert!(!antipodal(a0, a1, 1e-9), "point_on_arc: antipodal endpoints");
+    if !arc_is_well_defined(a0, a1) {
+        return spherical_distance(p, a0) < eps;
+    }
     spherical_distance(p, nearest_point_on_arc(p, a0, a1)) < eps
 }
 
 //latitude extremes (radians, returned as (min, max)) reached along the shorter great-circle arc a->b, inclusive of its endpoints
 pub fn arc_lat_extremes(a: DVec3, b: DVec3) -> (f64, f64) {
+    debug_assert!(is_unit(a) && is_unit(b), "arc_lat_extremes: {a:?} / {b:?} is not a unit vector");
+    debug_assert!(arc_is_well_defined(a, b), "arc_lat_extremes: coincident or antipodal endpoints");
     let lat = |y: f64| y.clamp(-1.0, 1.0).asin();
     let (mut lo, mut hi) = (lat(a.y).min(lat(b.y)), lat(a.y).max(lat(b.y)));
     let cross = a.cross(b);
     let cross_len = cross.length();
     if cross_len < 1e-12 {
-        return (lo, hi); //endpoints coincident or antipodal: the arc is ill-defined, the endpoints are all we have; TODO debug_assert?
+        return (lo, hi); //endpoints coincident or antipodal: the arc is ill-defined, the endpoints are all release builds have
     }
     //p(t) = a*cos t + u*sin t traces the arc for t in [0, theta], u being the unit tangent at a pointing toward b
     let u = (cross / cross_len).cross(a);
@@ -141,10 +172,19 @@ pub fn arc_lat_extremes(a: DVec3, b: DVec3) -> (f64, f64) {
 //the offset must be large enough that f64 noise can't flip the side, yet smaller than the thinnest feature so it can't wrap to another part of the boundary
 //f32 version in src/render/faces.wgsl
 pub fn point_in_spherical_polygon_eps(p: DVec3, boundary: &[DVec3], offset: f64) -> bool {
+    debug_assert!(is_unit(p), "point_in_spherical_polygon_eps: {p:?} is not a unit vector");
+    debug_assert!(
+        boundary.iter().copied().all(is_unit),
+        "point_in_spherical_polygon_eps: a boundary vertex is not a unit vector"
+    );
     let n = boundary.len();
     if n < 3 {
-        return false; //TODO? debug_assert instead?
+        return false; //fewer than three vertices enclose no area: at most a filament out and back
     }
+    debug_assert!(
+        (0..n).all(|i| arc_is_well_defined(boundary[i], boundary[(i + 1) % n])),
+        "point_in_spherical_polygon_eps: a boundary edge has coincident or antipodal endpoints"
+    );
     let eps_sq = f64::EPSILON * f64::EPSILON;
     let (sin_delta, cos_delta) = offset.sin_cos(); //reference offset off the edge
     //directed edges, keyed on exact endpoint bits (spur endpoints share identical positions). use raw bits for comparison; TODO? ugly?
@@ -206,7 +246,11 @@ fn point_in_spherical_polygon(p: DVec3, boundary: &[DVec3]) -> bool {
 
 //bearing of great circle arc from v to neighbor, in radians, measured clockwise from local north, in range: (-PI, PI]; undefined at the poles
 pub fn azimuth_at_vertex(v: DVec3, neighbor: DVec3) -> f64 {
-    //TODO? check points not antipodes?
+    debug_assert!(
+        is_unit(v) && is_unit(neighbor),
+        "azimuth_at_vertex: {v:?} / {neighbor:?} is not a unit vector"
+    );
+    debug_assert!(arc_is_well_defined(v, neighbor), "azimuth_at_vertex: coincident or antipodal endpoints");
     let north_axis = DVec3::new(0.0, 1.0, 0.0);
     let east_dir = north_axis.cross(v); //tangent at v in the increasing-longitude direction; |east_dir| = sqrt(1 - v.y^2)
     let north_dir = north_axis - v.y * v; //tangent at v in the increasing-latitude direction; same magnitude as east_dir
@@ -220,6 +264,7 @@ pub fn azimuth_at_vertex(v: DVec3, neighbor: DVec3) -> f64 {
 //deviation is measured as the 3D sagitta (see https://en.wikipedia.org/wiki/Sagitta_(geometry)) = 1 - cos(d/2) of the chord (treated as a small-angle radian)
 //returns endpoints plus any interior vertices, in order
 pub fn arc_densify(a0: DVec3, a1: DVec3, max_dev_rad: f64) -> Vec<DVec3> {
+    debug_assert!(is_unit(a0) && is_unit(a1), "arc_densify: {a0:?} / {a1:?} is not a unit vector");
     let mut out = vec![a0];
     densify_recurse(a0, a1, max_dev_rad, &mut out);
     out.push(a1);
@@ -1059,5 +1104,47 @@ mod tests {
         for w in polyline.windows(2) {
             assert!(w[0].dot(a0) > w[1].dot(a0), "out-of-order vertices: {:?} then {:?}", w[0], w[1]);
         }
+    }
+
+    #[test]
+    fn point_on_arc_with_coincident_endpoints_is_a_distance_test() {
+        let a = lat_lon_to_unit(0.2, 0.3);
+        assert!(point_on_arc(lat_lon_to_unit(0.2, 0.3005), a, a, 1e-3));
+        assert!(!point_on_arc(lat_lon_to_unit(0.2, 0.31), a, a, 1e-3));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "not a unit vector")]
+    fn spherical_distance_asserts_unit_inputs() {
+        spherical_distance(DVec3::new(2.0, 0.0, 0.0), DVec3::Y);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "coincident or antipodal")]
+    fn nearest_point_on_arc_asserts_a_well_defined_arc() {
+        let a = lat_lon_to_unit(0.2, 0.3);
+        nearest_point_on_arc(DVec3::X, a, a);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "antipodal")]
+    fn point_on_arc_asserts_non_antipodal_endpoints() {
+        point_on_arc(DVec3::Y, DVec3::X, -DVec3::X, 1e-3);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "coincident or antipodal")]
+    fn pip_asserts_well_defined_boundary_edges() {
+        let ring = [
+            lat_lon_to_unit(0.0, 0.0),
+            lat_lon_to_unit(0.0, 0.0),
+            lat_lon_to_unit(0.1, 0.0),
+            lat_lon_to_unit(0.0, 0.1),
+        ];
+        point_in_spherical_polygon(DVec3::X, &ring);
     }
 }

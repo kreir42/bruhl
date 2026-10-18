@@ -4,7 +4,7 @@ use crate::{
         flat::{ProjectionParams, View},
         vertices::{VertexInstance, push_instances},
     },
-    sphere::primitives::{arc_lat_extremes, nearest_point_on_arc, point_in_spherical_polygon_eps, spherical_distance},
+    sphere::primitives::{arc_is_well_defined, arc_lat_extremes, is_unit, nearest_point_on_arc, point_in_spherical_polygon_eps, spherical_distance},
 };
 use glam::DVec3;
 use kiddo::{KdTree, SquaredEuclidean};
@@ -120,12 +120,23 @@ impl Scene {
 
     //whole-replace: re-tessellation is whole-buffer, so there is no per-feature dirty tracking to maintain. each set bumps the revision each MapView watches
     pub fn set_points(&mut self, points: Vec<Point>) {
+        debug_assert!(points.iter().all(|p| is_unit(p.pos)), "Scene::set_points: a point is not a unit vector");
         self.points = points;
         self.revision += 1;
     }
 
     //replace the baked static topology and rebuild its adjacency tables. whole-replace like the other setters (edits only), bumping the revision each MapView watches
     pub fn set_topology(&mut self, vertices: Vec<DVec3>, edges: Vec<TopoEdge>, mut polyareas: Vec<PolyArea>) {
+        debug_assert!(
+            vertices.iter().copied().all(is_unit),
+            "Scene::set_topology: a vertex is not a unit vector"
+        );
+        debug_assert!(
+            edges
+                .iter()
+                .all(|e| arc_is_well_defined(vertices[e.v0 as usize], vertices[e.v1 as usize])),
+            "Scene::set_topology: an edge has coincident or antipodal endpoints"
+        );
         //drop whole-filament cycles (dangling chains that enclose no area). their edges still render via topo_edges
         for pa in &mut polyareas {
             pa.cycles.retain(|c| !Self::cycle_is_filament(c));
@@ -236,7 +247,7 @@ impl Scene {
                 flags |= GLOBE_FULL | FLAT_FULL; //whole-sphere polyarea: always inside, fill everywhere
             } else {
                 //a face whose interior is the "outer" side is not contained by the cap/bbox of its boundary vertices. detect it by testing the point farthest from the cap centre: if the face reaches its own antipode, no sub-hemisphere proxy bounds it, so fall back to the full-screen proxies
-                let antipode = -DVec3::new(cap_center[0] as f64, cap_center[1] as f64, cap_center[2] as f64);
+                let antipode = -DVec3::new(cap_center[0] as f64, cap_center[1] as f64, cap_center[2] as f64).normalize(); //renormalized: the f32 cap centre is unit only to f32 precision
                 let outer = pa
                     .cycles
                     .iter()
@@ -260,6 +271,7 @@ impl Scene {
 
     //return the tag of the polyarea containing p, or None if p lies on a boundary. a point is inside iff inside every cycle (all stored cycles enclose area; filaments are dropped at set_topology). offset is the embedder's probe nudge off a boundary edge
     pub fn polyarea_at(&self, p: DVec3, offset: f64) -> Option<u64> {
+        debug_assert!(is_unit(p), "Scene::polyarea_at: {p:?} is not a unit vector");
         if self.topo_edges.is_empty() {
             //an edgeless map is one whole-sphere polyarea
             return self.polyareas.first().map(|pa| pa.tag);
@@ -388,6 +400,7 @@ impl SceneIndex {
 
     //return nearest indexed vertex within snap_radius of p, as (tag, angular distance)
     pub fn nearest_vertex(&self, p: DVec3, snap_radius: f64) -> Option<(u64, f64)> {
+        debug_assert!(is_unit(p), "SceneIndex::nearest_vertex: {p:?} is not a unit vector");
         if self.vertices.size() == 0 {
             return None;
         }
@@ -398,6 +411,7 @@ impl SceneIndex {
 
     //return nearest indexed edge within snap_radius of p, as (tag, exact nearest point on its arc). narrows to candidates by a radius query, then refines each against the true arc
     pub fn nearest_edge(&self, p: DVec3, snap_radius: f64) -> Option<(u64, DVec3)> {
+        debug_assert!(is_unit(p), "SceneIndex::nearest_edge: {p:?} is not a unit vector");
         if self.edges.size() == 0 {
             return None;
         }
@@ -422,7 +436,9 @@ impl SceneIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Projection, render::vertices::VERTEX_RADIUS, sphere::primitives::lat_lon_to_unit};
+    use crate::{Projection, sphere::primitives::lat_lon_to_unit};
+
+    const VERTEX_RADIUS: f32 = 5.0;
 
     #[test]
     fn set_points_bumps_the_revision() {
@@ -735,6 +751,391 @@ mod tests {
         let mut empty = Scene::new();
         empty.set_topology(vec![], vec![], vec![PolyArea { cycles: vec![], tag: 7 }]);
         assert_eq!(empty.polyarea_at(DVec3::X, offset), Some(7));
+    }
+
+    //helpers for the nested fixtures below: a lat/lon square (degrees, centred on lat 0 / lon 0 unless offset) appended as 4 vertices SW, SE, NE, NW and the 4 edges between them in that order, tagged edge_tag.. . returns the index of its first edge
+    fn push_square(vertices: &mut Vec<DVec3>, edges: &mut Vec<TopoEdge>, half_deg: f64, center_lon_deg: f64, edge_tag: u64) -> u32 {
+        let (h, c) = (half_deg.to_radians(), center_lon_deg.to_radians());
+        let base = vertices.len() as u32;
+        vertices.extend([
+            lat_lon_to_unit(-h, c - h),
+            lat_lon_to_unit(-h, c + h),
+            lat_lon_to_unit(h, c + h),
+            lat_lon_to_unit(h, c - h),
+        ]);
+        let e = edges.len() as u32;
+        for k in 0..4 {
+            edges.push(TopoEdge {
+                v0: base + k,
+                v1: base + (k + 1) % 4,
+                tag: edge_tag + k as u64,
+            });
+        }
+        e
+    }
+
+    //the square's cycle with its inside on the left (SW->SE->NE->NW)
+    fn inside(e: u32) -> Vec<(u32, bool)> {
+        (e..e + 4).map(|i| (i, false)).collect()
+    }
+
+    //the square's cycle with its outside on the left (reversed edges, NW->NE->SE->SW)
+    fn outside(e: u32) -> Vec<(u32, bool)> {
+        (e..e + 4).rev().map(|i| (i, true)).collect()
+    }
+
+    fn deg(lat: f64, lon: f64) -> DVec3 {
+        lat_lon_to_unit(lat.to_radians(), lon.to_radians())
+    }
+
+    fn sorted(tags: &[u64]) -> Vec<u64> {
+        let mut v = tags.to_vec();
+        v.sort_unstable();
+        v
+    }
+
+    fn ring_length(vertices: &[DVec3], edges: &[TopoEdge], e: u32) -> f64 {
+        (e..e + 4)
+            .map(|i| {
+                let te = edges[i as usize];
+                spherical_distance(vertices[te.v0 as usize], vertices[te.v1 as usize])
+            })
+            .sum()
+    }
+
+    //three nested squares (±20°, ±10°, ±4°) split the sphere into: the outer face (tag 10), a polyarea with a hole (11), the ring between the hole and an island (12, itself holed), and the island (13)
+    fn nested_squares() -> (Scene, Vec<DVec3>, Vec<TopoEdge>, [u32; 3]) {
+        let (mut vertices, mut edges) = (Vec::new(), Vec::new());
+        let big = push_square(&mut vertices, &mut edges, 20.0, 0.0, 100);
+        let hole = push_square(&mut vertices, &mut edges, 10.0, 0.0, 200);
+        let island = push_square(&mut vertices, &mut edges, 4.0, 0.0, 300);
+        let polyareas = vec![
+            PolyArea {
+                cycles: vec![outside(big)],
+                tag: 10,
+            },
+            PolyArea {
+                cycles: vec![inside(big), outside(hole)],
+                tag: 11,
+            },
+            PolyArea {
+                cycles: vec![inside(hole), outside(island)],
+                tag: 12,
+            },
+            PolyArea {
+                cycles: vec![inside(island)],
+                tag: 13,
+            },
+        ];
+        let mut s = Scene::new();
+        s.set_topology(vertices.clone(), edges.clone(), polyareas);
+        (s, vertices, edges, [big, hole, island])
+    }
+
+    #[test]
+    fn polyarea_at_resolves_holes_islands_and_the_outer_face() {
+        let (s, ..) = nested_squares();
+        let offset = 1e-4;
+        assert_eq!(s.polyarea_at(deg(0.0, 0.0), offset), Some(13), "the island");
+        assert_eq!(s.polyarea_at(deg(7.0, 0.0), offset), Some(12), "between the hole's edge and the island");
+        assert_eq!(s.polyarea_at(deg(-7.0, -7.0), offset), Some(12));
+        assert_eq!(s.polyarea_at(deg(15.0, 0.0), offset), Some(11), "the holed polyarea, outside its hole");
+        assert_eq!(s.polyarea_at(deg(-15.0, 15.0), offset), Some(11));
+        assert_eq!(s.polyarea_at(deg(40.0, 0.0), offset), Some(10), "the outer face");
+        assert_eq!(s.polyarea_at(deg(0.0, 180.0), offset), Some(10), "the outer face reaches the antipode");
+        assert_eq!(s.polyarea_at(DVec3::Y, offset), Some(10), "and both poles");
+        assert_eq!(s.polyarea_at(-DVec3::Y, offset), Some(10));
+    }
+
+    #[test]
+    fn border_queries_follow_nesting() {
+        let (s, vertices, edges, [big, hole, island]) = nested_squares();
+        assert_eq!(
+            sorted(s.border_edges(10, 11)),
+            vec![100, 101, 102, 103],
+            "outer face / holed polyarea share the big square"
+        );
+        assert_eq!(
+            sorted(s.border_edges(11, 12)),
+            vec![200, 201, 202, 203],
+            "a hole's ring is a border with what fills it"
+        );
+        assert_eq!(
+            sorted(s.border_edges(13, 12)),
+            vec![300, 301, 302, 303],
+            "an island borders the polyarea around it"
+        );
+        for (a, b, e) in [(10, 11, big), (11, 12, hole), (12, 13, island)] {
+            let want = ring_length(&vertices, &edges, e);
+            assert!((s.border_length(a, b) - want).abs() < 1e-12, "border {a}-{b} sums its edge lengths");
+            assert_eq!(s.border_length(a, b), s.border_length(b, a), "order-independent");
+        }
+        //nested but not touching: no border
+        for (a, b) in [(10, 12), (10, 13), (11, 13)] {
+            assert!(s.border_edges(a, b).is_empty(), "{a} and {b} are not adjacent");
+            assert_eq!(s.border_length(a, b), 0.0);
+        }
+    }
+
+    //an outer face whose boundary is two disjoint islands: a point is in the sea iff outside both
+    #[test]
+    fn polyarea_at_resolves_an_outer_face_with_two_islands() {
+        let (mut vertices, mut edges) = (Vec::new(), Vec::new());
+        let west = push_square(&mut vertices, &mut edges, 5.0, -30.0, 100);
+        let east = push_square(&mut vertices, &mut edges, 5.0, 30.0, 200);
+        let polyareas = vec![
+            PolyArea {
+                cycles: vec![outside(west), outside(east)],
+                tag: 1,
+            },
+            PolyArea {
+                cycles: vec![inside(west)],
+                tag: 2,
+            },
+            PolyArea {
+                cycles: vec![inside(east)],
+                tag: 3,
+            },
+        ];
+        let mut s = Scene::new();
+        s.set_topology(vertices.clone(), edges.clone(), polyareas);
+        let offset = 1e-4;
+        assert_eq!(s.polyarea_at(deg(0.0, -30.0), offset), Some(2));
+        assert_eq!(s.polyarea_at(deg(0.0, 30.0), offset), Some(3));
+        assert_eq!(s.polyarea_at(deg(0.0, 0.0), offset), Some(1), "between the islands");
+        assert_eq!(s.polyarea_at(deg(0.0, 180.0), offset), Some(1));
+        assert_eq!(sorted(s.border_edges(1, 2)), vec![100, 101, 102, 103]);
+        assert_eq!(sorted(s.border_edges(1, 3)), vec![200, 201, 202, 203]);
+        assert!(s.border_edges(2, 3).is_empty(), "the islands don't touch");
+        assert!((s.border_length(1, 3) - ring_length(&vertices, &edges, east)).abs() < 1e-12);
+    }
+
+    //a ±10° square with a spur from its SW corner to (-2°, -2°), woven into the inside face's cycle. points beside and beyond the spur tip classify as for the plain square, and the spur (same polyarea both sides) is not a border
+    #[test]
+    fn polyarea_at_and_borders_ignore_an_embedded_spur() {
+        let (mut vertices, mut edges) = (Vec::new(), Vec::new());
+        let sq = push_square(&mut vertices, &mut edges, 10.0, 0.0, 100);
+        vertices.push(deg(-2.0, -2.0));
+        let spur = edges.len() as u32;
+        edges.push(TopoEdge { v0: 0, v1: 4, tag: 900 });
+        let mut spurred = vec![(spur, false), (spur, true)]; //out from SW to the tip and back, then round the square
+        spurred.extend(inside(sq));
+        let polyareas = vec![
+            PolyArea {
+                cycles: vec![spurred],
+                tag: 1,
+            },
+            PolyArea {
+                cycles: vec![outside(sq)],
+                tag: 2,
+            },
+        ];
+        let mut s = Scene::new();
+        s.set_topology(vertices, edges, polyareas);
+        let offset = 1e-4;
+        for p in [
+            deg(-6.0, -5.0),
+            deg(-5.0, -6.0),
+            deg(0.0, 0.0),
+            deg(5.0, 5.0),
+            deg(-9.0, 9.0),
+            deg(9.0, -9.0),
+        ] {
+            assert_eq!(s.polyarea_at(p, offset), Some(1), "{p:?} is inside the spurred square");
+        }
+        assert_eq!(s.polyarea_at(deg(-15.0, -15.0), offset), Some(2), "past the spurred corner, outside");
+        assert_eq!(s.polyarea_at(deg(0.0, 180.0), offset), Some(2));
+        assert_eq!(
+            sorted(s.border_edges(1, 2)),
+            vec![100, 101, 102, 103],
+            "the spur is not part of the border"
+        );
+        assert!(s.border_edges(1, 1).is_empty());
+    }
+
+    //a ±20° square with a ±10° hole, joined by a bridge edge from the outer SW corner to the hole's SW corner, so the annulus is one keyhole cycle traversing the bridge both ways
+    #[test]
+    fn polyarea_at_and_borders_handle_a_bridged_hole() {
+        let (mut vertices, mut edges) = (Vec::new(), Vec::new());
+        let outer = push_square(&mut vertices, &mut edges, 20.0, 0.0, 100);
+        let hole = push_square(&mut vertices, &mut edges, 10.0, 0.0, 200);
+        let bridge = edges.len() as u32;
+        edges.push(TopoEdge { v0: 0, v1: 4, tag: 900 }); //outer SW -> hole SW
+        //round the outer square from SW, across the bridge, round the hole clockwise from its SW, and back across the bridge
+        let mut keyhole = inside(outer);
+        keyhole.push((bridge, false));
+        keyhole.extend(outside(hole));
+        keyhole.push((bridge, true));
+        let polyareas = vec![
+            PolyArea {
+                cycles: vec![keyhole],
+                tag: 1,
+            },
+            PolyArea {
+                cycles: vec![inside(hole)],
+                tag: 2,
+            },
+            PolyArea {
+                cycles: vec![outside(outer)],
+                tag: 3,
+            },
+        ];
+        let mut s = Scene::new();
+        s.set_topology(vertices.clone(), edges.clone(), polyareas);
+        assert_eq!(s.polyareas()[0].cycles.len(), 1, "the keyhole is kept as one cycle");
+        let offset = 1e-4;
+        //both sides of the bridge, and the far side of the annulus
+        for p in [deg(-15.0, -13.0), deg(-13.0, -15.0), deg(15.0, 15.0), deg(0.0, 15.0)] {
+            assert_eq!(s.polyarea_at(p, offset), Some(1), "{p:?} is in the annulus");
+        }
+        assert_eq!(s.polyarea_at(deg(0.0, 0.0), offset), Some(2), "the hole");
+        assert_eq!(s.polyarea_at(deg(-5.0, -5.0), offset), Some(2), "the hole, toward the bridged corner");
+        assert_eq!(s.polyarea_at(deg(40.0, 0.0), offset), Some(3), "outside");
+        assert_eq!(
+            sorted(s.border_edges(1, 2)),
+            vec![200, 201, 202, 203],
+            "the bridge is not part of the hole's border"
+        );
+        assert_eq!(sorted(s.border_edges(1, 3)), vec![100, 101, 102, 103]);
+        assert!((s.border_length(1, 2) - ring_length(&vertices, &edges, hole)).abs() < 1e-12);
+        assert!(s.border_edges(2, 3).is_empty());
+    }
+
+    //a border made of several edges (a ±10° square split into west/east halves by a two-edge chain through its centre) lists every shared edge and sums their lengths
+    #[test]
+    fn border_spanning_several_edges_sums_them() {
+        let (sw, s_mid, se, ne, n_mid, nw, c) = (
+            deg(-10.0, -10.0),
+            deg(-10.0, 0.0),
+            deg(-10.0, 10.0),
+            deg(10.0, 10.0),
+            deg(10.0, 0.0),
+            deg(10.0, -10.0),
+            deg(0.0, 0.0),
+        );
+        let vertices = vec![sw, s_mid, se, ne, n_mid, nw, c]; //0..7
+        let e = |v0: u32, v1: u32, tag: u64| TopoEdge { v0, v1, tag };
+        let edges = vec![
+            e(0, 1, 100), //sw - s_mid
+            e(1, 2, 101), //s_mid - se
+            e(2, 3, 102), //se - ne
+            e(3, 4, 103), //ne - n_mid
+            e(4, 5, 104), //n_mid - nw
+            e(5, 0, 105), //nw - sw
+            e(1, 6, 200), //s_mid - c, the shared border's first edge
+            e(6, 4, 201), //c - n_mid, its second
+        ];
+        let west = PolyArea {
+            cycles: vec![vec![(0, false), (6, false), (7, false), (4, false), (5, false)]], //sw->s_mid->c->n_mid->nw->sw
+            tag: 1,
+        };
+        let east = PolyArea {
+            cycles: vec![vec![(1, false), (2, false), (3, false), (7, true), (6, true)]], //s_mid->se->ne->n_mid->c->s_mid
+            tag: 2,
+        };
+        let outer = PolyArea {
+            cycles: vec![(0..6).rev().map(|i| (i, true)).collect()],
+            tag: 3,
+        };
+        let mut s = Scene::new();
+        s.set_topology(vertices, edges, vec![west, east, outer]);
+        let offset = 1e-4;
+        assert_eq!(s.polyarea_at(deg(0.0, -5.0), offset), Some(1));
+        assert_eq!(s.polyarea_at(deg(0.0, 5.0), offset), Some(2));
+        assert_eq!(s.polyarea_at(deg(30.0, 0.0), offset), Some(3));
+        assert_eq!(sorted(s.border_edges(1, 2)), vec![200, 201]);
+        let want = spherical_distance(s_mid, c) + spherical_distance(c, n_mid);
+        assert!((s.border_length(2, 1) - want).abs() < 1e-12);
+        assert_eq!(sorted(s.border_edges(1, 3)), vec![100, 104, 105]);
+        assert_eq!(sorted(s.border_edges(2, 3)), vec![101, 102, 103]);
+    }
+
+    #[test]
+    fn scene_index_on_an_empty_scene_finds_nothing() {
+        let idx = SceneIndex::build(&Scene::new());
+        assert!(idx.nearest_vertex(DVec3::X, PI).is_none());
+        assert!(idx.nearest_edge(DVec3::X, PI).is_none());
+    }
+
+    #[test]
+    fn scene_index_nearest_vertex_takes_the_closest_and_respects_the_radius() {
+        let mut s = Scene::new();
+        let pts = [deg(0.0, 0.0), deg(0.0, 1.0), deg(1.0, 0.0)];
+        s.set_points(
+            pts.iter()
+                .enumerate()
+                .map(|(i, &pos)| Point {
+                    pos,
+                    radius: VERTEX_RADIUS,
+                    tag: 50 + i as u64,
+                })
+                .collect(),
+        );
+        let idx = SceneIndex::build(&s);
+        let q = deg(0.1, 0.7); //closest to lon 1°
+        let (tag, d) = idx.nearest_vertex(q, 0.1).expect("within radius");
+        assert_eq!(tag, 51);
+        assert!((d - spherical_distance(q, pts[1])).abs() < 1e-15, "returns the exact angular distance");
+        //radius is inclusive of the nearest distance, exclusive just below it
+        assert!(idx.nearest_vertex(q, d).is_some());
+        assert!(idx.nearest_vertex(q, d * 0.999).is_none());
+    }
+
+    #[test]
+    fn scene_index_nearest_edge_takes_the_closest_and_clamps_to_endpoints() {
+        let vertices = vec![deg(0.0, 0.0), deg(0.0, 2.0), deg(1.0, 0.0), deg(1.0, 2.0)];
+        let edges = vec![
+            TopoEdge { v0: 0, v1: 1, tag: 100 }, //along the equator
+            TopoEdge { v0: 2, v1: 3, tag: 101 }, //1° north of it
+        ];
+        let mut s = Scene::new();
+        s.set_topology(vertices.clone(), edges, vec![]);
+        let idx = SceneIndex::build(&s);
+        let r = 1.0_f64.to_radians();
+        let (tag, _) = idx.nearest_edge(deg(0.3, 1.0), r).expect("within radius");
+        assert_eq!(tag, 100, "0.3° from the equator edge, 0.7° from the other");
+        let (tag, _) = idx.nearest_edge(deg(0.7, 1.0), r).expect("within radius");
+        assert_eq!(tag, 101);
+        //past the east end of the equator edge: the nearest point is the endpoint itself
+        let (tag, np) = idx.nearest_edge(deg(0.0, 2.3), r).expect("within radius of the endpoint");
+        assert_eq!(tag, 100);
+        assert!(spherical_distance(np, vertices[1]) < 1e-12, "clamped to the arc's endpoint");
+        assert!(idx.nearest_edge(deg(0.0, 3.5), r).is_none(), "too far past the endpoint");
+    }
+
+    //arcs longer than EDGE_LONG_ARC_RAD also index their quarter points, so a query near the end of a long arc, far from its midpoint, still finds it
+    #[test]
+    fn scene_index_finds_a_long_edge_away_from_its_midpoint() {
+        let (a, b) = (deg(0.0, 0.0), deg(0.0, 57.0)); //~1 rad
+        let mut s = Scene::new();
+        s.set_topology(vec![a, b], vec![TopoEdge { v0: 0, v1: 1, tag: 7 }], vec![]);
+        let idx = SceneIndex::build(&s);
+        let q = deg(0.5, 5.0); //~0.4 rad from the midpoint
+        let (tag, np) = idx.nearest_edge(q, 0.02).expect("long edge found near its end");
+        assert_eq!(tag, 7);
+        assert!(spherical_distance(np, nearest_point_on_arc(q, a, b)) < 1e-12);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "not a unit vector")]
+    fn set_topology_asserts_unit_vertices() {
+        Scene::new().set_topology(vec![DVec3::X * 2.0, DVec3::Y], vec![TopoEdge { v0: 0, v1: 1, tag: 0 }], vec![]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "coincident or antipodal")]
+    fn set_topology_asserts_well_defined_edges() {
+        Scene::new().set_topology(vec![DVec3::X, -DVec3::X], vec![TopoEdge { v0: 0, v1: 1, tag: 0 }], vec![]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "not a unit vector")]
+    fn polyarea_at_asserts_a_unit_query() {
+        let (s, ..) = two_triangles();
+        s.polyarea_at(DVec3::new(1.0, 0.1, 0.0), 1e-4);
     }
 
     #[test]

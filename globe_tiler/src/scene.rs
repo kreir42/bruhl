@@ -1,11 +1,19 @@
 use crate::topo::graph::{EdgeId, Graph, VertexId, VertexKind};
-use bruhl::{
-    EDGE_HOVER_COLOR, GHOST_ARC_COLOR, GHOST_ARC_INVALID_COLOR, GHOST_VERTEX_COLOR, GHOST_VERTEX_INVALID_COLOR, OverlayArc, OverlayPoint, Point,
-    PolyArea, Scene, TopoEdge, VERTEX_DERIVED_COLOR, VERTEX_HIGHLIGHT_RADIUS, VERTEX_HOVER_COLOR, VERTEX_RADIUS,
-};
+use bruhl::{OverlayArc, OverlayPoint, Point, PolyArea, Scene, TopoEdge};
 use glam::DVec3;
 use slotmap::Key;
 use std::collections::HashMap;
+
+//editor styles (rgba, sprite radii in pixels). hover/ghost are drawn in the per-frame overlay on top of the static map
+const EDGE_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
+const GHOST_ARC_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.55];
+const GHOST_ARC_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.65]; //a click/release that the committer would refuse
+const VERTEX_DERIVED_COLOR: [f32; 4] = [0.55, 0.85, 0.95, 1.0];
+const VERTEX_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
+const GHOST_VERTEX_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.65];
+const GHOST_VERTEX_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.8]; //a click/release that the committer would refuse
+const VERTEX_RADIUS: f32 = 5.0;
+const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
 
 //turn the DCEL into bruhl's runtime model: shared vertices + TopoEdges + one PolyArea per face, plus one Point per vertex. picking indexes the points and topo edges
 //tags carry the graph ids so a picking query maps a hit back to the topology

@@ -8,14 +8,7 @@ use crate::{
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 
-//vertex rgbas and sizes. hover/ghost are drawn in the dynamic overlay
-pub const VERTEX_COLOR: [f32; 4] = [0.92, 0.93, 0.97, 1.0];
-pub const VERTEX_DERIVED_COLOR: [f32; 4] = [0.55, 0.85, 0.95, 1.0];
-pub const VERTEX_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
-pub const GHOST_VERTEX_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.65];
-pub const GHOST_VERTEX_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.8]; //a click/release that the committer would refuse
-pub const VERTEX_RADIUS: f32 = 5.0;
-pub const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
+pub const VERTEX_COLOR: [f32; 4] = [0.92, 0.93, 0.97, 1.0]; //MapMode's default point colour
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]

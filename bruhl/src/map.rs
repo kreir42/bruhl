@@ -8,6 +8,7 @@ use crate::{
         vertices::{VERTEX_COLOR, VertexInstance, push_instances},
     },
     scene::{ColorSpan, FaceMeta, Scene},
+    sphere::primitives::{arc_is_well_defined, is_unit},
 };
 use glam::{Mat4, Vec2, Vec3};
 use std::{
@@ -350,10 +351,13 @@ impl MapView {
         };
         let mut arc_verts = Vec::new();
         for o in overlays.arcs {
+            debug_assert!(is_unit(o.a) && is_unit(o.b), "overlay arc endpoint is not a unit vector");
+            debug_assert!(arc_is_well_defined(o.a, o.b), "overlay arc has coincident or antipodal endpoints");
             push_arc(&mut arc_verts, o.a, o.b, o.color, view, params);
         }
         let mut point_verts = Vec::new();
         for o in overlays.points {
+            debug_assert!(is_unit(o.pos), "overlay point is not a unit vector");
             push_instances(&mut point_verts, o.pos, o.color, o.radius, view, params);
         }
         self.arc_dynamic_count = self.arcs.prepare(device, queue, &cam, &arc_verts);

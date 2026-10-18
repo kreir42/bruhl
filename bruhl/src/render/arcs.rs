@@ -11,11 +11,7 @@ use glam::DVec3;
 
 const RENDER_MAX_DEV: f64 = 5e-4; //max sagitta deviation when tessellating an arc for display
 
-//edge styles (rgba). hover/ghost are drawn in the dynamic overlay on top of the static edges
-pub(crate) const EDGE_COLOR: [f32; 4] = [0.78, 0.84, 0.92, 1.0];
-pub const EDGE_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
-pub const GHOST_ARC_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.55];
-pub const GHOST_ARC_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.65]; //a click/release that the committer would refuse
+pub(crate) const EDGE_COLOR: [f32; 4] = [0.78, 0.84, 0.92, 1.0]; //MapMode's default edge colour
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
