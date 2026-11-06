@@ -172,11 +172,7 @@ impl Graph {
 
     //rebuild the vertex spatial index from scratch
     pub fn rebuild_vertex_index(&mut self) {
-        let entries: Vec<(VertexId, DVec3)> = self.vertices.keys().map(|v| (v, self.vertex_position(v))).collect();
-        self.vertex_index.clear();
-        for (v, p) in entries {
-            self.vertex_index.insert(v, p);
-        }
+        self.vertex_index = VertexIndex::from_entries(self.vertices.keys().map(|v| (v, self.vertex_position(v))));
     }
 
     //return and clear the set of vertices/edges changed since the last call. an item created and destroyed within the same batch nets to nothing, so drop the dead keys from the added lists before handing them out
