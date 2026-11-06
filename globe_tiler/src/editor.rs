@@ -288,10 +288,9 @@ impl Editor {
 
     //remove a vertex: branch on its degree
     fn remove_vertex_click(&mut self, v: VertexId) {
-        if self.graph.vertex_degree(v) == 2 && !self.always_cascade {
-            //bridge the neighbours; add_edge refuses antipodal pairs and multi-edges, falling back to plain removal
-            self.bridge_and_remove_degree2(v);
-        } else {
+        //a refused bridge falls back to plain removal: the user asked for the vertex to go
+        let bridged = self.graph.vertex_degree(v) == 2 && !self.always_cascade && self.bridge_and_remove_degree2(v);
+        if !bridged {
             for e in self.graph.incident_edges(v) {
                 let _ = self.graph.remove_edge(e);
             }
@@ -304,23 +303,9 @@ impl Editor {
         self.selected_face = None; //face ids bordering the edit are regenerated
     }
 
-    //bridge a degree-2 vertex's two neighbours with a single edge, then drop the vertex and both its edges; no topology changes
-    fn bridge_and_remove_degree2(&mut self, v: VertexId) {
-        //fast path: a clean dissolve replaces the two edges with one while keeping both bordering faces' labels
-        if self.graph.try_dissolve_vertex(v) {
-            return;
-        }
-        let incident = self.graph.incident_edges(v);
-        if incident.len() != 2 {
-            return;
-        }
-        let n0 = self.graph.edge_other_end(incident[0], v);
-        let n1 = self.graph.edge_other_end(incident[1], v);
-        let _ = self.graph.add_edge(n0, n1); //its own antipodal/multi-edge refusals leave the neighbours unbridged
-        for &e in &incident {
-            let _ = self.graph.remove_edge(e);
-        }
-        let _ = self.graph.remove_vertex(v);
+    //replace a degree-2 vertex and its two edges with a single edge between its neighbours, returning whether it did; on false the vertex and its edges are untouched. a clean dissolve keeps both bordering faces' labels
+    fn bridge_and_remove_degree2(&mut self, v: VertexId) -> bool {
+        self.graph.try_dissolve_vertex(v) || self.graph.try_bridge_vertex(v)
     }
 
     //the add tool preview for the current snap target, or None when not chaining
@@ -483,7 +468,7 @@ impl Editor {
             let _ = self.graph.remove_edge(e);
         }
         let _ = self.graph.remove_vertex(v);
-        //collapse each crossing the move emptied out, so the edge it used to cross rejoins seamlessly
+        //collapse each crossing the move emptied out, so the edge it used to cross rejoins seamlessly. one whose bridge is refused stays on that edge as a plain vertex
         for &x in &md.own_crossings {
             if self.graph.vertices.contains_key(x) && self.graph.vertex_degree(x) == 2 {
                 self.bridge_and_remove_degree2(x);
@@ -992,6 +977,125 @@ mod tests {
         let moved = ed.graph.vertex_index().nearest(dest).unwrap().0;
         assert_eq!(neighbors_of(&ed, moved), vec![b_id], "connects straight to its real neighbor b");
         assert_eq!(ed.graph.vertex_degree(c_id), 1, "c rejoined directly to d");
+    }
+
+    //helper: click through a polyline with the Add tool, then end the chain
+    fn draw_path(ed: &mut Editor, points: &[DVec3]) {
+        ed.set_tool(Tool::Add);
+        for &p in points {
+            let snap = snap_at(ed, p);
+            ed.on_click(snap);
+        }
+        ed.escape();
+    }
+
+    //the square's NE corner sits on an edge crossing the chain; dragging it empties that crossing, whose neighbours along the chain are the other crossing and the chain's far end. anchors differ with draw order, so both are covered
+    #[test]
+    fn move_collapsing_a_crossing_beside_another_keeps_the_crossed_edge() {
+        let deg = |lat: f64, lon: f64| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
+        let square = [deg(20.0, -30.0), deg(20.0, 30.0), deg(-20.0, 30.0), deg(-20.0, -30.0), deg(20.0, -30.0)];
+        let chain = [deg(0.0, -50.0), deg(0.0, 50.0)];
+        for chain_first in [false, true] {
+            let mut ed = Editor::new();
+            if chain_first {
+                draw_path(&mut ed, &chain);
+                draw_path(&mut ed, &square);
+            } else {
+                draw_path(&mut ed, &square);
+                draw_path(&mut ed, &chain);
+            }
+            assert_eq!((ed.graph.edges.len(), ed.graph.face_count()), (9, 3), "chain_first={chain_first}");
+            let (above, below) = (deg(10.0, 0.0), deg(-10.0, 0.0));
+            let (la, lb, lo) = (ed.graph.add_label("above"), ed.graph.add_label("below"), ed.graph.add_label("outside"));
+            ed.graph.set_face_label(ed.graph.face_at(above), Some(la)).unwrap();
+            ed.graph.set_face_label(ed.graph.face_at(below), Some(lb)).unwrap();
+            ed.graph.set_face_label(ed.graph.face_at(-DVec3::X), Some(lo)).unwrap();
+            let ne = ed.graph.vertex_index().nearest(deg(20.0, 30.0)).unwrap().0;
+            ed.set_tool(Tool::Move);
+            ed.begin_move(ne);
+            ed.commit_move(SnapTarget::Empty(deg(30.0, 40.0)), 0.04);
+            assert_eq!(
+                ed.graph.vertices.len(),
+                8,
+                "chain_first={chain_first}: the old crossing went, a new one took its place"
+            );
+            assert_eq!(ed.graph.edges.len(), 9, "chain_first={chain_first}");
+            assert_eq!(ed.graph.face_count(), 3, "chain_first={chain_first}: the chord still divides the square");
+            assert_eq!(ed.map().edges().len(), 9, "chain_first={chain_first}: the baked map matches");
+            for lon in [-40.0, 0.0, 45.0] {
+                assert!(
+                    ed.graph.pick_edge(deg(0.0, lon), 1e-6).is_some(),
+                    "chain_first={chain_first}: the chain is intact at {lon}"
+                );
+            }
+            assert_eq!(ed.graph.faces[ed.graph.face_at(above)].label, Some(la), "chain_first={chain_first}");
+            assert_eq!(ed.graph.faces[ed.graph.face_at(below)].label, Some(lb), "chain_first={chain_first}");
+            assert_eq!(ed.graph.faces[ed.graph.face_at(-DVec3::X)].label, Some(lo), "chain_first={chain_first}");
+            if !chain_first {
+                //the far crossing is anchored away from the emptied one, so it stays live: the chain is still one real edge
+                assert_eq!(derived_count(&ed), 2);
+                let west = ed.graph.vertex_index().nearest(chain[0]).unwrap().0;
+                let east = ed.graph.vertex_index().nearest(chain[1]).unwrap().0;
+                assert_eq!(ed.graph.real_edges_of(west).0, vec![east]);
+            }
+        }
+    }
+
+    #[test]
+    fn move_keeps_an_emptied_crossing_whose_bridge_is_refused() {
+        let mut ed = Editor::new();
+        let c = lat_lon_to_unit(-0.2, 0.0);
+        let d = lat_lon_to_unit(0.2, 0.0);
+        let a = lat_lon_to_unit(0.0, -0.2);
+        let b = lat_lon_to_unit(0.0, 0.2);
+        draw_path(&mut ed, &[c, d]);
+        draw_path(&mut ed, &[a, b]);
+        //off the c-d arc by more than the snap radius and less than epsilon, so a bridge there breaks the minimum feature size
+        ed.graph.add_vertex(lat_lon_to_unit(0.1, 0.75 * ed.graph.epsilon()));
+        let a_id = ed.graph.vertex_index().nearest(a).unwrap().0;
+        let x = ed.graph.vertex_index().nearest(lat_lon_to_unit(0.0, 0.0)).unwrap().0;
+        ed.set_tool(Tool::Move);
+        ed.begin_move(a_id);
+        ed.commit_move(SnapTarget::Empty(lat_lon_to_unit(0.0, 0.1)), 0.04);
+        assert!(ed.graph.vertices.contains_key(x), "the crossing stays as a plain vertex");
+        assert_eq!(ed.graph.edges.len(), 3, "moved a-b plus both halves of c-d");
+        assert_eq!(ed.graph.vertex_degree(x), 2);
+        for lat in [-0.1, 0.1] {
+            assert!(ed.graph.pick_edge(lat_lon_to_unit(lat, 0.0), 1e-6).is_some(), "c-d is intact at {lat}");
+        }
+    }
+
+    #[test]
+    fn remove_tool_straight_vertex_beside_a_crossing_keeps_the_edge() {
+        let mut ed = Editor::new();
+        let m = lat_lon_to_unit(0.0, 0.1);
+        draw_path(&mut ed, &[m]);
+        draw_path(&mut ed, &[lat_lon_to_unit(-0.2, -0.1), lat_lon_to_unit(0.2, -0.1)]);
+        draw_path(&mut ed, &[lat_lon_to_unit(0.0, -0.3), lat_lon_to_unit(0.0, 0.3)]); //through m, and across the first edge
+        assert_eq!(ed.graph.edges.len(), 5);
+        assert_eq!(derived_count(&ed), 1);
+        let m_id = ed.graph.vertex_index().nearest(m).unwrap().0;
+        ed.set_tool(Tool::Remove);
+        ed.on_click(SnapTarget::Vertex(m_id));
+        assert!(!ed.graph.vertices.contains_key(m_id));
+        assert_eq!(ed.graph.edges.len(), 4, "m's two edges became one");
+        assert_eq!(derived_count(&ed), 1, "the crossing beside m is untouched");
+        assert!(ed.graph.pick_edge(m, 1e-6).is_some(), "the edge still runs through where m was");
+    }
+
+    #[test]
+    fn remove_tool_refused_bridge_falls_back_to_plain_removal() {
+        let mut ed = Editor::new();
+        let nw = lat_lon_to_unit(0.1, -0.1);
+        let ne = lat_lon_to_unit(0.1, 0.1);
+        let se = lat_lon_to_unit(-0.1, 0.1);
+        draw_path(&mut ed, &[nw, ne, se, nw]); //nw-se already joins ne's two neighbours, so bridging would duplicate it
+        let ne_id = ed.graph.vertex_index().nearest(ne).unwrap().0;
+        ed.set_tool(Tool::Remove);
+        ed.on_click(SnapTarget::Vertex(ne_id));
+        assert!(!ed.graph.vertices.contains_key(ne_id));
+        assert_eq!(ed.graph.edges.len(), 1, "only nw-se is left");
+        assert_eq!(ed.graph.face_count(), 1);
     }
 
     #[test]

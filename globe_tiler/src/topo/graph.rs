@@ -917,11 +917,6 @@ impl Graph {
         if incident.len() != 2 {
             return false;
         }
-        //a crossing on either incident edge means v's neighbor lies beyond a derived vertex; too complex to dissolve cleanly
-        let (_, _, crossings) = self.real_edges_of(v);
-        if !crossings.is_empty() {
-            return false;
-        }
         let (e0, e1) = (incident[0], incident[1]);
         let n0 = self.edge_other_end(e0, v);
         let n1 = self.edge_other_end(e1, v);
@@ -951,6 +946,11 @@ impl Graph {
             return false;
         }
         //all guards passed: splice out v and merge its two edges into one, inheriting the two bordering faces
+        //a corner's bridge leaves the great circle of a crossing at n0 or n1, which breaks that crossing as in remove_edge. a v on the arc n0-n1 leaves both intact
+        if !point_on_arc(p_v, p_n0, p_n1, self.snap_radius()) {
+            self.promote_vertex(n0);
+            self.promote_vertex(n1);
+        }
         let [e0h0, e0h1] = self.edges[e0].half_edges;
         let [e1h0, e1h1] = self.edges[e1].half_edges;
         let (h_v0, h_0v) = if self.half_edges[e0h0].origin == v { (e0h0, e0h1) } else { (e0h1, e0h0) };
@@ -984,6 +984,28 @@ impl Graph {
         self.vertices.remove(v);
         self.vertex_index.remove(v, pos);
         self.pending.vertices_removed.push(v);
+        true
+    }
+
+    //replace a degree-2 vertex v and its two edges with a single bridge between its neighbors, the structural fallback when try_dissolve_vertex refuses: the bridge runs the crossing sweep like add_edge, and the faces v bordered merge and re-split, so they lose their labels. returns true (and mutates) only when the bridge is allowed; otherwise nothing is mutated. the bridge is validated and drawn with v and its edges out of the graph, because v can lie on the arc between its neighbors, where add_edge would route through v and reuse the edges being replaced
+    pub fn try_bridge_vertex(&mut self, v: VertexId) -> bool {
+        let incident = self.incident_edges(v);
+        let &[e0, e1] = incident.as_slice() else {
+            return false;
+        };
+        let n0 = self.edge_other_end(e0, v);
+        let n1 = self.edge_other_end(e1, v);
+        let p_n0 = self.vertex_position(n0);
+        let p_n1 = self.vertex_position(n1);
+        if antipodal(p_n0, p_n1, ANTIPODAL_EPS) || self.edge_between(n0, n1).is_some() || !self.arc_feature_ok(p_n0, p_n1, &[v, n0, n1], &incident) {
+            return false;
+        }
+        for e in incident {
+            let _ = self.remove_edge(e);
+        }
+        let _ = self.remove_vertex(v);
+        let bridge = self.add_edge(n0, n1);
+        debug_assert!(bridge.is_ok(), "the guards above must cover every add_edge refusal: {bridge:?}");
         true
     }
 }
@@ -1785,6 +1807,117 @@ mod tests {
     }
 
     #[test]
+    fn dissolving_between_two_crossings_keeps_labels_and_both_crossings() {
+        //m sits on the chord across the square, with a live crossing on either side of it
+        let (mut g, _) = square();
+        let m = g.add_vertex(lat_lon_to_unit(0.0, 0.05));
+        let west = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        let east = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        g.add_edge(west, east).unwrap();
+        assert_eq!(g.vertex_degree(m), 2);
+        assert_eq!(derived_count(&g), 2);
+        let (above, below) = (lat_lon_to_unit(0.05, 0.0), lat_lon_to_unit(-0.05, 0.0));
+        let (f_above, f_below) = (g.face_at(above), g.face_at(below));
+        let (la, lb) = (g.add_label("above"), g.add_label("below"));
+        g.set_face_label(f_above, Some(la)).unwrap();
+        g.set_face_label(f_below, Some(lb)).unwrap();
+        assert!(g.try_dissolve_vertex(m), "the crossings beside m don't change which faces it borders");
+        assert!(!g.vertices.contains_key(m));
+        assert_eq!(derived_count(&g), 2, "the crossings stay live");
+        assert_eq!(g.face_at(above), f_above);
+        assert_eq!(g.face_at(below), f_below);
+        assert_eq!(g.faces[f_above].label, Some(la));
+        assert_eq!(g.faces[f_below].label, Some(lb));
+        assert_eq!(g.real_edges_of(west).0, vec![east], "the chain is still one real edge");
+    }
+
+    #[test]
+    fn dissolving_a_corner_beside_a_crossing_promotes_the_crossing() {
+        //a-x-m-b is one real edge, crossed at x. cutting m-b and turning m into a corner leaves x anchored on a-b
+        let mut g = Graph::new();
+        let m = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.3));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.3));
+        let p = g.add_vertex(lat_lon_to_unit(-0.2, -0.1));
+        let q = g.add_vertex(lat_lon_to_unit(0.2, -0.1));
+        g.add_edge(p, q).unwrap();
+        g.add_edge(a, b).unwrap();
+        let x = g.vertex_index().nearest(lat_lon_to_unit(0.0, -0.1)).unwrap().0;
+        let m_b = g.edge_between(m, b).unwrap();
+        g.remove_edge(m_b).unwrap();
+        let corner_to = g.add_vertex(lat_lon_to_unit(0.3, 0.1));
+        g.add_edge(m, corner_to).unwrap();
+        assert!(matches!(g.vertices[x].kind, VertexKind::Derived { .. }));
+        assert!(g.try_dissolve_vertex(m));
+        assert!(
+            matches!(g.vertices[x].kind, VertexKind::Regular(_)),
+            "the bridge left a-b's great circle, so x no longer follows its anchors"
+        );
+        assert!(g.edge_between(x, corner_to).is_some());
+    }
+
+    #[test]
+    fn bridging_a_vertex_on_its_neighbors_arc_draws_a_single_edge() {
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        let e = g.add_edge(a, b).unwrap();
+        let m = g.split_edge(e, lat_lon_to_unit(0.0, 0.0)).unwrap();
+        assert!(g.try_bridge_vertex(m));
+        assert!(!g.vertices.contains_key(m));
+        assert_eq!(g.edges.len(), 1);
+        assert!(g.edge_between(a, b).is_some());
+    }
+
+    #[test]
+    fn bridging_a_corner_weaves_a_crossing_into_the_bridge() {
+        let mut g = Graph::new();
+        let nw = g.add_vertex(lat_lon_to_unit(0.1, -0.1));
+        let ne = g.add_vertex(lat_lon_to_unit(0.1, 0.1));
+        let se = g.add_vertex(lat_lon_to_unit(-0.1, 0.1));
+        g.add_edge(nw, ne).unwrap();
+        g.add_edge(ne, se).unwrap();
+        let s0 = g.add_vertex(lat_lon_to_unit(0.03, 0.03));
+        let s1 = g.add_vertex(lat_lon_to_unit(-0.03, -0.03));
+        g.add_edge(s0, s1).unwrap(); //straddles the nw-se diagonal
+        assert!(!g.try_dissolve_vertex(ne), "the bridge crosses s0-s1");
+        assert!(g.try_bridge_vertex(ne));
+        assert!(!g.vertices.contains_key(ne));
+        assert_eq!(derived_count(&g), 1);
+        assert_eq!(g.edges.len(), 4, "both the bridge and s0-s1 split at the crossing");
+    }
+
+    #[test]
+    fn a_refused_bridge_mutates_nothing() {
+        let mut g = Graph::new();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
+        let e = g.add_edge(a, b).unwrap();
+        let m = g.split_edge(e, lat_lon_to_unit(0.0, 0.0)).unwrap();
+        //off the arc by more than the snap radius and less than epsilon, so a bridge there breaks the minimum feature size
+        g.add_vertex(lat_lon_to_unit(0.75 * g.epsilon(), 0.1));
+        assert!(!g.try_dissolve_vertex(m));
+        assert!(!g.try_bridge_vertex(m), "the bridge passes too close to the stray vertex");
+        assert!(g.vertices.contains_key(m));
+        assert_eq!(g.edges.len(), 2);
+        assert!(g.edge_between(a, m).is_some() && g.edge_between(m, b).is_some());
+
+        let (mut g, [nw, ne, se, _]) = square();
+        g.add_edge(nw, se).unwrap(); //already joins ne's two neighbors
+        let edges_before = g.edges.len();
+        assert!(!g.try_bridge_vertex(ne), "the bridge would duplicate nw-se");
+        assert!(g.vertices.contains_key(ne));
+        assert_eq!(g.edges.len(), edges_before);
+
+        let (mut g, [_, ne, _, _]) = square();
+        let outer = g.add_vertex(lat_lon_to_unit(0.4, 0.4));
+        g.add_edge(ne, outer).unwrap();
+        let edges_before = g.edges.len();
+        assert!(!g.try_bridge_vertex(ne), "only a degree-2 vertex has one bridge");
+        assert_eq!(g.edges.len(), edges_before);
+    }
+
+    #[test]
     fn dissolve_refuses_a_high_degree_vertex() {
         //only a degree-2 vertex can dissolve into a single bridge
         let (mut g, [_, ne, _, _]) = square();
@@ -1837,7 +1970,7 @@ mod tests {
                 let _ = g.try_move_vertex(v, pos);
             } else if roll < 0.8 && !verts.is_empty() {
                 let v = verts[(rng.next_u64() as usize) % verts.len()];
-                if !g.try_dissolve_vertex(v) {
+                if !g.try_dissolve_vertex(v) && !g.try_bridge_vertex(v) {
                     let _ = g.remove_vertex(v); //refuses unless isolated
                 }
             } else if !edges.is_empty() {
