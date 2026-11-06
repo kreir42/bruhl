@@ -1,9 +1,8 @@
-use crate::{
-    map::CameraFrame,
-    render::{
-        buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
-        flat::{ProjectionParams, View},
-    },
+use crate::render::{
+    ColorSpan, PLACEHOLDER_COLOR,
+    buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
+    flat::{ProjectionParams, View},
+    renderer::CameraFrame,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
@@ -16,6 +15,14 @@ pub struct VertexInstance {
     pub center: [f32; 3],
     pub color: [f32; 4],
     pub radius: f32,
+}
+
+//one retained sprite: a unit-sphere position, a radius in pixels, and the embedder's tag its colour resolves by
+#[derive(Clone, Copy, Debug)]
+pub struct Point {
+    pub pos: DVec3,
+    pub radius: f32,
+    pub tag: u64,
 }
 
 //one vertex-sprite overlay in world space; bruhl projects it for the active view each frame
@@ -42,6 +49,18 @@ pub(crate) fn push_instances(out: &mut Vec<VertexInstance>, center: DVec3, color
             });
         }
     }
+}
+
+//one sprite instance per point, with a placeholder colour bruhl fills per-tag. the returned spans map each point tag to its (start, len) range into the instance list
+pub(crate) fn tessellate_points(points: &[Point], view: View, params: ProjectionParams) -> (Vec<VertexInstance>, Vec<ColorSpan>) {
+    let mut out = Vec::with_capacity(points.len());
+    let mut spans = Vec::with_capacity(points.len());
+    for p in points {
+        let start = out.len();
+        push_instances(&mut out, p.pos, PLACEHOLDER_COLOR, p.radius, view, params);
+        spans.push((p.tag, start, out.len() - start));
+    }
+    (out, spans)
 }
 
 #[repr(C)]
@@ -165,7 +184,7 @@ impl VertexLayer {
         }
     }
 
-    //replace the retained vertex sprites. the owning MapView calls this only when the scene/view/params changed
+    //replace the retained vertex sprites. the owning MapView calls this only when the points/view/params changed
     pub(crate) fn upload_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[VertexInstance]) {
         self.static_buffer.upload(device, queue, instances);
     }
@@ -196,5 +215,53 @@ impl VertexLayer {
             render_pass.set_vertex_buffer(0, self.dynamic_buffer.buffer().slice(..));
             render_pass.draw(0..6, 0..dynamic_count);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Projection, sphere::primitives::lat_lon_to_unit};
+
+    const RADIUS: f32 = 5.0;
+
+    #[test]
+    fn points_tessellate_to_one_instance_each_on_the_globe() {
+        let a = lat_lon_to_unit(0.0, 0.0);
+        let points = [
+            Point {
+                pos: a,
+                radius: RADIUS,
+                tag: 0,
+            },
+            Point {
+                pos: lat_lon_to_unit(0.1, 0.1),
+                radius: RADIUS,
+                tag: 1,
+            },
+        ];
+        //the spans map each point tag to its single instance
+        let (instances, spans) = tessellate_points(&points, View::Globe, ProjectionParams::default());
+        assert_eq!(instances.len(), 2);
+        assert!(instances.iter().all(|i| i.radius == RADIUS));
+        assert_eq!(spans, vec![(0, 0, 1), (1, 1, 1)]);
+        assert!(
+            instances
+                .iter()
+                .any(|i| (DVec3::new(i.center[0] as f64, i.center[1] as f64, i.center[2] as f64) - a).length() < 1e-4)
+        );
+    }
+
+    #[test]
+    fn flat_points_sit_in_the_map_plane() {
+        let points = [Point {
+            pos: lat_lon_to_unit(0.3, -1.2),
+            radius: RADIUS,
+            tag: 0,
+        }];
+        let (instances, _spans) = tessellate_points(&points, View::Flat(Projection::Equirectangular), ProjectionParams::default());
+        assert_eq!(instances.len(), 1, "a single copy; the shader wraps it to the camera");
+        let c = instances[0].center;
+        assert!((c[0] - -1.2).abs() < 1e-5 && (c[1] - 0.3).abs() < 1e-6 && c[2] == 0.0);
     }
 }

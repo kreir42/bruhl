@@ -166,6 +166,7 @@ fn parity_samples() -> (Vec<[f32; 4]>, Vec<[f64; 4]>) {
 
 #[test]
 fn gpu_projection_matches_cpu() {
+    let _gpu_lock = super::shader_tests::lock_gpu();
     let (inputs, expected) = parity_samples();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()); //headless: compute only, no surface
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {

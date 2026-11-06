@@ -1,5 +1,5 @@
 use crate::sphere::index::VertexIndex;
-use bruhl::{antipodal, arc_arc_intersect, azimuth_at_vertex, nearest_point_on_arc, point_on_arc, spherical_distance};
+use bruhl::geo::{antipodal, arc_arc_intersect, azimuth_at_vertex, nearest_point_on_arc, point_on_arc, spherical_distance};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use slotmap::{SlotMap, new_key_type};
@@ -1028,7 +1028,7 @@ fn azimuth_abs_diff(a: f64, b: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bruhl::lat_lon_to_unit;
+    use bruhl::geo::lat_lon_to_unit;
 
     #[test]
     fn empty_graph_has_one_face() {

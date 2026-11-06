@@ -12,7 +12,7 @@ use crate::{
 };
 use bruhl::{
     BackgroundFrame, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT, Projection,
-    View, mercator_max_lat, unit_to_lat_lon,
+    View, geo::unit_to_lat_lon, mercator_max_lat,
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -675,7 +675,7 @@ impl eframe::App for GlobeTilerApp {
                     .map_or((None, Vec::new()), |p| (p.ghost_vertex.map(|v| (v, p.vertex_valid)), p.ghost_arcs)),
                 _ => (None, Vec::new()),
             };
-            //the editor keeps the baked scene current after every edit; bruhl re-tessellates on its own when the view/projection params move
+            //the editor keeps the baked map current after every edit; bruhl re-tessellates on its own when the view/projection params move
             let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs);
             let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex);
             let ppp = ui.ctx().pixels_per_point();
@@ -701,7 +701,11 @@ impl eframe::App for GlobeTilerApp {
             //push the retained draw state into the renderer, then queue the callback carrying only this frame's ephemeral overlays
             let mut renderer = self.render_state.renderer.write();
             if let Some(MapRenderer { core, mode, view }) = renderer.callback_resources.get_mut::<MapRenderer>() {
-                core.set_scene(self.editor.scene());
+                //an edit (or a load) bakes a map with a new id
+                if core.map().id() != self.editor.map().id() {
+                    core.set_map(self.editor.map());
+                    core.set_points(self.editor.points().to_vec());
+                }
                 core.set_epsilon(self.editor.graph.epsilon());
                 view.set_viewport(self.viewport);
                 mode.set_point_overrides(self.editor.point_overrides()); //idempotent; only re-resolves colours when they actually change

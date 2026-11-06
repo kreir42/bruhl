@@ -1,8 +1,10 @@
 use crate::{
-    map::CameraFrame,
+    map::Map,
     render::{
+        ColorSpan, PLACEHOLDER_COLOR,
         buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
         flat::{FLAT_RENDER_MAX_DEV, FlatChord, ProjectionParams, View},
+        renderer::CameraFrame,
     },
     sphere::primitives::arc_densify,
 };
@@ -142,7 +144,7 @@ impl ArcLayer {
         }
     }
 
-    //replace the retained edge geometry. the owning MapView calls this only when the scene/view/params changed
+    //replace the retained edge geometry. the owning MapView calls this only when the map/view/params changed
     pub(crate) fn upload_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, verts: &[ArcVertex]) {
         self.static_buffer.upload(device, queue, verts);
     }
@@ -230,6 +232,74 @@ pub(crate) fn push_arc(out: &mut Vec<ArcVertex>, a: DVec3, b: DVec3, color: [f32
                     }
                 }
             }
+        }
+    }
+}
+
+//densify every edge of a map into the GPU line-list (unit vectors on the globe, map-plane positions split at the antimeridian on the flat view). vertices carry a placeholder colour, bruhl fills it from its defaults + per-tag overrides in a separate pass, so a recolour never re-tessellates. the returned spans map each edge tag to its (start, len) range into the vertex list. called by MapView only when the map/view/params changed
+pub(crate) fn tessellate_arcs(map: &Map, view: View, params: ProjectionParams) -> (Vec<ArcVertex>, Vec<ColorSpan>) {
+    let vertices = map.vertices();
+    let mut out = Vec::new();
+    let mut spans = Vec::with_capacity(map.edges().len());
+    for e in map.edges() {
+        let start = out.len();
+        push_arc(
+            &mut out,
+            vertices[e.v0.index()].pos,
+            vertices[e.v1.index()].pos,
+            PLACEHOLDER_COLOR,
+            view,
+            params,
+        );
+        spans.push((e.tag, start, out.len() - start));
+    }
+    (out, spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Projection,
+        map::{Edge, MapBuilder, Vertex, VertexId},
+        sphere::primitives::lat_lon_to_unit,
+    };
+
+    //an edge crossing the antimeridian and one that doesn't
+    fn two_edges() -> Map {
+        let vertex = |lat: f64, lon: f64, tag| Vertex {
+            pos: lat_lon_to_unit(lat, lon),
+            tag,
+        };
+        MapBuilder {
+            vertices: vec![vertex(0.0, 3.1, 1), vertex(0.0, -3.1, 2), vertex(0.5, 0.0, 3), vertex(0.6, 0.0, 4)],
+            edges: vec![
+                Edge {
+                    v0: VertexId(0),
+                    v1: VertexId(1),
+                    tag: 100,
+                },
+                Edge {
+                    v0: VertexId(2),
+                    v1: VertexId(3),
+                    tag: 200,
+                },
+            ],
+            areas: vec![],
+        }
+        .build()
+    }
+
+    #[test]
+    fn spans_cover_every_edge_contiguously_in_both_views() {
+        let m = two_edges();
+        for view in [View::Globe, View::Flat(Projection::Equirectangular)] {
+            let (verts, spans) = tessellate_arcs(&m, view, ProjectionParams::default());
+            assert_eq!(spans.iter().map(|s| s.0).collect::<Vec<_>>(), vec![100, 200], "one span per edge, by tag");
+            assert_eq!(spans[0].1, 0);
+            assert_eq!(spans[0].1 + spans[0].2, spans[1].1);
+            assert_eq!(spans[1].1 + spans[1].2, verts.len());
+            assert!(verts.iter().all(|v| v.color == PLACEHOLDER_COLOR));
         }
     }
 }

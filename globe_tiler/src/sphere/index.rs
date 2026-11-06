@@ -1,5 +1,5 @@
 use crate::topo::graph::VertexId;
-use bruhl::{antipodal, slerp, spherical_distance};
+use bruhl::geo::{antipodal, slerp, spherical_distance};
 use glam::DVec3;
 use kiddo::{KdTree, SquaredEuclidean};
 use slotmap::{Key, KeyData};
@@ -132,7 +132,7 @@ impl VertexIndex {
 mod tests {
     use super::*;
     use crate::topo::graph::Graph;
-    use bruhl::lat_lon_to_unit;
+    use bruhl::geo::lat_lon_to_unit;
 
     #[test]
     fn nearest_on_empty_index_is_none() {
@@ -205,7 +205,7 @@ mod tests {
     //candidate queries must never miss a vertex the exact predicate accepts: assert superset against a brute-force scan over random arcs and caps
     #[test]
     fn candidate_queries_are_supersets_of_brute_force() {
-        use bruhl::point_on_arc;
+        use bruhl::geo::point_on_arc;
         let mut rng = Lcg(0xCAFE_F00D_BAAD_5EED);
         let mut g = Graph::new();
         let mut index = VertexIndex::new();
@@ -235,7 +235,7 @@ mod tests {
             }
             //arc query: every vertex within radius of the arc a->b must be among the candidates (skip near-antipodal pairs, the arc is undefined)
             let b = rand_point(&mut rng);
-            if bruhl::antipodal(a, b, 1e-6) {
+            if bruhl::geo::antipodal(a, b, 1e-6) {
                 continue;
             }
             let tube: HashSet<VertexId> = index.candidates_near_arc(a, b, radius).into_iter().collect();

@@ -172,31 +172,42 @@ pub fn arc_lat_extremes(a: DVec3, b: DVec3) -> (f64, f64) {
 //the offset must be large enough that f64 noise can't flip the side, yet smaller than the thinnest feature so it can't wrap to another part of the boundary
 //f32 version in src/render/faces.wgsl
 pub fn point_in_spherical_polygon_eps(p: DVec3, boundary: &[DVec3], offset: f64) -> bool {
-    debug_assert!(is_unit(p), "point_in_spherical_polygon_eps: {p:?} is not a unit vector");
     debug_assert!(
         boundary.iter().copied().all(is_unit),
         "point_in_spherical_polygon_eps: a boundary vertex is not a unit vector"
     );
     let n = boundary.len();
-    if n < 3 {
-        return false; //fewer than three vertices enclose no area: at most a filament out and back
-    }
     debug_assert!(
-        (0..n).all(|i| arc_is_well_defined(boundary[i], boundary[(i + 1) % n])),
+        n < 3 || (0..n).all(|i| arc_is_well_defined(boundary[i], boundary[(i + 1) % n])),
         "point_in_spherical_polygon_eps: a boundary edge has coincident or antipodal endpoints"
     );
-    let eps_sq = f64::EPSILON * f64::EPSILON;
-    let (sin_delta, cos_delta) = offset.sin_cos(); //reference offset off the edge
     //directed edges, keyed on exact endpoint bits (spur endpoints share identical positions). use raw bits for comparison; TODO? ugly?
     type Bits = (u64, u64, u64);
     let bits = |v: DVec3| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits());
     let directed: std::collections::HashSet<(Bits, Bits)> = (0..n).map(|i| (bits(boundary[i]), bits(boundary[(i + 1) % n]))).collect();
+    point_in_ring(
+        p,
+        boundary,
+        |i| directed.contains(&(bits(boundary[(i + 1) % n]), bits(boundary[i]))),
+        offset,
+    )
+}
+
+//the point_in_spherical_polygon_eps test with the filament classification supplied by the caller, so a caller that precomputed it (Map's baked rings) allocates nothing per query. is_filament(i) says whether the reverse of edge boundary[i] -> boundary[i + 1] also appears in the boundary
+pub(crate) fn point_in_ring(p: DVec3, boundary: &[DVec3], is_filament: impl Fn(usize) -> bool, offset: f64) -> bool {
+    debug_assert!(is_unit(p), "point_in_ring: {p:?} is not a unit vector");
+    let n = boundary.len();
+    if n < 3 {
+        return false; //fewer than three vertices enclose no area: at most a filament out and back
+    }
+    let eps_sq = f64::EPSILON * f64::EPSILON;
+    let (sin_delta, cos_delta) = offset.sin_cos(); //reference offset off the edge
     //pick the exterior reference r whose ray p->r is most transverse to p (largest |p x r|)
     let mut r_opt: Option<DVec3> = None;
     let mut best = eps_sq;
     for i in 0..n {
         let (a, b) = (boundary[i], boundary[(i + 1) % n]);
-        if directed.contains(&(bits(b), bits(a))) {
+        if is_filament(i) {
             continue; //filament edge: its right side is interior, not exterior, so it cannot anchor the reference
         }
         let cross = a.cross(b);

@@ -1,13 +1,13 @@
 use crate::{
+    map::Map,
     render::{
-        ArcLayer, ArcProgram, BackgroundFrame, BackgroundLayer, BackgroundProgram, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram,
-        GraticuleLayer, GraticuleProgram, OverlayArc, OverlayPoint, ProjectionParams, VertexLayer, VertexProgram, View, Viewport,
-        arcs::{ArcVertex, EDGE_COLOR, push_arc},
+        ArcLayer, ArcProgram, BackgroundFrame, BackgroundLayer, BackgroundProgram, ColorSpan, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram,
+        GraticuleLayer, GraticuleProgram, OverlayArc, OverlayPoint, Point, ProjectionParams, VertexLayer, VertexProgram, View, Viewport,
+        arcs::{ArcVertex, EDGE_COLOR, push_arc, tessellate_arcs},
         default_light_dir,
-        faces::FaceInstance,
-        vertices::{VERTEX_COLOR, VertexInstance, push_instances},
+        faces::{FaceInstance, FaceMeta, bake_faces},
+        vertices::{VERTEX_COLOR, VertexInstance, push_instances, tessellate_points},
     },
-    scene::{ColorSpan, FaceMeta, Scene},
     sphere::primitives::{arc_is_well_defined, is_unit},
 };
 use glam::{Mat4, Vec2, Vec3};
@@ -24,7 +24,7 @@ const DEFAULT_BACKGROUND: [f32; 4] = [0.22, 0.38, 0.62, 1.0]; //the default surf
 
 static NEXT_MODE_ID: AtomicU64 = AtomicU64::new(0); //hands each MapMode a process-unique id
 
-//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the retained Scene, the background image pool, and the baked face boundary geometry
+//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the Map being drawn, the retained points, the background image pool, and the baked face boundary geometry
 pub struct Bruhl {
     //shared GPU programs, one per pass
     globe: GlobeProgram,
@@ -34,11 +34,13 @@ pub struct Bruhl {
     arcs: ArcProgram,
     vertices: VertexProgram,
     //retained model
-    scene: Arc<Scene>,
+    map: Arc<Map>,
+    points: Vec<Point>,
+    points_gen: u64,                            //bumped by set_points; a MapView re-tessellates its sprites when it sees this move
     epsilon: f64,                               //minimum feature size, the single tolerance derived values come from
     backgrounds: HashMap<u32, BackgroundFrame>, //reference image pool keyed by id; a MapMode draws one by id, and several modes/views can share one upload
-    //baked face boundary geometry, view and colour-independent: the membership test runs on unit-sphere points in both views, so this is keyed only on the scene revision. each MapView turns face_meta into its own coloured instances under its MapMode
-    faces_built_rev: Option<u64>,
+    //baked face boundary geometry, view and colour-independent: the membership test runs on unit-sphere points in both views, so this is keyed only on the map id. each MapView turns face_meta into its own coloured instances under its MapMode
+    faces_built_for: Option<u64>,
     face_meta: Vec<FaceMeta>,
 }
 
@@ -50,11 +52,11 @@ pub struct MapMode {
     colors: Colors,
     point_overrides: HashMap<u64, [f32; 4]>, //vertex tag -> colour, overriding colors.point
     arc_overrides: HashMap<u64, [f32; 4]>,   //edge tag -> colour, overriding colors.arc
-    face_overrides: HashMap<u64, [f32; 4]>,  //polyarea tag -> colour, overriding colors.face
+    face_overrides: HashMap<u64, [f32; 4]>,  //area tag -> colour, overriding colors.face
     color_gen: u64, //bumped on any colour/override change that touches resolved geometry; a MapView re-resolves its static arc/vertex colours and rebuilds its face instances when it sees this (or the mode id) move
 }
 
-//one view of a shared Bruhl under a given MapMode: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line/sprite/face buffers), and the view-dependent arc/point tessellation. a MapView draws the core's scene in its own projection without disturbing any other view's GPU state
+//one view of a shared Bruhl under a given MapMode: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line/sprite/face buffers), and the view-dependent arc/point tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
 pub struct MapView {
     viewport: Viewport, //this view's active view plus both cameras
     globe: GlobeLayer,
@@ -63,8 +65,8 @@ pub struct MapView {
     graticule: GraticuleLayer,
     arcs: ArcLayer,
     vertices: VertexLayer,
-    last_built: Option<(u64, View, ProjectionParams)>, //(scene revision, view, projection params) the retained positions were last tessellated for; a change re-bakes them
-    applied: Option<(u64, u64)>,                       //(mode id, colour generation) the static colours + face instances were last resolved for
+    last_built: Option<(u64, u64, View, ProjectionParams)>, //(map id, points generation, view, projection params) the retained positions were last tessellated for; a change re-bakes them
+    applied: Option<(u64, u64)>,                            //(mode id, colour generation) the static colours + face instances were last resolved for
     //cached tessellated geometry with placeholder colours, plus the per-feature spans the recolour pass writes into. rebuilt only when last_built changes
     arc_verts: Vec<ArcVertex>,
     arc_spans: Vec<ColorSpan>,
@@ -92,7 +94,7 @@ struct Colors {
     background: [f32; 4], //the globe/flat-map surface
     point: [f32; 4],      //vertices with no per-tag override
     arc: [f32; 4],        //edges with no per-tag override
-    face: [f32; 4],       //polyareas with no per-tag override; transparent by default, so nothing is filled until the embedder colours a face
+    face: [f32; 4],       //areas with no per-tag override; transparent by default, so nothing is filled until the embedder colours a face
 }
 
 impl Default for Colors {
@@ -156,17 +158,30 @@ impl Bruhl {
             graticule: GraticuleProgram::new(device, target_format),
             arcs: ArcProgram::new(device, target_format),
             vertices: VertexProgram::new(device, target_format),
-            scene: Arc::new(Scene::new()),
+            map: Arc::new(Map::default()),
+            points: Vec::new(),
+            points_gen: 0,
             epsilon: DEFAULT_EPSILON,
             backgrounds: HashMap::new(),
-            faces_built_rev: None,
+            faces_built_for: None,
             face_meta: Vec::new(),
         }
     }
 
-    //retained geometry; each MapView re-tessellates on its own when the scene revision (or its view/params) changes
-    pub fn set_scene(&mut self, scene: Arc<Scene>) {
-        self.scene = scene;
+    //the map to draw; each MapView re-tessellates on its own when the map id (or its view/params) changes
+    pub fn set_map(&mut self, map: Arc<Map>) {
+        self.map = map;
+    }
+
+    pub fn map(&self) -> &Arc<Map> {
+        &self.map
+    }
+
+    //the retained sprites, whole-replace. every call re-tessellates each view's sprites, so call it on a change rather than every frame
+    pub fn set_points(&mut self, points: Vec<Point>) {
+        debug_assert!(points.iter().all(|p| is_unit(p.pos)), "Bruhl::set_points: a point is not a unit vector");
+        self.points = points;
+        self.points_gen += 1;
     }
 
     //add or replace a reference image in the pool under id; a MapMode draws it by selecting that id. the GPU texture is (re)uploaded by prepare, and shared by every mode/view that names the id
@@ -184,14 +199,14 @@ impl Bruhl {
         self.epsilon = epsilon;
     }
 
-    //bake the shared, view-independent state for this frame: the face boundary geometry (re-baked only on a scene change) and the background texture pool (re-uploaded only when an image changes, dropped when removed). cheap and idempotent if nothing changed
+    //bake the shared, view-independent state for this frame: the face boundary geometry (re-baked only on a map change) and the background texture pool (re-uploaded only when an image changes, dropped when removed). cheap and idempotent if nothing changed
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let rev = self.scene.revision();
-        if self.faces_built_rev != Some(rev) {
-            let (face_points, face_cycles, face_meta) = self.scene.bake_faces(self.epsilon * 0.25);
+        let map_id = self.map.id();
+        if self.faces_built_for != Some(map_id) {
+            let (face_points, face_cycles, face_meta) = bake_faces(&self.map);
             self.face_meta = face_meta;
             self.faces.upload_geometry(device, queue, &face_points, &face_cycles);
-            self.faces_built_rev = Some(rev);
+            self.faces_built_for = Some(map_id);
         }
         self.background.sync(device, queue, &self.backgrounds);
     }
@@ -237,7 +252,7 @@ impl MapMode {
         self.colors.background = color;
     }
 
-    //the default colour for polyareas that carry no per-tag override; transparent by default, so faces are filled only where the embedder overrides them
+    //the default colour for areas that carry no per-tag override; transparent by default, so faces are filled only where the embedder overrides them
     pub fn set_face_color(&mut self, color: [f32; 4]) {
         self.colors.face = color;
         self.color_gen += 1;
@@ -306,7 +321,7 @@ impl MapView {
         self.viewport = viewport;
     }
 
-    //upload this view's retained state under the given mode plus this frame's ephemeral overlays; call after the core's prepare and before this view's paint. re-tessellates positions only when the scene/view/params changed; re-resolves colours + face instances only when the mode (or its colour generation) changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates and projects them for its active view
+    //upload this view's retained state under the given mode plus this frame's ephemeral overlays; call after the core's prepare and before this view's paint. re-tessellates positions only when the map/points/view/params changed; re-resolves colours + face instances only when the mode (or its colour generation) changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates and projects them for its active view
     pub fn prepare(&mut self, core: &Bruhl, mode: &MapMode, device: &wgpu::Device, queue: &wgpu::Queue, viewport_px: Vec2, overlays: Overlays) {
         let aspect = if viewport_px.y > 0.0 {
             (viewport_px.x / viewport_px.y) as f64
@@ -317,11 +332,11 @@ impl MapView {
         let view = self.viewport.view;
         let cam = CameraFrame::build(&self.viewport, aspect, viewport_px);
         //re-tessellate only on a geometry/view/params change; recolour (cheap, no densify) on that or a mode/colour change
-        let key = (core.scene.revision(), view, params);
+        let key = (core.map.id(), core.points_gen, view, params);
         let geometry_changed = self.last_built != Some(key);
         if geometry_changed {
-            (self.arc_verts, self.arc_spans) = core.scene.tessellate_arcs(view, params);
-            (self.point_insts, self.point_spans) = core.scene.tessellate_points(view, params);
+            (self.arc_verts, self.arc_spans) = tessellate_arcs(&core.map, view, params);
+            (self.point_insts, self.point_spans) = tessellate_points(&core.points, view, params);
             self.arc_static_count = self.arc_verts.len() as u32;
             self.vertex_static_count = self.point_insts.len() as u32;
             self.last_built = Some(key);
@@ -380,7 +395,7 @@ impl MapView {
         }
     }
 
-    //build this view's instance list for the faces pass from the core's baked face metadata under this mode: one per polyarea whose resolved colour isn't transparent
+    //build this view's instance list for the faces pass from the core's baked face metadata under this mode: one per area whose resolved colour isn't transparent
     fn face_instances(&self, core: &Bruhl, mode: &MapMode) -> Vec<FaceInstance> {
         core.face_meta
             .iter()

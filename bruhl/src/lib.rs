@@ -1,17 +1,16 @@
 mod map;
+#[cfg(feature = "render")]
 mod pick;
+#[cfg(feature = "render")]
 mod render;
-mod scene;
 mod sphere;
 
-pub use map::{Bruhl, MapMode, MapView, Overlays};
+pub use map::{Area, AreaBounds, AreaId, Edge, EdgeId, EdgeSides, Map, MapBuilder, Vertex, VertexId};
+#[cfg(feature = "render")]
 pub use pick::{Rect, SphereHit, cursor_to_surface, pixel_radius_to_rad};
+#[cfg(feature = "render")]
 pub use render::{
-    BackgroundFrame, Camera, Camera2D, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection, ProjectionParams,
-    View, Viewport, mercator_max_lat,
+    BackgroundFrame, Bruhl, Camera, Camera2D, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, OverlayArc, OverlayPoint, Overlays,
+    PITCH_LIMIT, Point, Projection, ProjectionParams, View, Viewport, mercator_max_lat,
 };
-pub use scene::{Point, PolyArea, Scene, SceneIndex, TopoEdge};
-pub use sphere::primitives::{
-    antipodal, arc_arc_intersect, arc_densify, azimuth_at_vertex, lat_lon_to_unit, nearest_point_on_arc, point_in_spherical_polygon_eps,
-    point_on_arc, slerp, spherical_distance, unit_to_lat_lon,
-};
+pub use sphere::primitives as geo;

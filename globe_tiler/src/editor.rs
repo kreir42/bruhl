@@ -3,7 +3,7 @@ use crate::{
     scene::project,
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
-use bruhl::{Scene, SceneIndex, antipodal};
+use bruhl::{Map, Point, geo::antipodal};
 use glam::DVec3;
 use slotmap::{Key, KeyData};
 use std::collections::HashMap;
@@ -63,10 +63,10 @@ pub struct Editor {
     pub selected_face: Option<FaceId>,       //label tool: the face the user last picked
     add_prev: Option<VertexId>,              //add tool's previous vertex: None = first-placement, Some = chaining
     move_drag: Option<MoveDrag>,             //move tool: Some only while a vertex drag is in progress
-    geometry_dirty: bool,                    //set whenever the geometry changed; drained by sync into the baked scene
-    scene: Arc<Scene>, //bruhl's baked runtime model, re-projected from the graph after every edit. Arc so the editor and the resident Bruhl share one copy
-    scene_index: SceneIndex, //spatial index over the baked scene (vertex/edge tags), rebuilt with it; cursor picking queries this
-    point_overrides: HashMap<u64, [f32; 4]>, //per-tag vertex colours (derived vertices), re-derived with the scene; pushed to MapMode::set_point_overrides
+    geometry_dirty: bool,                    //set whenever the geometry changed; drained by sync into the baked map
+    map: Arc<Map>, //bruhl's baked runtime model, re-projected from the graph after every edit; cursor picking queries it. Arc so the editor and the resident Bruhl share one copy
+    points: Vec<Point>, //the vertex sprites, re-derived with the map; pushed to Bruhl::set_points when the map changes
+    point_overrides: HashMap<u64, [f32; 4]>, //per-tag vertex colours (derived vertices), re-derived with the map; pushed to MapMode::set_point_overrides
 }
 
 impl Default for Editor {
@@ -85,12 +85,12 @@ impl Editor {
         Self::over(Graph::with_epsilon(epsilon))
     }
 
-    //construct an editor over a graph loaded from a project file (io::load rebuilds the graph's own vertex index), resetting tool/selection state and baking the initial scene
+    //construct an editor over a graph loaded from a project file (io::load rebuilds the graph's own vertex index), resetting tool/selection state and baking the initial map
     pub fn from_project(graph: Graph) -> Self {
         Self::over(graph)
     }
 
-    //shared constructor: bake the initial scene + index so picking and rendering work before the first edit
+    //shared constructor: bake the initial map so picking and rendering work before the first edit
     fn over(graph: Graph) -> Self {
         let mut ed = Self {
             graph,
@@ -100,8 +100,8 @@ impl Editor {
             add_prev: None,
             move_drag: None,
             geometry_dirty: true,
-            scene: Arc::new(Scene::new()),
-            scene_index: SceneIndex::default(),
+            map: Arc::new(Map::default()),
+            points: Vec::new(),
             point_overrides: HashMap::new(),
         };
         ed.sync();
@@ -112,49 +112,50 @@ impl Editor {
         self.add_prev
     }
 
-    //re-bake the graph into the runtime scene and its spatial index, if an edit changed the geometry. called at the end of every edit, so the scene the renderer and cursor picking read is always current
+    //re-bake the graph into a new runtime map, if an edit changed the geometry. called at the end of every edit, so the map the renderer and cursor picking read is always current
     fn sync(&mut self) {
         if !std::mem::take(&mut self.geometry_dirty) {
             return;
         }
-        self.point_overrides = project(&self.graph, Arc::make_mut(&mut self.scene));
-        self.scene_index = SceneIndex::build(&self.scene);
+        let projected = project(&self.graph);
+        self.map = Arc::new(projected.map);
+        self.points = projected.points;
+        self.point_overrides = projected.point_overrides;
     }
 
-    //the baked runtime scene, cloned cheaply for the per-frame render callback
-    pub fn scene(&self) -> Arc<Scene> {
-        self.scene.clone()
+    //the baked runtime map, cloned cheaply for the per-frame render callback
+    pub fn map(&self) -> Arc<Map> {
+        self.map.clone()
     }
 
-    //per-tag vertex colour overrides for the current scene; pushed to the MapMode alongside the scene
+    //the vertex sprites for the current map
+    pub fn points(&self) -> &[Point] {
+        &self.points
+    }
+
+    //per-tag vertex colour overrides for the current map; pushed to the MapMode alongside the map
     pub fn point_overrides(&self) -> HashMap<u64, [f32; 4]> {
         self.point_overrides.clone()
     }
 
-    //map a baked feature tag back to the graph id it was projected from
-    fn vertex_from_tag(tag: u64) -> VertexId {
-        VertexId::from(KeyData::from_ffi(tag))
-    }
-
-    //resolve what the cursor at point snaps to, vertex > edge > empty, querying the baked spatial index and mapping tags back to graph ids. the snap *policy* (priority, the move-tool exclusions below) is the editor's; the geometry is bruhl's
+    //resolve what the cursor at point snaps to, vertex > edge > empty, querying the baked map and mapping its ids back to graph ids through their tags. the snap *policy* (priority, the move-tool exclusions below) is the editor's; the geometry is bruhl's
     pub fn resolve_snap(&self, point: DVec3, snap_radius: f64) -> SnapTarget {
         if let Some(v) = self.pick_vertex(point, snap_radius) {
             return SnapTarget::Vertex(v);
         }
-        if let Some((tag, on_arc)) = self.scene_index.nearest_edge(point, snap_radius) {
+        if let Some((edge, on_arc)) = self.map.nearest_edge(point, snap_radius) {
             return SnapTarget::Edge {
-                id: EdgeId::from(KeyData::from_ffi(tag)),
+                id: EdgeId::from(KeyData::from_ffi(self.map.edge_tag(edge))),
                 point: on_arc,
             };
         }
         SnapTarget::Empty(point)
     }
 
-    //nearest vertex within snap_radius of point, via the baked index
+    //nearest vertex within snap_radius of point, via the baked map
     fn pick_vertex(&self, point: DVec3, snap_radius: f64) -> Option<VertexId> {
-        self.scene_index
-            .nearest_vertex(point, snap_radius)
-            .map(|(tag, _)| Self::vertex_from_tag(tag))
+        let (vertex, _) = self.map.nearest_vertex(point, snap_radius)?;
+        Some(VertexId::from(KeyData::from_ffi(self.map.vertex_tag(vertex))))
     }
 
     //switch tools. leaving Add ends any in-progress chain; leaving Move cancels any in-progress drag
@@ -174,7 +175,7 @@ impl Editor {
         self.move_drag = None;
     }
 
-    //a left-click resolved to a snap target, dispatched by the active tool, then the scene is re-baked if the edit changed the geometry
+    //a left-click resolved to a snap target, dispatched by the active tool, then the map is re-baked if the edit changed the geometry
     pub fn on_click(&mut self, snap: SnapTarget) {
         match self.tool {
             Tool::Add => self.add_click(snap),
@@ -185,7 +186,7 @@ impl Editor {
         self.sync();
     }
 
-    //label tool: pick the face under the cursor through the baked topology (bruhl's polyarea_at, the same membership test the highlight uses). snapping is disabled for this tool, so the target is the raw sphere point. the Vertex/Edge arms are defensive and use the snapped position
+    //label tool: pick the face under the cursor through the baked map (bruhl's area_at, the same membership test the highlight uses). snapping is disabled for this tool, so the target is the raw sphere point. the Vertex/Edge arms are defensive and use the snapped position
     fn label_click(&mut self, snap: SnapTarget) {
         let p = match snap {
             SnapTarget::Empty(p) => p,
@@ -193,12 +194,12 @@ impl Editor {
             SnapTarget::Vertex(v) => self.graph.vertex_position(v),
         };
         self.selected_face = self
-            .scene
-            .polyarea_at(p, self.graph.probe_offset())
-            .map(|tag| FaceId::from(KeyData::from_ffi(tag)));
+            .map
+            .area_at(p, self.graph.probe_offset())
+            .map(|area| FaceId::from(KeyData::from_ffi(self.map.area_tag(area))));
     }
 
-    //per-tag face colour overrides pushed to the MapMode: the picked face tinted, every other polyarea left at the MapMode's transparent default. empty with no pick (a stale tag simply matches no baked face)
+    //per-tag face colour overrides pushed to the MapMode: the picked face tinted, every other area left at the MapMode's transparent default. empty with no pick (a stale tag simply matches no baked face)
     pub fn face_overrides(&self) -> HashMap<u64, [f32; 4]> {
         self.selected_face
             .map(|f| HashMap::from([(f.data().as_ffi(), FACE_HIGHLIGHT_COLOR)]))
@@ -442,7 +443,7 @@ impl Editor {
         })
     }
 
-    //commit the drag on release, then re-bake the scene
+    //commit the drag on release, then re-bake the map
     pub fn commit_move(&mut self, snap: SnapTarget, snap_radius: f64) {
         self.commit_move_impl(snap, snap_radius);
         self.sync();
@@ -514,7 +515,7 @@ impl Editor {
         self.selected_face = None; //face ids bordering the edit are regenerated
     }
 
-    //drain the graph's pending change set, marking geometry dirty if anything changed (sync re-bakes the whole scene + index, so no per-edge index bookkeeping is needed here). the graph keeps its own vertex index in sync internally
+    //drain the graph's pending change set, marking geometry dirty if anything changed (sync re-bakes the whole map, so no per-edge index bookkeeping is needed here). the graph keeps its own vertex index in sync internally
     fn apply_change(&mut self) {
         let change = self.graph.take_change();
         if change.vertices_added.is_empty() && change.vertices_removed.is_empty() && change.edges_added.is_empty() && change.edges_removed.is_empty()
@@ -554,9 +555,9 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::topo::graph::VertexKind;
-    use bruhl::lat_lon_to_unit;
+    use bruhl::geo::lat_lon_to_unit;
 
-    //helper: resolve a click at a sphere point through the editor's baked spatial index (kept current by every edit)
+    //helper: resolve a click at a sphere point through the editor's baked map (kept current by every edit)
     fn snap_at(ed: &Editor, p: DVec3) -> SnapTarget {
         ed.resolve_snap(p, 0.04)
     }
@@ -916,11 +917,7 @@ mod tests {
         ed.commit_move(SnapTarget::Empty(dest), 0.04);
         assert_eq!(ed.graph.vertices.len(), 7, "p, q, n0, n1, moved target, and two crossings");
         assert_eq!(ed.graph.edges.len(), 7, "p-q split into three plus two arms split into two each");
-        assert_eq!(
-            ed.scene().topo_edges().len(),
-            ed.graph.edges.len(),
-            "the baked topology matches the live edge set"
-        );
+        assert_eq!(ed.map().edges().len(), ed.graph.edges.len(), "the baked map matches the live edge set");
     }
 
     #[test]

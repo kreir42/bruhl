@@ -5,7 +5,7 @@
 use super::export::{CommonExportOptions, project_deg, round_coord, shoelace};
 use crate::topo::graph::{FaceId, Graph, HalfEdgeId, LabelId, VertexId};
 use anyhow::Context;
-use bruhl::arc_densify;
+use bruhl::geo::arc_densify;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -432,7 +432,7 @@ fn border_junctions(graph: &Graph) -> HashSet<VertexId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bruhl::lat_lon_to_unit;
+    use bruhl::geo::lat_lon_to_unit;
     use glam::DVec3;
     use std::f64::consts::PI;
 

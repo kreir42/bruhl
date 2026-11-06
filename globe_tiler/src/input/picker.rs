@@ -1,7 +1,7 @@
 use crate::topo::graph::{EdgeId, VertexId};
 use glam::DVec3;
 
-//what the cursor is snapped to on the sphere, with priority vertex > edge > empty. resolution lives on the Editor (Editor::resolve_snap), which queries bruhl's baked SceneIndex and applies the snap policy
+//what the cursor is snapped to on the sphere, with priority vertex > edge > empty. resolution lives on the Editor (Editor::resolve_snap), which queries bruhl's baked Map and applies the snap policy
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SnapTarget {
     Vertex(VertexId),

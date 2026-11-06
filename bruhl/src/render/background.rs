@@ -1,5 +1,5 @@
 use super::globe::LIMB_VERTEX_COUNT;
-use crate::map::CameraFrame;
+use crate::render::renderer::CameraFrame;
 use bytemuck::{Pod, Zeroable};
 use std::{
     collections::HashMap,

@@ -1,6 +1,8 @@
 use crate::{
-    map::CameraFrame,
-    render::flat::{Projection, ProjectionParams, View},
+    render::{
+        flat::{Projection, ProjectionParams, View},
+        renderer::CameraFrame,
+    },
     sphere::primitives::lat_lon_to_unit,
 };
 use bytemuck::{Pod, Zeroable};

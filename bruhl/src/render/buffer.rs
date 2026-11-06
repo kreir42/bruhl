@@ -1,6 +1,6 @@
 use bytemuck::Pod;
 
-const MIN_BYTES: u64 = 256; //a floor so a buffer is never zero-sized and tiny scenes don't churn the allocator
+const MIN_BYTES: u64 = 256; //a floor so a buffer is never zero-sized and tiny maps don't churn the allocator
 pub(crate) const DYNAMIC_BUFFER_GROWTH_FACTOR: f64 = 1.5; //headroom for per-frame data whose size jitters
 
 //a wgpu buffer that resizes to fit its uploads, like a GPU-side Vec. it never shrinks; on overflow it reallocates to needed*growth bytes. growth 1.0 grows to an exact fit (edits-only static geometry), DYNAMIC_BUFFER_GROWTH_FACTOR leaves headroom for per-frame data whose size jitters (the hover/ghost overlays). the buffer is bound by .buffer(), re-fetched after each upload

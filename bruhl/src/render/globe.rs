@@ -1,5 +1,5 @@
 use super::Camera;
-use crate::map::CameraFrame;
+use crate::render::renderer::CameraFrame;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
