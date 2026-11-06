@@ -198,7 +198,7 @@ fn area_at_by_scan(m: &Map, p: DVec3, offset: f64) -> Option<AreaId> {
         .iter()
         .enumerate()
         .map(|(a, _)| AreaId(a as u32))
-        .find(|&a| !m.areas()[a.index()].cycles.is_empty() && m.area_rings(a).all(|ring| point_in_spherical_polygon_eps(p, ring, offset)))
+        .find(|&a| m.area_rings(a).all(|ring| point_in_spherical_polygon_eps(p, ring, offset)))
 }
 
 //deterministic points spread over the whole sphere
@@ -406,6 +406,36 @@ fn area_at_on_an_edgeless_map_is_the_whole_sphere_area() {
     let m = build(&[], vec![], vec![area(vec![], 7)]);
     assert_eq!(tag_at(&m, DVec3::X), Some(7));
     assert_eq!(Map::default().area_at(DVec3::X, OFFSET), None, "no areas at all");
+}
+
+#[test]
+fn area_at_on_a_filament_only_map_is_the_whole_sphere_area() {
+    let chain = [lat_lon_to_unit(0.0, -0.2), lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.2)];
+    let there_and_back = cycle(&[(0, false), (1, false), (1, true), (0, true)]);
+    let m = build(&chain, vec![edge(0, 1, 300), edge(1, 2, 301)], vec![area(vec![there_and_back], 7)]);
+    assert!(m.areas()[0].cycles.is_empty());
+    for p in scattered_points(200) {
+        assert_eq!(tag_at(&m, p), Some(7), "at {p:?}");
+        assert_eq!(m.area_at(p, OFFSET), area_at_by_scan(&m, p, OFFSET), "at {p:?}");
+    }
+    assert_eq!(
+        tag_at(&m, chain[1]),
+        Some(7),
+        "the chain bounds nothing, so a point on it is still in the area"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "must be the only area")]
+fn build_asserts_a_cycle_less_area_is_alone() {
+    let (a, b, c) = (lat_lon_to_unit(0.1, -0.1), lat_lon_to_unit(0.1, 0.1), lat_lon_to_unit(-0.1, 0.0));
+    let triangle = cycle(&[(0, false), (1, false), (2, false)]);
+    build(
+        &[a, b, c],
+        vec![edge(0, 1, 300), edge(1, 2, 301), edge(2, 0, 302)],
+        vec![area(vec![], 1), area(vec![triangle], 2)],
+    );
 }
 
 #[test]
@@ -777,7 +807,9 @@ fn build_asserts_closed_cycles() {
 #[test]
 #[should_panic(expected = "duplicate area tag")]
 fn build_asserts_unique_tags() {
-    build(&[], vec![], vec![area(vec![], 1), area(vec![], 1)]);
+    let (mut vertices, mut edges) = (Vec::new(), Vec::new());
+    let sq = push_square(&mut vertices, &mut edges, 10.0, 0.0, 100);
+    build(&vertices, edges, vec![area(vec![inside(sq)], 1), area(vec![outside(sq)], 1)]);
 }
 
 #[cfg(debug_assertions)]

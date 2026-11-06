@@ -1190,4 +1190,17 @@ mod tests {
         ed.set_selected_face_label("   "); //trims to empty: clears the label
         assert_eq!(ed.selected_face_label(), None);
     }
+
+    #[test]
+    fn label_tool_picks_the_whole_sphere_face_around_a_dangling_chain() {
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        ed.on_click(snap_at(&ed, lat_lon_to_unit(0.0, 0.0)));
+        ed.on_click(snap_at(&ed, lat_lon_to_unit(0.2, 0.0)));
+        assert_eq!(ed.graph.edges.len(), 1);
+        ed.set_tool(Tool::Label);
+        ed.on_click(SnapTarget::Empty(lat_lon_to_unit(-0.5, 1.0)));
+        assert_eq!(ed.selected_face, ed.graph.faces.keys().next(), "the sphere's only face is picked");
+        assert!(ed.selected_face.is_some());
+    }
 }

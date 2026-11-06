@@ -19,12 +19,11 @@ pub(super) struct AreaIndex {
 }
 
 impl AreaIndex {
-    //has_boundary filters out areas with no stored cycles, which never match a query
-    pub(super) fn build(bounds: &[AreaBounds], has_boundary: impl Fn(usize) -> bool) -> Self {
+    pub(super) fn build(bounds: &[AreaBounds]) -> Self {
         let rows = ((bounds.len() as f64).sqrt().ceil() as usize).clamp(1, MAX_ROWS);
         let cols = 2 * rows;
         let is_bounded = |b: &AreaBounds| !b.outer && b.cap_radius + CAP_PAD_RAD < FRAC_PI_2;
-        let indexed = || bounds.iter().enumerate().filter(|&(a, b)| has_boundary(a) && is_bounded(b));
+        let indexed = || bounds.iter().enumerate().filter(|&(_, b)| is_bounded(b));
         let mut cell_start = vec![0_u32; rows * cols + 1];
         for (_, b) in indexed() {
             for_each_cell(b, rows, cols, |cell| cell_start[cell + 1] += 1);
@@ -48,7 +47,7 @@ impl AreaIndex {
             unbounded: bounds
                 .iter()
                 .enumerate()
-                .filter(|&(a, b)| has_boundary(a) && !is_bounded(b))
+                .filter(|&(_, b)| !is_bounded(b))
                 .map(|(a, _)| AreaId(a as u32))
                 .collect(),
             caps: bounds.iter().map(|b| (b.cap_center, (b.cap_radius + CAP_PAD_RAD).cos())).collect(),

@@ -150,6 +150,11 @@ impl MapBuilder {
         for area in &mut areas {
             area.cycles.retain(|c| !cycle_is_filament(c));
         }
+        //an area bounded by nothing covers the whole sphere, leaving no room for another
+        debug_assert!(
+            areas.len() == 1 || areas.iter().all(|a| !a.cycles.is_empty()),
+            "MapBuilder::build: an area with no enclosing cycle must be the only area"
+        );
         let borders = borders(&vertices, &edges, &sides);
         let (neighbors, neighbor_spans) = neighbor_table(&borders, areas.len());
         let rings = Rings::build(&edges, &vertices, &areas);
@@ -357,16 +362,10 @@ impl Map {
         self.rings.of_area(a.index()).map(|ring| self.rings.ring_points(ring))
     }
 
-    //the area containing p, or None if p lies on a boundary or in no area. a point is inside iff inside every cycle. offset is the embedder's probe nudge off a boundary edge. allocates nothing once the index is built
+    //the area containing p, or None if p lies on a boundary or in no area. a point is inside iff inside every stored cycle, so an area with no stored cycles (an edgeless map, or only dangling chains) contains every point, including those on the chains. offset is the embedder's probe nudge off a boundary edge. allocates nothing once the index is built
     pub fn area_at(&self, p: DVec3, offset: f64) -> Option<AreaId> {
         debug_assert!(is_unit(p), "Map::area_at: {p:?} is not a unit vector");
-        if self.edges.is_empty() {
-            //an edgeless map is one whole-sphere area
-            return (!self.areas.is_empty()).then_some(AreaId(0));
-        }
-        let index = self
-            .area_index
-            .get_or_init(|| AreaIndex::build(&self.bounds, |a| !self.areas[a].cycles.is_empty()));
+        let index = self.area_index.get_or_init(|| AreaIndex::build(&self.bounds));
         let (near, unbounded) = index.candidates(p);
         //the lowest id wins, should a malformed map overlap two areas
         let hit = near.iter().copied().find(|&a| index.in_cap(a, p) && self.area_contains(a, p, offset));
