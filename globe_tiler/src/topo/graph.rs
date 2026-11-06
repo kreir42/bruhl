@@ -702,7 +702,7 @@ impl Graph {
         edges
     }
 
-    //brute-force nearest edge within snap_radius of point, with the exact nearest point on its arc. used only mid-edit, where the baked scene index is stale (one query per commit). cursor picking goes through bruhl's SceneIndex; TODO
+    //brute-force nearest edge within snap_radius of point, with the exact nearest point on its arc. used only mid-edit, where the baked map is stale (one query per commit). cursor picking goes through bruhl's Map; TODO
     pub fn pick_edge(&self, point: DVec3, snap_radius: f64) -> Option<(EdgeId, DVec3)> {
         let mut best: Option<(EdgeId, DVec3, f64)> = None;
         for e in self.edges.keys() {
