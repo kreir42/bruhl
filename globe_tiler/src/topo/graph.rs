@@ -237,6 +237,14 @@ impl Graph {
         v
     }
 
+    //add an isolated regular vertex at pos, refusing a position that breaks the minimum feature size
+    pub fn try_add_vertex(&mut self, pos: DVec3) -> Result<VertexId, TopoError> {
+        if !self.pos_clears_features(pos, &[], &[]) {
+            return Err(TopoError::FeatureTooSmall);
+        }
+        Ok(self.add_vertex(pos))
+    }
+
     //remove an isolated vertex, refuses if any edge is still incident
     pub fn remove_vertex(&mut self, v: VertexId) -> Result<(), TopoError> {
         if !self.vertices.contains_key(v) {
@@ -776,21 +784,15 @@ impl Graph {
         }
         let old_pos = self.vertex_position(v);
         let incident = self.incident_edges(v);
-        let eps = self.epsilon;
         //no incident edge may become antipodal at the new position
         for &n in &neighbors {
             if antipodal(pos, self.vertex_position(n), ANTIPODAL_EPS) {
                 return false;
             }
         }
-        //pos must clear every other vertex by more than epsilon (V-V min feature size)
-        for w in self.vertex_index().candidates_in_cap(pos, eps) {
-            if w == v {
-                continue;
-            }
-            if spherical_distance(pos, self.vertex_position(w)) <= eps {
-                return false;
-            }
+        //pos must clear every other vertex and every non-incident edge by more than epsilon
+        if !self.pos_clears_features(pos, &[v], &incident) {
+            return false;
         }
         //no incident edge may cross another edge at the new position
         for &e in &incident {
@@ -799,10 +801,6 @@ impl Graph {
             if self.arc_has_crossing(pos, np, &[v, n], &[e]) {
                 return false;
             }
-        }
-        //pos must clear every non-incident edge by more than epsilon (V-E min feature size)
-        if self.pos_within_eps_of_any_edge(pos, &incident) {
-            return false;
         }
         //nothing may be swept over as v moves: a feature passing from one side of an incident edge to the other silently changes which face contains it, yet the fan-order and final-position checks above never see it. the region edge (v, n) sweeps as v travels old_pos->pos is the spherical triangle (old_pos, pos, n); reject the fast path if any feature lies inside it. neighbors are excluded because their relation to v is already governed by the fan-order checks below; TODO? not all features would change faces, exclude degree<3 vertices?
         let swept_excl: Vec<VertexId> = neighbors.iter().copied().chain([v]).collect();
@@ -866,6 +864,17 @@ impl Graph {
             let (o0, o1) = self.edge_vertices(e);
             point_on_arc(pos, self.vertex_position(o0), self.vertex_position(o1), eps)
         })
+    }
+
+    //return whether a vertex at pos would satisfy the minimum feature size: more than epsilon from every vertex outside exclude_v (V-V) and every edge outside exclude_e (V-E)
+    pub fn pos_clears_features(&self, pos: DVec3, exclude_v: &[VertexId], exclude_e: &[EdgeId]) -> bool {
+        let eps = self.epsilon;
+        let vertex_too_close = self
+            .vertex_index()
+            .candidates_in_cap(pos, eps)
+            .into_iter()
+            .any(|w| !exclude_v.contains(&w) && spherical_distance(pos, self.vertex_position(w)) <= eps);
+        !vertex_too_close && !self.pos_within_eps_of_any_edge(pos, exclude_e)
     }
 
     //return true if some vertex outside "exclude" lies strictly inside the spherical triangle a-b-c (a feature swept over would silently change faces)

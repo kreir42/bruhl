@@ -661,7 +661,7 @@ impl eframe::App for GlobeTilerApp {
                 Some(SnapTarget::Edge { id, .. }) => (None, Some(id)),
                 _ => (None, None),
             };
-            //ghost geometry plus its validity, so refused edits render red. for Add the whole click stands or falls together; for Move each reconnection is judged on its own
+            //ghost geometry plus its validity, so refused edits render red. for Add the whole click stands or falls together; for Move each reconnection shows its own verdict, and any refusal refuses the whole release
             let (ghost_vertex, ghost_arcs) = match snap {
                 Some(s) if tool == Tool::Add => self.editor.preview(s).map_or((None, Vec::new()), |p| {
                     (

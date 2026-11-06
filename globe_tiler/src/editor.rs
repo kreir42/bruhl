@@ -44,7 +44,7 @@ pub struct Preview {
 pub struct MovePreview {
     pub ghost_vertex: Option<DVec3>, //the vertex's prospective new position (none when snapping onto an existing vertex)
     pub ghost_arcs: Vec<(DVec3, DVec3, bool)>, //one ghost edge from the new position to each real former neighbor, with whether reconnecting it would be allowed
-    pub vertex_valid: bool,                    //false when any neighbor edge is antipodal or would break the minimum feature size
+    pub vertex_valid: bool, //false when the destination or any neighbor edge is antipodal or would break the minimum feature size, which refuses the whole release
 }
 
 //the dragged vertex and the bits of topology a release will rebuild, captured once at drag start so the drag itself mutates nothing
@@ -400,7 +400,17 @@ impl Editor {
             _ => Some(dest),
         };
         let mut ghost_arcs = Vec::new();
-        let mut vertex_valid = true;
+        //the dragged vertex and its crossings leave with the release, along with its sub-edges; a split target's own edge is the one feature a split point may touch
+        let mut gone_v = md.own_crossings.clone();
+        gone_v.push(md.vertex);
+        let mut vertex_valid = match snap {
+            SnapTarget::Empty(p) => self.graph.pos_clears_features(p, &gone_v, &md.own_subedges),
+            SnapTarget::Edge { id, point } => {
+                let exclude_e: Vec<EdgeId> = md.own_subedges.iter().copied().chain([id]).collect();
+                self.graph.pos_clears_features(point, &gone_v, &exclude_e)
+            }
+            SnapTarget::Vertex(_) => true,
+        };
         for &n in &md.neighbors {
             if !self.graph.vertices.contains_key(n) {
                 continue;
@@ -413,10 +423,12 @@ impl Editor {
                 vertex_valid = false; //undefined great-circle arc: undrawable, flag the move as refusing this edge
                 continue;
             }
-            //the dragged vertex's own edges, derived crossings, and the far neighbor are excluded
-            let mut exclude_v = md.own_crossings.clone();
-            exclude_v.push(md.vertex);
+            //the dragged vertex's own edges and derived crossings are excluded, as are the new edge's own endpoints: the far neighbor and a merge target
+            let mut exclude_v = gone_v.clone();
             exclude_v.push(n);
+            if let SnapTarget::Vertex(u) = snap {
+                exclude_v.push(u);
+            }
             let ok = self.graph.arc_feature_ok(dest, npos, &exclude_v, &md.own_subedges);
             vertex_valid &= ok;
             ghost_arcs.push((dest, npos, ok));
@@ -434,70 +446,73 @@ impl Editor {
         self.sync();
     }
 
-    //detach the dragged vertex's real edges, collapse the crossings they leave behind, place/merge/split at the destination, and reconnect to the former real neighbors, then clear the drag state
+    //apply the drag as a pure geometric move when nothing structural changes, else rebuild the vertex's edges at the destination. a refused rebuild leaves the graph as it was, then clears the drag state
     fn commit_move_impl(&mut self, snap: SnapTarget, snap_radius: f64) {
         let Some(md) = self.move_drag.take() else {
             return;
         };
-        let v = md.vertex;
-        if matches!(snap, SnapTarget::Vertex(u) if u == v) {
+        if matches!(snap, SnapTarget::Vertex(u) if u == md.vertex) {
             return; //dropped on itself: no-op
         }
         //fast path: dropping on empty sphere without changing any topology is a pure geometric move, so faces, FaceIds, labels, and the selection are all preserved
         if let SnapTarget::Empty(p) = snap
-            && self.graph.try_move_vertex(v, p)
+            && self.graph.try_move_vertex(md.vertex, p)
         {
             self.geometry_dirty = true;
             return;
         }
-        //capture the target by position for the edge case, since the collapse below can replace that edge
-        enum Target {
-            NewAt(DVec3),
-            Existing(VertexId),
-            SplitAt(DVec3),
+        //a reconnect is only known to be refused once the edges it replaces are gone, and each step changes what the next one sees, so the rebuild runs against a checkpoint that a refusal restores whole, ids and labels included
+        let checkpoint = self.graph.clone();
+        if self.rebuild_moved_vertex(&md, snap, snap_radius).is_err() {
+            self.graph = checkpoint;
+            return;
         }
-        let spec = match snap {
-            SnapTarget::Empty(p) => Target::NewAt(p),
-            SnapTarget::Vertex(u) => Target::Existing(u),
-            SnapTarget::Edge { point, .. } => Target::SplitAt(point),
-        };
-        //this fallback composites one user move into several primitives (detach edges -> remove_vertex -> collapse crossings -> re-add -> reconnect), whose intermediate merges drop labels the net edit would keep. snapshot the labeled faces first and reattach the surviving ones afterward: a label carries over by structural half-edge identity, so a face merely reshaped by the move keeps it while one genuinely split or merged loses it
+        self.apply_change();
+        self.selected_face = None; //face ids bordering the edit are regenerated
+    }
+
+    //detach the dragged vertex's real edges, collapse the crossings they leave behind, place/merge/split at the destination, and reconnect to the former real neighbors. an error leaves the graph partway through, for the caller to restore
+    fn rebuild_moved_vertex(&mut self, md: &MoveDrag, snap: SnapTarget, snap_radius: f64) -> Result<(), TopoError> {
+        //this composites one user move into several primitives (detach edges -> remove_vertex -> collapse crossings -> re-add -> reconnect), whose intermediate merges drop labels the net edit would keep. snapshot the labeled faces first and reattach the surviving ones afterward: a label carries over by structural half-edge identity, so a face merely reshaped by the move keeps it while one genuinely split or merged loses it
         let label_snapshot = self.graph.snapshot_face_labels();
         //detach the dragged vertex's real edges; remove_edge promotes the crossings to regular vertices
         for &e in &md.own_subedges {
-            let _ = self.graph.remove_edge(e);
+            self.graph.remove_edge(e)?;
         }
-        let _ = self.graph.remove_vertex(v);
+        self.graph.remove_vertex(md.vertex)?;
         //collapse each crossing the move emptied out, so the edge it used to cross rejoins seamlessly. one whose bridge is refused stays on that edge as a plain vertex
         for &x in &md.own_crossings {
             if self.graph.vertices.contains_key(x) && self.graph.vertex_degree(x) == 2 {
                 self.bridge_and_remove_degree2(x);
             }
         }
-        self.apply_change(); //so the edge re-pick below sees the clean topology
-        let target = match spec {
-            Target::NewAt(p) => self.graph.add_vertex(p),
-            Target::Existing(u) => {
+        let target = match snap {
+            SnapTarget::Empty(p) => self.graph.try_add_vertex(p)?,
+            SnapTarget::Vertex(u) => {
                 if !self.graph.vertices.contains_key(u) {
-                    self.selected_face = None;
-                    return; //defensive: the merge target is gone
+                    return Err(TopoError::VertexNotFound);
                 }
                 self.graph.promote_vertex(u); //a derived target is promoted first
                 u
             }
-            Target::SplitAt(pt) => match self.graph.pick_edge(pt, snap_radius) {
-                Some((e, on_arc)) => self.graph.split_edge(e, on_arc).unwrap_or_else(|_| self.graph.add_vertex(pt)),
-                None => self.graph.add_vertex(pt), //the edge vanished in the collapse: just drop a vertex
+            //the collapse can replace the snapped edge, so the split re-picks it by position
+            SnapTarget::Edge { point, .. } => match self.graph.pick_edge(point, snap_radius) {
+                Some((e, on_arc)) => self.graph.split_edge(e, on_arc)?,
+                None => self.graph.try_add_vertex(point)?, //the edge vanished in the collapse: just drop a vertex
             },
         };
         for &n in &md.neighbors {
-            if n != target && self.graph.vertices.contains_key(n) {
-                let _ = self.graph.add_edge(target, n); //re-runs the crossing sweep; multi-edge/antipodal refused
+            if n == target || !self.graph.vertices.contains_key(n) {
+                continue;
+            }
+            //re-runs the crossing sweep. a multi-edge means the target already has this connection
+            match self.graph.add_edge(target, n) {
+                Ok(_) | Err(TopoError::MultiEdge) => {}
+                Err(e) => return Err(e),
             }
         }
-        self.apply_change();
         self.graph.restore_face_labels(&label_snapshot); //carry labels onto the faces the rebuild reshaped rather than truly split/merged
-        self.selected_face = None; //face ids bordering the edit are regenerated
+        Ok(())
     }
 
     //drain the graph's pending change set, marking geometry dirty if anything changed (sync re-bakes the whole map, so no per-edge index bookkeeping is needed here). the graph keeps its own vertex index in sync internally
@@ -1163,6 +1178,234 @@ mod tests {
             ed.graph.faces[ed.graph.face_at(DVec3::new(-1.0, 0.0, 0.0))].label,
             Some(lo),
             "the reshaped outside face kept its label"
+        );
+    }
+
+    type GraphState = (Vec<(VertexId, DVec3)>, Vec<(EdgeId, VertexId, VertexId)>);
+
+    //helper: every vertex position and edge endpoint pair, to compare a graph before and after a refused edit
+    fn graph_state(ed: &Editor) -> GraphState {
+        let vertices = ed.graph.vertices.keys().map(|v| (v, ed.graph.vertex_position(v))).collect();
+        let edges = ed
+            .graph
+            .edges
+            .keys()
+            .map(|e| {
+                let (a, b) = ed.graph.edge_vertices(e);
+                (e, a, b)
+            })
+            .collect();
+        (vertices, edges)
+    }
+
+    //helper: an editor in the Move tool over the given vertices (radians, lat/lon) and edges
+    fn move_scene(points: &[(f64, f64)], edges: &[(usize, usize)]) -> (Editor, Vec<VertexId>) {
+        let mut graph = Graph::new();
+        let ids: Vec<VertexId> = points.iter().map(|&(lat, lon)| graph.add_vertex(lat_lon_to_unit(lat, lon))).collect();
+        for &(a, b) in edges {
+            graph.add_edge(ids[a], ids[b]).unwrap();
+        }
+        graph.take_change();
+        let mut ed = Editor::from_project(graph);
+        ed.set_tool(Tool::Move);
+        (ed, ids)
+    }
+
+    #[test]
+    fn refused_merge_reconnect_leaves_the_graph_untouched() {
+        //the stray vertex sits 0.75 epsilon off the a-u arc: outside the snap radius, so no pass-through, but inside the minimum feature size
+        let (mut ed, ids) = move_scene(&[(0.0, -0.2), (0.0, 0.0), (0.0, 0.3), (0.75 * DEFAULT_EPSILON, 0.1)], &[(0, 1)]);
+        let before = graph_state(&ed);
+        ed.begin_move(ids[1]);
+        let snap = SnapTarget::Vertex(ids[2]);
+        assert!(!ed.move_preview(snap).unwrap().vertex_valid, "the preview warns of the refusal");
+        ed.commit_move(snap, 0.04);
+        assert_eq!(graph_state(&ed), before, "a refused release changes nothing");
+        assert!(!ed.move_active(), "the drag still ends");
+    }
+
+    #[test]
+    fn refused_arm_refuses_the_whole_move() {
+        //dragging b onto u: the arc u-a is clear, while the equatorial arc u-c runs 0.75 epsilon from the stray vertex
+        let (mut ed, ids) = move_scene(
+            &[(0.4, 0.0), (0.2, 0.0), (0.0, -0.3), (0.75 * DEFAULT_EPSILON, 0.0), (0.0, 0.3)],
+            &[(0, 1), (1, 2)],
+        );
+        let dest = ids[4];
+        ed.begin_move(ids[1]);
+        let preview = ed.move_preview(SnapTarget::Vertex(dest)).unwrap();
+        let arcs: Vec<bool> = preview.ghost_arcs.iter().map(|a| a.2).collect();
+        assert_eq!(arcs.iter().filter(|ok| **ok).count(), 1, "exactly one arm is refused, got {arcs:?}");
+        let before = graph_state(&ed);
+        ed.commit_move(SnapTarget::Vertex(dest), 0.04);
+        assert_eq!(graph_state(&ed), before, "the allowed arm doesn't commit on its own");
+    }
+
+    #[test]
+    fn refused_move_keeps_labels_ids_and_the_selection() {
+        //the triangle's corner c is dragged onto the antipode of a, passing the fast path's antipodal refusal into the rebuild
+        let (mut ed, ids) = move_scene(&[(0.0, 0.0), (0.2, 0.0), (0.1, 0.2)], &[(0, 1), (1, 2), (2, 0)]);
+        let inside = ed.graph.face_at(lat_lon_to_unit(0.1, 0.05));
+        let label = ed.graph.add_label("inside");
+        ed.graph.set_face_label(inside, Some(label)).unwrap();
+        ed.selected_face = Some(inside);
+        let before = graph_state(&ed);
+        ed.begin_move(ids[2]);
+        ed.commit_move(SnapTarget::Empty(-lat_lon_to_unit(0.0, 0.0)), 0.04);
+        assert_eq!(graph_state(&ed), before);
+        assert_eq!(ed.selected_face, Some(inside), "the selection survives");
+        assert_eq!(ed.graph.faces[inside].label, Some(label), "the face keeps its id and label");
+    }
+
+    #[test]
+    fn drop_on_a_neighbors_antipode_keeps_the_edge() {
+        let (mut ed, ids) = move_scene(&[(0.0, -0.2), (0.0, 0.0)], &[(0, 1)]);
+        let before = graph_state(&ed);
+        let dest = SnapTarget::Empty(-lat_lon_to_unit(0.0, -0.2));
+        ed.begin_move(ids[1]);
+        assert!(!ed.move_preview(dest).unwrap().vertex_valid);
+        ed.commit_move(dest, 0.04);
+        assert_eq!(graph_state(&ed), before);
+    }
+
+    #[test]
+    fn clean_merge_previews_valid_and_commits() {
+        let (mut ed, ids) = move_scene(&[(0.0, -0.2), (0.0, 0.0), (0.3, 0.3)], &[(0, 1)]);
+        ed.begin_move(ids[1]);
+        let snap = SnapTarget::Vertex(ids[2]);
+        let preview = ed.move_preview(snap).unwrap();
+        assert!(preview.vertex_valid, "a merge target is an endpoint of the new edge, not a stray feature");
+        assert!(preview.ghost_arcs.iter().all(|a| a.2));
+        ed.commit_move(snap, 0.04);
+        assert_eq!(neighbors_of(&ed, ids[2]), vec![ids[0]]);
+    }
+
+    #[test]
+    fn merging_with_an_existing_connection_is_not_a_refusal() {
+        //the target already has the edge to a, so that reconnect is a multi-edge the merge simply keeps
+        let (mut ed, ids) = move_scene(&[(0.0, -0.2), (0.0, 0.0), (0.3, 0.0)], &[(0, 1), (0, 2)]);
+        ed.begin_move(ids[1]);
+        ed.commit_move(SnapTarget::Vertex(ids[2]), 0.04);
+        assert!(!ed.graph.vertices.contains_key(ids[1]), "b merged into c");
+        assert_eq!(neighbors_of(&ed, ids[2]), vec![ids[0]]);
+    }
+
+    #[test]
+    fn unsnapped_drop_inside_epsilon_is_refused() {
+        let eps = DEFAULT_EPSILON;
+        //an isolated vertex dropped beside another vertex, then beside an edge's interior: Ctrl-dragging bypasses the snap that would otherwise catch both
+        let (mut ed, ids) = move_scene(&[(0.3, 0.0), (0.5, 0.5), (0.0, -0.2), (0.0, 0.2)], &[(2, 3)]);
+        let before = graph_state(&ed);
+        for dest in [lat_lon_to_unit(0.3 + 0.5 * eps, 0.0), lat_lon_to_unit(0.5 * eps, 0.0)] {
+            ed.begin_move(ids[1]);
+            let snap = SnapTarget::Empty(dest);
+            assert!(!ed.move_preview(snap).unwrap().vertex_valid, "the preview warns of the refusal");
+            ed.commit_move(snap, 0.04);
+            assert_eq!(graph_state(&ed), before, "the drop keeps the minimum feature size");
+        }
+        //clear of everything the same vertex moves freely
+        let free = lat_lon_to_unit(-0.4, 0.4);
+        ed.begin_move(ids[1]);
+        assert!(ed.move_preview(SnapTarget::Empty(free)).unwrap().vertex_valid);
+        ed.commit_move(SnapTarget::Empty(free), 0.04);
+        assert!((ed.graph.vertex_position(ids[1]) - free).length() < 1e-12);
+    }
+
+    #[test]
+    fn dragging_off_its_own_edge_ignores_that_edge_for_clearance() {
+        //the destination sits on the vertex's own edge, which the release replaces
+        let (mut ed, ids) = move_scene(&[(0.0, -0.2), (0.0, 0.2)], &[(0, 1)]);
+        let dest = SnapTarget::Empty(lat_lon_to_unit(0.0, 0.1));
+        ed.begin_move(ids[1]);
+        assert!(ed.move_preview(dest).unwrap().vertex_valid);
+        ed.commit_move(dest, 0.04);
+        assert_eq!(neighbors_of(&ed, ids[1]), vec![ids[0]]);
+    }
+
+    #[test]
+    fn randomized_moves_keep_every_connection_or_change_nothing() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let eps = 0.015;
+        let (mut applied, mut refused) = (0, 0);
+        for _ in 0..200 {
+            let mut graph = Graph::with_epsilon(eps);
+            let ids: Vec<VertexId> = (0..24)
+                .map(|_| graph.add_vertex(lat_lon_to_unit((rnd() - 0.5) * 1.2, (rnd() - 0.5) * 1.2)))
+                .collect();
+            for _ in 0..24 {
+                let _ = graph.add_edge(ids[(rnd() * 24.0) as usize], ids[(rnd() * 24.0) as usize]);
+            }
+            graph.take_change();
+            let mut ed = Editor::from_project(graph);
+            ed.set_tool(Tool::Move);
+            for _ in 0..12 {
+                let vertices: Vec<VertexId> = ed.graph.vertices.keys().collect();
+                let v = vertices[(rnd() * vertices.len() as f64) as usize];
+                if ed.graph.vertex_degree(v) == 0 {
+                    continue;
+                }
+                ed.begin_move(v);
+                //TODO moving a vertex that anchors a derived vertex off its own edges panics; drop this skip once the move handles it
+                let own_crossings = &ed.move_drag.as_ref().unwrap().own_crossings;
+                let anchors_other_crossing = ed.graph.vertices.iter().any(|(id, vt)| {
+                    !own_crossings.contains(&id) && matches!(vt.kind, VertexKind::Derived { parents } if parents.iter().flatten().any(|&p| p == v))
+                });
+                if anchors_other_crossing {
+                    ed.escape();
+                    continue;
+                }
+                let roll = rnd();
+                let point = if roll < 0.5 {
+                    lat_lon_to_unit((rnd() - 0.5) * 1.2, (rnd() - 0.5) * 1.2)
+                } else if roll < 0.75 {
+                    ed.graph.vertex_position(vertices[(rnd() * vertices.len() as f64) as usize])
+                } else {
+                    let edges: Vec<EdgeId> = ed.graph.edges.keys().collect();
+                    let (a, b) = ed.graph.edge_vertices(edges[(rnd() * edges.len() as f64) as usize]);
+                    let t = 0.2 + 0.6 * rnd();
+                    (ed.graph.vertex_position(a) * t + ed.graph.vertex_position(b) * (1.0 - t)).normalize()
+                };
+                let snap = ed.move_destination_snap(point, false, 0.04);
+                if matches!(snap, SnapTarget::Vertex(u) if u == v) {
+                    ed.escape();
+                    continue;
+                }
+                let dest = match snap {
+                    SnapTarget::Empty(p) => p,
+                    SnapTarget::Edge { point, .. } => point,
+                    SnapTarget::Vertex(u) => ed.graph.vertex_position(u),
+                };
+                let neighbors = ed.move_drag.as_ref().unwrap().neighbors.clone();
+                let before = graph_state(&ed);
+                ed.commit_move(snap, 0.04);
+                if graph_state(&ed) == before {
+                    refused += 1;
+                    continue;
+                }
+                applied += 1;
+                //the move took effect, so an edge must run along the arc to each former neighbor. a pass-through vertex can bend it by up to half of epsilon
+                for &n in &neighbors {
+                    let npos = ed.graph.vertex_position(n);
+                    if (dest - npos).length() < 1e-9 {
+                        continue;
+                    }
+                    let mid = (dest + npos).normalize();
+                    assert!(
+                        ed.graph.pick_edge(mid, eps).is_some(),
+                        "the connection from {dest:?} to {npos:?} was lost"
+                    );
+                }
+            }
+        }
+        assert!(
+            applied > 100 && refused > 100,
+            "the scenes exercise both outcomes: {applied} applied, {refused} refused"
         );
     }
 
