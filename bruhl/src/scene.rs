@@ -4,7 +4,9 @@ use crate::{
         flat::{ProjectionParams, View},
         vertices::{VertexInstance, push_instances},
     },
-    sphere::primitives::{arc_is_well_defined, arc_lat_extremes, is_unit, nearest_point_on_arc, point_in_spherical_polygon_eps, spherical_distance},
+    sphere::primitives::{
+        arc_is_well_defined, arc_lat_extremes, is_unit, nearest_point_on_arc, point_in_spherical_polygon_eps, slerp, spherical_distance,
+    },
 };
 use glam::DVec3;
 use kiddo::{KdTree, SquaredEuclidean};
@@ -14,8 +16,8 @@ use std::{
 };
 
 const PLACEHOLDER_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.0]; //placeholder written into tessellated geometry; each MapView overwrites it before upload, so it never reaches the GPU
-const EDGE_LONG_ARC_RAD: f64 = 0.3; //arcs longer than this also index quarter points
 const EDGE_QUERY_MARGIN_RAD: f64 = 0.2; //edge candidate search radius beyond the snap radius
+const EDGE_SAMPLE_SPACING_RAD: f64 = 1.5 * EDGE_QUERY_MARGIN_RAD; //max arc length between an edge's index samples; under twice the margin, so every point on the arc is within the margin of a sample, with slack for rounding
 
 //instance flags consumed by faces.wgsl; must match the GLOBE_FULL/FLAT_FULL constants there
 const GLOBE_FULL: u32 = 1; //cap too large (or whole-sphere face): use the full silhouette disk on the globe
@@ -247,20 +249,17 @@ impl Scene {
                 flags |= GLOBE_FULL | FLAT_FULL; //whole-sphere polyarea: always inside, fill everywhere
             } else {
                 //a face whose interior is the "outer" side is not contained by the cap/bbox of its boundary vertices. detect it by testing the point farthest from the cap centre: if the face reaches its own antipode, no sub-hemisphere proxy bounds it, so fall back to the full-screen proxies
-                let antipode = -DVec3::new(cap_center[0] as f64, cap_center[1] as f64, cap_center[2] as f64).normalize(); //renormalized: the f32 cap centre is unit only to f32 precision
-                let outer = pa
-                    .cycles
-                    .iter()
-                    .all(|c| point_in_spherical_polygon_eps(antipode, &self.cycle_ring(c), offset));
+                let antipode = -cap_center;
+                let outer = rings.iter().all(|ring| point_in_spherical_polygon_eps(antipode, ring, offset));
                 if outer {
                     flags |= GLOBE_FULL | FLAT_FULL;
                 }
             }
             meta.push(FaceMeta {
                 tag: pa.tag,
-                cap_center,
-                cap_radius,
-                bbox,
+                cap_center: cap_center.as_vec3().to_array(),
+                cap_radius: cap_radius as f32,
+                bbox: bbox.map(|v| v as f32),
                 cycle_start,
                 cycle_count,
                 flags,
@@ -300,11 +299,11 @@ fn chord_sq_for_angle(angle: f64) -> f64 {
     2.0 - 2.0 * angle.cos()
 }
 
-//derive a face's render proxy bounds from its boundary cycles: the globe cap and the flat lon/lat bbox, plus flags for the cases the bounds can't capture, where the shader falls back to a full-screen proxy. coordinate convention matches lat_lon_to_unit. rings is one vertex ring per boundary cycle (consecutive vertices, wrapping, are great-circle arc edges)
-fn face_bounds(rings: &[Vec<DVec3>]) -> ([f32; 3], f32, [f32; 4], u32) {
+//derive a face's render proxy bounds (f64; bake_faces narrows them for the GPU) from its boundary cycles: the globe cap and the flat lon/lat bbox, plus flags for the cases the bounds can't capture, where the shader falls back to a full-screen proxy. coordinate convention matches lat_lon_to_unit. rings is one vertex ring per boundary cycle (consecutive vertices, wrapping, are great-circle arc edges)
+fn face_bounds(rings: &[Vec<DVec3>]) -> (DVec3, f64, [f64; 4], u32) {
     let verts: Vec<DVec3> = rings.iter().flatten().copied().collect();
     if verts.is_empty() {
-        return ([0.0, 0.0, 1.0], 0.0, [0.0; 4], GLOBE_FULL | FLAT_FULL);
+        return (DVec3::Z, 0.0, [0.0; 4], GLOBE_FULL | FLAT_FULL);
     }
     let mut flags = 0u32;
     //globe cap: centroid direction, radius = furthest boundary vertex
@@ -350,9 +349,7 @@ fn face_bounds(rings: &[Vec<DVec3>]) -> ([f32; 3], f32, [f32; 4], u32) {
     if lon_max - lon_min > PI {
         flags |= FLAT_FULL; //spans over half the globe in longitude (antimeridian/pole face): fill the whole map width/height
     }
-    let cap = [center.x as f32, center.y as f32, center.z as f32];
-    let bbox = [lon_min as f32, lon_max as f32, lat_min as f32, lat_max as f32];
-    (cap, cap_radius as f32, bbox, flags)
+    (center, cap_radius, [lon_min, lon_max, lat_min, lat_max], flags)
 }
 
 //k-d trees over a Scene's pickable features, keyed on the embedder's feature tags. rebuilt from a Scene whenever its revision changes (the embedder owns the rebuild). vertex picking runs over the Scene's points (which carry vertex tags); edge picking over the baked topology edges
@@ -379,13 +376,10 @@ impl SceneIndex {
         for te in &scene.topo_edges {
             let a = scene.vertices[te.v0 as usize];
             let b = scene.vertices[te.v1 as usize];
-            let mid = (a + b).normalize();
-            let mut pts = vec![mid];
-            if spherical_distance(a, b) > EDGE_LONG_ARC_RAD {
-                pts.push((a + mid).normalize());
-                pts.push((mid + b).normalize());
-            }
-            for s in pts {
+            //one sample at the centre of each of n equal sub-arcs, so a query within snap_radius of any point on the arc is within snap_radius + EDGE_QUERY_MARGIN_RAD of a sample
+            let n = (spherical_distance(a, b) / EDGE_SAMPLE_SPACING_RAD).ceil().max(1.0) as usize;
+            for i in 0..n {
+                let s = slerp(a, b, (i as f64 + 0.5) / n as f64);
                 edges.add(&[s.x, s.y, s.z], te.tag);
             }
             edge_geom.insert(te.tag, (a, b));
@@ -1103,7 +1097,7 @@ mod tests {
         assert!(idx.nearest_edge(deg(0.0, 3.5), r).is_none(), "too far past the endpoint");
     }
 
-    //arcs longer than EDGE_LONG_ARC_RAD also index their quarter points, so a query near the end of a long arc, far from its midpoint, still finds it
+    //long arcs are sampled densely, so a query near the end of a long arc, far from its midpoint, still finds it
     #[test]
     fn scene_index_finds_a_long_edge_away_from_its_midpoint() {
         let (a, b) = (deg(0.0, 0.0), deg(0.0, 57.0)); //~1 rad
@@ -1114,6 +1108,29 @@ mod tests {
         let (tag, np) = idx.nearest_edge(q, 0.02).expect("long edge found near its end");
         assert_eq!(tag, 7);
         assert!(spherical_distance(np, nearest_point_on_arc(q, a, b)) < 1e-12);
+    }
+
+    //a 120° edge had dead zones near its ends when only its midpoint and quarter points were indexed: a query just off the arc, 6° from an end, found nothing
+    #[test]
+    fn scene_index_finds_a_very_long_edge_near_its_ends() {
+        let (a, b) = (deg(0.0, -60.0), deg(0.0, 60.0));
+        let mut s = Scene::new();
+        s.set_topology(vec![a, b], vec![TopoEdge { v0: 0, v1: 1, tag: 9 }], vec![]);
+        let idx = SceneIndex::build(&s);
+        let snap = 0.5_f64.to_radians();
+        for q in [deg(0.2, 54.0), deg(-0.2, -54.0)] {
+            let (tag, _) = idx.nearest_edge(q, snap).expect("found 6° from an end");
+            assert_eq!(tag, 9);
+        }
+        //sweep the whole arc, including past both ends, just within the snap radius on either side
+        for i in -20..=1220 {
+            let lon = -61.0 + i as f64 * 0.1;
+            for lat in [-0.49, 0.49] {
+                let q = deg(lat, lon);
+                let want = spherical_distance(q, nearest_point_on_arc(q, a, b)) <= snap;
+                assert_eq!(idx.nearest_edge(q, snap).is_some(), want, "query at ({lat}°, {lon}°)");
+            }
+        }
     }
 
     #[cfg(debug_assertions)]

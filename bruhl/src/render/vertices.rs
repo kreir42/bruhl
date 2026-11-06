@@ -8,7 +8,7 @@ use crate::{
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 
-pub const VERTEX_COLOR: [f32; 4] = [0.92, 0.93, 0.97, 1.0]; //MapMode's default point colour
+pub(crate) const VERTEX_COLOR: [f32; 4] = [0.92, 0.93, 0.97, 1.0]; //MapMode's default point colour
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]

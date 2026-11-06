@@ -8,7 +8,7 @@ pub use map::{Bruhl, MapMode, MapView, Overlays};
 pub use pick::{Rect, SphereHit, cursor_to_surface, pixel_radius_to_rad};
 pub use render::{
     BackgroundFrame, Camera, Camera2D, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, OverlayArc, OverlayPoint, PITCH_LIMIT, Projection, ProjectionParams,
-    View, Viewport, mercator_max_lat, vertices::VERTEX_COLOR,
+    View, Viewport, mercator_max_lat,
 };
 pub use scene::{Point, PolyArea, Scene, SceneIndex, TopoEdge};
 pub use sphere::primitives::{
