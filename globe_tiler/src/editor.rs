@@ -1225,6 +1225,30 @@ mod tests {
     }
 
     #[test]
+    fn drop_leaving_an_edge_within_epsilon_of_a_vertex_is_refused() {
+        //the moved edge ends up 0.75 epsilon from the stray vertex: outside the snap radius, inside the minimum feature size
+        let (mut ed, ids) = move_scene(&[(0.0, -0.2), (0.0, 0.0), (0.75 * DEFAULT_EPSILON, 0.1)], &[(0, 1)]);
+        let before = graph_state(&ed);
+        let snap = SnapTarget::Empty(lat_lon_to_unit(0.0, 0.3));
+        ed.begin_move(ids[1]);
+        assert!(!ed.move_preview(snap).unwrap().vertex_valid, "the preview warns of the refusal");
+        ed.commit_move(snap, 0.04);
+        assert_eq!(graph_state(&ed), before, "a refused release changes nothing");
+    }
+
+    #[test]
+    fn drop_leaving_an_edge_within_snap_radius_of_a_vertex_routes_through_it() {
+        let (mut ed, ids) = move_scene(&[(0.0, -0.2), (0.0, 0.0), (0.25 * DEFAULT_EPSILON, 0.1)], &[(0, 1)]);
+        let snap = SnapTarget::Empty(lat_lon_to_unit(0.0, 0.3));
+        ed.begin_move(ids[1]);
+        assert!(ed.move_preview(snap).unwrap().vertex_valid, "a pass-through is allowed");
+        ed.commit_move(snap, 0.04);
+        assert_eq!(ed.graph.edges.len(), 2, "the edge is split at the stray vertex");
+        assert_eq!(neighbors_of(&ed, ids[2]).len(), 2, "the stray vertex joins the edge");
+        assert!(neighbors_of(&ed, ids[2]).contains(&ids[0]));
+    }
+
+    #[test]
     fn refused_arm_refuses_the_whole_move() {
         //dragging b onto u: the arc u-a is clear, while the equatorial arc u-c runs 0.75 epsilon from the stray vertex
         let (mut ed, ids) = move_scene(

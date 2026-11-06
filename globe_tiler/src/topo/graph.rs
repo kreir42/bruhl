@@ -771,7 +771,7 @@ impl Graph {
         (neighbors, subedges, crossings)
     }
 
-    //attempt a topology-preserving geometric move of regular vertex v to pos, returning true (and moving it) only when nothing structural changes. otherwise, nothing is mutated and the caller must rebuild. it is a pure geometric move iff none of v's edges cross another, pos lands on no other edge, no edge becomes antipodal, and the rotational order of edges is preserved at v and at each neighbor. faces, FaceIds, and labels are then untouched
+    //attempt a topology-preserving geometric move of regular vertex v to pos, returning true (and moving it) only when nothing structural changes. otherwise, nothing is mutated and the caller must rebuild. it is a pure geometric move iff none of v's edges cross another or pass within epsilon of another vertex, pos lands on no other edge, no edge becomes antipodal, and the rotational order of edges is preserved at v and at each neighbor. faces, FaceIds, and labels are then untouched
     pub fn try_move_vertex(&mut self, v: VertexId, pos: DVec3) -> bool {
         //only a regular vertex can be freely moved; a derived vertex's position is pinned by its anchors
         if !matches!(self.vertices.get(v).map(|vt| vt.kind), Some(VertexKind::Regular(_))) {
@@ -799,6 +799,10 @@ impl Graph {
             let n = self.edge_other_end(e, v);
             let np = self.vertex_position(n);
             if self.arc_has_crossing(pos, np, &[v, n], &[e]) {
+                return false;
+            }
+            //every other vertex must clear the moved edge by more than epsilon. one inside the snap radius belongs on the edge as a pass-through, which only the rebuild can weave
+            if self.any_vertex_on_arc_within_eps(pos, np, &HashSet::from([v, n])) {
                 return false;
             }
         }
@@ -1645,6 +1649,41 @@ mod tests {
             !g.try_move_vertex(v, target),
             "flipping the triangle across its base is not topology-neutral"
         );
+    }
+
+    #[test]
+    fn try_move_vertex_refuses_an_edge_passing_within_epsilon_of_a_vertex() {
+        let eps = DEFAULT_EPSILON;
+        //none of these strays is strictly inside a swept triangle: the first and third lie along a move with no swept area, the second is past the final edge, and the fourth is v's own neighbor, which the sweep test excludes
+        let cases = [
+            ("along the move", (0.0, -0.2), (0.75 * eps, 0.1), (0.0, 0.0), (0.0, 0.3), false),
+            ("past the sweep", (-0.2, 0.0), (0.0, -0.75 * eps), (0.2, 0.1), (0.2, 0.0), false),
+            ("inside the snap radius", (0.0, -0.2), (0.25 * eps, 0.1), (0.0, 0.0), (0.0, 0.3), false),
+            ("v's other neighbor", (0.0, -0.2), (0.75 * eps, 0.1), (0.2, 0.1), (0.0, 0.3), true),
+        ];
+        for (name, n, stray, v, dest, connect_stray) in cases {
+            let mut g = Graph::new();
+            let n = g.add_vertex(lat_lon_to_unit(n.0, n.1));
+            let stray = g.add_vertex(lat_lon_to_unit(stray.0, stray.1));
+            let v = g.add_vertex(lat_lon_to_unit(v.0, v.1));
+            g.add_edge(v, n).unwrap();
+            if connect_stray {
+                g.add_edge(v, stray).unwrap();
+            }
+            let before = g.vertex_position(v);
+            assert!(!g.try_move_vertex(v, lat_lon_to_unit(dest.0, dest.1)), "{name}");
+            assert!((g.vertex_position(v) - before).length() < 1e-12, "{name}: nothing was mutated");
+        }
+    }
+
+    #[test]
+    fn try_move_vertex_allows_an_edge_clearing_a_vertex_by_more_than_epsilon() {
+        let mut g = Graph::new();
+        let n = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
+        g.add_vertex(lat_lon_to_unit(2.0 * DEFAULT_EPSILON, 0.1));
+        let v = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
+        g.add_edge(v, n).unwrap();
+        assert!(g.try_move_vertex(v, lat_lon_to_unit(0.0, 0.3)));
     }
 
     //helper: a square around the +X cap, corners in order, returning (graph, [nw, ne, se, sw])
