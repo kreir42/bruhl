@@ -1,6 +1,7 @@
 use bruhl::{
-    Area, AreaId, BackgroundFrame, Bruhl, DecodedImage, Edge, EdgeId, Map, MapBuilder, MapMode, MapView, Overlays, Projection, Rect, Vertex,
-    VertexId, View, Viewport, cursor_to_surface, geo::lat_lon_to_unit,
+    Area, AreaId, BackgroundFrame, Bruhl, Dash, DecodedImage, Edge, EdgeId, LineStyle, Map, MapBuilder, MapMode, MapView, OverlayArc, Overlays,
+    Projection, Rect, Vertex, VertexId, View, Viewport, cursor_to_surface,
+    geo::{lat_lon_to_unit, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -12,7 +13,7 @@ use std::{
 };
 
 const PANEL_COUNT: usize = 3;
-const SHOWCASE_COUNT: usize = 3;
+const SHOWCASE_NAMES: [&str; 4] = ["World map", "Regions", "Provinces", "Borders"];
 const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in showcase 2
 const PAN_RATE: f64 = 0.15; //showcase 1 orbit/pan speed, radians of longitude per second
 const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(8, 10, 16); //dark fill behind each panel, shown where the globe silhouette doesn't cover
@@ -22,13 +23,28 @@ const PROVINCE_STEP_DEG: u32 = 5; //showcase 3 cell size; the rows between ±(90
 const PROBE_OFFSET: f64 = 2.5e-4; //area_at's nudge off a boundary edge: a quarter of bruhl's default feature size
 const HOVERED_COLOR: [f32; 4] = [1.0, 0.8, 0.25, 0.9];
 const NEIGHBOR_COLOR: [f32; 4] = [0.3, 0.7, 0.9, 0.6];
-const BORDER_COLOR: [f32; 4] = [1.0, 0.45, 0.1, 1.0];
+const HOVER_BORDER: LineStyle = LineStyle::solid([1.0, 0.45, 0.1, 1.0], 2.5);
+const GRATICULE: LineStyle = LineStyle::dashed([1.0, 1.0, 1.0, 0.45], 1.0, Dash { on_px: 4.0, off_px: 4.0 });
+//showcase 4: every province border thin, the 30-degree "country" borders thick, a dashed front line whose width pulses, and dashed great-circle routes drawn as overlays
+const COUNTRY_DEG: u32 = 30;
+const PROVINCE_BORDER: LineStyle = LineStyle::solid([0.05, 0.05, 0.08, 0.35], 0.75);
+const COUNTRY_BORDER: LineStyle = LineStyle::solid([0.08, 0.06, 0.1, 1.0], 2.5);
+const FRONT_COLOR: [f32; 4] = [0.85, 0.1, 0.1, 1.0];
+const FRONT_DASH: Dash = Dash { on_px: 10.0, off_px: 5.0 };
+const FRONT_MIN_LON_DEG: f64 = 150.0; //the front runs along the equator where |lon| >= this, across the antimeridian
+const ROUTE: LineStyle = LineStyle::dashed([1.0, 0.85, 0.2, 1.0], 3.0, Dash { on_px: 12.0, off_px: 6.0 });
+const ROUTES_DEG: [((f64, f64), (f64, f64)); 3] = [
+    ((35.7, 139.7), (37.8, -122.4)),
+    ((-33.9, 151.2), (21.3, -157.9)),
+    ((61.2, -149.9), (-36.8, 174.8)),
+];
 
-//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool), one MapMode styling them all this frame, and one MapView per panel (the panels differ only in projection)
+//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool), one MapMode styling them all this frame, one MapView per panel (the panels differ only in projection), and the frame's overlay arcs, shared by every panel
 struct Showcase {
     core: Bruhl,
     mode: MapMode,
     views: Vec<MapView>,
+    overlay: Vec<OverlayArc>,
 }
 
 const BG_ID: u32 = 0; //the world-map slot in the Bruhl background pool
@@ -48,10 +64,11 @@ impl CallbackTrait for ShowcaseShim {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(Showcase { core, mode, views }) = callback_resources.get_mut::<Showcase>() {
+        if let Some(Showcase { core, mode, views, overlay }) = callback_resources.get_mut::<Showcase>() {
             core.prepare(device, queue); //bakes the shared faces/texture once; cheap no-op on the later panels of the same frame
             if let Some(view) = views.get_mut(self.index) {
-                view.prepare(core, mode, device, queue, self.viewport_px, Overlays::default()); //no ephemeral overlays in the showcase
+                let overlays = Overlays { arcs: overlay, points: &[] };
+                view.prepare(core, mode, device, queue, self.viewport_px, overlays);
             }
         }
         Vec::new()
@@ -213,18 +230,85 @@ fn build_province_map() -> Map {
 }
 
 //showcase 3's per-frame styling for a hovered province: it and its neighbours filled, the borders it shares picked out. every lookup is a table the Map derived at build time
-fn province_highlight(map: &Map, hovered: Option<AreaId>) -> (HashMap<u64, [f32; 4]>, HashMap<u64, [f32; 4]>) {
+fn province_highlight(map: &Map, hovered: Option<AreaId>) -> (HashMap<u64, [f32; 4]>, HashMap<u64, LineStyle>) {
     let (mut faces, mut arcs) = (HashMap::new(), HashMap::new());
     if let Some(area) = hovered {
         faces.insert(map.area_tag(area), HOVERED_COLOR);
         for &neighbor in map.neighbors(area) {
             faces.insert(map.area_tag(neighbor), NEIGHBOR_COLOR);
             for &edge in map.border_edges(area, neighbor) {
-                arcs.insert(map.edge_tag(edge), BORDER_COLOR);
+                arcs.insert(map.edge_tag(edge), HOVER_BORDER);
             }
         }
     }
     (faces, arcs)
+}
+
+//showcase 4's "country" of a province: the COUNTRY_DEG block it sits in, with each polar cap a country of its own
+fn country_of(area: AreaId) -> u32 {
+    let step = PROVINCE_STEP_DEG;
+    let (rows, cols) = (180 / step - 2, 360 / step);
+    if area.0 >= rows * cols {
+        return u32::MAX - (area.0 - rows * cols);
+    }
+    let (r, c) = (area.0 / cols, area.0 % cols);
+    (r * step + step) / COUNTRY_DEG * 100 + c * step / COUNTRY_DEG
+}
+
+//showcase 4's static styling: each province filled in its country's colour, the edges whose two sides lie in different countries styled as country borders, and the front line's edges, restyled every frame
+struct CountryStyles {
+    faces: HashMap<u64, [f32; 4]>,
+    borders: HashMap<u64, LineStyle>,
+    front_line: Vec<u64>,
+}
+
+fn country_styles(map: &Map) -> CountryStyles {
+    let faces = (0..map.areas().len() as u32)
+        .map(|a| {
+            let mut rng = Rng((country_of(AreaId(a)) as u64).wrapping_mul(0x9e3779b97f4a7c15) | 1);
+            for _ in 0..2 {
+                rng.next_u64(); //decorrelate neighbouring seeds
+            }
+            let color = [0.35 + 0.5 * rng.unit(), 0.35 + 0.5 * rng.unit(), 0.35 + 0.5 * rng.unit(), 1.0];
+            (map.area_tag(AreaId(a)), color)
+        })
+        .collect();
+    let mut borders = HashMap::new();
+    let mut front = Vec::new();
+    for (i, edge) in map.edges().iter().enumerate() {
+        let id = EdgeId(i as u32);
+        let sides = map.edge_sides(id);
+        if let (Some(left), Some(right)) = (sides.left, sides.right)
+            && country_of(left) != country_of(right)
+        {
+            borders.insert(map.edge_tag(id), COUNTRY_BORDER);
+        }
+        let ends = [edge.v0, edge.v1].map(|v| unit_to_lat_lon(map.vertices()[v.index()].pos));
+        if ends
+            .iter()
+            .all(|&(lat, lon)| lat.abs() < 1e-9 && lon.abs().to_degrees() >= FRONT_MIN_LON_DEG - 1e-9)
+        {
+            front.push(map.edge_tag(id));
+        }
+    }
+    CountryStyles {
+        faces,
+        borders,
+        front_line: front,
+    }
+}
+
+//showcase 4's routes as overlay arcs: a great circle per pair, cut in two so neither half is antipodal-ambiguous
+fn route_arcs() -> Vec<OverlayArc> {
+    let unit = |(lat, lon): (f64, f64)| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
+    ROUTES_DEG
+        .iter()
+        .flat_map(|&(a, b)| {
+            let (a, b) = (unit(a), unit(b));
+            let mid = (a + b).normalize();
+            [OverlayArc { a, b: mid, style: ROUTE }, OverlayArc { a: mid, b, style: ROUTE }]
+        })
+        .collect()
 }
 
 //decode the embedded equirectangular world map once for the background pass
@@ -252,6 +336,8 @@ struct ShowcaseApp {
     province_map: Arc<Map>, //showcase 3: the hoverable provinces
     face_tags: Vec<u64>,
     face_colors: HashMap<u64, [f32; 4]>,
+    countries: CountryStyles, //showcase 4's static styling
+    routes: Vec<OverlayArc>,
 }
 
 impl ShowcaseApp {
@@ -265,9 +351,12 @@ impl ShowcaseApp {
                 core,
                 mode: MapMode::new(),
                 views,
+                overlay: Vec::new(),
             });
         }
         let (poly_map, face_tags) = build_polyarea_map();
+        let province_map = build_province_map();
+        let countries = country_styles(&province_map);
         let mut rng = Rng::from_time();
         let face_colors = random_face_colors(&face_tags, &mut rng);
         Self {
@@ -279,9 +368,11 @@ impl ShowcaseApp {
             world_map: Arc::new(decode_world_map()),
             empty_map: Arc::new(Map::default()),
             poly_map: Arc::new(poly_map),
-            province_map: Arc::new(build_province_map()),
+            province_map: Arc::new(province_map),
             face_tags,
             face_colors,
+            countries,
+            routes: route_arcs(),
         }
     }
 
@@ -299,11 +390,10 @@ impl ShowcaseApp {
 
     //the shared screen-center anchor for this frame
     fn anchor(&self) -> (f64, f64, f64) {
-        if self.current == 0 {
-            let t = self.start.elapsed().as_secs_f64();
-            (0.35, t * PAN_RATE, 1.6)
-        } else {
-            (0.0, 0.0, 2.8)
+        match self.current {
+            0 => (0.35, self.start.elapsed().as_secs_f64() * PAN_RATE, 1.6),
+            3 => (0.2, std::f64::consts::PI, 1.8), //centred on the antimeridian
+            _ => (0.0, 0.0, 2.8),
         }
     }
 
@@ -312,12 +402,12 @@ impl ShowcaseApp {
         egui::Panel::bottom("controls").resizable(false).show_inside(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 120.0) * 0.5).max(0.0)); //roughly centre the trio
+                ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0)); //roughly centre the trio
                 if ui.button("◀").clicked() && self.current > 0 {
                     self.current -= 1;
                 }
-                ui.label(format!("{}/{}", self.current + 1, SHOWCASE_COUNT));
-                if ui.button("▶").clicked() && self.current + 1 < SHOWCASE_COUNT {
+                ui.label(format!("{}/{}: {}", self.current + 1, SHOWCASE_NAMES.len(), SHOWCASE_NAMES[self.current]));
+                if ui.button("▶").clicked() && self.current + 1 < SHOWCASE_NAMES.len() {
                     self.current += 1;
                 }
             });
@@ -397,12 +487,16 @@ impl eframe::App for ShowcaseApp {
             }
             //push the retained draw state before queuing the callbacks. the map lives on the shared core; what to show (background choice, face colours) lives on the mode; only the per-view camera differs across panels
             let mut renderer = self.render_state.renderer.write();
-            if let Some(Showcase { core, mode, views }) = renderer.callback_resources.get_mut::<Showcase>() {
+            if let Some(Showcase { core, mode, views, overlay }) = renderer.callback_resources.get_mut::<Showcase>() {
                 core.set_background(BG_ID, self.world_map_frame()); //the static world map; sync dedups by Arc identity, so this re-uploads nothing
+                mode.set_graticule(None);
+                mode.set_arc_style(LineStyle::solid([0.78, 0.84, 0.92, 1.0], 1.0));
+                overlay.clear();
                 match self.current {
                     0 => {
                         core.set_map(self.empty_map.clone());
                         mode.set_background(Some(BG_ID));
+                        mode.set_graticule(Some(GRATICULE));
                         mode.set_face_overrides(HashMap::new());
                         mode.set_arc_overrides(HashMap::new());
                     }
@@ -412,16 +506,31 @@ impl eframe::App for ShowcaseApp {
                         mode.set_face_overrides(self.face_colors.clone());
                         mode.set_arc_overrides(HashMap::new());
                     }
-                    _ => {
+                    2 => {
                         core.set_map(self.province_map.clone());
                         mode.set_background(None);
                         let (faces, arcs) = province_highlight(&self.province_map, hovered);
                         mode.set_face_overrides(faces);
                         mode.set_arc_overrides(arcs);
                     }
+                    _ => {
+                        core.set_map(self.province_map.clone());
+                        mode.set_background(None);
+                        mode.set_face_overrides(self.countries.faces.clone());
+                        mode.set_arc_style(PROVINCE_BORDER);
+                        //restyling the front line every frame rewrites the edges' styles in place; nothing is re-tessellated
+                        let pulse = 3.0 + 1.5 * (self.start.elapsed().as_secs_f32() * 3.0).sin();
+                        let mut borders = self.countries.borders.clone();
+                        for &tag in &self.countries.front_line {
+                            borders.insert(tag, LineStyle::dashed(FRONT_COLOR, pulse, FRONT_DASH));
+                        }
+                        mode.set_arc_overrides(borders);
+                        overlay.extend_from_slice(&self.routes);
+                    }
                 }
                 for (view, &vp) in views.iter_mut().zip(&viewports) {
                     view.set_viewport(vp);
+                    view.set_pixels_per_point(ppp);
                 }
             }
             //draw each panel: dark fill, the bruhl callback scoped to the sub-rect, and a label
@@ -534,5 +643,24 @@ mod tests {
         assert_eq!(faces.len(), 5);
         assert_eq!(faces[&map.area_tag(area)], HOVERED_COLOR);
         assert_eq!(arcs.len(), 4);
+    }
+
+    //country borders are exactly the edges on the 30-degree grid (plus the polar caps' rims), and the front line is the equator's edges beyond FRONT_MIN_LON_DEG on both sides of the antimeridian
+    #[test]
+    fn country_styles_pick_out_the_coarse_grid_and_the_front() {
+        let map = build_province_map();
+        let CountryStyles {
+            faces,
+            borders,
+            front_line: front,
+        } = country_styles(&map);
+        assert_eq!(faces.len(), map.areas().len());
+        let cols = (360 / PROVINCE_STEP_DEG) as usize;
+        let meridians = (360 / COUNTRY_DEG) as usize * (180 / PROVINCE_STEP_DEG - 2) as usize;
+        let parallels = (180 / COUNTRY_DEG - 1) as usize * cols + 2 * cols; //interior 30-degree parallels, plus the two cap rims
+        assert_eq!(borders.len(), meridians + parallels);
+        let span = (180.0 - FRONT_MIN_LON_DEG) / PROVINCE_STEP_DEG as f64;
+        assert_eq!(front.len(), 2 * span as usize);
+        assert!(front.iter().all(|t| borders.contains_key(t)), "the front runs along a country border");
     }
 }

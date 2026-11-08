@@ -1,33 +1,32 @@
-pub mod arcs;
 pub mod background;
 pub(crate) mod buffer;
 pub mod camera;
 pub mod faces;
 pub mod flat;
 pub mod globe;
-pub mod graticule;
+pub(crate) mod graticule;
+pub mod lines;
 pub(crate) mod renderer;
 pub mod vertices;
 pub mod viewport;
 
-pub use arcs::OverlayArc;
 pub use background::{BackgroundFrame, DecodedImage};
 pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
 pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
+pub use lines::{Dash, LineStyle, OverlayArc};
 pub use renderer::{Bruhl, MapMode, MapView, Overlays};
 pub use vertices::{OverlayPoint, Point};
 pub use viewport::Viewport;
 
 const PLACEHOLDER_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.0]; //placeholder written into tessellated geometry; each MapView overwrites it before upload, so it never reaches the GPU
 
-pub(crate) type ColorSpan = (u64, usize, usize); //(feature tag, start, len) into a tessellated vertex/instance list, so a MapView can recolour one feature's range without re-tessellating
+pub(crate) type ColorSpan = (u64, usize, usize); //(feature tag, start, len) into a tessellated instance list, so a MapView can restyle one feature's range without re-tessellating
 
 //internal to Bruhl/MapView; not part of the public surface
-pub(crate) use arcs::{ArcLayer, ArcProgram};
 pub(crate) use background::{BackgroundLayer, BackgroundProgram};
 pub(crate) use faces::{FacesLayer, FacesProgram};
 pub(crate) use globe::{GlobeLayer, GlobeProgram, default_light_dir};
-pub(crate) use graticule::{GraticuleLayer, GraticuleProgram};
+pub(crate) use lines::{LineLayer, LineProgram};
 pub(crate) use vertices::{VertexLayer, VertexProgram};
 
 #[cfg(test)]
@@ -63,8 +62,7 @@ mod shader_tests {
         validate("globe.wgsl (+projection)", super::globe::SHADER_SOURCE);
         validate("background.wgsl (+projection)", super::background::SHADER_SOURCE);
         validate("faces.wgsl (+projection)", super::faces::SHADER_SOURCE);
-        validate("graticule.wgsl", include_str!("graticule.wgsl"));
-        validate("arcs.wgsl", include_str!("arcs.wgsl"));
+        validate("lines.wgsl", include_str!("lines.wgsl"));
         validate("vertices.wgsl", include_str!("vertices.wgsl"));
     }
 }

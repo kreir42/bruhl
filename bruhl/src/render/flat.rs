@@ -11,8 +11,6 @@ pub(crate) const MAX_HEIGHT_2D: f64 = 4.0; //equirectangular: whole map visible 
 //Mercator clamps the poles (y->infinity) at a max latitude. y_max = PI gives a square [-PI, PI]^2 world, matching the equirectangular [-PI, PI] x [-PI/2, PI/2] convention; the whole map then fits at aspect <= 1 under the "cap visible width at one period" rule. MERCATOR_MAX_LAT ~= 85.05 deg.
 pub(crate) const MERCATOR_Y_MAX: f64 = PI;
 
-pub(crate) const WRAP_OFFSETS: [f64; 3] = [-TAU, 0.0, TAU]; //longitude offsets at which flat geometry is duplicated, so a view window centered anywhere (the visible width is capped at one full period by Camera2D::clamp) always finds the wrapped copy. used only by the graticule
-
 pub(crate) const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map); TODO derive from others
 const FLAT_DENSIFY_MAX_DEPTH: u32 = 24; //cap the bisection depth so an arc through/near a pole can't recurse without bound
 

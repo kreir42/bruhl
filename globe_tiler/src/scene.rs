@@ -1,13 +1,15 @@
 use crate::topo::graph::{EdgeId, Graph, VertexId, VertexKind};
-use bruhl::{Area, Edge, Map, MapBuilder, OverlayArc, OverlayPoint, Point, Vertex};
+use bruhl::{Area, Dash, Edge, LineStyle, Map, MapBuilder, OverlayArc, OverlayPoint, Point, Vertex};
 use glam::DVec3;
 use slotmap::Key;
 use std::collections::HashMap;
 
-//editor styles (rgba, sprite radii in pixels). hover/ghost are drawn in the per-frame overlay on top of the static map
-const EDGE_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
-const GHOST_ARC_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.55];
-const GHOST_ARC_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.65]; //a click/release that the committer would refuse
+//editor styles (rgba; widths and sprite radii in logical pixels). hover/ghost are drawn in the per-frame overlay on top of the static map
+pub const EDGE_STYLE: LineStyle = LineStyle::solid([0.78, 0.84, 0.92, 1.0], 1.5);
+pub const GRATICULE_STYLE: LineStyle = LineStyle::solid([0.75, 0.88, 1.0, 0.35], 1.0);
+const EDGE_HOVER_STYLE: LineStyle = LineStyle::solid([1.0, 0.86, 0.30, 1.0], 3.0);
+const GHOST_ARC_STYLE: LineStyle = LineStyle::solid([0.80, 0.90, 1.0, 0.55], 2.0);
+const GHOST_ARC_INVALID_STYLE: LineStyle = LineStyle::dashed([1.0, 0.35, 0.35, 0.8], 2.0, Dash { on_px: 6.0, off_px: 4.0 }); //a click/release that the committer would refuse
 const VERTEX_DERIVED_COLOR: [f32; 4] = [0.55, 0.85, 0.95, 1.0];
 const VERTEX_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
 const GHOST_VERTEX_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.65];
@@ -107,12 +109,12 @@ pub mod arcs {
             out.push(OverlayArc {
                 a: graph.vertex_position(v0),
                 b: graph.vertex_position(v1),
-                color: EDGE_HOVER_COLOR,
+                style: EDGE_HOVER_STYLE,
             });
         }
         for &(a, b, valid) in ghost_arcs {
-            let color = if valid { GHOST_ARC_COLOR } else { GHOST_ARC_INVALID_COLOR };
-            out.push(OverlayArc { a, b, color });
+            let style = if valid { GHOST_ARC_STYLE } else { GHOST_ARC_INVALID_STYLE };
+            out.push(OverlayArc { a, b, style });
         }
         out
     }
@@ -131,9 +133,12 @@ pub mod arcs {
             let ghost = (lat_lon_to_unit(0.1, 0.0), lat_lon_to_unit(0.2, 0.0), true);
             let invalid = (lat_lon_to_unit(0.3, 0.0), lat_lon_to_unit(0.4, 0.0), false);
             let verts = build_overlay(&g, Some(e), &[ghost, invalid]);
-            assert!(verts.iter().any(|v| v.color == EDGE_HOVER_COLOR), "hovered edge present");
-            assert!(verts.iter().any(|v| v.color == GHOST_ARC_COLOR), "valid ghost arc present");
-            assert!(verts.iter().any(|v| v.color == GHOST_ARC_INVALID_COLOR), "refused ghost arc drawn red");
+            assert!(verts.iter().any(|v| v.style == EDGE_HOVER_STYLE), "hovered edge present");
+            assert!(verts.iter().any(|v| v.style == GHOST_ARC_STYLE), "valid ghost arc present");
+            assert!(
+                verts.iter().any(|v| v.style == GHOST_ARC_INVALID_STYLE),
+                "refused ghost arc drawn red and dashed"
+            );
             //empty overlay when nothing is hovered and no preview
             assert!(build_overlay(&g, None, &[]).is_empty());
         }

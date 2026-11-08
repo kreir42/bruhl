@@ -5,6 +5,7 @@ struct Uniforms {
     viewport: vec2<f32>, //render-target size in physical pixels
     center_lon: f32,     //flat mode: camera center longitude; sprites wrap to the period nearest it
     mode: u32,           //0 = globe, 1/2 = flat
+    px_scale: f32,       //physical pixels per logical pixel; radii arrive in logical pixels
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -43,7 +44,7 @@ fn vs_main(
     let clip = u.view_proj * vec4<f32>(pos, 1.0);
     let c = corner(vi);
     //pixel radius -> NDC offset, then scale by w so the sprite keeps a constant pixel size under perspective
-    let ndc_offset = c * radius / (0.5 * u.viewport);
+    let ndc_offset = c * radius * u.px_scale / (0.5 * u.viewport);
     out.clip_pos = vec4<f32>(clip.xy + ndc_offset * clip.w, clip.z, clip.w);
     out.color = color;
     out.uv = c;

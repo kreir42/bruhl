@@ -17,7 +17,7 @@ pub struct VertexInstance {
     pub radius: f32,
 }
 
-//one retained sprite: a unit-sphere position, a radius in pixels, and the embedder's tag its colour resolves by
+//one retained sprite: a unit-sphere position, a radius in logical pixels, and the embedder's tag its colour resolves by
 #[derive(Clone, Copy, Debug)]
 pub struct Point {
     pub pos: DVec3,
@@ -72,6 +72,8 @@ struct Uniforms {
     viewport: [f32; 2],
     center_lon: f32, //flat mode: the camera's center longitude; the shader wraps each sprite to the period nearest it
     mode: u32,       //View::shader_mode(): 0 = globe, 1 = equirectangular, 2 = Mercator
+    px_scale: f32,   //physical pixels per logical pixel; radii arrive in logical pixels
+    _pad: [f32; 3],
 }
 
 //shared GPU program for the vertex-sprite pass: the pipeline + its bind-group layout, reused by every view's VertexLayer
@@ -198,6 +200,8 @@ impl VertexLayer {
             viewport: [cam.viewport.x.max(1.0), cam.viewport.y.max(1.0)],
             center_lon: cam.center_lon,
             mode: cam.view.shader_mode(),
+            px_scale: cam.px_scale,
+            _pad: [0.0; 3],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         self.dynamic_buffer.upload(device, queue, ephemeral)

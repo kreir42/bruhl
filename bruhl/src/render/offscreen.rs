@@ -1,11 +1,12 @@
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
-    Bruhl, MapMode, MapView, OverlayArc, OverlayPoint, Overlays, Point, Projection, View, Viewport,
+    Bruhl, Camera2D, Dash, LineStyle, MapMode, MapView, OverlayArc, OverlayPoint, Overlays, Point, Projection, View, Viewport,
     map::{Area, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
     sphere::primitives::lat_lon_to_unit,
 };
 use glam::{DVec3, Vec2};
+use std::f64::consts::PI;
 use std::{
     collections::HashMap,
     sync::{Arc, MutexGuard},
@@ -18,6 +19,7 @@ const SPAN: f64 = 1.2; //the angular span every test's viewport shows, centred o
 const VIEWS: [View; 3] = [View::Globe, View::Flat(Projection::Equirectangular), View::Flat(Projection::Mercator)];
 const FILL: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
 const OTHER_FILL: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
+const HIDDEN: LineStyle = LineStyle::solid([0.0, 0.0, 0.0, 0.0], 1.0);
 
 fn gpu(test: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -63,6 +65,11 @@ impl Rig {
     fn draw(&mut self, name: &str, view: View, overlays: Overlays) -> Frame {
         let mut viewport = Viewport { view, ..Viewport::default() };
         viewport.set_anchor(0.0, 0.0, SPAN);
+        self.draw_at(name, viewport, overlays)
+    }
+
+    //draw one frame through the given viewport, clamped to the frame's square aspect
+    fn draw_at(&mut self, name: &str, mut viewport: Viewport, overlays: Overlays) -> Frame {
         viewport.clamp(1.0);
         self.view.set_viewport(viewport);
         self.core.prepare(&self.device, &self.queue);
@@ -155,12 +162,16 @@ impl Frame {
 
     //how many pixels are within a small tolerance of an opaque colour
     fn count(&self, color: [f32; 4]) -> usize {
-        let want = color.map(|c| (c * 255.0).round() as i32);
-        self.pixels
-            .chunks_exact(4)
-            .filter(|p| p.iter().zip(want).all(|(&have, want)| (have as i32 - want).abs() <= 2))
-            .count()
+        self.pixels.chunks_exact(4).filter(|p| is(p, color)).count()
     }
+
+    fn is(&self, x: u32, y: u32, color: [f32; 4]) -> bool {
+        is(&self.at(x, y), color)
+    }
+}
+
+fn is(pixel: &[u8], color: [f32; 4]) -> bool {
+    pixel.iter().zip(rgba(color)).all(|(&have, want)| (have as i32 - want as i32).abs() <= 2)
 }
 
 fn rgba(color: [f32; 4]) -> [u8; 4] {
@@ -202,8 +213,18 @@ fn square_on_a_sphere(half_deg: f64) -> Map {
     .build()
 }
 
-fn overrides(pairs: &[(u64, [f32; 4])]) -> HashMap<u64, [f32; 4]> {
+fn overrides<T: Copy>(pairs: &[(u64, T)]) -> HashMap<u64, T> {
     pairs.iter().copied().collect()
+}
+
+//one meridian edge through the middle of every test viewport
+fn meridian() -> Map {
+    MapBuilder {
+        vertices: vec![map_vertex(-20.0, 0.0, 0), map_vertex(20.0, 0.0, 1)],
+        edges: vec![map_edge(0, 1, 100)],
+        areas: vec![],
+    }
+    .build()
 }
 
 #[test]
@@ -218,7 +239,7 @@ fn an_area_fill_lands_where_area_at_says_in_every_view() {
         return;
     };
     rig.mode.set_face_overrides(overrides(&[(1, FILL)]));
-    rig.mode.set_arc_color([0.0, 0.0, 0.0, 0.0]);
+    rig.mode.set_arc_style(HIDDEN);
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("area_fill_{i}"), view, Overlays::default());
         assert_eq!(frame.center(), rgba(FILL), "{view:?}: the square fills the middle of the frame");
@@ -235,7 +256,7 @@ fn the_outer_face_fills_around_the_square() {
         return;
     };
     rig.mode.set_face_overrides(overrides(&[(1, FILL), (2, OTHER_FILL)]));
-    rig.mode.set_arc_color([0.0, 0.0, 0.0, 0.0]);
+    rig.mode.set_arc_style(HIDDEN);
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("outer_face_{i}"), view, Overlays::default());
         assert_eq!(frame.center(), rgba(FILL), "{view:?}");
@@ -273,8 +294,8 @@ fn edges_draw_in_the_mode_colour_and_recolour_by_tag() {
     let Some(mut rig) = Rig::new("edges_draw_in_the_mode_colour_and_recolour_by_tag", square_on_a_sphere(8.0)) else {
         return;
     };
-    rig.mode.set_arc_color(FILL);
-    rig.mode.set_arc_overrides(overrides(&[(100, OTHER_FILL)]));
+    rig.mode.set_arc_style(LineStyle::solid(FILL, 3.0));
+    rig.mode.set_arc_overrides(overrides(&[(100, LineStyle::solid(OTHER_FILL, 3.0))]));
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("edges_{i}"), view, Overlays::default());
         assert!(frame.count(FILL) > 40, "{view:?}: three edges in the mode's colour");
@@ -289,7 +310,7 @@ fn points_draw_at_their_position_and_set_points_replaces_them() {
         return;
     };
     rig.mode.set_point_color(FILL);
-    rig.mode.set_arc_color([0.0, 0.0, 0.0, 0.0]);
+    rig.mode.set_arc_style(HIDDEN);
     for view in VIEWS {
         rig.core.set_points(vec![Point {
             pos: DVec3::X,
@@ -310,7 +331,7 @@ fn overlays_draw_without_touching_the_map() {
     let arcs = [OverlayArc {
         a: lat_lon_to_unit(-0.2, 0.0),
         b: lat_lon_to_unit(0.2, 0.0),
-        color: FILL,
+        style: LineStyle::solid(FILL, 3.0),
     }];
     let points = [OverlayPoint {
         pos: lat_lon_to_unit(0.0, 0.3),
@@ -326,5 +347,117 @@ fn overlays_draw_without_touching_the_map() {
         assert!(frame.count(FILL) > 10, "{view:?}: the arc overlay");
         assert!(frame.count(OTHER_FILL) > 10, "{view:?}: the point overlay");
         assert_ne!(frame.at(SIZE / 2, SIZE - 2), CLEAR, "{view:?}: the surface covers the frame");
+    }
+}
+
+//a line's on-screen width is its width_px in logical pixels at any zoom and in every view, scaled by the view's pixels_per_point
+#[test]
+fn line_width_is_constant_on_screen_and_scales_with_pixels_per_point() {
+    let Some(mut rig) = Rig::new("line_width_is_constant_on_screen_and_scales_with_pixels_per_point", meridian()) else {
+        return;
+    };
+    //the width of the line across the middle row, in fully covered pixels
+    let across = |frame: &Frame| (0..SIZE).filter(|&x| frame.is(x, SIZE / 2, FILL)).count();
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        rig.mode.set_arc_style(LineStyle::solid(FILL, 2.0));
+        let thin = across(&rig.draw(&format!("width_thin_{i}"), view, Overlays::default()));
+        rig.mode.set_arc_style(LineStyle::solid(FILL, 8.0));
+        let wide = across(&rig.draw(&format!("width_wide_{i}"), view, Overlays::default()));
+        rig.view.set_pixels_per_point(2.0);
+        let scaled = across(&rig.draw(&format!("width_scaled_{i}"), view, Overlays::default()));
+        rig.view.set_pixels_per_point(1.0);
+        let mut zoomed_in = Viewport { view, ..Viewport::default() };
+        zoomed_in.set_anchor(0.0, 0.0, SPAN / 4.0);
+        let zoomed = across(&rig.draw_at(&format!("width_zoomed_{i}"), zoomed_in, Overlays::default()));
+        assert!((1..=2).contains(&thin), "{view:?}: a 2px line is about 2px wide, got {thin}");
+        assert!((7..=8).contains(&wide), "{view:?}: an 8px line is about 8px wide, got {wide}");
+        assert!(
+            (15..=16).contains(&scaled),
+            "{view:?}: at 2 pixels per point it is 16px wide, got {scaled}"
+        );
+        assert_eq!(zoomed, wide, "{view:?}: zooming in leaves the width alone");
+    }
+}
+
+//a dashed line leaves gaps along its length, and solid restyling (no re-tessellation) fills them back in
+#[test]
+fn dashed_lines_leave_gaps() {
+    let Some(mut rig) = Rig::new("dashed_lines_leave_gaps", meridian()) else {
+        return;
+    };
+    //the fully covered pixels down the line's middle column
+    let down = |frame: &Frame| (0..SIZE).filter(|&y| frame.is(SIZE / 2, y, FILL)).count();
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        rig.mode.set_arc_style(LineStyle::solid(FILL, 4.0));
+        let solid = down(&rig.draw(&format!("dash_solid_{i}"), view, Overlays::default()));
+        rig.mode.set_arc_style(LineStyle::dashed(FILL, 4.0, Dash { on_px: 8.0, off_px: 8.0 }));
+        let frame = rig.draw(&format!("dash_dashed_{i}"), view, Overlays::default());
+        let dashed = down(&frame);
+        let runs = (1..SIZE)
+            .filter(|&y| frame.is(SIZE / 2, y, FILL) && !frame.is(SIZE / 2, y - 1, FILL))
+            .count();
+        assert!(solid > 100, "{view:?}: {solid}");
+        assert!(
+            dashed * 3 > solid && dashed * 3 < solid * 2,
+            "{view:?}: half the line is gaps: {dashed} of {solid}"
+        );
+        assert!(runs > 5, "{view:?}: the dashes are separate runs, got {runs}");
+    }
+}
+
+//the graticule draws through the line pass in every view; at the Mercator full zoom-out the window spans one whole period, and the seam meridian shows on both edges
+#[test]
+fn the_graticule_draws_in_every_view_and_on_both_seam_edges() {
+    let Some(mut rig) = Rig::new("the_graticule_draws_in_every_view_and_on_both_seam_edges", Map::default()) else {
+        return;
+    };
+    rig.mode.set_graticule(Some(LineStyle::solid(FILL, 2.0)));
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        assert!(
+            rig.draw(&format!("graticule_{i}"), view, Overlays::default()).count(FILL) > 500,
+            "{view:?}"
+        );
+    }
+    let whole = Viewport::flat(
+        Camera2D {
+            height: 100.0, //clamps to the one-period cap
+            ..Camera2D::default()
+        },
+        Projection::Mercator,
+    );
+    let frame = rig.draw_at("graticule_whole_mercator", whole, Overlays::default());
+    let row = SIZE / 2 + 20; //between parallels
+    assert!(frame.is(0, row, FILL) && frame.is(SIZE - 1, row, FILL), "the seam meridian on both edges");
+    rig.mode.set_graticule(None);
+    assert_eq!(rig.draw("graticule_off", View::Globe, Overlays::default()).count(FILL), 0);
+}
+
+//an arc across the antimeridian, seen on a flat map centred on the seam, draws as one short line, with no streak back across the map
+#[test]
+fn a_seam_crossing_line_does_not_streak() {
+    let Some(mut rig) = Rig::new("a_seam_crossing_line_does_not_streak", Map::default()) else {
+        return;
+    };
+    let arcs = [OverlayArc {
+        a: lat_lon_to_unit(0.0, PI - 0.2),
+        b: lat_lon_to_unit(0.0, -(PI - 0.2)),
+        style: LineStyle::solid(FILL, 4.0),
+    }];
+    for proj in [Projection::Equirectangular, Projection::Mercator] {
+        let mut viewport = Viewport::flat(Camera2D::default(), proj);
+        viewport.set_anchor(0.0, PI, SPAN);
+        let overlays = Overlays { arcs: &arcs, points: &[] };
+        let frame = rig.draw_at(&format!("seam_{proj:?}"), viewport, overlays);
+        assert!(frame.is(SIZE / 2, SIZE / 2, FILL), "{proj:?}: the line crosses the middle");
+        assert!(
+            !frame.is(4, SIZE / 2, FILL) && !frame.is(SIZE - 5, SIZE / 2, FILL),
+            "{proj:?}: and stops short of the frame's edges"
+        );
+        let drawn = frame.count(FILL);
+        let expected = 0.4 / SPAN * SIZE as f64 * 4.0; //0.4 rad of a 4px line, the frame showing SPAN rad
+        assert!(
+            (drawn as f64) < expected * 1.3 && (drawn as f64) > expected * 0.6,
+            "{proj:?}: {drawn} pixels"
+        );
     }
 }

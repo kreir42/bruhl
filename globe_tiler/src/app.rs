@@ -6,7 +6,7 @@ use crate::{
         project::{self, BackgroundConfig, BackgroundImage},
         topojson::{TopoJsonExportOptions, export_topojson},
     },
-    scene::{arcs, vertices},
+    scene::{EDGE_STYLE, GRATICULE_STYLE, arcs, vertices},
     ui,
     ui::MenuAction,
 };
@@ -77,7 +77,6 @@ fn file_dialog() -> rfd::FileDialog {
 }
 
 const ZOOM_SENSITIVITY: f64 = 0.0015;
-const GRATICULE_COLOR: [f32; 4] = [0.75, 0.88, 1.0, 0.35];
 
 //what the in-progress left-drag is doing, decided once at drag start
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -145,11 +144,9 @@ impl GlobeTilerApp {
         //the whole map renderer lives in egui's callback-resource map; the per-frame shim fetches it by type, and update() reaches it through the cloned render state to push its retained draw state
         let core = Bruhl::new(&wgpu.device, wgpu.target_format);
         let view = MapView::new(&wgpu.device, &core);
-        renderer.callback_resources.insert(MapRenderer {
-            core,
-            mode: MapMode::new(),
-            view,
-        });
+        let mut mode = MapMode::new();
+        mode.set_arc_style(EDGE_STYLE);
+        renderer.callback_resources.insert(MapRenderer { core, mode, view });
         let max_texture_size = wgpu.device.limits().max_texture_dimension_2d;
         drop(renderer);
         Self {
@@ -708,9 +705,10 @@ impl eframe::App for GlobeTilerApp {
                 }
                 core.set_epsilon(self.editor.graph.epsilon());
                 view.set_viewport(self.viewport);
+                view.set_pixels_per_point(ppp);
                 mode.set_point_overrides(self.editor.point_overrides()); //idempotent; only re-resolves colours when they actually change
                 mode.set_face_overrides(self.editor.face_overrides()); //idempotent; the default face colour stays transparent
-                mode.set_graticule(self.show_graticule.then_some(GRATICULE_COLOR));
+                mode.set_graticule(self.show_graticule.then_some(GRATICULE_STYLE));
                 //one reference image slot: upload it if present and point the mode at it, else clear both
                 match background {
                     Some(frame) => {

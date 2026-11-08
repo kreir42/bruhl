@@ -1,310 +1,141 @@
 use crate::{
     render::{
-        flat::{Projection, ProjectionParams, View},
-        renderer::CameraFrame,
+        flat::{ProjectionParams, View},
+        lines::{LineInstance, LineStyle, push_polyline},
     },
     sphere::primitives::lat_lon_to_unit,
 };
-use bytemuck::{Pod, Zeroable};
-use std::f64::consts::{PI, TAU};
-use wgpu::util::DeviceExt as _;
+use glam::DVec3;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const LAT_STEP_DEG: i32 = 15;
 const LON_STEP_DEG: i32 = 15;
 const PARALLEL_SEGMENTS: u32 = 180;
 const MERIDIAN_SEGMENTS: u32 = 90;
 
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-struct Uniforms {
-    view_proj: [[f32; 4]; 4],
-    eye_dir: [f32; 3],
-    horizon: f32,
-    color: [f32; 4],
-}
-
-const FLAT_CAPACITY: u64 = 4096; //capacity (in vertices) of the flat-map line buffer
-
-//shared GPU program for the graticule pass: the pipeline, its bind-group layout, and the fixed 3D globe lines (view-independent unit-sphere geometry). the projection-dependent flat lines live per view in GraticuleLayer
-pub(crate) struct GraticuleProgram {
-    pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    vertex_buffer: wgpu::Buffer, //3D globe lines, fixed
-    vertex_count: u32,
-}
-
-impl GraticuleProgram {
-    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let verts = build_graticule_vertices();
-
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("graticule.vertices"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        //make uniform buffer visible to both vertex and fragment stages
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("graticule.bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("graticule.shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("graticule.wgsl").into()),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("graticule.pl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("graticule.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<[f32; 3]>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                }],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None, //TODO? maybe needed later
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        Self {
-            pipeline,
-            bind_group_layout,
-            vertex_buffer,
-            vertex_count: verts.len() as u32,
-        }
-    }
-}
-
-//one view's graticule-pass state: its camera/colour uniform + bind group plus the projection-dependent flat lines (rebuilt when its projection/params change)
-pub(crate) struct GraticuleLayer {
-    uniform_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
-    vertex_buffer_flat: wgpu::Buffer, //current 2D map lines, re-uploaded when the projection or its params change
-}
-
-impl GraticuleLayer {
-    pub(crate) fn new(device: &wgpu::Device, program: &GraticuleProgram) -> Self {
-        let vertex_buffer_flat = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("graticule.vertices_flat"),
-            size: FLAT_CAPACITY * std::mem::size_of::<[f32; 3]>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("graticule.uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("graticule.bind_group"),
-            layout: &program.bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
-        Self {
-            uniform_buffer,
-            bind_group,
-            vertex_buffer_flat,
-        }
-    }
-
-    //write the camera uniforms and colour. in the flat view rebuild and upload the projection-dependent lines, returning their vertex count (0 on the globe, which uses the program's static buffer)
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, color: [f32; 4], params: ProjectionParams) -> u32 {
-        let horizon = match cam.view {
-            View::Globe => 1.0 / cam.eye.length().max(1.001), //geometric horizon constant; 1.001 to avoid division by 0
-            //flat maps have z = 0, so against eye_dir = +Z this keeps every line visible
-            View::Flat(_) => -1.0,
-        };
-        let uniforms = Uniforms {
-            view_proj: cam.view_proj.to_cols_array_2d(),
-            eye_dir: cam.eye_dir.normalize().into(),
-            horizon,
-            color,
-        };
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        let View::Flat(proj) = cam.view else {
-            return 0;
-        };
-        let verts = build_graticule_vertices_flat(proj, params);
-        let n = (verts.len() as u64).min(FLAT_CAPACITY) as usize;
-        if verts.len() as u64 > FLAT_CAPACITY {
-            tracing::warn!("graticule.flat: {} vertices exceeds capacity {FLAT_CAPACITY}, truncating", verts.len());
-        }
-        queue.write_buffer(&self.vertex_buffer_flat, 0, bytemuck::cast_slice(&verts[..n]));
-        n as u32
-    }
-
-    //actual drawing. flat_count is this frame's flat-line vertex count from prepare (ignored on the globe)
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &GraticuleProgram, view: View, flat_count: u32) {
-        render_pass.set_pipeline(&program.pipeline);
-        render_pass.set_bind_group(0, &self.bind_group, &[]);
-        let (buffer, count) = match view {
-            View::Globe => (&program.vertex_buffer, program.vertex_count),
-            View::Flat(_) => (&self.vertex_buffer_flat, flat_count.min(FLAT_CAPACITY as u32)),
-        };
-        render_pass.set_vertex_buffer(0, buffer.slice(..));
-        render_pass.draw(0..count, 0..1);
-    }
-}
-
-fn build_graticule_vertices() -> Vec<[f32; 3]> {
-    let mut verts: Vec<[f32; 3]> = Vec::new();
-    //parallels (constant latitude), skipping the poles
-    let mut lat_deg = -90 + LAT_STEP_DEG;
-    while lat_deg < 90 {
-        let lat = (lat_deg as f64).to_radians();
-        push_curve(&mut verts, PARALLEL_SEGMENTS, |t| lat_lon_to_unit(lat, -PI + 2.0 * PI * t));
-        lat_deg += LAT_STEP_DEG;
-    }
-    //meridians (constant longitude). ranges [-180, 180) so no duplicate at +180
-    let mut lon_deg = -180;
-    while lon_deg < 180 {
-        let lon = (lon_deg as f64).to_radians();
-        push_curve(&mut verts, MERIDIAN_SEGMENTS, |t| lat_lon_to_unit(-PI * 0.5 + PI * t, lon));
-        lon_deg += LON_STEP_DEG;
-    }
-    verts
-}
-
-//2D map graticule for the given flat projection: parallels and meridians are exact straight lines (both equirectangular and Mercator keep meridians vertical and parallels horizontal). includes the x = +-PI edge meridians and the y = +-y_limit top/bottom borders
-//parallels sit at y = lat_to_y(lat); the y_limit border replaces the poles, which Mercator pushes to infinity
-pub(crate) fn build_graticule_vertices_flat(proj: Projection, params: ProjectionParams) -> Vec<[f32; 3]> {
-    let y_limit = proj.y_limit(params) as f32;
-    //latitude of the map's top edge: 90 deg for equirectangular, ~85 deg for Mercator (drawn as the y_limit border below)
-    let edge_lat_deg = proj.y_to_lat(proj.y_limit(params), params).to_degrees().floor() as i32;
-    let mut verts: Vec<[f32; 3]> = Vec::new();
-    //one copy per wrap offset, so the grid is continuous however the window is centered (panning wraps in longitude)
-    for dx in crate::render::flat::WRAP_OFFSETS {
-        let dx = dx as f32;
-        //interior parallels (constant latitude), strictly inside the map; the edge becomes the y_limit border
-        let mut lat_deg = -90 + LAT_STEP_DEG;
-        while lat_deg < 90 {
-            if lat_deg.abs() < edge_lat_deg {
-                let y = proj.lat_to_y((lat_deg as f64).to_radians(), params) as f32;
-                verts.push([-PI as f32 + dx, y, 0.0]);
-                verts.push([PI as f32 + dx, y, 0.0]);
+//the graticule as line instances for the view: unit-sphere parallels and meridians on the globe, or their map-plane images on a flat view (where the map's top/bottom edge replaces the poles)
+pub(crate) fn graticule_lines(view: View, params: ProjectionParams, style: &LineStyle) -> Vec<LineInstance> {
+    let mut out = Vec::new();
+    match view {
+        View::Globe => {
+            for lat in parallel_lats(FRAC_PI_2) {
+                push_curve(&mut out, view, style, PARALLEL_SEGMENTS, |t| {
+                    (lat_lon_to_unit(lat, -PI + TAU * t), TAU * t * lat.cos())
+                });
             }
-            lat_deg += LAT_STEP_DEG;
+            for lon in meridian_lons() {
+                push_curve(&mut out, view, style, MERIDIAN_SEGMENTS, |t| {
+                    (lat_lon_to_unit(-FRAC_PI_2 + PI * t, lon), PI * t)
+                });
+            }
         }
-        //the map's top/bottom border parallels at y = +-y_limit
-        verts.push([-PI as f32 + dx, -y_limit, 0.0]);
-        verts.push([PI as f32 + dx, -y_limit, 0.0]);
-        verts.push([-PI as f32 + dx, y_limit, 0.0]);
-        verts.push([PI as f32 + dx, y_limit, 0.0]);
-        //meridians (constant longitude); the +-180 seam meridian comes from the neighboring copy's -180, so stop short of it
-        let mut lon_deg = -180;
-        while lon_deg < 180 {
-            let lon = (lon_deg as f64).to_radians() as f32;
-            verts.push([lon + dx, -y_limit, 0.0]);
-            verts.push([lon + dx, y_limit, 0.0]);
-            lon_deg += LON_STEP_DEG;
+        View::Flat(proj) => {
+            let y_limit = proj.y_limit(params);
+            let edge_lat = proj.y_to_lat(y_limit, params); //90 deg for equirectangular, ~85 deg for Mercator
+            //interior parallels, then the map's top/bottom border. each runs the full period from the seam, so it wraps as one line
+            let parallels = parallel_lats(edge_lat).chain([-edge_lat, edge_lat]);
+            for lat in parallels {
+                let y = proj.lat_to_y(lat, params);
+                push_curve(&mut out, view, style, PARALLEL_SEGMENTS, |t| {
+                    (DVec3::new(-PI + TAU * t, y, 0.0), TAU * t * lat.cos())
+                });
+            }
+            //meridians: the -180 one also stands for +180, since the shader draws it on both edges of a full-width window
+            for lon in meridian_lons() {
+                push_curve(&mut out, view, style, MERIDIAN_SEGMENTS, |t| {
+                    let lat = -edge_lat + 2.0 * edge_lat * t;
+                    (DVec3::new(lon, proj.lat_to_y(lat, params), 0.0), lat + edge_lat)
+                });
+            }
         }
     }
-    //the +PI edge of the rightmost copy has no neighbor to supply it
-    verts.push([(PI + TAU) as f32, -y_limit, 0.0]);
-    verts.push([(PI + TAU) as f32, y_limit, 0.0]);
-    verts
+    out
 }
 
-fn push_curve(out: &mut Vec<[f32; 3]>, segments: u32, point: impl Fn(f64) -> glam::DVec3) {
-    for i in 0..segments {
-        let t0 = i as f64 / segments as f64;
-        let t1 = (i + 1) as f64 / segments as f64;
-        let p0 = point(t0);
-        let p1 = point(t1);
-        out.push([p0.x as f32, p0.y as f32, p0.z as f32]);
-        out.push([p1.x as f32, p1.y as f32, p1.z as f32]);
-    }
+//parallels every LAT_STEP_DEG strictly inside +-edge_lat, so the poles (or the map edge, drawn as its own border) are skipped
+fn parallel_lats(edge_lat: f64) -> impl Iterator<Item = f64> {
+    let steps = 90 / LAT_STEP_DEG;
+    (-steps + 1..steps)
+        .map(|k| ((k * LAT_STEP_DEG) as f64).to_radians())
+        .filter(move |lat| lat.abs() < edge_lat - 1e-9)
+}
+
+//meridians every LON_STEP_DEG over [-180, 180), so the seam is listed once
+fn meridian_lons() -> impl Iterator<Item = f64> {
+    (0..360 / LON_STEP_DEG).map(|k| ((-180 + k * LON_STEP_DEG) as f64).to_radians())
+}
+
+//sample a curve at segments + 1 evenly spaced t in [0, 1]; point returns the position in the view's space and the arc length at t
+fn push_curve(out: &mut Vec<LineInstance>, view: View, style: &LineStyle, segments: u32, point: impl Fn(f64) -> (DVec3, f64)) {
+    let (points, s): (Vec<DVec3>, Vec<f64>) = (0..=segments).map(|i| point(i as f64 / segments as f64)).unzip();
+    push_polyline(out, &points, &s, view, style);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::flat::MERCATOR_Y_MAX;
-    use std::f64::consts::FRAC_PI_2;
+    use crate::render::flat::{MERCATOR_Y_MAX, Projection};
+
+    const STYLE: LineStyle = LineStyle::solid([1.0, 1.0, 1.0, 1.0], 1.0);
+
+    fn ends(lines: &[LineInstance]) -> impl Iterator<Item = [f32; 3]> + '_ {
+        lines.iter().flat_map(|l| [l.a, l.b])
+    }
 
     #[test]
-    fn graticule_vertices_are_on_unit_sphere() {
-        for v in build_graticule_vertices() {
+    fn globe_graticule_lies_on_the_unit_sphere() {
+        let lines = graticule_lines(View::Globe, ProjectionParams::default(), &STYLE);
+        assert!(!lines.is_empty());
+        for v in ends(&lines) {
             let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             assert!((len - 1.0).abs() < 1e-5, "non-unit vertex: {len}");
         }
     }
 
     #[test]
-    fn flat_graticule_covers_all_wrap_copies() {
-        let verts = build_graticule_vertices_flat(Projection::Equirectangular, ProjectionParams::default());
-        assert!(verts.len().is_multiple_of(2), "line list comes in segment pairs");
-        for v in &verts {
-            assert!(v[0].abs() <= (PI + TAU) as f32 + 1e-6, "longitude within the wrapped copies: {}", v[0]);
+    fn flat_graticule_spans_one_period_with_borders() {
+        let lines = graticule_lines(View::Flat(Projection::Equirectangular), ProjectionParams::default(), &STYLE);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        for v in ends(&lines) {
+            assert!(
+                v[0].abs() <= PI as f32 + 1e-6,
+                "one period; the shader supplies the wrapped copies: {}",
+                v[0]
+            );
             assert!(v[1].abs() <= FRAC_PI_2 as f32 + 1e-6, "latitude within the map: {}", v[1]);
             assert_eq!(v[2], 0.0, "flat lines live in the z = 0 map plane");
         }
-        //the seam meridians and both polar borders are present
-        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
-        assert!(verts.iter().any(|v| near(v[0], PI as f32)) && verts.iter().any(|v| near(v[0], -PI as f32)));
-        assert!(verts.iter().any(|v| near(v[1], FRAC_PI_2 as f32)) && verts.iter().any(|v| near(v[1], -FRAC_PI_2 as f32)));
-        //the parallels are continuous across the whole wrapped range
-        assert!(verts.iter().any(|v| near(v[0], (PI + TAU) as f32)) && verts.iter().any(|v| near(v[0], (-PI - TAU) as f32)));
+        assert!(ends(&lines).any(|v| near(v[0], -PI as f32)), "the seam meridian");
+        assert!(ends(&lines).any(|v| near(v[1], FRAC_PI_2 as f32)) && ends(&lines).any(|v| near(v[1], -FRAC_PI_2 as f32)));
+        for l in &lines {
+            assert!((l.a[0] - l.b[0]).abs() < 0.1, "every segment is short, so it wraps cleanly");
+        }
     }
 
     #[test]
     fn mercator_flat_graticule_stretches_parallels() {
-        let verts = build_graticule_vertices_flat(Projection::Mercator, ProjectionParams::default());
-        assert!(verts.len().is_multiple_of(2), "line list comes in segment pairs");
+        let lines = graticule_lines(View::Flat(Projection::Mercator), ProjectionParams::default(), &STYLE);
         let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
-        for v in &verts {
+        for v in ends(&lines) {
             assert!(v[1].abs() <= MERCATOR_Y_MAX as f32 + 1e-5, "y within the Mercator map: {}", v[1]);
-            assert_eq!(v[2], 0.0, "flat lines live in the z = 0 map plane");
         }
         //the +-y_max borders are present; the poles themselves (lat +-90) are not, since Mercator sends them to infinity
-        assert!(verts.iter().any(|v| near(v[1], MERCATOR_Y_MAX as f32)) && verts.iter().any(|v| near(v[1], -(MERCATOR_Y_MAX as f32))));
-        //a parallel sits at its projected y, above the raw latitude (e.g. 75 deg -> lat_to_y(75 deg) > 75 deg in radians)
+        assert!(ends(&lines).any(|v| near(v[1], MERCATOR_Y_MAX as f32)) && ends(&lines).any(|v| near(v[1], -(MERCATOR_Y_MAX as f32))));
         let y75 = Projection::Mercator.lat_to_y(75.0_f64.to_radians(), ProjectionParams::default()) as f32;
         assert!(y75 > 75.0_f32.to_radians(), "Mercator stretches the 75 deg parallel");
-        assert!(verts.iter().any(|v| near(v[1], y75)), "the 75 deg parallel sits at its projected y");
+        assert!(ends(&lines).any(|v| near(v[1], y75)), "the 75 deg parallel sits at its projected y");
+    }
+
+    //a parallel's arc length is its small-circle length, so a dashed graticule keeps an even pattern
+    #[test]
+    fn parallels_carry_their_small_circle_length() {
+        let lines = graticule_lines(View::Globe, ProjectionParams::default(), &STYLE);
+        let lat = 60.0_f64.to_radians();
+        let first = lines
+            .iter()
+            .position(|l| (l.a[1] as f64 - lat.sin()).abs() < 1e-6 && l.s0 == 0.0)
+            .expect("the 60 deg parallel");
+        let last = &lines[first + PARALLEL_SEGMENTS as usize - 1];
+        assert!((last.s1 as f64 - TAU * lat.cos()).abs() < 1e-5, "{}", last.s1);
     }
 }
