@@ -1,6 +1,7 @@
 use crate::render::{
     buffer::GrowableBuffer,
     flat::{ProjectionParams, View},
+    icons::IconAtlas,
     lines::{LineInstance, push_arc},
     markers::{MarkerId, Markers, PathId},
     sprites::SpriteInstance,
@@ -23,19 +24,22 @@ pub(crate) enum Upload {
 pub(crate) struct SpriteOrder {
     pub(crate) instances: Vec<SpriteInstance>,
     slot: SecondaryMap<MarkerId, u32>,
+    atlas_layout: Option<u64>, //the icon atlas layout the instances' icon rects were taken from
 }
 
 impl SpriteOrder {
-    //catch up on the set from the stamp seen (None for a set never synced): a changed layout rebuilds the order whole, otherwise only the markers stamped since are rewritten
-    pub(crate) fn sync(&mut self, markers: &Markers, seen: Option<u64>) -> Upload {
-        let Some(seen) = seen.filter(|&s| markers.marker_layout() <= s) else {
+    //catch up on the set from the stamp seen (None for a set never synced): a changed layout, of the set or of the icon atlas, rebuilds the order whole, otherwise only the markers stamped since are rewritten
+    pub(crate) fn sync(&mut self, markers: &Markers, seen: Option<u64>, atlas: &IconAtlas) -> Upload {
+        let current = self.atlas_layout == Some(atlas.layout());
+        let Some(seen) = seen.filter(|&s| current && markers.marker_layout() <= s) else {
+            self.atlas_layout = Some(atlas.layout());
             let mut order: Vec<_> = markers.marker_slots().map(|(id, m, key, _)| (key, id, m)).collect();
             order.sort_unstable_by_key(|&(key, ..)| key);
             self.slot.clear();
             self.instances.clear();
             for (i, (_, id, m)) in order.into_iter().enumerate() {
                 self.slot.insert(id, i as u32);
-                self.instances.push(SpriteInstance::new(m.pos, &m.style));
+                self.instances.push(SpriteInstance::new(m.pos, &m.style, atlas));
             }
             return Upload::Whole;
         };
@@ -47,7 +51,7 @@ impl SpriteOrder {
             .filter(|&(.., stamp)| stamp > seen)
             .map(|(id, m, ..)| {
                 let i = self.slot[id] as usize;
-                self.instances[i] = SpriteInstance::new(m.pos, &m.style);
+                self.instances[i] = SpriteInstance::new(m.pos, &m.style, atlas);
                 i
             })
             .collect();
@@ -151,9 +155,17 @@ impl MarkerLayer {
         }
     }
 
-    pub(crate) fn sync(&mut self, markers: &Markers, view: View, params: ProjectionParams, device: &wgpu::Device, queue: &wgpu::Queue) {
+    pub(crate) fn sync(
+        &mut self,
+        markers: &Markers,
+        atlas: &IconAtlas,
+        view: View,
+        params: ProjectionParams,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
         debug_assert_eq!(markers.id(), self.id);
-        match self.sprites.sync(markers, self.seen) {
+        match self.sprites.sync(markers, self.seen, atlas) {
             Upload::Nothing => {}
             Upload::Whole => {
                 self.sprite_buffer.upload(device, queue, &self.sprites.instances);
@@ -197,17 +209,19 @@ mod tests {
         },
         sphere::primitives::lat_lon_to_unit,
     };
+    use glam::DVec3;
 
     fn marker(lon: f64, z: i32) -> Marker {
         Marker {
             z,
-            ..Marker::new(
-                lat_lon_to_unit(0.0, lon),
-                MarkerStyle {
-                    color: [1.0; 4],
-                    radius_px: 4.0,
-                },
-            )
+            ..Marker::new(lat_lon_to_unit(0.0, lon), MarkerStyle::disc([1.0; 4], 4.0))
+        }
+    }
+
+    impl SpriteOrder {
+        //sync against an atlas without icons
+        fn sync_bare(&mut self, markers: &Markers, seen: Option<u64>) -> Upload {
+            self.sync(markers, seen, &IconAtlas::new(1024))
         }
     }
 
@@ -215,7 +229,7 @@ mod tests {
     fn instance_of(order: &SpriteOrder, markers: &Markers, id: MarkerId) -> SpriteInstance {
         let m = markers.get(id).unwrap();
         let inst = order.instances[order.slot[id] as usize];
-        assert_eq!(inst, SpriteInstance::new(m.pos, &m.style));
+        assert_eq!(inst, SpriteInstance::new(m.pos, &m.style, &IconAtlas::new(1024)));
         inst
     }
 
@@ -229,11 +243,11 @@ mod tests {
             set.add(marker(0.3, -2)),
         ];
         let mut order = SpriteOrder::default();
-        assert_eq!(order.sync(&set, None), Upload::Whole);
+        assert_eq!(order.sync_bare(&set, None), Upload::Whole);
         let slots: Vec<u32> = ids.iter().map(|&id| order.slot[id]).collect();
         assert_eq!(slots, vec![2, 1, 3, 0]);
         set.set_z(ids[3], 5);
-        assert_eq!(order.sync(&set, Some(set.stamp() - 1)), Upload::Whole, "a z change reorders");
+        assert_eq!(order.sync_bare(&set, Some(set.stamp() - 1)), Upload::Whole, "a z change reorders");
         assert_eq!(order.slot[ids[3]], 3);
     }
 
@@ -243,13 +257,13 @@ mod tests {
         let mut set = Markers::new();
         let ids: Vec<_> = (0..100).map(|i| set.add(marker(i as f64 * 0.01, 0))).collect();
         let mut order = SpriteOrder::default();
-        order.sync(&set, None);
+        order.sync_bare(&set, None);
         let seen = set.stamp();
-        assert_eq!(order.sync(&set, Some(seen)), Upload::Nothing);
+        assert_eq!(order.sync_bare(&set, Some(seen)), Upload::Nothing);
         for &i in &[3, 5, 60] {
             set.set_pos(ids[i], lat_lon_to_unit(0.1, i as f64 * 0.01));
         }
-        assert_eq!(order.sync(&set, Some(seen)), Upload::Runs(vec![3..6, 60..61]));
+        assert_eq!(order.sync_bare(&set, Some(seen)), Upload::Runs(vec![3..6, 60..61]));
         for &i in &[3, 5, 60] {
             instance_of(&order, &set, ids[i]);
         }
@@ -257,8 +271,32 @@ mod tests {
         for &id in &ids[..60] {
             set.set_pos(id, lat_lon_to_unit(0.2, 0.0));
         }
-        assert_eq!(order.sync(&set, Some(seen)), Upload::Whole, "most of the set moved: one upload");
+        assert_eq!(order.sync_bare(&set, Some(seen)), Upload::Whole, "most of the set moved: one upload");
         instance_of(&order, &set, ids[10]);
+    }
+
+    //an icon repack or removal moves icon rects, so the next sync rebuilds the sprites whole even when the set itself is unchanged
+    #[test]
+    fn an_atlas_layout_change_rebuilds_the_sprites() {
+        let mut atlas = IconAtlas::new(1024);
+        let icon = atlas
+            .add(crate::render::DecodedImage {
+                width: 4,
+                height: 4,
+                rgba: vec![255; 64],
+            })
+            .unwrap();
+        let mut set = Markers::new();
+        let id = set.add(Marker::new(DVec3::X, MarkerStyle::icon(icon, [1.0; 4], 8.0)));
+        let mut order = SpriteOrder::default();
+        assert_eq!(order.sync(&set, None, &atlas), Upload::Whole);
+        assert_ne!(order.instances[0].icon, [0; 4]);
+        let seen = set.stamp();
+        assert_eq!(order.sync(&set, Some(seen), &atlas), Upload::Nothing);
+        atlas.remove(icon);
+        assert_eq!(order.sync(&set, Some(seen), &atlas), Upload::Whole);
+        assert_eq!(order.instances[order.slot[id] as usize].icon, [0; 4], "a removed icon draws a disc");
+        assert_eq!(order.sync(&set, Some(seen), &atlas), Upload::Nothing);
     }
 
     #[test]
@@ -267,10 +305,10 @@ mod tests {
         let a = set.add(marker(0.0, 0));
         let b = set.add(marker(0.1, 0));
         let mut order = SpriteOrder::default();
-        order.sync(&set, None);
+        order.sync_bare(&set, None);
         let seen = set.stamp();
         set.remove(a);
-        assert_eq!(order.sync(&set, Some(seen)), Upload::Whole);
+        assert_eq!(order.sync_bare(&set, Some(seen)), Upload::Whole);
         assert_eq!(order.instances.len(), 1);
         assert_eq!(order.slot[b], 0);
         assert!(order.slot.get(a).is_none());

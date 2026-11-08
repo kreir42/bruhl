@@ -1,5 +1,5 @@
 use crate::{
-    render::lines::LineStyle,
+    render::{icons::IconId, lines::LineStyle},
     sphere::primitives::{arc_is_well_defined, is_unit},
 };
 use glam::DVec3;
@@ -15,11 +15,30 @@ new_key_type! {
     pub struct PathId;
 }
 
-//how a marker draws: a disc of a radius in logical pixels (see MapView::set_pixels_per_point), constant on screen at any zoom
+//how a marker draws, at a size in logical pixels (see MapView::set_pixels_per_point) constant on screen at any zoom: with an icon, the icon's image multiplied by color, its longer side 2 × radius_px across, keeping its aspect; without one, or once its icon is removed, a disc of radius_px in color. icons are sampled bilinearly without mipmaps, so they look best added at about the size they draw at
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkerStyle {
     pub color: [f32; 4],
     pub radius_px: f32,
+    pub icon: Option<IconId>,
+}
+
+impl MarkerStyle {
+    pub const fn disc(color: [f32; 4], radius_px: f32) -> Self {
+        Self {
+            color,
+            radius_px,
+            icon: None,
+        }
+    }
+
+    pub const fn icon(icon: IconId, color: [f32; 4], radius_px: f32) -> Self {
+        Self {
+            color,
+            radius_px,
+            icon: Some(icon),
+        }
+    }
 }
 
 //one retained marker (a unit, a city): a unit-sphere position, its style, its draw order within its set (higher z draws on top, ties in the order the markers were added), whether MapView::pick can hit it (an unpickable one, e.g. a decorative halo, lets the pick fall through to what lies under it) and the embedder's own tag
@@ -276,10 +295,7 @@ mod tests {
     use super::*;
     use crate::sphere::primitives::lat_lon_to_unit;
 
-    const STYLE: MarkerStyle = MarkerStyle {
-        color: [1.0; 4],
-        radius_px: 4.0,
-    };
+    const STYLE: MarkerStyle = MarkerStyle::disc([1.0; 4], 4.0);
 
     fn marker(lon: f64) -> Marker {
         Marker {

@@ -82,14 +82,14 @@ pub fn project(graph: &Graph) -> Projected {
             tag: v.tag,
             ..Marker::new(
                 v.pos,
-                MarkerStyle {
-                    color: if matches!(vertex.kind, VertexKind::Derived { .. }) {
+                MarkerStyle::disc(
+                    if matches!(vertex.kind, VertexKind::Derived { .. }) {
                         VERTEX_DERIVED_COLOR
                     } else {
                         VERTEX_COLOR
                     },
-                    radius_px: VERTEX_RADIUS,
-                },
+                    VERTEX_RADIUS,
+                ),
             )
         })
         .collect();

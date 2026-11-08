@@ -1,6 +1,7 @@
 use crate::render::{
     buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
     flat::View,
+    icons::{AtlasTexture, IconAtlas},
     markers::MarkerStyle,
     renderer::CameraFrame,
 };
@@ -9,21 +10,35 @@ use glam::DVec3;
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("sprites.wgsl")); //shared projection math prepended to this pass's own source
 
-//one disc sprite, expanded to a screen-space quad in the vertex shader. the position is the unit-sphere point in every view: the shader projects it, so the instance is view-independent and a moved marker rewrites only its own 32 bytes
+//one sprite, a disc or an icon, expanded to a screen-space quad in the vertex shader. the position is the unit-sphere point in every view: the shader projects it, so the instance is view-independent and a moved marker rewrites only its own 40 bytes
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct SpriteInstance {
     pub pos: [f32; 3],
     pub radius_px: f32,
     pub color: [f32; 4],
+    pub icon: [u16; 4], //the icon's atlas rect in texels (x, y, w, h); zero width draws a disc
 }
 
 impl SpriteInstance {
-    pub(crate) fn new(pos: DVec3, style: &MarkerStyle) -> Self {
+    //a marker's sprite; an icon the atlas no longer has draws as a disc
+    pub(crate) fn new(pos: DVec3, style: &MarkerStyle, atlas: &IconAtlas) -> Self {
+        let icon = style
+            .icon
+            .and_then(|id| atlas.rect(id))
+            .map_or([0; 4], |r| [r.x, r.y, r.w, r.h].map(|v| v as u16));
+        Self {
+            icon,
+            ..Self::disc(pos, style.color, style.radius_px)
+        }
+    }
+
+    pub(crate) fn disc(pos: DVec3, color: [f32; 4], radius_px: f32) -> Self {
         Self {
             pos: pos.as_vec3().into(),
-            radius_px: style.radius_px,
-            color: style.color,
+            radius_px,
+            color,
+            icon: [0; 4],
         }
     }
 }
@@ -50,10 +65,13 @@ struct Uniforms {
     _pad: [f32; 2],
 }
 
-//shared GPU program for the sprite pass (markers and overlay points): the pipeline + its bind-group layout, reused by every view's SpriteLayer
+//shared GPU program for the sprite pass (markers and overlay points): the pipeline, its bind-group layouts, and the icon atlas texture (group 1), reused by every view's SpriteLayer
 pub(crate) struct SpriteProgram {
     pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
+    bind_group_layout: wgpu::BindGroupLayout, //group 0: per-view camera uniform
+    atlas_layout: wgpu::BindGroupLayout,      //group 1: the shared atlas texture + sampler
+    sampler: wgpu::Sampler,
+    atlas: AtlasTexture,
 }
 
 impl SpriteProgram {
@@ -71,13 +89,40 @@ impl SpriteProgram {
                 count: None,
             }],
         });
+        let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sprites.atlas_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sprites.atlas_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sprites.shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sprites.pl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&atlas_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -90,7 +135,7 @@ impl SpriteProgram {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<SpriteInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Uint16x4],
                 }],
             },
             primitive: wgpu::PrimitiveState {
@@ -117,7 +162,19 @@ impl SpriteProgram {
             multiview_mask: None,
             cache: None,
         });
-        Self { pipeline, bind_group_layout }
+        let atlas = AtlasTexture::new(device, &atlas_layout, &sampler, target_format);
+        Self {
+            pipeline,
+            bind_group_layout,
+            atlas_layout,
+            sampler,
+            atlas,
+        }
+    }
+
+    //upload what the icon atlas gained since the last sync; called by Bruhl::prepare before any view draws
+    pub(crate) fn sync_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut IconAtlas) {
+        self.atlas.sync(device, queue, &self.atlas_layout, &self.sampler, atlas);
     }
 }
 
@@ -189,6 +246,7 @@ impl SpriteLayer {
         };
         render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
+        render_pass.set_bind_group(1, &program.atlas.bind_group, &[]);
         render_pass.set_vertex_buffer(0, buffer.buffer().slice(..));
         render_pass.draw(vertices, 0..count);
     }
@@ -199,17 +257,34 @@ mod tests {
     use super::*;
     use crate::sphere::primitives::lat_lon_to_unit;
 
+    use crate::render::background::DecodedImage;
+
     #[test]
     fn an_instance_keeps_the_unit_position_and_the_style() {
         let p = lat_lon_to_unit(0.3, -1.2);
-        let style = MarkerStyle {
-            color: [0.1, 0.2, 0.3, 0.4],
-            radius_px: 5.0,
-        };
-        let inst = SpriteInstance::new(p, &style);
-        assert_eq!((inst.color, inst.radius_px), (style.color, 5.0));
+        let style = MarkerStyle::disc([0.1, 0.2, 0.3, 0.4], 5.0);
+        let inst = SpriteInstance::new(p, &style, &IconAtlas::new(1024));
+        assert_eq!((inst.color, inst.radius_px, inst.icon), (style.color, 5.0, [0; 4]));
         let c = inst.pos;
         assert!((DVec3::new(c[0] as f64, c[1] as f64, c[2] as f64) - p).length() < 1e-6);
-        assert_eq!(std::mem::size_of::<SpriteInstance>(), 32);
+        assert_eq!(std::mem::size_of::<SpriteInstance>(), 40);
+    }
+
+    //an icon's sprite carries its atlas rect, and falls back to a disc once the icon is gone
+    #[test]
+    fn an_icon_instance_names_its_atlas_rect() {
+        let mut atlas = IconAtlas::new(1024);
+        let id = atlas
+            .add(DecodedImage {
+                width: 6,
+                height: 3,
+                rgba: vec![0; 72],
+            })
+            .unwrap();
+        let style = MarkerStyle::icon(id, [1.0; 4], 8.0);
+        let r = atlas.rect(id).unwrap();
+        assert_eq!(SpriteInstance::new(DVec3::X, &style, &atlas).icon, [r.x as u16, r.y as u16, 6, 3]);
+        atlas.remove(id);
+        assert_eq!(SpriteInstance::new(DVec3::X, &style, &atlas).icon, [0; 4]);
     }
 }

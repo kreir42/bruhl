@@ -1,6 +1,6 @@
 use bruhl::{
-    Area, AreaId, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, HitTarget, LineStyle, Map, MapBuilder, MapMode, MapView,
-    Marker, MarkerId, MarkerStyle, Markers, OverlayArc, Overlays, PathId, PickOptions, Projection, Rect, Vertex, VertexId, View, Viewport,
+    Area, AreaId, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, HitTarget, IconId, LineStyle, Map, MapBuilder, MapMode,
+    MapView, Marker, MarkerId, MarkerStyle, Markers, OverlayArc, Overlays, PathId, PickOptions, Projection, Rect, Vertex, VertexId, View, Viewport,
     geo::{lat_lon_to_unit, slerp, spherical_distance, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
@@ -56,7 +56,7 @@ const WATER: u32 = u32::MAX; //the sea's group
 const WATER_COLOR: [f32; 4] = [0.12, 0.22, 0.42, 1.0];
 const NATION_BORDER: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 1.0], 2.0);
 const PROVINCE_LINE: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 0.25], 0.5);
-//showcase 6: armies of four factions marching along great-circle routes between scattered cities. each faction is its own Markers set, drawn over the cities' set; the Mercator panel is one faction's view, handed only the cities and that faction
+//showcase 6: armies of four factions marching along great-circle routes between scattered cities. each faction is its own Markers set, drawn over the cities' set; the Mercator panel is one faction's view, handed only the cities and that faction. every marker is an icon from the Bruhl's atlas (a tower per city, a shield per army, a star per general), white with a dark rim so its colour tints it
 const FACTION_COLORS: [[f32; 4]; 4] = [
     [0.9, 0.2, 0.15, 1.0],
     [0.2, 0.45, 0.95, 1.0],
@@ -65,20 +65,21 @@ const FACTION_COLORS: [[f32; 4]; 4] = [
 ];
 const ARMIES_PER_FACTION: usize = 75;
 const CITIES: usize = 40;
-const ARMY_RADIUS: f32 = 3.5;
 const GENERAL_RADIUS: f32 = 6.0; //one army per faction, drawn over the rest of its set by its z
 const CITY_COLOR: [f32; 4] = [0.95, 0.95, 0.9, 1.0];
 const CITY_RADIUS: f32 = 4.0;
 const CAPITAL_RADIUS: f32 = 6.5;
+const ICON_SIDE: u32 = 40; //texels across each showcase icon: about the largest icon's size on a 2× display
+const ARMY_ICON_RADIUS: f32 = 7.0;
+const GENERAL_ICON_RADIUS: f32 = 11.0;
+const CITY_ICON_RADIUS: f32 = 8.0;
+const CAPITAL_ICON_RADIUS: f32 = 11.0;
 const ROUTE_LEGS: usize = 3;
 const ROUTE_DASH: Dash = Dash { on_px: 4.0, off_px: 3.0 };
 const SCOUTED_FACTION: usize = 0; //the faction whose view the Mercator panel shows
 const PICK_CITIES: usize = 30;
 const PICK_ARMIES: usize = 24;
-const HALO: MarkerStyle = MarkerStyle {
-    color: [1.0, 1.0, 1.0, 0.18],
-    radius_px: 16.0,
-};
+const HALO: MarkerStyle = MarkerStyle::disc([1.0, 1.0, 1.0, 0.18], 16.0);
 const PICKED_MARKER: [f32; 4] = [1.0, 0.45, 0.1, 1.0];
 const PICKED_ROUTE: LineStyle = LineStyle::solid([1.0, 0.45, 0.1, 1.0], 4.0);
 const PICKED_AREA: [f32; 4] = [1.0, 0.9, 0.5, 1.0];
@@ -459,6 +460,93 @@ impl Political {
     }
 }
 
+//showcase 6's marker icons, in the Bruhl's atlas
+#[derive(Clone, Copy)]
+struct Icons {
+    city: IconId,
+    army: IconId,
+    general: IconId,
+}
+
+impl Icons {
+    fn add(core: &mut Bruhl) -> Self {
+        let mut add = |inside: fn(f32, f32) -> bool| core.add_icon(icon_image(inside)).expect("a small icon fits the atlas");
+        Self {
+            city: add(in_tower),
+            army: add(in_shield),
+            general: add(in_star),
+        }
+    }
+}
+
+//an ICON_SIDE-square icon of a shape given by its inside test over [-1, 1]² (y up): white, with a dark rim where the shape's edge is near, anti-aliased by 4 × 4 supersampling
+fn icon_image(inside: fn(f32, f32) -> bool) -> DecodedImage {
+    const SAMPLES: u32 = 4;
+    const RIM: f32 = 0.13; //the rim's width, in the shape's units
+    const RIM_SHADE: f32 = 0.15;
+    let n = ICON_SIDE;
+    let mut rgba = Vec::with_capacity((4 * n * n) as usize);
+    for py in 0..n {
+        for px in 0..n {
+            let (mut covered, mut shade) = (0.0_f32, 0.0_f32);
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let x = 2.0 * (px as f32 + (sx as f32 + 0.5) / SAMPLES as f32) / n as f32 - 1.0;
+                    let y = 1.0 - 2.0 * (py as f32 + (sy as f32 + 0.5) / SAMPLES as f32) / n as f32;
+                    if !inside(x, y) {
+                        continue;
+                    }
+                    covered += 1.0;
+                    let rim = (0..8).any(|k| {
+                        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                        !inside(x + RIM * a.cos(), y + RIM * a.sin())
+                    });
+                    shade += if rim { RIM_SHADE } else { 1.0 };
+                }
+            }
+            let v = if covered > 0.0 { shade / covered } else { 0.0 };
+            let level = (v * 255.0).round() as u8;
+            rgba.extend_from_slice(&[level, level, level, (covered / (SAMPLES * SAMPLES) as f32 * 255.0).round() as u8]);
+        }
+    }
+    DecodedImage { width: n, height: n, rgba }
+}
+
+//a tower with three merlons and a door
+fn in_tower(x: f32, y: f32) -> bool {
+    let body = x.abs() <= 0.55 && (-0.9..=0.4).contains(&y);
+    let merlon = (0.4..=0.85).contains(&y) && [-0.42, 0.0, 0.42].iter().any(|&c| (x - c).abs() <= 0.13);
+    let door = x.abs() <= 0.17 && y <= -0.45;
+    (body || merlon) && !door
+}
+
+//a heater shield: a straight-sided top over a pointed base
+fn in_shield(x: f32, y: f32) -> bool {
+    let top = x.abs() <= 0.75 && (0.0..=0.9).contains(&y);
+    let base = y < 0.0 && (x / 0.75).powi(2) + (y / 0.95).powi(2) <= 1.0 && x.abs() <= 0.75 * (1.0 + y / 0.95).sqrt();
+    top || base
+}
+
+//a five-pointed star, point up
+fn in_star(x: f32, y: f32) -> bool {
+    let corners: Vec<(f32, f32)> = (0..10)
+        .map(|k| {
+            let r = if k % 2 == 0 { 1.0 } else { 0.42 };
+            let a = std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+            (r * a.cos(), r * a.sin() - 0.08)
+        })
+        .collect();
+    //even-odd crossings of a ray toward +x
+    let mut inside = false;
+    for i in 0..corners.len() {
+        let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+        if (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 //showcase 6's world: the cities' set and one set per faction, each army a marker following its route, which its set also draws as a path. on reaching the end of its route an army plans a new one from where it stands
 struct Armies {
     sets: Vec<Markers>, //the cities, then one per faction
@@ -511,7 +599,7 @@ fn route_style(faction: usize) -> LineStyle {
 }
 
 impl Armies {
-    fn new(rng: &mut Rng) -> Self {
+    fn new(icons: Icons, rng: &mut Rng) -> Self {
         let mut cities = Markers::new();
         for i in 0..CITIES {
             let capital = i < FACTION_COLORS.len();
@@ -520,10 +608,7 @@ impl Armies {
                 tag: i as u64,
                 ..Marker::new(
                     random_unit(rng),
-                    MarkerStyle {
-                        color: CITY_COLOR,
-                        radius_px: if capital { CAPITAL_RADIUS } else { CITY_RADIUS },
-                    },
+                    MarkerStyle::icon(icons.city, CITY_COLOR, if capital { CAPITAL_ICON_RADIUS } else { CITY_ICON_RADIUS }),
                 )
             });
         }
@@ -536,16 +621,15 @@ impl Armies {
                 let start = travel(home, std::f64::consts::TAU * rng.unit() as f64, 0.5 * rng.unit() as f64);
                 let (route, heading) = plan_route(start, std::f64::consts::TAU * rng.unit() as f64, rng);
                 let general = i == 0;
+                let style = if general {
+                    MarkerStyle::icon(icons.general, color, GENERAL_ICON_RADIUS)
+                } else {
+                    MarkerStyle::icon(icons.army, color, ARMY_ICON_RADIUS)
+                };
                 let marker = set.add(Marker {
                     z: general as i32,
                     tag: i as u64,
-                    ..Marker::new(
-                        start,
-                        MarkerStyle {
-                            color,
-                            radius_px: if general { GENERAL_RADIUS } else { ARMY_RADIUS },
-                        },
-                    )
+                    ..Marker::new(start, style)
                 });
                 let path = set.add_path(route.clone(), route_style(faction));
                 armies.push(Army {
@@ -626,13 +710,7 @@ impl Picking {
             cities.add(Marker {
                 z: capital as i32,
                 tag: i as u64,
-                ..Marker::new(
-                    pos,
-                    MarkerStyle {
-                        color: CITY_COLOR,
-                        radius_px: if capital { CAPITAL_RADIUS } else { CITY_RADIUS },
-                    },
-                )
+                ..Marker::new(pos, MarkerStyle::disc(CITY_COLOR, if capital { CAPITAL_RADIUS } else { CITY_RADIUS }))
             });
         }
         let mut armies = Markers::new();
@@ -641,13 +719,7 @@ impl Picking {
             let (route, _) = plan_route(random_unit(rng), std::f64::consts::TAU * rng.unit() as f64, rng);
             armies.add(Marker {
                 tag: i as u64,
-                ..Marker::new(
-                    route[0],
-                    MarkerStyle {
-                        color: FACTION_COLORS[faction],
-                        radius_px: GENERAL_RADIUS,
-                    },
-                )
+                ..Marker::new(route[0], MarkerStyle::disc(FACTION_COLORS[faction], GENERAL_RADIUS))
             });
             let [r, g, b, _] = FACTION_COLORS[faction];
             armies.add_path(route, LineStyle::dashed([r, g, b, 0.9], 2.5, ROUTE_DASH));
@@ -683,6 +755,7 @@ impl Picking {
                     MarkerStyle {
                         color: PICKED_MARKER,
                         radius_px: style.radius_px + 3.0,
+                        ..style
                     },
                 );
                 Saved::Marker(style)
@@ -788,12 +861,12 @@ impl ShowcaseApp {
         modes[6].set_area_colors(&countries.colors);
         modes[6].set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
         modes[6].set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
-        let mut armies = Armies::new(&mut rng);
+        let mut core = Bruhl::new(&wgpu.device, wgpu.target_format);
+        let mut armies = Armies::new(Icons::add(&mut core), &mut rng);
         let mut markers = std::mem::take(&mut armies.sets);
         let picking = Picking::new(&mut markers, &mut rng);
         {
             let mut renderer = wgpu.renderer.write();
-            let core = Bruhl::new(&wgpu.device, wgpu.target_format);
             let views = (0..PANEL_COUNT).map(|_| MapView::new(&wgpu.device, &core)).collect();
             renderer.callback_resources.insert(Showcase {
                 core,
@@ -1004,12 +1077,12 @@ impl eframe::App for ShowcaseApp {
                         core.set_map(self.empty_map.clone());
                         self.armies.step(markers, &mut self.rng);
                         //every set on the globe and the equirectangular map; the Mercator panel is one faction's view: the cities and its own armies
-                        let all: Vec<usize> = (0..markers.len()).collect();
+                        let all: Vec<usize> = (0..self.picking.first_set).collect(); //the armies' sets; the picking showcase's follow them
                         shown[0] = all.clone();
                         shown[1] = all;
                         shown[2] = vec![0, 1 + SCOUTED_FACTION];
                         readout = Some(format!(
-                            "{} armies moved this frame, {} replanned their route; the Mercator panel draws only the cities and the red faction",
+                            "{} armies moved this frame, {} replanned their route; every marker is an atlas icon tinted by its colour; the Mercator panel draws only the cities and the red faction",
                             self.armies.armies.len(),
                             self.armies.replans
                         ));
@@ -1175,11 +1248,32 @@ mod tests {
         assert!(lat.abs() < 1e-12 && (lon - 0.1).abs() < 1e-12);
     }
 
+    //each icon is white inside, dark on its rim and clear in its corners, so a marker's colour tints the shape and nothing around it
+    #[test]
+    fn icons_are_white_shapes_with_a_dark_rim() {
+        for inside in [in_tower, in_shield, in_star] {
+            let image = icon_image(inside);
+            let px = |x: u32, y: u32| &image.rgba[(4 * (y * ICON_SIDE + x)) as usize..][..4];
+            let n = ICON_SIDE;
+            assert_eq!(px(0, 0)[3], 0);
+            assert_eq!(px(n - 1, n - 1)[3], 0);
+            assert_eq!(px(n / 2, n / 2), [255; 4], "the middle is fill");
+            let rim = (0..n).map(|y| px(n / 2, y)).find(|p| p[3] == 255).unwrap();
+            assert!(rim[0] < 100, "the first opaque texel down the middle is rim: {rim:?}");
+        }
+    }
+
     //every army starts on its route, as a marker and a path in its faction's set, and a step moves it along without leaving the sphere
     #[test]
     fn armies_march_along_their_routes() {
         let mut rng = Rng(0x2545f4914f6cdd1d);
-        let mut armies = Armies::new(&mut rng);
+        let none = IconId::default(); //names no icon; the armies' simulation never reads it
+        let icons = Icons {
+            city: none,
+            army: none,
+            general: none,
+        };
+        let mut armies = Armies::new(icons, &mut rng);
         let mut sets = std::mem::take(&mut armies.sets);
         assert_eq!(sets.len(), 1 + FACTION_COLORS.len());
         assert_eq!(sets[0].len(), CITIES);

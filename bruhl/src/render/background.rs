@@ -8,11 +8,20 @@ use std::{
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("background.wgsl")); //shared projection math prepended to this pass's own source
 
-//a decoded RGBA8 reference image, ready to upload. shared (Arc) so the per-frame callback clones cheaply
+//a decoded RGBA8 image (a background reference image, or an icon for Bruhl::add_icon), ready to upload. a background is shared (Arc) so the per-frame callback clones cheaply
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>, //row-major, 4 bytes per pixel, tightly packed
+}
+
+//the texture format an RGBA8 image uploads as: sRGB-aware iff the render target is, so the image reproduces 1:1
+pub(crate) fn image_format(target_format: wgpu::TextureFormat) -> wgpu::TextureFormat {
+    if target_format.is_srgb() {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    }
 }
 
 #[repr(C)]
@@ -139,18 +148,12 @@ impl BackgroundProgram {
             cache: None,
         });
 
-        let image_format = if target_format.is_srgb() {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        };
-
         Self {
             pipeline,
             uniform_bgl,
             tex_bgl,
             sampler,
-            image_format,
+            image_format: image_format(target_format),
             pool: Mutex::new(HashMap::new()),
         }
     }

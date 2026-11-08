@@ -10,11 +10,15 @@ struct Uniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
+@group(1) @binding(0) var atlas: texture_2d<f32>;
+@group(1) @binding(1) var atlas_sampler: sampler;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) color: vec4<f32>,
-    @location(1) uv: vec2<f32>, //local quad coords in [-1,1]
+    @location(1) uv: vec2<f32>,                     //local quad coords in [-1,1]
+    @location(2) tex: vec2<f32>,                    //the atlas coords under this corner, for an icon
+    @location(3) @interpolate(flat) is_icon: u32,
 };
 
 //two triangles covering [-1,1]
@@ -32,6 +36,7 @@ fn vs_main(
     @builtin(vertex_index) vi: u32,
     @location(0) pos_radius: vec4<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) icon: vec4<u32>, //atlas rect in texels (x, y, w, h); zero width draws a disc
 ) -> VsOut {
     var out: VsOut;
     let unit = pos_radius.xyz;
@@ -47,8 +52,19 @@ fn vs_main(
     }
     let clip = u.view_proj * vec4<f32>(pos, 1.0);
     let c = corner(vi % 6u);
+    //an icon keeps its aspect, its longer side spanning the diameter
+    var extent = vec2<f32>(1.0, 1.0);
+    out.is_icon = 0u;
+    out.tex = vec2<f32>(0.0, 0.0);
+    if (icon.z > 0u) {
+        let size = vec2<f32>(icon.zw);
+        extent = size / max(size.x, size.y);
+        //the quad's +y is up on screen, the atlas's +y is down
+        out.tex = (vec2<f32>(icon.xy) + (vec2<f32>(c.x, -c.y) * 0.5 + 0.5) * size) / vec2<f32>(textureDimensions(atlas));
+        out.is_icon = 1u;
+    }
     //pixel radius -> NDC offset, then scale by w so the sprite keeps a constant pixel size under perspective
-    let ndc_offset = c * pos_radius.w * u.px_scale / (0.5 * u.viewport);
+    let ndc_offset = c * extent * pos_radius.w * u.px_scale / (0.5 * u.viewport);
     out.clip_pos = vec4<f32>(clip.xy + ndc_offset * clip.w, clip.z, clip.w);
     let visibility = dot(unit, u.eye_dir) - u.horizon; //a point on a unit sphere is visible iff dot(p, eye_dir) > 1 / |eye|
     if (color.a <= 0.0 || pos_radius.w <= 0.0 || visibility < 0.0) {
@@ -61,6 +77,10 @@ fn vs_main(
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.is_icon != 0u) {
+        let t = textureSampleLevel(atlas, atlas_sampler, in.tex, 0.0); //an explicit level: this branch is not in uniform control flow
+        return t * in.color; //tinted by the marker's colour
+    }
     let r = length(in.uv);
     if (r > 1.0) {
         discard; //outside the circular sprite

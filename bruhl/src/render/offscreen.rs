@@ -1,7 +1,8 @@
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
-    Bruhl, Camera2D, Dash, LineStyle, MapMode, MapView, Marker, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Projection, View, Viewport,
+    Bruhl, Camera2D, Dash, DecodedImage, LineStyle, MapMode, MapView, Marker, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Projection,
+    View, Viewport,
     map::{Area, AreaId, BorderClass, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
@@ -445,7 +446,7 @@ fn swapping_modes_redraws_each_in_full() {
 fn disc(pos: DVec3, color: [f32; 4], z: i32) -> Marker {
     Marker {
         z,
-        ..Marker::new(pos, MarkerStyle { color, radius_px: 6.0 })
+        ..Marker::new(pos, MarkerStyle::disc(color, 6.0))
     }
 }
 
@@ -543,6 +544,43 @@ fn a_marker_on_the_seam_shows_on_both_edges() {
     );
     let frame = rig.draw_at("marker_seam", whole, Overlays::default());
     assert!(frame.is(0, SIZE / 2, FILL) && frame.is(SIZE - 1, SIZE / 2, FILL), "on both edges");
+}
+
+//a wide icon, its left half opaque white and its right half transparent
+fn half_icon() -> DecodedImage {
+    let (w, h) = (16, 8);
+    let rgba = (0..w * h).flat_map(|i| if i % w < w / 2 { [255; 4] } else { [0; 4] }).collect();
+    DecodedImage { width: w, height: h, rgba }
+}
+
+//an icon marker draws its image tinted by its colour, keeping its aspect, in every view; it survives an atlas repack that grows the texture, and falls back to a disc once its icon is removed
+#[test]
+fn icon_markers_draw_their_tinted_image() {
+    let Some(mut rig) = Rig::new("icon_markers_draw_their_tinted_image", Map::default()) else {
+        return;
+    };
+    let icon = rig.core.add_icon(half_icon()).unwrap();
+    let set = rig.add_markers();
+    rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, FILL, 24.0)));
+    let c = SIZE / 2;
+    let check = |frame: &Frame, what: &str| {
+        assert!(frame.is(c - 12, c, FILL), "{what}: the opaque half, tinted");
+        assert!(!frame.is(c + 12, c, FILL), "{what}: the transparent half");
+        assert!(!frame.is(c - 12, c - 18, FILL), "{what}: half as tall as wide");
+    };
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        check(&rig.draw(&format!("icon_{i}"), view, Overlays::default()), &format!("{view:?}"));
+    }
+    let big = rig.core.add_icon(DecodedImage {
+        width: 300,
+        height: 300,
+        rgba: vec![0; 4 * 300 * 300],
+    });
+    assert!(big.is_ok());
+    check(&rig.draw("icon_repacked", View::Globe, Overlays::default()), "after a repack");
+    rig.core.remove_icon(icon);
+    let frame = rig.draw("icon_removed", View::Globe, Overlays::default());
+    assert!(frame.is(c - 12, c, FILL) && frame.is(c + 12, c, FILL), "a disc");
 }
 
 //a path draws through the line pass under its marker set, and a restyle reaches it

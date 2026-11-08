@@ -2,13 +2,13 @@ use crate::{
     map::{AreaId, BorderClass, EdgeId, Map},
     pick::{Hit, PickOptions, Rect, pick},
     render::{
-        BackgroundFrame, BackgroundLayer, BackgroundProgram, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer, LineProgram, LineStyle,
-        Markers, OverlayArc, OverlayPoint, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport, default_light_dir,
+        BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer,
+        LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport, default_light_dir,
         faces::bake_faces,
         graticule::graticule_lines,
+        icons::{AtlasFull, IconAtlas, IconId},
         lines::{EDGE_STYLE, HIDDEN, LineInstance, push_arc, tessellate_arcs},
         marker_layer::MarkerLayer,
-        markers::MarkerStyle,
         sprites::SpriteInstance,
         tracked::Tracked,
     },
@@ -29,7 +29,7 @@ const TRANSPARENT: [f32; 4] = [0.0; 4];
 
 static NEXT_MODE_ID: AtomicU64 = AtomicU64::new(0); //hands each MapMode a process-unique id
 
-//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the Map being drawn, the background image pool, and the baked face geometry (boundary rings plus one instance per area)
+//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the Map being drawn, the background image pool, the icon atlas, and the baked face geometry (boundary rings plus one instance per area)
 pub struct Bruhl {
     //shared GPU programs, one per pass
     globe: GlobeProgram,
@@ -41,6 +41,7 @@ pub struct Bruhl {
     map: Arc<Map>,
     epsilon: f64,                               //minimum feature size, the single tolerance derived values come from
     backgrounds: HashMap<u32, BackgroundFrame>, //reference image pool keyed by id; a MapMode draws one by id, and several modes/views can share one upload
+    icons: IconAtlas,                           //the marker icons, packed into the sprite program's atlas texture
     faces_built_for: Option<u64>, //the map id the faces program's geometry and instances were baked from; colour-independent, so a recolour never re-bakes
 }
 
@@ -157,6 +158,7 @@ impl Bruhl {
             map: Arc::new(Map::default()),
             epsilon: DEFAULT_EPSILON,
             backgrounds: HashMap::new(),
+            icons: IconAtlas::new(device.limits().max_texture_dimension_2d),
             faces_built_for: None,
         }
     }
@@ -180,12 +182,22 @@ impl Bruhl {
         self.backgrounds.remove(&id);
     }
 
+    //add an icon for markers to draw (MarkerStyle::icon), packed into the shared atlas texture and uploaded by the next prepare. refused when it cannot fit even an atlas of the device's largest texture size. adding an icon that does not fit the atlas's free space repacks every icon, growing the atlas if need be, after which each view rebuilds its marker sprites once
+    pub fn add_icon(&mut self, image: DecodedImage) -> Result<IconId, AtlasFull> {
+        self.icons.add(image)
+    }
+
+    //drop an icon; markers still naming it draw as discs, and its atlas space is reclaimed at the next repack. returns whether the id was live
+    pub fn remove_icon(&mut self, id: IconId) -> bool {
+        self.icons.remove(id)
+    }
+
     //the minimum feature size (the embedder's topology tolerance). derived values like the face pass's exterior-reference nudge follow from it, so it must match the CPU picking tolerance
     pub fn set_epsilon(&mut self, epsilon: f64) {
         self.epsilon = epsilon;
     }
 
-    //bake the shared, view-independent state for this frame: the face geometry and per-area instances (re-baked only on a map change) and the background texture pool (re-uploaded only when an image changes, dropped when removed). cheap and idempotent if nothing changed
+    //bake the shared, view-independent state for this frame: the face geometry and per-area instances (re-baked only on a map change), the background texture pool (re-uploaded only when an image changes, dropped when removed) and the icon atlas (uploading only the icons added since, or the whole atlas after a repack). cheap and idempotent if nothing changed
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let map_id = self.map.id();
         if self.faces_built_for != Some(map_id) {
@@ -194,6 +206,7 @@ impl Bruhl {
             self.faces_built_for = Some(map_id);
         }
         self.background.sync(device, queue, &self.backgrounds);
+        self.sprites.sync_atlas(device, queue, &mut self.icons);
     }
 
     //exterior-reference nudge off a boundary edge for the face pass, a quarter of the feature size so it can never overshoot the thinnest legal feature
@@ -326,7 +339,7 @@ impl MapView {
         pick(cursor, rect, &self.viewport, map, mode, markers, options)
     }
 
-    //upload this view's retained state under the given mode, the marker sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it; a set not handed in is dropped with its GPU buffers. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
+    //upload this view's retained state under the given mode, the marker sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); a set not handed in is dropped with its GPU buffers. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -368,7 +381,7 @@ impl MapView {
             edge_styles: mode.edge_styles.stamp(),
             border_styles: mode.border_styles,
         });
-        self.sync_markers(markers, view, params, device, queue);
+        self.sync_markers(markers, &core.icons, view, params, device, queue);
         self.globe.prepare(queue, &cam, mode.background_color);
         self.background_id = None;
         if let Some(id) = mode.background
@@ -395,13 +408,7 @@ impl MapView {
             .iter()
             .map(|o| {
                 debug_assert!(is_unit(o.pos), "overlay point is not a unit vector");
-                SpriteInstance::new(
-                    o.pos,
-                    &MarkerStyle {
-                        color: o.color,
-                        radius_px: o.radius_px,
-                    },
-                )
+                SpriteInstance::disc(o.pos, o.color, o.radius_px)
             })
             .collect();
         self.overlay_line_count = self.lines.prepare(device, queue, &cam, &arc_lines);
@@ -409,7 +416,15 @@ impl MapView {
     }
 
     //one marker layer per set handed in, in the order given: an existing layer catches up on what changed, a new set gets a fresh one, and the layers of sets no longer handed in are dropped
-    fn sync_markers(&mut self, markers: &[&Markers], view: View, params: ProjectionParams, device: &wgpu::Device, queue: &wgpu::Queue) {
+    fn sync_markers(
+        &mut self,
+        markers: &[&Markers],
+        icons: &IconAtlas,
+        view: View,
+        params: ProjectionParams,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
         debug_assert!(
             markers.iter().enumerate().all(|(i, m)| markers[..i].iter().all(|n| n.id() != m.id())),
             "MapView::prepare: a Markers set is handed in twice"
@@ -420,7 +435,7 @@ impl MapView {
                 Some(i) => old.swap_remove(i),
                 None => MarkerLayer::new(device, set.id()),
             };
-            layer.sync(set, view, params, device, queue);
+            layer.sync(set, icons, view, params, device, queue);
             self.marker_layers.push(layer);
         }
     }

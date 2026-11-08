@@ -547,7 +547,7 @@ mod tests {
     }
 
     fn style(radius_px: f32) -> MarkerStyle {
-        MarkerStyle { color: [1.0; 4], radius_px }
+        MarkerStyle::disc([1.0; 4], radius_px)
     }
 
     //the sphere cut in two along the equator: north is AreaId(0), south AreaId(1), and EdgeId(0) runs east from lon 0 to lon 120
@@ -665,13 +665,7 @@ mod tests {
             Some(HitTarget::Marker { set: 0, id: first })
         );
         for id in [raised, first] {
-            lower.set_style(
-                id,
-                MarkerStyle {
-                    color: [1.0, 1.0, 1.0, 0.0],
-                    radius_px: 6.0,
-                },
-            );
+            lower.set_style(id, MarkerStyle::disc([1.0, 1.0, 1.0, 0.0], 6.0));
         }
         assert_eq!(
             pick_at(at, &view, &map, &mode, &[&lower, &upper]),
