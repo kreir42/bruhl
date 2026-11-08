@@ -1,0 +1,60 @@
+//screen-space math the sprite pass places markers with: a marker's on-screen bearing direction and the view's local scale around it. prepended after projection.wgsl to sprites.wgsl, and to the parity harness in projection_parity.rs; pick.rs mirrors local_px_per_rad on the CPU
+
+const TANGENT_STEP: f32 = 1e-3; //radians stepped along the surface to read a direction or scale off the screen
+const MIN_SCREEN_STEP: f32 = 1e-6; //physical pixels; a step foreshortened below this names no direction
+
+//what places a sphere point on screen in one view
+struct ScreenFrame {
+    view_proj: mat4x4<f32>,
+    viewport: vec2<f32>, //physical pixels
+    mode: u32,           //View::shader_mode()
+    proj_param: f32,
+};
+
+//where the unit point p lands, in physical pixels from the viewport's centre, y up. in the flat views its longitude is unwrapped to the period nearest near_lon, so two nearby points never straddle the seam
+fn screen_point(f: ScreenFrame, p: vec3<f32>, near_lon: f32) -> vec2<f32> {
+    var clip: vec4<f32>;
+    if (f.mode == 0u) {
+        clip = f.view_proj * vec4<f32>(p, 1.0);
+    } else {
+        let m = unit_to_flat(f.mode, p, f.proj_param);
+        clip = f.view_proj * vec4<f32>(m.x - round((m.x - near_lon) / TAU) * TAU, m.y, 0.0, 1.0);
+    }
+    return clip.xy / clip.w * 0.5 * f.viewport;
+}
+
+//the on-screen displacement of a TANGENT_STEP step from p along the unit tangent t
+fn screen_step(f: ScreenFrame, p: vec3<f32>, t: vec3<f32>) -> vec2<f32> {
+    let lon = unit_to_flat(f.mode, p, f.proj_param).x;
+    return screen_point(f, normalize(p + t * TANGENT_STEP), lon) - screen_point(f, p, lon);
+}
+
+//local east at p (east is -Z at lon 0); at a pole, where east is undefined, -Z
+fn local_east(p: vec3<f32>) -> vec3<f32> {
+    let e = cross(vec3<f32>(0.0, 1.0, 0.0), p);
+    if (length(e) < 1e-6) {
+        return vec3<f32>(0.0, 0.0, -1.0);
+    }
+    return normalize(e);
+}
+
+//physical pixels per radian of surface around p: the larger of the north-south and east-west scales
+fn local_px_per_rad(f: ScreenFrame, p: vec3<f32>) -> f32 {
+    let east = local_east(p);
+    let north = cross(p, east);
+    return max(length(screen_step(f, p, north)), length(screen_step(f, p, east))) / TANGENT_STEP;
+}
+
+//the unit screen direction (y up) of bearing radians clockwise from north at p; screen up at a pole, where a bearing names no direction, and where the step foreshortens to nothing
+fn bearing_dir(f: ScreenFrame, p: vec3<f32>, bearing: f32) -> vec2<f32> {
+    let e = cross(vec3<f32>(0.0, 1.0, 0.0), p);
+    if (length(e) < 1e-6) {
+        return vec2<f32>(0.0, 1.0);
+    }
+    let east = normalize(e);
+    let d = screen_step(f, p, cross(p, east) * cos(bearing) + east * sin(bearing));
+    if (length(d) < MIN_SCREEN_STEP) {
+        return vec2<f32>(0.0, 1.0);
+    }
+    return normalize(d);
+}

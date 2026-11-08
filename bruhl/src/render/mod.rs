@@ -19,7 +19,7 @@ pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
 pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
 pub use icons::{AtlasFull, IconId};
 pub use lines::{Dash, LineStyle, OverlayArc};
-pub use markers::{Marker, MarkerId, MarkerStyle, Markers, PathId};
+pub use markers::{Marker, MarkerId, MarkerSize, MarkerStyle, Markers, PathId, Rotation};
 pub use renderer::{Bruhl, MapMode, MapView, Overlays};
 pub use sprites::OverlayPoint;
 pub use viewport::Viewport;
@@ -65,6 +65,6 @@ mod shader_tests {
         validate("background.wgsl (+projection)", super::background::SHADER_SOURCE);
         validate("faces.wgsl (+projection)", super::faces::SHADER_SOURCE);
         validate("lines.wgsl", include_str!("lines.wgsl"));
-        validate("sprites.wgsl (+projection)", super::sprites::SHADER_SOURCE);
+        validate("sprites.wgsl (+projection, sprite_screen)", super::sprites::SHADER_SOURCE);
     }
 }

@@ -28,7 +28,7 @@ pub(crate) struct SpriteOrder {
 }
 
 impl SpriteOrder {
-    //catch up on the set from the stamp seen (None for a set never synced): a changed layout, of the set or of the icon atlas, rebuilds the order whole, otherwise only the markers stamped since are rewritten
+    //catch up on the set from the stamp seen (None for a set never synced): a changed layout, of the set or of the icon atlas, rebuilds the order whole, otherwise only the markers stamped since (moved, turned, restyled) are rewritten
     pub(crate) fn sync(&mut self, markers: &Markers, seen: Option<u64>, atlas: &IconAtlas) -> Upload {
         let current = self.atlas_layout == Some(atlas.layout());
         let Some(seen) = seen.filter(|&s| current && markers.marker_layout() <= s) else {
@@ -39,7 +39,7 @@ impl SpriteOrder {
             self.instances.clear();
             for (i, (_, id, m)) in order.into_iter().enumerate() {
                 self.slot.insert(id, i as u32);
-                self.instances.push(SpriteInstance::new(m.pos, &m.style, atlas));
+                self.instances.push(SpriteInstance::new(m, atlas));
             }
             return Upload::Whole;
         };
@@ -51,7 +51,7 @@ impl SpriteOrder {
             .filter(|&(.., stamp)| stamp > seen)
             .map(|(id, m, ..)| {
                 let i = self.slot[id] as usize;
-                self.instances[i] = SpriteInstance::new(m.pos, &m.style, atlas);
+                self.instances[i] = SpriteInstance::new(m, atlas);
                 i
             })
             .collect();
@@ -229,7 +229,7 @@ mod tests {
     fn instance_of(order: &SpriteOrder, markers: &Markers, id: MarkerId) -> SpriteInstance {
         let m = markers.get(id).unwrap();
         let inst = order.instances[order.slot[id] as usize];
-        assert_eq!(inst, SpriteInstance::new(m.pos, &m.style, &IconAtlas::new(1024)));
+        assert_eq!(inst, SpriteInstance::new(m, &IconAtlas::new(1024)));
         inst
     }
 
@@ -280,11 +280,14 @@ mod tests {
     fn an_atlas_layout_change_rebuilds_the_sprites() {
         let mut atlas = IconAtlas::new(1024);
         let icon = atlas
-            .add(crate::render::DecodedImage {
-                width: 4,
-                height: 4,
-                rgba: vec![255; 64],
-            })
+            .add(
+                crate::render::DecodedImage {
+                    width: 4,
+                    height: 4,
+                    rgba: vec![255; 64],
+                },
+                None,
+            )
             .unwrap();
         let mut set = Markers::new();
         let id = set.add(Marker::new(DVec3::X, MarkerStyle::icon(icon, [1.0; 4], 8.0)));

@@ -1,5 +1,5 @@
-//CPU/GPU parity for the shared flat-projection math: render/flat.rs vs projection.wgsl
-//two layers: f32 mirror functions of the WGSL checked against the f64 methods (runs everywhere), and a compute dispatch through the real shader (runs only where a GPU adapter is available; skips with a notice otherwise)
+//CPU/GPU parity for the shared flat-projection math (render/flat.rs vs projection.wgsl) and the sprite pass's screen math (pick.rs vs sprite_screen.wgsl)
+//two layers: f32 mirror functions of the projection WGSL checked against the f64 methods (runs everywhere), and compute dispatches through the real shaders (run only where a GPU adapter is available; skip with a notice otherwise)
 
 use super::flat::{Projection, ProjectionParams, View, mercator_max_lat};
 use crate::sphere::primitives::lat_lon_to_unit;
@@ -201,10 +201,27 @@ fn forward_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     outputs[i] = vec4<f32>(unit_to_flat(u32(inputs[i].w), inputs[i].xyz, inputs[n + i].x), 0.0, 0.0);
 }
+
+//inputs: rows 0-3 the view_proj columns, row 4 (viewport.x, viewport.y, mode, proj_param), then one row per point: xyz = unit point, w = bearing. outputs: x = local_px_per_rad, yz = bearing_dir
+@compute @workgroup_size(64)
+fn screen_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if i + 5u >= arrayLength(&inputs) {
+        return;
+    }
+    let f = ScreenFrame(mat4x4<f32>(inputs[0], inputs[1], inputs[2], inputs[3]), inputs[4].xy, u32(inputs[4].z), inputs[4].w);
+    let p = inputs[i + 5u];
+    outputs[i] = vec4<f32>(local_px_per_rad(f, p.xyz), bearing_dir(f, p.xyz, p.w), 0.0);
+}
 "#;
 
 fn harness_source() -> String {
-    format!("{}\n{}", include_str!("projection.wgsl"), TEST_HARNESS)
+    format!(
+        "{}\n{}\n{}",
+        include_str!("projection.wgsl"),
+        include_str!("sprite_screen.wgsl"),
+        TEST_HARNESS
+    )
 }
 
 //naga-validate the harness, so adapterless runs (where the dispatch test skips) still catch a broken test shader
@@ -367,5 +384,62 @@ fn gpu_forward_projection_matches_cpu() {
             &inp[..3],
             &got[..2]
         );
+    }
+}
+
+//the sprite pass sizes a surface-sized marker by sprite_screen.wgsl's local scale and picking by pick.rs's f64 mirror: they agree through the real shader, in every view. bearing_dir turns north up and east right at the middle of a view facing north
+#[test]
+fn gpu_sprite_screen_math_matches_pick() {
+    use crate::{
+        Camera, Camera2D, Viewport,
+        pick::{Rect, Screen},
+        render::renderer::CameraFrame,
+    };
+    use glam::Vec2;
+    let _gpu_lock = super::shader_tests::lock_gpu();
+    let rect = Rect {
+        min: Vec2::ZERO,
+        size: Vec2::new(400.0, 300.0),
+    };
+    let flat = |proj| {
+        let mut viewport = Viewport::flat(Camera2D::default(), proj);
+        viewport.set_anchor(0.4, 0.3, 0.8);
+        viewport
+    };
+    let globe = Viewport::globe(Camera {
+        yaw: -0.3,
+        pitch: 0.4,
+        ..Camera::default()
+    });
+    for viewport in [globe, flat(Projection::Equirectangular), flat(Projection::Mercator)] {
+        let frame = CameraFrame::build(&viewport, 400.0 / 300.0, rect.size, 1.0);
+        let screen = Screen::new(Vec2::ZERO, rect, &viewport).unwrap();
+        let mut inputs: Vec<[f32; 4]> = frame.view_proj.to_cols_array_2d().to_vec();
+        inputs.push([rect.size.x, rect.size.y, frame.view.shader_mode() as f32, frame.proj_param]);
+        let (lat, lon) = viewport.center_lat_lon();
+        let mut points = vec![(lat_lon_to_unit(lat, lon), 0.0), (lat_lon_to_unit(lat, lon), FRAC_PI_2 as f32)];
+        for (dlat, dlon) in [(0.2, 0.3), (-0.25, -0.2), (0.3, -0.35)] {
+            points.push((lat_lon_to_unit(lat + dlat, lon + dlon), 0.7));
+        }
+        inputs.extend(points.iter().map(|&(p, bearing)| {
+            let p = p.as_vec3();
+            [p.x, p.y, p.z, bearing]
+        }));
+        let Some(results) = dispatch("gpu_sprite_screen_math_matches_pick", "screen_main", &inputs, points.len()) else {
+            return;
+        };
+        for (&(p, _), got) in points.iter().zip(&results) {
+            let cpu = screen.local_px_per_rad(p);
+            assert!(
+                (got[0] as f64 - cpu).abs() < 2e-3 * cpu,
+                "{:?} at {p:?}: GPU {} px/rad vs pick {cpu}",
+                viewport.view,
+                got[0]
+            );
+            assert!(((got[1] * got[1] + got[2] * got[2]).sqrt() - 1.0).abs() < 1e-4, "a unit direction");
+        }
+        let (north, east) = (&results[0], &results[1]);
+        assert!(north[2] > 0.95, "{:?}: north points up: {north:?}", viewport.view);
+        assert!(east[1] > 0.95, "{:?}: east points right: {east:?}", viewport.view);
     }
 }

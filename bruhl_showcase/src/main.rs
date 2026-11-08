@@ -1,6 +1,7 @@
 use bruhl::{
     Area, AreaId, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, HitTarget, IconId, LineStyle, Map, MapBuilder, MapMode,
-    MapView, Marker, MarkerId, MarkerStyle, Markers, OverlayArc, Overlays, PathId, PickOptions, Projection, Rect, Vertex, VertexId, View, Viewport,
+    MapView, Marker, MarkerId, MarkerSize, MarkerStyle, Markers, OverlayArc, Overlays, PathId, PickOptions, Projection, Rect, Rotation, Vertex,
+    VertexId, View, Viewport,
     geo::{lat_lon_to_unit, slerp, spherical_distance, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
@@ -14,7 +15,7 @@ use std::{
 };
 
 const PANEL_COUNT: usize = 3;
-const SHOWCASE_NAMES: [&str; 7] = [
+const SHOWCASE_NAMES: [&str; 8] = [
     "World map",
     "Regions",
     "Provinces",
@@ -22,6 +23,7 @@ const SHOWCASE_NAMES: [&str; 7] = [
     "Political map",
     "Moving armies",
     "Picking",
+    "Icons",
 ];
 const TRANSPARENT: [f32; 4] = [0.0; 4];
 const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in showcase 2
@@ -56,7 +58,7 @@ const WATER: u32 = u32::MAX; //the sea's group
 const WATER_COLOR: [f32; 4] = [0.12, 0.22, 0.42, 1.0];
 const NATION_BORDER: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 1.0], 2.0);
 const PROVINCE_LINE: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 0.25], 0.5);
-//showcase 6: armies of four factions marching along great-circle routes between scattered cities. each faction is its own Markers set, drawn over the cities' set; the Mercator panel is one faction's view, handed only the cities and that faction. every marker is an icon from the Bruhl's atlas (a tower per city, a shield per army, a star per general), white with a dark rim so its colour tints it
+//showcase 6: armies of four factions marching along great-circle routes between scattered cities. each faction is its own Markers set, drawn over the cities' set; the Mercator panel is one faction's view, handed only the cities and that faction. every marker is an icon from the Bruhl's atlas: a tower per city, sized on the surface; an arrow per army, turned along its route, steel with a banner its mask recolours in the faction's colour; a star per general, white with a dark rim so its colour tints it
 const FACTION_COLORS: [[f32; 4]; 4] = [
     [0.9, 0.2, 0.15, 1.0],
     [0.2, 0.45, 0.95, 1.0],
@@ -72,8 +74,10 @@ const CAPITAL_RADIUS: f32 = 6.5;
 const ICON_SIDE: u32 = 40; //texels across each showcase icon: about the largest icon's size on a 2× display
 const ARMY_ICON_RADIUS: f32 = 7.0;
 const GENERAL_ICON_RADIUS: f32 = 11.0;
-const CITY_ICON_RADIUS: f32 = 8.0;
-const CAPITAL_ICON_RADIUS: f32 = 11.0;
+const CITY_RADIUS_RAD: f64 = 0.025; //the cities' size on the surface: they grow as the view zooms in, between CITY_MIN_PX and CITY_MAX_PX
+const CAPITAL_RADIUS_RAD: f64 = 0.035;
+const CITY_MIN_PX: f32 = 3.0;
+const CITY_MAX_PX: f32 = 16.0;
 const ROUTE_LEGS: usize = 3;
 const ROUTE_DASH: Dash = Dash { on_px: 4.0, off_px: 3.0 };
 const SCOUTED_FACTION: usize = 0; //the faction whose view the Mercator panel shows
@@ -83,6 +87,22 @@ const HALO: MarkerStyle = MarkerStyle::disc([1.0, 1.0, 1.0, 0.18], 16.0);
 const PICKED_MARKER: [f32; 4] = [1.0, 0.45, 0.1, 1.0];
 const PICKED_ROUTE: LineStyle = LineStyle::solid([1.0, 0.45, 0.1, 1.0], 4.0);
 const PICKED_AREA: [f32; 4] = [1.0, 0.9, 0.5, 1.0];
+//showcase 8: a compass ring of arrows at fixed bearings with a needle turned on screen, units sharing one icon and one mask in each faction's colour, and pixel-sized against surface-sized markers, under a slow zoom
+const WHITE: [f32; 4] = [1.0; 4];
+const COMPASS_CENTRE_DEG: (f64, f64) = (35.0, -14.0);
+const COMPASS_RADIUS: f64 = 0.11;
+const COMPASS_ARROWS: usize = 12;
+const COMPASS_COLOR: [f32; 4] = [1.0, 0.85, 0.3, 1.0];
+const NORTH_ROW_LAT_DEG: f64 = 50.0; //a row of arrows all on bearing 0: upright on the flat maps, leaning toward the pole on the globe
+const NEEDLE_COLOR: [f32; 4] = [0.95, 0.3, 0.25, 1.0];
+const NEEDLE_RATE: f32 = 0.8; //radians per second the needle turns on screen
+const UNITS_LAT_DEG: f64 = 2.0;
+const UNITS_PER_FACTION: usize = 3;
+const UNIT_RADIUS: f32 = 12.0;
+const SIZES_LON_DEG: (f64, f64) = (2.0, 8.0); //the pixel-sized column, then the surface-sized one
+const PX_COLOR: [f32; 4] = [1.0, 0.55, 0.15, 1.0];
+const SURFACE_COLOR: [f32; 4] = [0.3, 0.85, 0.95, 1.0];
+const ZOOM_PERIOD: f64 = 12.0; //seconds per zoom in and out
 
 //the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), the marker sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
 struct Showcase {
@@ -460,56 +480,136 @@ impl Political {
     }
 }
 
-//showcase 6's marker icons, in the Bruhl's atlas
+//the showcases' marker icons, in the Bruhl's atlas
 #[derive(Clone, Copy)]
 struct Icons {
     city: IconId,
-    army: IconId,
+    army: IconId, //an arrow pointing up, with a masked banner
     general: IconId,
+    unit: IconId, //a soldier, with a masked tabard
 }
 
 impl Icons {
     fn add(core: &mut Bruhl) -> Self {
-        let mut add = |inside: fn(f32, f32) -> bool| core.add_icon(icon_image(inside)).expect("a small icon fits the atlas");
+        let mut add = |(image, mask): (DecodedImage, Option<DecodedImage>)| core.add_icon(image, mask).expect("a small icon fits the atlas");
         Self {
-            city: add(in_tower),
-            army: add(in_shield),
-            general: add(in_star),
+            city: add((icon_image(in_tower), None)),
+            army: add(masked(paint_army)),
+            general: add((icon_image(in_star), None)),
+            unit: add(masked(paint_unit)),
         }
     }
 }
 
-//an ICON_SIDE-square icon of a shape given by its inside test over [-1, 1]² (y up): white, with a dark rim where the shape's edge is near, anti-aliased by 4 × 4 supersampling
-fn icon_image(inside: fn(f32, f32) -> bool) -> DecodedImage {
+const RIM: f32 = 0.13; //an icon's dark rim, in the shape's units
+const RIM_SHADE: [f32; 3] = [0.15; 3];
+
+//one point of a painted icon: its colour and how much of it the marker's secondary colour recolours
+#[derive(Clone, Copy)]
+struct Paint {
+    rgb: [f32; 3],
+    mask: f32,
+}
+
+const fn plain(rgb: [f32; 3]) -> Paint {
+    Paint { rgb, mask: 0.0 }
+}
+
+//an ICON_SIDE-square icon and its recolour mask, painted by a function over [-1, 1]² (y up) giving the paint at a point, None outside the shape, anti-aliased by 4 × 4 supersampling
+fn paint_icon(paint: impl Fn(f32, f32) -> Option<Paint>) -> (DecodedImage, DecodedImage) {
     const SAMPLES: u32 = 4;
-    const RIM: f32 = 0.13; //the rim's width, in the shape's units
-    const RIM_SHADE: f32 = 0.15;
     let n = ICON_SIDE;
     let mut rgba = Vec::with_capacity((4 * n * n) as usize);
+    let mut mask = Vec::with_capacity((4 * n * n) as usize);
+    let byte = |v: f32| (v * 255.0).round() as u8;
     for py in 0..n {
         for px in 0..n {
-            let (mut covered, mut shade) = (0.0_f32, 0.0_f32);
+            let (mut covered, mut rgb, mut weight) = (0.0_f32, [0.0_f32; 3], 0.0_f32);
             for sy in 0..SAMPLES {
                 for sx in 0..SAMPLES {
                     let x = 2.0 * (px as f32 + (sx as f32 + 0.5) / SAMPLES as f32) / n as f32 - 1.0;
                     let y = 1.0 - 2.0 * (py as f32 + (sy as f32 + 0.5) / SAMPLES as f32) / n as f32;
-                    if !inside(x, y) {
-                        continue;
+                    if let Some(p) = paint(x, y) {
+                        covered += 1.0;
+                        for (sum, c) in rgb.iter_mut().zip(p.rgb) {
+                            *sum += c;
+                        }
+                        weight += p.mask;
                     }
-                    covered += 1.0;
-                    let rim = (0..8).any(|k| {
-                        let a = k as f32 * std::f32::consts::FRAC_PI_4;
-                        !inside(x + RIM * a.cos(), y + RIM * a.sin())
-                    });
-                    shade += if rim { RIM_SHADE } else { 1.0 };
                 }
             }
-            let v = if covered > 0.0 { shade / covered } else { 0.0 };
-            let level = (v * 255.0).round() as u8;
-            rgba.extend_from_slice(&[level, level, level, (covered / (SAMPLES * SAMPLES) as f32 * 255.0).round() as u8]);
+            let inv = if covered > 0.0 { 1.0 / covered } else { 0.0 };
+            let alpha = byte(covered / (SAMPLES * SAMPLES) as f32);
+            rgba.extend_from_slice(&[byte(rgb[0] * inv), byte(rgb[1] * inv), byte(rgb[2] * inv), alpha]);
+            let w = byte(weight * inv);
+            mask.extend_from_slice(&[w, w, w, alpha]);
         }
     }
-    DecodedImage { width: n, height: n, rgba }
+    let image = |rgba| DecodedImage { width: n, height: n, rgba };
+    (image(rgba), image(mask))
+}
+
+fn masked(paint: fn(f32, f32) -> Option<Paint>) -> (DecodedImage, Option<DecodedImage>) {
+    let (image, mask) = paint_icon(paint);
+    (image, Some(mask))
+}
+
+//whether (x, y) inside a shape lies within RIM of its edge
+fn on_rim(inside: impl Fn(f32, f32) -> bool, x: f32, y: f32) -> bool {
+    (0..8).any(|k| {
+        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+        !inside(x + RIM * a.cos(), y + RIM * a.sin())
+    })
+}
+
+//a shape given by its inside test, white with a dark rim, so a marker's colour tints the shape and nothing around it
+fn icon_image(inside: fn(f32, f32) -> bool) -> DecodedImage {
+    paint_icon(|x, y| inside(x, y).then(|| plain(if on_rim(inside, x, y) { RIM_SHADE } else { [1.0; 3] }))).0
+}
+
+//an arrow pointing up: a steel head over a banner shaft the mask recolours
+fn paint_army(x: f32, y: f32) -> Option<Paint> {
+    const ARROW: [(f32, f32); 7] = [
+        (0.0, 0.95),
+        (0.8, 0.0),
+        (0.33, 0.0),
+        (0.33, -0.9),
+        (-0.33, -0.9),
+        (-0.33, 0.0),
+        (-0.8, 0.0),
+    ];
+    let inside = |x, y| in_polygon(&ARROW, x, y);
+    if !inside(x, y) {
+        return None;
+    }
+    Some(if on_rim(inside, x, y) {
+        plain(RIM_SHADE)
+    } else if y < 0.0 {
+        Paint { rgb: [1.0; 3], mask: 1.0 }
+    } else {
+        plain([0.78, 0.8, 0.86])
+    })
+}
+
+//a soldier: a steel helmet over a face, a tabard the mask recolours, with an unmasked gold stripe and a brown belt
+fn paint_unit(x: f32, y: f32) -> Option<Paint> {
+    let in_head = |x: f32, y: f32| x * x + (y - 0.45) * (y - 0.45) <= 0.3 * 0.3;
+    let in_tabard = |x: f32, y: f32| (-0.92..=0.12).contains(&y) && x.abs() <= 0.36 + 0.22 * (0.12 - y) / 1.04;
+    let inside = |x, y| in_head(x, y) || in_tabard(x, y);
+    if !inside(x, y) {
+        return None;
+    }
+    Some(if on_rim(inside, x, y) {
+        plain(RIM_SHADE)
+    } else if in_head(x, y) {
+        plain(if y > 0.47 { [0.72, 0.74, 0.8] } else { [0.94, 0.78, 0.62] })
+    } else if (y + 0.38).abs() < 0.07 {
+        plain([0.42, 0.27, 0.13])
+    } else if x.abs() < 0.07 && y > -0.31 {
+        plain([0.95, 0.8, 0.3])
+    } else {
+        Paint { rgb: [0.97; 3], mask: 1.0 }
+    })
 }
 
 //a tower with three merlons and a door
@@ -518,13 +618,6 @@ fn in_tower(x: f32, y: f32) -> bool {
     let merlon = (0.4..=0.85).contains(&y) && [-0.42, 0.0, 0.42].iter().any(|&c| (x - c).abs() <= 0.13);
     let door = x.abs() <= 0.17 && y <= -0.45;
     (body || merlon) && !door
-}
-
-//a heater shield: a straight-sided top over a pointed base
-fn in_shield(x: f32, y: f32) -> bool {
-    let top = x.abs() <= 0.75 && (0.0..=0.9).contains(&y);
-    let base = y < 0.0 && (x / 0.75).powi(2) + (y / 0.95).powi(2) <= 1.0 && x.abs() <= 0.75 * (1.0 + y / 0.95).sqrt();
-    top || base
 }
 
 //a five-pointed star, point up
@@ -536,7 +629,11 @@ fn in_star(x: f32, y: f32) -> bool {
             (r * a.cos(), r * a.sin() - 0.08)
         })
         .collect();
-    //even-odd crossings of a ray toward +x
+    in_polygon(&corners, x, y)
+}
+
+//whether (x, y) is inside the polygon, by even-odd crossings of a ray toward +x
+fn in_polygon(corners: &[(f32, f32)], x: f32, y: f32) -> bool {
     let mut inside = false;
     for i in 0..corners.len() {
         let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
@@ -559,6 +656,7 @@ struct Army {
     set: usize,
     marker: MarkerId,
     path: PathId,
+    general: bool, //drawn upright; the rest turn along their route
     route: Vec<DVec3>,
     leg: usize,   //route[leg] -> route[leg + 1] is the current leg
     along: f64,   //radians along the current leg
@@ -582,6 +680,13 @@ fn travel(p: DVec3, bearing: f64, dist: f64) -> DVec3 {
     (p * dist.cos() + dir * dist.sin()).normalize()
 }
 
+//the bearing at p (0 = north, clockwise toward east) of the great circle toward q
+fn bearing_toward(p: DVec3, q: DVec3) -> f64 {
+    let east = DVec3::Y.cross(p).try_normalize().unwrap_or(DVec3::NEG_Z);
+    let t = q - p * p.dot(q);
+    t.dot(east).atan2(t.dot(p.cross(east)))
+}
+
 //a few great-circle legs out from start, wandering around the heading; returns the route and the heading at its end
 fn plan_route(start: DVec3, heading: f64, rng: &mut Rng) -> (Vec<DVec3>, f64) {
     let mut route = vec![start];
@@ -603,13 +708,15 @@ impl Armies {
         let mut cities = Markers::new();
         for i in 0..CITIES {
             let capital = i < FACTION_COLORS.len();
+            let size = MarkerSize::Surface {
+                radius_rad: if capital { CAPITAL_RADIUS_RAD } else { CITY_RADIUS_RAD },
+                min_px: CITY_MIN_PX,
+                max_px: CITY_MAX_PX,
+            };
             cities.add(Marker {
                 z: capital as i32,
                 tag: i as u64,
-                ..Marker::new(
-                    random_unit(rng),
-                    MarkerStyle::icon(icons.city, CITY_COLOR, if capital { CAPITAL_ICON_RADIUS } else { CITY_ICON_RADIUS }),
-                )
+                ..Marker::new(random_unit(rng), MarkerStyle::icon(icons.city, CITY_COLOR, 0.0).with_size(size))
             });
         }
         let mut sets = vec![cities];
@@ -621,12 +728,14 @@ impl Armies {
                 let start = travel(home, std::f64::consts::TAU * rng.unit() as f64, 0.5 * rng.unit() as f64);
                 let (route, heading) = plan_route(start, std::f64::consts::TAU * rng.unit() as f64, rng);
                 let general = i == 0;
-                let style = if general {
-                    MarkerStyle::icon(icons.general, color, GENERAL_ICON_RADIUS)
+                let (style, rotation) = if general {
+                    (MarkerStyle::icon(icons.general, color, GENERAL_ICON_RADIUS), Rotation::ScreenUp)
                 } else {
-                    MarkerStyle::icon(icons.army, color, ARMY_ICON_RADIUS)
+                    let style = MarkerStyle::icon(icons.army, WHITE, ARMY_ICON_RADIUS).with_secondary(color);
+                    (style, Rotation::Bearing(bearing_toward(route[0], route[1]) as f32))
                 };
                 let marker = set.add(Marker {
+                    rotation,
                     z: general as i32,
                     tag: i as u64,
                     ..Marker::new(start, style)
@@ -636,6 +745,7 @@ impl Armies {
                     set: faction + 1,
                     marker,
                     path,
+                    general,
                     route,
                     leg: 0,
                     along: 0.0,
@@ -653,7 +763,7 @@ impl Armies {
         }
     }
 
-    //march every army on by the time since the last step, writing each new position into its set; an army at the end of its route plans the next one, reshaping its path
+    //march every army on by the time since the last step, writing each new position and heading into its set; an army at the end of its route plans the next one, reshaping its path
     fn step(&mut self, sets: &mut [Markers], rng: &mut Rng) {
         let dt = self.last_step.elapsed().as_secs_f64().min(0.1);
         self.last_step = Instant::now();
@@ -677,6 +787,9 @@ impl Armies {
             let (a, b) = (army.route[army.leg], army.route[army.leg + 1]);
             let pos = slerp(a, b, army.along / spherical_distance(a, b));
             sets[army.set].set_pos(army.marker, pos);
+            if !army.general {
+                sets[army.set].set_rotation(army.marker, Rotation::Bearing(bearing_toward(pos, b) as f32));
+            }
         }
     }
 }
@@ -750,11 +863,15 @@ impl Picking {
         let Some(target) = target else { return };
         let saved = match target {
             HitTarget::Marker { set, id } => sets[set].get(id).map(|m| m.style).map(|style| {
+                let size = match style.size {
+                    MarkerSize::Px(r) => MarkerSize::Px(r + 3.0),
+                    size => size,
+                };
                 sets[set].set_style(
                     id,
                     MarkerStyle {
                         color: PICKED_MARKER,
-                        radius_px: style.radius_px + 3.0,
+                        size,
                         ..style
                     },
                 );
@@ -791,6 +908,65 @@ impl Picking {
             Some(HitTarget::Area(a)) => format!("province {} of country {}", a.0, country_of(a)),
         };
         format!("{what}, picked in {:.1} µs", self.pick_time * 1e6)
+    }
+}
+
+//showcase 8's set: everything in one Markers set, the needle the only marker written per frame
+struct IconsDemo {
+    set: usize, //its index among the showcase's marker sets
+    needle: MarkerId,
+}
+
+impl IconsDemo {
+    //the set, appended to sets
+    fn new(sets: &mut Vec<Markers>, icons: Icons) -> Self {
+        let deg = |lat: f64, lon: f64| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
+        let mut set = Markers::new();
+        let arrow = |color| MarkerStyle::icon(icons.army, WHITE, 11.0).with_secondary(color);
+        //each ring arrow faces straight out from the centre, a fixed bearing on the surface that every projection turns its own way
+        let centre = deg(COMPASS_CENTRE_DEG.0, COMPASS_CENTRE_DEG.1);
+        for k in 0..COMPASS_ARROWS {
+            let pos = travel(centre, std::f64::consts::TAU * k as f64 / COMPASS_ARROWS as f64, COMPASS_RADIUS);
+            let outward = bearing_toward(pos, centre) + std::f64::consts::PI;
+            set.add(Marker {
+                rotation: Rotation::Bearing(outward as f32),
+                ..Marker::new(pos, arrow(COMPASS_COLOR))
+            });
+        }
+        let needle = set.add(Marker::new(centre, MarkerStyle::icon(icons.army, NEEDLE_COLOR, 12.0)));
+        for k in 0..5 {
+            set.add(Marker {
+                rotation: Rotation::Bearing(0.0),
+                ..Marker::new(deg(NORTH_ROW_LAT_DEG, -26.0 + 5.0 * k as f64), arrow(SURFACE_COLOR))
+            });
+        }
+        for (faction, &color) in FACTION_COLORS.iter().enumerate() {
+            for k in 0..UNITS_PER_FACTION {
+                let lon = -24.0 + 3.0 * (faction * UNITS_PER_FACTION + k) as f64;
+                let style = MarkerStyle::icon(icons.unit, WHITE, UNIT_RADIUS).with_secondary(color);
+                set.add(Marker::new(deg(UNITS_LAT_DEG, lon), style));
+            }
+        }
+        for k in 0..7 {
+            let lat = 12.0 + 6.0 * k as f64;
+            set.add(Marker::new(deg(lat, SIZES_LON_DEG.0), MarkerStyle::disc(PX_COLOR, 7.0)));
+            let size = MarkerSize::Surface {
+                radius_rad: 0.03,
+                min_px: 0.0,
+                max_px: 40.0,
+            };
+            set.add(Marker::new(
+                deg(lat, SIZES_LON_DEG.1),
+                MarkerStyle::disc(SURFACE_COLOR, 0.0).with_size(size),
+            ));
+        }
+        sets.push(set);
+        Self { set: sets.len() - 1, needle }
+    }
+
+    //turn the needle on screen; a turn rewrites its one instance
+    fn step(&self, sets: &mut [Markers], seconds: f64) {
+        sets[self.set].set_rotation(self.needle, Rotation::Screen(seconds as f32 * NEEDLE_RATE));
     }
 }
 
@@ -836,6 +1012,7 @@ struct ShowcaseApp {
     political: Political,        //showcase 5
     armies: Armies,              //showcase 6's simulation; its marker sets live on the Showcase from startup on
     picking: Picking,            //showcase 7; its marker sets follow the armies' on the Showcase
+    icons: IconsDemo,            //showcase 8; its marker set follows the picking showcase's
 }
 
 impl ShowcaseApp {
@@ -861,10 +1038,13 @@ impl ShowcaseApp {
         modes[6].set_area_colors(&countries.colors);
         modes[6].set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
         modes[6].set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
+        modes[7].set_background(Some(BG_ID));
         let mut core = Bruhl::new(&wgpu.device, wgpu.target_format);
-        let mut armies = Armies::new(Icons::add(&mut core), &mut rng);
+        let icons = Icons::add(&mut core);
+        let mut armies = Armies::new(icons, &mut rng);
         let mut markers = std::mem::take(&mut armies.sets);
         let picking = Picking::new(&mut markers, &mut rng);
+        let icons = IconsDemo::new(&mut markers, icons);
         {
             let mut renderer = wgpu.renderer.write();
             let views = (0..PANEL_COUNT).map(|_| MapView::new(&wgpu.device, &core)).collect();
@@ -894,6 +1074,7 @@ impl ShowcaseApp {
             political,
             armies,
             picking,
+            icons,
         }
     }
 
@@ -915,6 +1096,10 @@ impl ShowcaseApp {
             0 => (0.35, self.start.elapsed().as_secs_f64() * PAN_RATE, 1.6),
             3 => (0.2, std::f64::consts::PI, 1.8), //centred on the antimeridian
             5 => (0.2, self.start.elapsed().as_secs_f64() * PAN_RATE * 0.5, 2.4),
+            7 => {
+                let phase = self.start.elapsed().as_secs_f64() / ZOOM_PERIOD * std::f64::consts::TAU;
+                (0.47, -0.1, 1.9 + 0.7 * phase.sin())
+            }
             _ => (0.0, 0.0, 2.8),
         }
     }
@@ -1082,10 +1267,21 @@ impl eframe::App for ShowcaseApp {
                         shown[1] = all;
                         shown[2] = vec![0, 1 + SCOUTED_FACTION];
                         readout = Some(format!(
-                            "{} armies moved this frame, {} replanned their route; every marker is an atlas icon tinted by its colour; the Mercator panel draws only the cities and the red faction",
+                            "{} armies moved and turned along their routes this frame, {} replanned theirs; each banner is the arrow icon's mask in its faction's colour; the cities are sized on the surface; the Mercator panel draws only the cities and the red faction",
                             self.armies.armies.len(),
                             self.armies.replans
                         ));
+                    }
+                    7 => {
+                        core.set_map(self.empty_map.clone());
+                        self.icons.step(markers, self.start.elapsed().as_secs_f64());
+                        for panel in shown.iter_mut() {
+                            *panel = vec![self.icons.set];
+                        }
+                        readout = Some(
+                            "the ring's arrows face outward by Rotation::Bearing in every projection, the red needle turns by Rotation::Screen; the units share one icon and one mask in each faction's colour; orange discs are MarkerSize::Px, cyan ones MarkerSize::Surface"
+                                .to_owned(),
+                        );
                     }
                     _ => {
                         core.set_map(self.province_map.clone());
@@ -1124,7 +1320,7 @@ impl eframe::App for ShowcaseApp {
                     egui::Color32::from_white_alpha(200),
                 );
             }
-            if matches!(self.current, 2 | 4 | 5 | 6) {
+            if matches!(self.current, 2 | 4 | 5 | 6 | 7) {
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y - 8.0),
                     egui::Align2::CENTER_BOTTOM,
@@ -1248,10 +1444,20 @@ mod tests {
         assert!(lat.abs() < 1e-12 && (lon - 0.1).abs() < 1e-12);
     }
 
-    //each icon is white inside, dark on its rim and clear in its corners, so a marker's colour tints the shape and nothing around it
+    //bearing_toward reads back the bearing travel set out on
+    #[test]
+    fn bearing_toward_inverts_travel() {
+        let p = lat_lon_to_unit(0.6, -1.0);
+        for bearing in [0.0, 1.0, 2.5, -2.0] {
+            let got = bearing_toward(p, travel(p, bearing, 0.2));
+            assert!((got - bearing).abs() < 1e-9, "{bearing}: {got}");
+        }
+    }
+
+    //each tinted icon is white inside, dark on its rim and clear in its corners, so a marker's colour tints the shape and nothing around it
     #[test]
     fn icons_are_white_shapes_with_a_dark_rim() {
-        for inside in [in_tower, in_shield, in_star] {
+        for inside in [in_tower, in_star] {
             let image = icon_image(inside);
             let px = |x: u32, y: u32| &image.rgba[(4 * (y * ICON_SIDE + x)) as usize..][..4];
             let n = ICON_SIDE;
@@ -1263,6 +1469,25 @@ mod tests {
         }
     }
 
+    //a masked icon is opaque where painted, its mask set exactly on the recoloured part: the army arrow's banner below its head, the unit's tabard but not its stripe
+    #[test]
+    fn masked_icons_mark_their_recoloured_part() {
+        let n = ICON_SIDE;
+        let texel = |image: &DecodedImage, x: f32, y: f32| {
+            let (px, py) = (((x + 1.0) * 0.5 * n as f32) as u32, ((1.0 - y) * 0.5 * n as f32) as u32);
+            image.rgba[(4 * (py * n + px)) as usize..][..4].to_vec()
+        };
+        let (army, mask) = paint_icon(paint_army);
+        assert_eq!(texel(&mask, 0.0, -0.5)[0], 255, "the banner is masked");
+        assert_eq!(texel(&mask, 0.0, 0.5)[0], 0, "the head is not");
+        assert_eq!(texel(&army, 0.0, 0.5)[3], 255);
+        assert_eq!(texel(&army, 0.9, 0.9)[3], 0);
+        let (unit, mask) = paint_icon(paint_unit);
+        assert_eq!(texel(&mask, 0.2, -0.1)[0], 255, "the tabard is masked");
+        assert_eq!(texel(&mask, 0.0, -0.1)[0], 0, "its stripe is not");
+        assert_eq!(texel(&unit, 0.0, 0.4)[..3], [240, 199, 158], "the face");
+    }
+
     //every army starts on its route, as a marker and a path in its faction's set, and a step moves it along without leaving the sphere
     #[test]
     fn armies_march_along_their_routes() {
@@ -1272,6 +1497,7 @@ mod tests {
             city: none,
             army: none,
             general: none,
+            unit: none,
         };
         let mut armies = Armies::new(icons, &mut rng);
         let mut sets = std::mem::take(&mut armies.sets);
@@ -1289,6 +1515,13 @@ mod tests {
             let moved = spherical_distance(was, pos);
             assert!(moved > 0.0 && moved < 0.01, "{moved}");
             assert_eq!(sets[army.set].path_points(army.path), Some(army.route.as_slice()));
+            let rotation = sets[army.set].get(army.marker).unwrap().rotation;
+            if army.general {
+                assert_eq!(rotation, Rotation::ScreenUp);
+            } else {
+                let ahead = army.route[army.leg + 1];
+                assert_eq!(rotation, Rotation::Bearing(bearing_toward(pos, ahead) as f32), "it faces along its leg");
+            }
         }
     }
 

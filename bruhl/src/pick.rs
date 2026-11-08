@@ -1,6 +1,9 @@
 use crate::{
     map::{AreaId, EdgeId, Map},
-    render::{Camera, Camera2D, MapMode, MarkerId, Markers, PathId, Projection, ProjectionParams, View, Viewport, renderer::DEFAULT_EPSILON},
+    render::{
+        Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, View, Viewport,
+        renderer::DEFAULT_EPSILON,
+    },
     sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, spherical_distance},
 };
 use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, Vec2};
@@ -8,6 +11,7 @@ use std::f64::consts::TAU;
 
 const CANDIDATE_SLACK: f64 = 2.0; //widens the angular search radius around the cursor past pixel_radius_to_rad's, whose four axis samples undershoot a foreshortened circle tilted off the axes; candidates are then measured on screen
 const TANGENT_STEP_RAD: f64 = 1e-6; //the step along an arc whose projection gives the arc's screen direction at a point
+const SURFACE_STEP_RAD: f64 = 1e-3; //mirrors TANGENT_STEP in sprite_screen.wgsl, so a surface-sized marker is hit at the radius it draws at
 
 //what a pick looks for, and how close the cursor has to be. the default picks everything
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,7 +54,7 @@ pub struct Hit {
     pub point: Option<DVec3>, //the surface point under the cursor; None only for a marker hit where its disc overhangs the globe's limb or the map's top or bottom edge
 }
 
-//what lies under the cursor in this viewport, in priority order: the topmost marker whose disc (its pixel radius plus marker_margin_px) covers the cursor, topmost by the draw order (a later set over an earlier one, then z, then order of addition); else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
+//what lies under the cursor in this viewport, in priority order: the topmost marker whose disc (its drawn radius plus marker_margin_px) covers the cursor, topmost by the draw order (a later set over an earlier one, then z, then order of addition); else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
 pub(crate) fn pick(
     cursor: Vec2,
     rect: Rect,
@@ -96,11 +100,15 @@ fn pick_marker(screen: &Screen, markers: &[&Markers], margin: f64) -> Option<Hit
     for (set, markers) in markers.iter().enumerate() {
         for (id, marker, (z, seq), _) in markers.marker_slots() {
             let key = (set, z, seq);
-            if !marker.pickable || marker.style.color[3] <= 0.0 || marker.style.radius_px <= 0.0 || best.is_some_and(|(b, _)| key < b) {
+            if !marker.pickable || marker.style.color[3] <= 0.0 || best.is_some_and(|(b, _)| key < b) {
+                continue;
+            }
+            let radius = screen.marker_radius(marker);
+            if radius <= 0.0 {
                 continue;
             }
             let Some(at) = screen.project(marker.pos) else { continue };
-            let reach = marker.style.radius_px as f64 + margin;
+            let reach = radius + margin;
             if at.distance_squared(screen.cursor) <= reach * reach {
                 best = Some((key, HitTarget::Marker { set, id }));
             }
@@ -153,7 +161,7 @@ fn pick_edge(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, map: &Map, m
 }
 
 //places sphere points on screen as the view's shaders do, in the cursor's logical points. the flat view draws everything once per period, so a point lands on its copy nearest the cursor
-struct Screen {
+pub(crate) struct Screen {
     cursor: DVec2,
     proj: ScreenProjection,
 }
@@ -175,7 +183,7 @@ enum ScreenProjection {
 }
 
 impl Screen {
-    fn new(cursor: Vec2, rect: Rect, viewport: &Viewport) -> Option<Self> {
+    pub(crate) fn new(cursor: Vec2, rect: Rect, viewport: &Viewport) -> Option<Self> {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return None;
         }
@@ -234,6 +242,45 @@ impl Screen {
                 let dx = m.x - cursor_map.x;
                 let dx = dx - TAU * (dx / TAU).round(); //the copy nearest the cursor
                 Some(self.cursor + DVec2::new(dx, cursor_map.y - m.y) * px_per_unit)
+            }
+        }
+    }
+
+    //a marker's drawn radius in logical pixels, as sprites.wgsl sizes it
+    fn marker_radius(&self, marker: &Marker) -> f64 {
+        match marker.style.size {
+            MarkerSize::Px(r) => r as f64,
+            MarkerSize::Surface { radius_rad, min_px, max_px } => {
+                (radius_rad * self.local_px_per_rad(marker.pos)).max(min_px as f64).min(max_px as f64)
+            }
+        }
+    }
+
+    //logical pixels per radian of surface around the unit point p: the larger of the north-south and east-west scales. mirrors local_px_per_rad in sprite_screen.wgsl, which works in physical pixels
+    pub(crate) fn local_px_per_rad(&self, p: DVec3) -> f64 {
+        let e = DVec3::Y.cross(p);
+        let east = if e.length() < 1e-6 { DVec3::NEG_Z } else { e.normalize() };
+        let north = p.cross(east);
+        let lon = match self.proj {
+            ScreenProjection::Globe { .. } => 0.0,
+            ScreenProjection::Flat { proj, params, .. } => proj.unit_to_map(p, params).x,
+        };
+        let step = |t: DVec3| (self.surface_point((p + t * SURFACE_STEP_RAD).normalize(), lon) - self.surface_point(p, lon)).length();
+        step(north).max(step(east)) / SURFACE_STEP_RAD
+    }
+
+    //where the unit point p draws, in logical pixels from an origin fixed for this screen, on or behind the globe; in the flat view its longitude is unwrapped to the period nearest near_lon. mirrors screen_point in sprite_screen.wgsl
+    fn surface_point(&self, p: DVec3, near_lon: f64) -> DVec2 {
+        match self.proj {
+            ScreenProjection::Globe { view_proj, size, .. } => {
+                let clip = view_proj * DVec4::new(p.x, p.y, p.z, 1.0);
+                DVec2::new(clip.x, clip.y) / clip.w * 0.5 * size
+            }
+            ScreenProjection::Flat {
+                proj, params, px_per_unit, ..
+            } => {
+                let m = proj.unit_to_map(p, params);
+                DVec2::new(m.x - TAU * ((m.x - near_lon) / TAU).round(), m.y) * px_per_unit
             }
         }
     }
@@ -671,6 +718,71 @@ mod tests {
             pick_at(at, &view, &map, &mode, &[&lower, &upper]),
             Some(HitTarget::Area(AreaId(0))),
             "a transparent marker is not drawn"
+        );
+    }
+
+    //a surface-sized marker is hit at the radius it draws at in this view, which zooming changes, within its pixel bounds
+    #[test]
+    fn surface_sized_markers_hit_at_their_drawn_radius() {
+        let (map, mode) = (hemispheres(), MapMode::new());
+        let mut set = Markers::new();
+        let pos = deg(10.0, 10.0);
+        let size = MarkerSize::Surface {
+            radius_rad: 0.02,
+            min_px: 4.0,
+            max_px: 30.0,
+        };
+        let id = set.add(Marker::new(pos, style(0.0).with_size(size)));
+        for span in [1.2, 0.6] {
+            let view = flat(0.0, 0.0, span, Projection::Mercator);
+            let rect = rect_400();
+            let screen = Screen::new(rect.min + rect.size * 0.5, rect, &view).unwrap();
+            let radius = screen.marker_radius(set.get(id).unwrap());
+            let expected = 0.02 * SIDE as f64 / span / 10f64.to_radians().cos(); //Mercator stretches by sec(lat)
+            assert!((radius - expected).abs() < 1e-3 * expected, "span {span}: {radius} vs {expected}");
+            let at = screen_of(pos, &view);
+            let reach = (radius + PickOptions::default().marker_margin_px as f64) as f32;
+            assert_eq!(
+                pick_at(at + Vec2::new(reach - 0.5, 0.0), &view, &map, &mode, &[&set]),
+                Some(HitTarget::Marker { set: 0, id })
+            );
+            assert_ne!(
+                pick_at(at + Vec2::new(reach + 0.5, 0.0), &view, &map, &mode, &[&set]),
+                Some(HitTarget::Marker { set: 0, id })
+            );
+        }
+        let far = Viewport::globe(Camera {
+            distance: crate::MAX_DISTANCE,
+            ..Camera::default()
+        });
+        let screen = Screen::new(Vec2::ZERO, rect_400(), &far).unwrap();
+        assert_eq!(screen.marker_radius(set.get(id).unwrap()), 4.0, "zoomed out it stops at min_px");
+    }
+
+    //the local scale is the larger of the projection's two: isotropic sec(lat) on Mercator, the east-west sec(lat) or the north-south y-scale on equirectangular
+    #[test]
+    fn the_local_scale_follows_the_projection() {
+        let rect = rect_400();
+        let px_per_unit = SIDE as f64 / 0.5;
+        for (lat, proj) in [
+            (0.0, Projection::Mercator),
+            (60.0, Projection::Mercator),
+            (60.0, Projection::Equirectangular),
+        ] {
+            let view = flat(0.0, 0.0, 0.5, proj);
+            let screen = Screen::new(rect.min, rect, &view).unwrap();
+            let scale = screen.local_px_per_rad(deg(lat, 30.0));
+            let expected = px_per_unit / lat.to_radians().cos();
+            assert!((scale - expected).abs() < 1e-3 * expected, "{proj:?} at {lat}°: {scale} vs {expected}");
+        }
+        let globe = Viewport::globe(Camera::default());
+        let screen = Screen::new(Vec2::ZERO, rect, &globe).unwrap();
+        let centre = cursor_to_surface(rect.min + rect.size * 0.5, rect, &globe).unwrap().point;
+        let one_px = pixel_radius_to_rad(rect.min + rect.size * 0.5, rect, &globe, 1.0).unwrap();
+        let scale = screen.local_px_per_rad(centre);
+        assert!(
+            (scale * one_px - 1.0).abs() < 1e-2,
+            "at the globe's centre a pixel spans 1/scale radians: {scale} {one_px}"
         );
     }
 

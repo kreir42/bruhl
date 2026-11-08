@@ -198,7 +198,7 @@ pub mod vertices {
 #[cfg(test)]
 mod project_tests {
     use super::*;
-    use bruhl::geo::lat_lon_to_unit;
+    use bruhl::{MarkerSize, geo::lat_lon_to_unit};
 
     #[test]
     fn project_bakes_one_edge_per_edge_and_one_marker_per_vertex_with_graph_tags() {
@@ -211,7 +211,7 @@ mod project_tests {
         assert_eq!(map.vertices().len(), 2);
         assert_eq!(projected.vertex_markers.len(), 2);
         assert_eq!(map.edges().len(), 1);
-        assert!(projected.vertex_markers.iter().all(|m| m.style.radius_px == VERTEX_RADIUS));
+        assert!(projected.vertex_markers.iter().all(|m| m.style.size == MarkerSize::Px(VERTEX_RADIUS)));
         assert!(
             projected.vertex_markers.iter().all(|m| m.style.color == VERTEX_COLOR),
             "two regular vertices in the regular colour"

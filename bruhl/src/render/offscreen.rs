@@ -1,8 +1,8 @@
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
-    Bruhl, Camera2D, Dash, DecodedImage, LineStyle, MapMode, MapView, Marker, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Projection,
-    View, Viewport,
+    Bruhl, Camera2D, Dash, DecodedImage, LineStyle, MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays,
+    Projection, Rotation, View, Viewport,
     map::{Area, AreaId, BorderClass, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
@@ -559,7 +559,7 @@ fn icon_markers_draw_their_tinted_image() {
     let Some(mut rig) = Rig::new("icon_markers_draw_their_tinted_image", Map::default()) else {
         return;
     };
-    let icon = rig.core.add_icon(half_icon()).unwrap();
+    let icon = rig.core.add_icon(half_icon(), None).unwrap();
     let set = rig.add_markers();
     rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, FILL, 24.0)));
     let c = SIZE / 2;
@@ -571,16 +571,145 @@ fn icon_markers_draw_their_tinted_image() {
     for (i, view) in VIEWS.into_iter().enumerate() {
         check(&rig.draw(&format!("icon_{i}"), view, Overlays::default()), &format!("{view:?}"));
     }
-    let big = rig.core.add_icon(DecodedImage {
-        width: 300,
-        height: 300,
-        rgba: vec![0; 4 * 300 * 300],
-    });
+    let big = rig.core.add_icon(
+        DecodedImage {
+            width: 300,
+            height: 300,
+            rgba: vec![0; 4 * 300 * 300],
+        },
+        None,
+    );
     assert!(big.is_ok());
     check(&rig.draw("icon_repacked", View::Globe, Overlays::default()), "after a repack");
     rig.core.remove_icon(icon);
     let frame = rig.draw("icon_removed", View::Globe, Overlays::default());
     assert!(frame.is(c - 12, c, FILL) && frame.is(c + 12, c, FILL), "a disc");
+}
+
+//an icon of w × h texels, each from texel(x, y), y down
+fn icon_of(w: u32, h: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> DecodedImage {
+    let rgba = (0..w * h).flat_map(|i| texel(i % w, i / w)).collect();
+    DecodedImage { width: w, height: h, rgba }
+}
+
+//a tall icon, its top half FILL and its bottom half OTHER_FILL, turned: Bearing by its direction on the surface (east is right at the middle of every view), Screen by a fixed on-screen angle
+#[test]
+fn icons_turn_by_bearing_and_by_screen_angle() {
+    let Some(mut rig) = Rig::new("icons_turn_by_bearing_and_by_screen_angle", Map::default()) else {
+        return;
+    };
+    let [top, bottom] = [FILL, OTHER_FILL].map(rgba);
+    let icon = rig.core.add_icon(icon_of(4, 16, |_, y| if y < 8 { top } else { bottom }), None).unwrap();
+    let set = rig.add_markers();
+    let id = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, [1.0; 4], 24.0)));
+    let c = SIZE / 2;
+    //where the icon's top and bottom halves show, 12 px out from the centre: up, right, down, left
+    let arms = |frame: &Frame| [(c, c - 12), (c + 12, c), (c, c + 12), (c - 12, c)].map(|(x, y)| (frame.is(x, y, FILL), frame.is(x, y, OTHER_FILL)));
+    let (t, b, none) = ((true, false), (false, true), (false, false));
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        for (rotation, expected) in [
+            (Rotation::ScreenUp, [t, none, b, none]),
+            (Rotation::Bearing(std::f32::consts::FRAC_PI_2), [none, t, none, b]),
+            (Rotation::Bearing(std::f32::consts::PI), [b, none, t, none]),
+            (Rotation::Screen(-std::f32::consts::FRAC_PI_2), [none, b, none, t]),
+        ] {
+            rig.markers[set].set_rotation(id, rotation);
+            let frame = rig.draw(&format!("turned_{i}_{rotation:?}"), view, Overlays::default());
+            assert_eq!(arms(&frame), expected, "{view:?} {rotation:?}");
+        }
+    }
+}
+
+//a mask recolours its part of the icon in the secondary colour, and the colour tints the rest; an icon without a mask tints whole
+#[test]
+fn a_mask_recolours_only_its_part() {
+    let Some(mut rig) = Rig::new("a_mask_recolours_only_its_part", Map::default()) else {
+        return;
+    };
+    let white = || icon_of(16, 8, |_, _| [255; 4]);
+    let left_mask = icon_of(16, 8, |x, _| if x < 8 { [255; 4] } else { [0; 4] });
+    let masked = rig.core.add_icon(white(), Some(left_mask)).unwrap();
+    let plain = rig.core.add_icon(white(), None).unwrap();
+    let set = rig.add_markers();
+    let style = MarkerStyle::icon(masked, [1.0; 4], 24.0).with_secondary(OTHER_FILL);
+    let id = rig.markers[set].add(Marker::new(DVec3::X, style));
+    let c = SIZE / 2;
+    let frame = rig.draw("masked", View::Globe, Overlays::default());
+    assert!(frame.is(c - 12, c, OTHER_FILL), "the masked half takes the secondary colour");
+    assert!(frame.is(c + 12, c, [1.0; 4]), "a white colour keeps the art");
+    rig.markers[set].set_style(id, MarkerStyle { color: FILL, ..style });
+    let frame = rig.draw("masked_tinted", View::Globe, Overlays::default());
+    assert!(frame.is(c - 12, c, OTHER_FILL) && frame.is(c + 12, c, FILL));
+    rig.markers[set].set_style(id, MarkerStyle { icon: Some(plain), ..style });
+    let frame = rig.draw("unmasked", View::Globe, Overlays::default());
+    assert!(frame.is(c - 12, c, [1.0; 4]) && frame.is(c + 12, c, [1.0; 4]), "no mask, no recolour");
+}
+
+//a surface-sized marker grows with the zoom, in every view, up to its max_px; a pixel-sized one keeps its size
+#[test]
+fn surface_sized_markers_follow_the_zoom() {
+    let Some(mut rig) = Rig::new("surface_sized_markers_follow_the_zoom", Map::default()) else {
+        return;
+    };
+    let set = rig.add_markers();
+    let size = |max_px| MarkerSize::Surface {
+        radius_rad: 0.05,
+        min_px: 0.0,
+        max_px,
+    };
+    let id = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::disc(FILL, 0.0).with_size(size(100.0))));
+    let drawn = |rig: &mut Rig, name: &str, view: View, span: f64| {
+        let mut viewport = Viewport { view, ..Viewport::default() };
+        viewport.set_anchor(0.0, 0.0, span);
+        rig.draw_at(&format!("{name}_{view:?}"), viewport, Overlays::default()).count(FILL) as f64
+    };
+    for view in VIEWS {
+        let (far, near) = (
+            drawn(&mut rig, "surface_far", view, SPAN),
+            drawn(&mut rig, "surface_near", view, SPAN / 2.0),
+        );
+        assert!(
+            (near / far - 4.0).abs() < 0.6,
+            "{view:?}: twice the zoom, four times the area: {far} -> {near}"
+        );
+        let r = 0.05 * SIZE as f64 / SPAN * 0.72; //the disc's unshaded core
+        assert!((far / (PI * r * r) - 1.0).abs() < 0.2, "{view:?}: radius_rad at the view's scale: {far}");
+        rig.markers[set].set_style(id, MarkerStyle::disc(FILL, 0.0).with_size(size(5.0)));
+        assert!(drawn(&mut rig, "surface_clamped", view, SPAN / 2.0) < 60.0, "{view:?}: max_px bounds it");
+        rig.markers[set].set_style(id, MarkerStyle::disc(FILL, 0.0).with_size(size(100.0)));
+    }
+}
+
+//icon texels are premultiplied before filtering, so a white icon whose transparent texels are black draws no dark fringe over a white surface
+#[test]
+fn icon_edges_have_no_dark_fringe() {
+    let Some(mut rig) = Rig::new("icon_edges_have_no_dark_fringe", Map::default()) else {
+        return;
+    };
+    rig.mode.set_background_color([1.0; 4]);
+    let icon = icon_of(4, 4, |x, y| {
+        if (1..3).contains(&x) && (1..3).contains(&y) {
+            [255; 4]
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+    let icon = rig.core.add_icon(icon, None).unwrap();
+    let set = rig.add_markers();
+    rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, [1.0; 4], 40.0)));
+    let frame = rig.draw("fringe", View::Flat(Projection::Equirectangular), Overlays::default());
+    let darkest = (SIZE / 2 - 48..SIZE / 2 + 48).map(|x| frame.at(x, SIZE / 2)[0]).min().unwrap();
+    assert!(darkest >= 250, "the row across the icon stays white: {darkest}");
+    rig.mode.set_background_color([0.0, 0.0, 0.0, 1.0]);
+    let half = rig.core.add_icon(icon_of(4, 4, |_, _| [255, 255, 255, 128]), None).unwrap();
+    rig.markers[set].clear();
+    rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(half, [1.0; 4], 40.0)));
+    let frame = rig.draw("half_alpha", View::Flat(Projection::Equirectangular), Overlays::default());
+    assert!(
+        frame.center()[0].abs_diff(128) <= 2,
+        "half-transparent white over black is half grey: {:?}",
+        frame.center()
+    );
 }
 
 //a path draws through the line pass under its marker set, and a restyle reaches it

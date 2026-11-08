@@ -11,7 +11,7 @@ pub use pick::{Hit, HitTarget, PickOptions, Rect, SphereHit, cursor_to_surface, 
 #[cfg(feature = "render")]
 pub use render::{
     AtlasFull, BackgroundFrame, Bruhl, Camera, Camera2D, Dash, DecodedImage, IconId, LineStyle, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, Marker,
-    MarkerId, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT, PathId, Projection, ProjectionParams, View, Viewport,
-    mercator_max_lat,
+    MarkerId, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT, PathId, Projection, ProjectionParams, Rotation,
+    View, Viewport, mercator_max_lat,
 };
 pub use sphere::primitives as geo;

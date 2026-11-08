@@ -15,11 +15,21 @@ new_key_type! {
     pub struct PathId;
 }
 
-//how a marker draws, at a size in logical pixels (see MapView::set_pixels_per_point) constant on screen at any zoom: with an icon, the icon's image multiplied by color, its longer side 2 × radius_px across, keeping its aspect; without one, or once its icon is removed, a disc of radius_px in color. icons are sampled bilinearly without mipmaps, so they look best added at about the size they draw at
+//how big a marker draws, in logical pixels (see MapView::set_pixels_per_point): its radius, a disc's or half an icon's longer side
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MarkerSize {
+    //a constant size on screen at any zoom, in every view
+    Px(f32),
+    //a disc of radius_rad on the surface, converted at the view's local scale around the marker, so it grows as the view zooms in and with the projection's stretch (larger toward the Mercator poles), clamped to [min_px, max_px]. the local scale is the larger of the north-south and east-west ones, so the marker covers its surface disc's projection. a min_px of 0 lets the marker shrink to nothing when zoomed out
+    Surface { radius_rad: f64, min_px: f32, max_px: f32 },
+}
+
+//how a marker draws: with an icon, the icon's image multiplied by mix(color, secondary, mask), the mask being the one added with the icon (zero without one), so a white color keeps the art and secondary recolours only the masked part; the icon's longer side spans the size's diameter, keeping its aspect. without an icon, or once its icon is removed, a disc of the size in color. icons are sampled bilinearly without mipmaps, so they look best added at about the size they draw at
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkerStyle {
     pub color: [f32; 4],
-    pub radius_px: f32,
+    pub secondary: [f32; 4],
+    pub size: MarkerSize,
     pub icon: Option<IconId>,
 }
 
@@ -27,36 +37,58 @@ impl MarkerStyle {
     pub const fn disc(color: [f32; 4], radius_px: f32) -> Self {
         Self {
             color,
-            radius_px,
+            secondary: [1.0; 4],
+            size: MarkerSize::Px(radius_px),
             icon: None,
         }
     }
 
     pub const fn icon(icon: IconId, color: [f32; 4], radius_px: f32) -> Self {
         Self {
-            color,
-            radius_px,
             icon: Some(icon),
+            ..Self::disc(color, radius_px)
         }
+    }
+
+    pub const fn with_size(self, size: MarkerSize) -> Self {
+        Self { size, ..self }
+    }
+
+    pub const fn with_secondary(self, secondary: [f32; 4]) -> Self {
+        Self { secondary, ..self }
     }
 }
 
-//one retained marker (a unit, a city): a unit-sphere position, its style, its draw order within its set (higher z draws on top, ties in the order the markers were added), whether MapView::pick can hit it (an unpickable one, e.g. a decorative halo, lets the pick fall through to what lies under it) and the embedder's own tag
+//which way up an icon draws; a disc ignores it
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Rotation {
+    //the icon's top toward the top of the screen
+    #[default]
+    ScreenUp,
+    //the icon's top along this bearing on the surface, in radians clockwise from local north, so a unit faces along its route in every view and projection. at a pole, where a bearing names no direction, it draws screen up
+    Bearing(f32),
+    //the icon's top this many radians clockwise from the top of the screen, for markers that read as screen furniture
+    Screen(f32),
+}
+
+//one retained marker (a unit, a city): a unit-sphere position, its style, which way up its icon draws, its draw order within its set (higher z draws on top, ties in the order the markers were added), whether MapView::pick can hit it (an unpickable one, e.g. a decorative halo, lets the pick fall through to what lies under it) and the embedder's own tag
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Marker {
     pub pos: DVec3,
     pub style: MarkerStyle,
+    pub rotation: Rotation,
     pub z: i32,
     pub pickable: bool,
     pub tag: u64,
 }
 
 impl Marker {
-    //a pickable marker at z 0 with tag 0; set the rest with struct update syntax
+    //a pickable, screen-up marker at z 0 with tag 0; set the rest with struct update syntax
     pub fn new(pos: DVec3, style: MarkerStyle) -> Self {
         Self {
             pos,
             style,
+            rotation: Rotation::ScreenUp,
             z: 0,
             pickable: true,
             tag: 0,
@@ -77,7 +109,7 @@ struct PathSlot {
     shape: u64, //the set's stamp when its points were last set
 }
 
-//a set of retained markers and paths, owned by the embedder like a MapMode: no GPU state, so several can be held, and each view draws the sets it is handed (all units on the main view, one player's on a minimap). every change stamps the element with a fresh, increasing number, so any number of views catch up on what changed since they last looked: a moved or restyled marker re-uploads one sprite instance, a restyled path rewrites its own line instances in place. adding or removing a marker or changing its z rebuilds each view's draw order for the set, and adding, removing or reshaping a path re-tessellates that path and re-uploads the set's paths
+//a set of retained markers and paths, owned by the embedder like a MapMode: no GPU state, so several can be held, and each view draws the sets it is handed (all units on the main view, one player's on a minimap). every change stamps the element with a fresh, increasing number, so any number of views catch up on what changed since they last looked: a moved, turned or restyled marker re-uploads one sprite instance, a restyled path rewrites its own line instances in place. adding or removing a marker or changing its z rebuilds each view's draw order for the set, and adding, removing or reshaping a path re-tessellates that path and re-uploads the set's paths
 pub struct Markers {
     id: u64,
     markers: SlotMap<MarkerId, MarkerSlot>,
@@ -139,6 +171,11 @@ impl Markers {
 
     pub fn set_style(&mut self, id: MarkerId, style: MarkerStyle) {
         self.update(id, |m| m.style = style);
+    }
+
+    //turn a marker; like a move, it rewrites only that marker's instance, so turning every unit each tick stays cheap
+    pub fn set_rotation(&mut self, id: MarkerId, rotation: Rotation) {
+        self.update(id, |m| m.rotation = rotation);
     }
 
     pub fn set_z(&mut self, id: MarkerId, z: i32) {
@@ -311,6 +348,7 @@ mod tests {
         let stamp = set.stamp();
         set.set_pos(id, lat_lon_to_unit(0.0, 0.1));
         set.set_style(id, STYLE);
+        set.set_rotation(id, Rotation::ScreenUp);
         set.set_z(id, 0);
         set.set_tag(id, 9);
         set.set_pickable(id, false);
@@ -332,7 +370,8 @@ mod tests {
         let b = set.add(marker(0.2));
         let layout = set.marker_layout();
         set.set_pos(b, lat_lon_to_unit(0.1, 0.2));
-        assert_eq!(set.marker_layout(), layout);
+        set.set_rotation(b, Rotation::Bearing(1.0));
+        assert_eq!(set.marker_layout(), layout, "a move or a turn keeps the draw order");
         let stamps: Vec<_> = set.marker_slots().map(|(id, _, _, stamp)| (id, stamp)).collect();
         assert!(stamps.contains(&(b, set.stamp())) && !stamps.contains(&(a, set.stamp())));
         set.set_z(a, 3);

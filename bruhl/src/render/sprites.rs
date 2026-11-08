@@ -2,43 +2,78 @@ use crate::render::{
     buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
     flat::View,
     icons::{AtlasTexture, IconAtlas},
-    markers::MarkerStyle,
+    markers::{Marker, MarkerSize, Rotation},
     renderer::CameraFrame,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 
-pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("sprites.wgsl")); //shared projection math prepended to this pass's own source
+//the shared projection math and the sprite screen math prepended to this pass's own source
+pub(crate) const SHADER_SOURCE: &str = concat!(
+    include_str!("projection.wgsl"),
+    "\n",
+    include_str!("sprite_screen.wgsl"),
+    "\n",
+    include_str!("sprites.wgsl")
+);
 
-//one sprite, a disc or an icon, expanded to a screen-space quad in the vertex shader. the position is the unit-sphere point in every view: the shader projects it, so the instance is view-independent and a moved marker rewrites only its own 40 bytes
+//SpriteInstance::flags, mirrored in sprites.wgsl: bits 0-1 the rotation, bit 2 a surface size
+pub(crate) const ROTATION_BEARING: u32 = 1;
+pub(crate) const ROTATION_SCREEN: u32 = 2;
+pub(crate) const SIZE_SURFACE: u32 = 4;
+
+//one sprite, a disc or an icon, expanded to a screen-space quad in the vertex shader. the position is the unit-sphere point in every view: the shader projects it, turns it and sizes it, so the instance is view-independent and a moved or turned marker rewrites only its own 72 bytes
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct SpriteInstance {
     pub pos: [f32; 3],
-    pub radius_px: f32,
+    pub radius: f32, //logical pixels, or radians on the surface under SIZE_SURFACE
     pub color: [f32; 4],
+    pub secondary: [f32; 4],
     pub icon: [u16; 4], //the icon's atlas rect in texels (x, y, w, h); zero width draws a disc
+    pub angle: f32,     //radians clockwise, from north under ROTATION_BEARING, from screen up under ROTATION_SCREEN
+    pub flags: u32,
+    pub clamp_px: [f32; 2], //under SIZE_SURFACE, the radius's bounds in logical pixels
 }
 
 impl SpriteInstance {
     //a marker's sprite; an icon the atlas no longer has draws as a disc
-    pub(crate) fn new(pos: DVec3, style: &MarkerStyle, atlas: &IconAtlas) -> Self {
+    pub(crate) fn new(marker: &Marker, atlas: &IconAtlas) -> Self {
+        let style = &marker.style;
         let icon = style
             .icon
             .and_then(|id| atlas.rect(id))
             .map_or([0; 4], |r| [r.x, r.y, r.w, r.h].map(|v| v as u16));
+        let (angle, rotation) = match marker.rotation {
+            Rotation::ScreenUp => (0.0, 0),
+            Rotation::Bearing(b) => (b, ROTATION_BEARING),
+            Rotation::Screen(a) => (a, ROTATION_SCREEN),
+        };
+        let (radius, size, clamp_px) = match style.size {
+            MarkerSize::Px(r) => (r, 0, [0.0; 2]),
+            MarkerSize::Surface { radius_rad, min_px, max_px } => (radius_rad as f32, SIZE_SURFACE, [min_px, max_px]),
+        };
         Self {
+            radius,
+            secondary: style.secondary,
             icon,
-            ..Self::disc(pos, style.color, style.radius_px)
+            angle,
+            flags: rotation | size,
+            clamp_px,
+            ..Self::disc(marker.pos, style.color, 0.0)
         }
     }
 
     pub(crate) fn disc(pos: DVec3, color: [f32; 4], radius_px: f32) -> Self {
         Self {
             pos: pos.as_vec3().into(),
-            radius_px,
+            radius: radius_px,
             color,
+            secondary: [1.0; 4],
             icon: [0; 4],
+            angle: 0.0,
+            flags: 0,
+            clamp_px: [0.0; 2],
         }
     }
 }
@@ -65,11 +100,11 @@ struct Uniforms {
     _pad: [f32; 2],
 }
 
-//shared GPU program for the sprite pass (markers and overlay points): the pipeline, its bind-group layouts, and the icon atlas texture (group 1), reused by every view's SpriteLayer
+//shared GPU program for the sprite pass (markers and overlay points): the pipeline, its bind-group layouts, and the icon atlas and mask textures (group 1), reused by every view's SpriteLayer. sprites blend premultiplied, so the atlas's linear filtering never darkens an icon's edge
 pub(crate) struct SpriteProgram {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout, //group 0: per-view camera uniform
-    atlas_layout: wgpu::BindGroupLayout,      //group 1: the shared atlas texture + sampler
+    atlas_layout: wgpu::BindGroupLayout,      //group 1: the shared atlas texture + sampler + mask texture
     sampler: wgpu::Sampler,
     atlas: AtlasTexture,
 }
@@ -108,6 +143,16 @@ impl SpriteProgram {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -135,7 +180,9 @@ impl SpriteProgram {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<SpriteInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Uint16x4],
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Uint16x4, 4 => Float32, 5 => Uint32, 6 => Float32x2
+                    ],
                 }],
             },
             primitive: wgpu::PrimitiveState {
@@ -155,7 +202,7 @@ impl SpriteProgram {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -255,19 +302,46 @@ impl SpriteLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sphere::primitives::lat_lon_to_unit;
-
-    use crate::render::background::DecodedImage;
+    use crate::{
+        render::{background::DecodedImage, markers::MarkerStyle},
+        sphere::primitives::lat_lon_to_unit,
+    };
 
     #[test]
     fn an_instance_keeps_the_unit_position_and_the_style() {
         let p = lat_lon_to_unit(0.3, -1.2);
         let style = MarkerStyle::disc([0.1, 0.2, 0.3, 0.4], 5.0);
-        let inst = SpriteInstance::new(p, &style, &IconAtlas::new(1024));
-        assert_eq!((inst.color, inst.radius_px, inst.icon), (style.color, 5.0, [0; 4]));
+        let inst = SpriteInstance::new(&Marker::new(p, style), &IconAtlas::new(1024));
+        assert_eq!((inst.color, inst.radius, inst.icon, inst.flags), (style.color, 5.0, [0; 4], 0));
+        assert_eq!(inst.secondary, [1.0; 4], "white by default");
         let c = inst.pos;
         assert!((DVec3::new(c[0] as f64, c[1] as f64, c[2] as f64) - p).length() < 1e-6);
-        assert_eq!(std::mem::size_of::<SpriteInstance>(), 40);
+        assert_eq!(std::mem::size_of::<SpriteInstance>(), 72);
+    }
+
+    //the rotation and the size mode ride in the flags, with their angle, radius and bounds beside them
+    #[test]
+    fn an_instance_carries_the_rotation_and_the_size_mode() {
+        let style = MarkerStyle::disc([1.0; 4], 0.0)
+            .with_size(MarkerSize::Surface {
+                radius_rad: 0.02,
+                min_px: 3.0,
+                max_px: 20.0,
+            })
+            .with_secondary([0.5; 4]);
+        let marker = |rotation| Marker {
+            rotation,
+            ..Marker::new(DVec3::X, style)
+        };
+        let atlas = IconAtlas::new(1024);
+        let inst = SpriteInstance::new(&marker(Rotation::Bearing(1.5)), &atlas);
+        assert_eq!((inst.flags, inst.angle), (ROTATION_BEARING | SIZE_SURFACE, 1.5));
+        assert_eq!((inst.radius, inst.clamp_px, inst.secondary), (0.02, [3.0, 20.0], [0.5; 4]));
+        assert_eq!(
+            SpriteInstance::new(&marker(Rotation::Screen(-0.5)), &atlas).flags,
+            ROTATION_SCREEN | SIZE_SURFACE
+        );
+        assert_eq!(SpriteInstance::new(&marker(Rotation::ScreenUp), &atlas).flags, SIZE_SURFACE);
     }
 
     //an icon's sprite carries its atlas rect, and falls back to a disc once the icon is gone
@@ -275,16 +349,19 @@ mod tests {
     fn an_icon_instance_names_its_atlas_rect() {
         let mut atlas = IconAtlas::new(1024);
         let id = atlas
-            .add(DecodedImage {
-                width: 6,
-                height: 3,
-                rgba: vec![0; 72],
-            })
+            .add(
+                DecodedImage {
+                    width: 6,
+                    height: 3,
+                    rgba: vec![0; 72],
+                },
+                None,
+            )
             .unwrap();
-        let style = MarkerStyle::icon(id, [1.0; 4], 8.0);
+        let marker = Marker::new(DVec3::X, MarkerStyle::icon(id, [1.0; 4], 8.0));
         let r = atlas.rect(id).unwrap();
-        assert_eq!(SpriteInstance::new(DVec3::X, &style, &atlas).icon, [r.x as u16, r.y as u16, 6, 3]);
+        assert_eq!(SpriteInstance::new(&marker, &atlas).icon, [r.x as u16, r.y as u16, 6, 3]);
         atlas.remove(id);
-        assert_eq!(SpriteInstance::new(DVec3::X, &style, &atlas).icon, [0; 4]);
+        assert_eq!(SpriteInstance::new(&marker, &atlas).icon, [0; 4]);
     }
 }

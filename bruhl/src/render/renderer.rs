@@ -182,9 +182,9 @@ impl Bruhl {
         self.backgrounds.remove(&id);
     }
 
-    //add an icon for markers to draw (MarkerStyle::icon), packed into the shared atlas texture and uploaded by the next prepare. refused when it cannot fit even an atlas of the device's largest texture size. adding an icon that does not fit the atlas's free space repacks every icon, growing the atlas if need be, after which each view rebuilds its marker sprites once
-    pub fn add_icon(&mut self, image: DecodedImage) -> Result<IconId, AtlasFull> {
-        self.icons.add(image)
+    //add an icon for markers to draw (MarkerStyle::icon), packed into the shared atlas texture and uploaded by the next prepare. mask, an image of the icon's size, marks the part a marker's MarkerStyle::secondary recolours, weighted per texel by its red channel times its alpha; without one the whole icon tints by MarkerStyle::color. refused when it cannot fit even an atlas of the device's largest texture size. adding an icon that does not fit the atlas's free space repacks every icon, growing the atlas if need be, after which each view rebuilds its marker sprites once
+    pub fn add_icon(&mut self, image: DecodedImage, mask: Option<DecodedImage>) -> Result<IconId, AtlasFull> {
+        self.icons.add(image, mask)
     }
 
     //drop an icon; markers still naming it draw as discs, and its atlas space is reclaimed at the next repack. returns whether the id was live
