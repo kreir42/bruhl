@@ -232,7 +232,11 @@ impl Editor {
         match self.add_prev {
             None => match snap {
                 //first placement: whatever is clicked becomes the previous vertex
-                SnapTarget::Empty(p) => self.add_prev = Some(self.place_vertex(p)),
+                SnapTarget::Empty(p) => {
+                    if let Ok(v) = self.place_vertex(p) {
+                        self.add_prev = Some(v);
+                    }
+                }
                 SnapTarget::Vertex(v) => self.add_prev = Some(v),
                 SnapTarget::Edge { id, point } => {
                     if let Ok(v) = self.split_edge_at(id, point) {
@@ -243,7 +247,9 @@ impl Editor {
             Some(prev) => match snap {
                 //chaining: connect the previous vertex to the click target
                 SnapTarget::Empty(p) => {
-                    let v = self.place_vertex(p);
+                    let Ok(v) = self.place_vertex(p) else {
+                        return; //too close to an existing feature: the chain stays where it was
+                    };
                     match self.connect(prev, v) {
                         Ok(_) => self.add_prev = Some(v),         //continue the chain
                         Err(_) => self.remove_isolated_vertex(v), //antipodal/invalid: ignore the click
@@ -308,12 +314,21 @@ impl Editor {
         self.graph.try_dissolve_vertex(v) || self.graph.try_bridge_vertex(v)
     }
 
-    //the add tool preview for the current snap target, or None when not chaining
+    //the add tool preview for the current snap target. before a chain starts, only a refused first placement on empty sphere has one: a red ghost vertex where the click would do nothing
     pub fn preview(&self, snap: SnapTarget) -> Option<Preview> {
         if self.tool != Tool::Add {
             return None;
         }
-        let prev = self.add_prev?;
+        let Some(prev) = self.add_prev else {
+            return match snap {
+                SnapTarget::Empty(p) if !self.graph.pos_clears_features(p, &[], &[]) => Some(Preview {
+                    ghost_vertex: Some(p),
+                    ghost_arc: None,
+                    valid: false,
+                }),
+                _ => None,
+            };
+        };
         let prev_pos = self.graph.vertex_position(prev);
         let target_pos = match snap {
             SnapTarget::Empty(p) => p,
@@ -344,7 +359,12 @@ impl Editor {
             SnapTarget::Vertex(v) => vec![prev, v],
             _ => vec![prev],
         };
-        let valid = self.graph.arc_feature_ok(prev_pos, target_pos, &exclude_v, &[]);
+        //the arc test checks other vertices against the new edge, but not a new end vertex against other edges
+        let end_clear = match snap {
+            SnapTarget::Empty(p) => self.graph.pos_clears_features(p, &[], &[]),
+            _ => true,
+        };
+        let valid = end_clear && self.graph.arc_feature_ok(prev_pos, target_pos, &exclude_v, &[]);
         Some(Preview {
             ghost_vertex,
             ghost_arc: Some((prev_pos, target_pos)),
@@ -525,10 +545,10 @@ impl Editor {
         self.geometry_dirty = true;
     }
 
-    fn place_vertex(&mut self, pos: DVec3) -> VertexId {
-        let v = self.graph.add_vertex(pos);
+    fn place_vertex(&mut self, pos: DVec3) -> Result<VertexId, TopoError> {
+        let v = self.graph.try_add_vertex(pos)?;
         self.apply_change();
-        v
+        Ok(v)
     }
 
     fn remove_isolated_vertex(&mut self, v: VertexId) {
@@ -768,11 +788,11 @@ mod tests {
     }
 
     #[test]
-    fn preview_only_while_chaining() {
+    fn preview_while_chaining_but_not_for_a_valid_first_placement() {
         let mut ed = Editor::new();
         ed.set_tool(Tool::Add);
         let target = SnapTarget::Empty(lat_lon_to_unit(0.1, 0.1));
-        assert!(ed.preview(target).is_none(), "no preview before the first placement");
+        assert!(ed.preview(target).is_none(), "no preview before an allowed first placement");
         ed.on_click(snap_at(&ed, lat_lon_to_unit(0.0, 0.0)));
         let pv = ed.preview(target).expect("preview while chaining");
         assert!(pv.ghost_vertex.is_some());
@@ -801,6 +821,46 @@ mod tests {
         assert!(pv.ghost_arc.is_some(), "the arc is well-defined and drawable");
         assert!(pv.ghost_vertex.is_some());
         assert!(!pv.valid, "shorter than the minimum feature size: the ghost arc and vertex are drawn red");
+    }
+
+    //helper: an Add-tool editor holding an isolated vertex at (0.3,0) and an edge (0,-0.2)-(0,0.2), in radians (lat, lon)
+    fn vertex_and_edge() -> Editor {
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        ed.on_click(SnapTarget::Empty(lat_lon_to_unit(0.3, 0.0)));
+        ed.escape();
+        ed.on_click(SnapTarget::Empty(lat_lon_to_unit(0.0, -0.2)));
+        ed.on_click(SnapTarget::Empty(lat_lon_to_unit(0.0, 0.2)));
+        ed.escape();
+        assert_eq!((ed.graph.vertices.len(), ed.graph.edges.len()), (3, 1));
+        ed
+    }
+
+    #[test]
+    fn add_tool_refuses_a_first_placement_within_epsilon() {
+        let mut ed = vertex_and_edge();
+        let eps = ed.graph.epsilon();
+        //unsnapped (Ctrl held) clicks half an epsilon from the isolated vertex and from the edge
+        for p in [lat_lon_to_unit(0.3 + 0.5 * eps, 0.0), lat_lon_to_unit(0.5 * eps, 0.0)] {
+            let pv = ed.preview(SnapTarget::Empty(p)).expect("a refused first placement is previewed");
+            assert_eq!((pv.ghost_vertex, pv.ghost_arc, pv.valid), (Some(p), None, false));
+            ed.on_click(SnapTarget::Empty(p));
+            assert_eq!(ed.graph.vertices.len(), 3, "the placement was refused");
+            assert!(ed.add_previous().is_none(), "no chain starts from a refused placement");
+        }
+    }
+
+    #[test]
+    fn add_tool_refuses_a_chain_end_within_epsilon_of_an_edge() {
+        let mut ed = vertex_and_edge();
+        let eps = ed.graph.epsilon();
+        ed.on_click(SnapTarget::Empty(lat_lon_to_unit(-0.3, 0.05)));
+        let prev = ed.add_previous();
+        let end = SnapTarget::Empty(lat_lon_to_unit(-0.5 * eps, 0.05));
+        assert!(!ed.preview(end).unwrap().valid, "the chain end's clearance shows red");
+        ed.on_click(end);
+        assert_eq!((ed.graph.vertices.len(), ed.graph.edges.len()), (4, 1), "nothing was added");
+        assert_eq!(ed.add_previous(), prev, "the chain stays where it was");
     }
 
     //helper: build a path a-b-c via the Add tool and return the editor plus the three vertex ids
