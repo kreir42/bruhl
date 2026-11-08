@@ -196,7 +196,7 @@ impl Graph {
                     self.vertex_position(b0),
                     self.vertex_position(b1),
                 );
-                debug_assert!(crossing.is_some(), "derived vertex anchors no longer cross"); //currently unreachable as vertices cannot move yet; TODO vertex should be collapsed
+                debug_assert!(crossing.is_some(), "derived vertex anchors no longer cross"); //try_move_vertex is the only edit that moves a vertex in place and it promotes the vertex's dependents first, so anchors keep the positions they crossed at
                 crossing.unwrap_or(DVec3::ZERO) //arbitrary placeholder
             }
         }
@@ -827,6 +827,8 @@ impl Graph {
                 return false;
             }
         }
+        //a crossing on v's edges took the early return, so any crossing still anchored on v lies off them, on what remains of an arc that an earlier edit cut short. the guards above took it as fixed, and its edges still cross there, so it freezes instead of following v
+        self.promote_dependents(v);
         self.vertices[v].kind = VertexKind::Regular(pos);
         self.vertex_index.update(v, old_pos, pos);
         true
@@ -1674,6 +1676,36 @@ mod tests {
             assert!(!g.try_move_vertex(v, lat_lon_to_unit(dest.0, dest.1)), "{name}");
             assert!((g.vertex_position(v) - before).length() < 1e-12, "{name}: nothing was mutated");
         }
+    }
+
+    #[test]
+    fn try_move_vertex_freezes_a_crossing_a_split_left_anchored_on_the_moved_vertex() {
+        let mut g = Graph::new();
+        let (c0, c1) = (g.add_vertex(lat_lon_to_unit(-0.2, -0.1)), g.add_vertex(lat_lon_to_unit(0.2, -0.1)));
+        let (d0, d1) = (g.add_vertex(lat_lon_to_unit(-0.2, 0.1)), g.add_vertex(lat_lon_to_unit(0.2, 0.1)));
+        g.add_edge(c0, c1).unwrap();
+        g.add_edge(d0, d1).unwrap();
+        let a = g.add_vertex(lat_lon_to_unit(0.0, -0.3));
+        let b = g.add_vertex(lat_lon_to_unit(0.0, 0.3));
+        g.add_edge(a, b).unwrap();
+        assert_eq!(derived_count(&g), 2);
+        //splitting the end sub-edge at b promotes only its crossing, so the crossing at lon -0.1 stays anchored on a-b while b no longer reaches it through a crossing
+        let m = lat_lon_to_unit(0.0, 0.2);
+        let (end, _) = g.pick_edge(m, 0.01).unwrap();
+        g.split_edge(end, m).unwrap();
+        assert_eq!(derived_count(&g), 1);
+        let far = g
+            .vertices
+            .keys()
+            .find(|&v| matches!(g.vertices[v].kind, VertexKind::Derived { .. }))
+            .unwrap();
+        let far_pos = g.vertex_position(far);
+
+        let dest = lat_lon_to_unit(0.05, 0.3);
+        assert!(g.try_move_vertex(b, dest));
+        assert_eq!(g.vertex_position(b), dest);
+        assert!(matches!(g.vertices[far].kind, VertexKind::Regular(_)));
+        assert_eq!(g.vertex_position(far), far_pos, "the crossing stays where the edges still cross");
     }
 
     #[test]

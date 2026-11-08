@@ -1347,6 +1347,41 @@ mod tests {
     }
 
     #[test]
+    fn moving_an_anchor_detached_from_its_crossing_freezes_the_crossing() {
+        //one drop leaves the anchors uncrossed, the other leaves them crossing elsewhere
+        for dest in [(0.5, 0.0), (0.05, -0.3)] {
+            let (mut ed, ids) = move_scene(
+                &[(-0.2, -0.1), (0.2, -0.1), (-0.2, 0.1), (0.2, 0.1), (0.0, -0.3), (0.0, 0.3)],
+                &[(0, 1), (2, 3), (4, 5)],
+            );
+            assert_eq!(derived_count(&ed), 2);
+            let a = ids[4];
+            ed.set_tool(Tool::Remove);
+            ed.on_click(snap_at(&ed, lat_lon_to_unit(0.0, -0.2)));
+            assert_eq!(ed.graph.vertex_degree(a), 0, "the end edge at a is gone");
+            assert_eq!(derived_count(&ed), 1, "the near crossing was promoted");
+            let far = ed
+                .graph
+                .vertices
+                .keys()
+                .find(|&v| matches!(ed.graph.vertices[v].kind, VertexKind::Derived { .. }))
+                .unwrap();
+            let far_pos = ed.graph.vertex_position(far);
+            let edges_before = ed.graph.edges.len();
+
+            ed.set_tool(Tool::Move);
+            ed.begin_move(a);
+            let dest = lat_lon_to_unit(dest.0, dest.1);
+            ed.commit_move(SnapTarget::Empty(dest), 0.04);
+
+            assert!((ed.graph.vertex_position(a) - dest).length() < 1e-12, "a moved");
+            assert!(matches!(ed.graph.vertices[far].kind, VertexKind::Regular(_)), "the far crossing froze");
+            assert_eq!(ed.graph.vertex_position(far), far_pos, "the far crossing stayed put");
+            assert_eq!(ed.graph.edges.len(), edges_before);
+        }
+    }
+
+    #[test]
     fn randomized_moves_keep_every_connection_or_change_nothing() {
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
         let mut rnd = move || {
@@ -1375,15 +1410,6 @@ mod tests {
                     continue;
                 }
                 ed.begin_move(v);
-                //TODO moving a vertex that anchors a derived vertex off its own edges panics; drop this skip once the move handles it
-                let own_crossings = &ed.move_drag.as_ref().unwrap().own_crossings;
-                let anchors_other_crossing = ed.graph.vertices.iter().any(|(id, vt)| {
-                    !own_crossings.contains(&id) && matches!(vt.kind, VertexKind::Derived { parents } if parents.iter().flatten().any(|&p| p == v))
-                });
-                if anchors_other_crossing {
-                    ed.escape();
-                    continue;
-                }
                 let roll = rnd();
                 let point = if roll < 0.5 {
                     lat_lon_to_unit((rnd() - 0.5) * 1.2, (rnd() - 0.5) * 1.2)
