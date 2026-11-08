@@ -1,9 +1,9 @@
 use super::*;
-use crate::sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, point_in_spherical_polygon_eps};
+use crate::sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, point_in_spherical_polygon_eps, unit_to_lat_lon};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
-    f64::consts::PI,
+    f64::consts::{PI, SQRT_2},
 };
 
 const OFFSET: f64 = 1e-4;
@@ -848,4 +848,72 @@ fn build_asserts_unique_tags() {
 fn area_at_asserts_a_unit_query() {
     let (m, ..) = two_triangles();
     m.area_at(DVec3::new(1.0, 0.1, 0.0), OFFSET);
+}
+
+//a square's anchor is its centre, as far from each side as the square is half wide
+#[test]
+fn an_anchor_is_the_middle_of_a_square() {
+    let (m, ..) = nested_squares();
+    let island = m.area_by_tag(13).unwrap();
+    let anchor = m.area_anchor(island);
+    assert!(
+        spherical_distance(anchor.pos, deg(0.0, 0.0)) < 0.1f64.to_radians(),
+        "{:?}",
+        unit_to_lat_lon(anchor.pos)
+    );
+    assert!(
+        (anchor.clearance - 4f64.to_radians()).abs() < 0.1f64.to_radians(),
+        "{}",
+        anchor.clearance.to_degrees()
+    );
+    assert_eq!(m.area_anchor(island), anchor, "kept after the first query");
+}
+
+//an area with a hole anchors in its band where it is widest, in a corner: on the diagonal (x, x) the island's corner is (x - 4)√2 away and the hole's side 10 - x, equal at x = (10 + 4√2) / (1 + √2). the outer face anchors around the far side of the sphere
+#[test]
+fn anchors_avoid_holes_and_reach_around_the_sphere() {
+    let (m, ..) = nested_squares();
+    let band = m.area_by_tag(12).unwrap();
+    let anchor = m.area_anchor(band);
+    assert_eq!(m.area_at(anchor.pos, 1e-9), Some(band));
+    let x = (10.0 + 4.0 * SQRT_2) / (1.0 + SQRT_2);
+    assert!(
+        (anchor.clearance - (10.0 - x).to_radians()).abs() < 0.05f64.to_radians(),
+        "{}",
+        anchor.clearance.to_degrees()
+    );
+    let (lat, lon) = unit_to_lat_lon(anchor.pos);
+    assert!((lat.abs() - x.to_radians()).abs() < 0.3f64.to_radians() && (lon.abs() - x.to_radians()).abs() < 0.3f64.to_radians());
+    let outer = m.area_by_tag(10).unwrap();
+    let anchor = m.area_anchor(outer);
+    assert_eq!(m.area_at(anchor.pos, 1e-9), Some(outer));
+    assert!(anchor.clearance > 150f64.to_radians(), "{}", anchor.clearance.to_degrees());
+    let whole = build(&[], vec![], vec![area(vec![], 1)]).area_anchor(AreaId(0));
+    assert_eq!(whole.clearance, PI, "nothing bounds the whole sphere");
+}
+
+//a block of grid cells anchors in its middle cell, the clearance reaching to the block's edge; a block covering the sphere is unbounded
+#[test]
+fn a_region_anchors_deep_in_its_areas() {
+    let m = lat_lon_grid(10.0);
+    let cell = |lat: f64, lon: f64| m.area_at(deg(lat, lon), 1e-9).unwrap();
+    let block: Vec<AreaId> = (0..3)
+        .flat_map(|i| (0..3).map(move |j| (i, j)))
+        .map(|(i, j)| cell(5.0 + 10.0 * i as f64, 5.0 + 10.0 * j as f64))
+        .collect();
+    let anchor = m.region_anchor(&block).unwrap();
+    assert_eq!(m.area_at(anchor.pos, 1e-9), Some(cell(15.0, 15.0)));
+    assert!(
+        (anchor.clearance - 15f64.to_radians()).abs() < 1f64.to_radians(),
+        "{}",
+        anchor.clearance.to_degrees()
+    );
+    assert_eq!(
+        m.region_anchor(&block[..1]).unwrap().pos,
+        m.area_anchor(block[0]).pos,
+        "one area anchors at its own pole"
+    );
+    let all: Vec<AreaId> = (0..m.areas().len() as u32).map(AreaId).collect();
+    assert_eq!(m.region_anchor(&all).unwrap().clearance, PI);
+    assert!(m.region_anchor(&[]).is_none());
 }

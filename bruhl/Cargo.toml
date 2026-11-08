@@ -5,18 +5,21 @@ edition = "2024"
 
 [features]
 default = ["render"]
-render = ["dep:wgpu", "dep:bytemuck", "dep:slotmap"]
+render = ["dep:wgpu", "dep:bytemuck", "dep:slotmap", "dep:ab_glyph", "dep:ttf-parser"]
 
 [dependencies]
+ab_glyph = { version = "0.2.32", default-features = false, features = ["std"], optional = true }
 bytemuck = { version = "1.25.0", features = ["derive"], optional = true }
 glam = { version = "0.33.0", features = ["serde"] }
 kiddo = "5.3.1"
 serde = { version = "1.0.228", features = ["derive"] }
 slotmap = { version = "1.1.1", optional = true }
 tracing = "0.1.44"
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std", "opentype-layout"], optional = true } #the GPOS pair kerning ab_glyph does not read; the version ab_glyph already parses with
 wgpu = { version = "29", optional = true }
 
 [dev-dependencies]
+epaint_default_fonts = "0.34.3" #a real font (Ubuntu Light) for the text tests
 image = { version = "0.25.5", default-features = false, features = ["png"] } #writes the offscreen render tests' PNGs
 naga = { version = "29", features = ["wgsl-in"] } #matches the naga that wgpu 29 uses; lets us validate the WGSL shaders headless in tests
 pollster = "0.4"

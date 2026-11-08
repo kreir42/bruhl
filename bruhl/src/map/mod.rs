@@ -1,3 +1,4 @@
+mod anchor;
 mod area_index;
 mod bounds;
 mod spatial;
@@ -5,6 +6,7 @@ mod spatial;
 mod tests;
 
 use crate::sphere::primitives::{arc_is_well_defined, is_unit, point_in_ring, spherical_distance};
+pub use anchor::AreaAnchor;
 use area_index::AreaIndex;
 pub use bounds::AreaBounds;
 use glam::DVec3;
@@ -187,6 +189,7 @@ impl MapBuilder {
         let (neighbors, neighbor_spans) = neighbor_table(&borders, areas.len());
         let rings = Rings::build(&edges, &vertices, &areas);
         let bounds = (0..areas.len()).map(|a| bounds::area_bounds(&rings, a)).collect();
+        let areas_len = areas.len();
         Map {
             id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
             vertex_tags: tag_table(vertices.iter().map(|v| v.tag), VertexId, "vertex"),
@@ -200,6 +203,7 @@ impl MapBuilder {
             neighbors,
             neighbor_spans,
             rings,
+            anchors: (0..areas_len).map(|_| OnceLock::new()).collect(),
             bounds,
             spatial: OnceLock::new(),
             area_index: OnceLock::new(),
@@ -308,8 +312,9 @@ pub struct Map {
     neighbor_spans: Vec<Range<u32>>, //per area, its range in neighbors
     rings: Rings,
     bounds: Vec<AreaBounds>,
-    spatial: OnceLock<SpatialIndex>, //built on the first nearest_* query
-    area_index: OnceLock<AreaIndex>, //built on the first area_at query
+    anchors: Vec<OnceLock<AreaAnchor>>, //per area, computed on its first area_anchor query
+    spatial: OnceLock<SpatialIndex>,    //built on the first nearest_* query
+    area_index: OnceLock<AreaIndex>,    //built on the first area_at query
 }
 
 impl Default for Map {

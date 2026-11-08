@@ -1,7 +1,7 @@
 use bruhl::{
-    Area, AreaId, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, HitTarget, IconId, LineStyle, Map, MapBuilder, MapMode,
-    MapView, Marker, MarkerId, MarkerSize, MarkerStyle, Markers, OverlayArc, Overlays, PathId, PickOptions, Projection, Rect, Rotation, Vertex,
-    VertexId, View, Viewport,
+    Area, AreaId, AreaLabel, AreaLabelStyle, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, FontId, HitTarget, IconId, Label,
+    LabelId, LabelStyle, Labels, LineStyle, Map, MapBuilder, MapMode, MapView, Marker, MarkerId, MarkerSize, MarkerStyle, Markers, OverlayArc,
+    Overlays, PathId, PickOptions, Projection, Rect, Rotation, Vertex, VertexId, View, Viewport,
     geo::{lat_lon_to_unit, slerp, spherical_distance, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
@@ -15,7 +15,7 @@ use std::{
 };
 
 const PANEL_COUNT: usize = 3;
-const SHOWCASE_NAMES: [&str; 8] = [
+const SHOWCASE_NAMES: [&str; 9] = [
     "World map",
     "Regions",
     "Provinces",
@@ -24,6 +24,7 @@ const SHOWCASE_NAMES: [&str; 8] = [
     "Moving armies",
     "Picking",
     "Icons",
+    "Labels",
 ];
 const TRANSPARENT: [f32; 4] = [0.0; 4];
 const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in showcase 2
@@ -103,8 +104,19 @@ const SIZES_LON_DEG: (f64, f64) = (2.0, 8.0); //the pixel-sized column, then the
 const PX_COLOR: [f32; 4] = [1.0, 0.55, 0.15, 1.0];
 const SURFACE_COLOR: [f32; 4] = [0.3, 0.85, 0.95, 1.0];
 const ZOOM_PERIOD: f64 = 12.0; //seconds per zoom in and out
+const NATION_NAME: [f32; 4] = [1.0, 1.0, 1.0, 0.95]; //showcase 5's nation names
+const NAME_HALO: [f32; 4] = [0.05, 0.04, 0.06, 0.75];
+//showcase 9: the countries map under a slow zoom, country names (group labels) giving way to province names (area labels) as it zooms in, over cities named in three scripts and placed by population, the capital's population label rewritten every frame
+const LABEL_ZOOM_PERIOD: f64 = 16.0;
+const LABEL_CITIES: usize = 36;
+const LABEL_CITY_REACH: f64 = 0.8; //radians from the view's centre the cities are scattered over
+const CITY_NAME_OFFSET: [f32; 2] = [0.0, 12.0]; //below the city's disc
+const COUNTRY_PRIORITY: i32 = 200; //over every city name, which rank 100 + their population order
+const CITY_PRIORITY: i32 = 100;
+const CAPITAL_POPULATION: f64 = 1_204_331.0;
+const GROWTH_PER_SECOND: f64 = 0.01;
 
-//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), the marker sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
+//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), the marker and label sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
 struct Showcase {
     core: Bruhl,
     modes: Vec<MapMode>,
@@ -112,6 +124,8 @@ struct Showcase {
     views: Vec<MapView>,
     markers: Vec<Markers>,
     shown: [Vec<usize>; PANEL_COUNT],
+    labels: Vec<Labels>,
+    shown_labels: [Vec<usize>; PANEL_COUNT], //which label sets each panel draws, like shown for the marker sets
     overlay: Vec<OverlayArc>,
 }
 
@@ -139,6 +153,8 @@ impl CallbackTrait for ShowcaseShim {
             views,
             markers,
             shown,
+            labels,
+            shown_labels,
             overlay,
         }) = callback_resources.get_mut::<Showcase>()
         {
@@ -146,7 +162,8 @@ impl CallbackTrait for ShowcaseShim {
             if let Some(view) = views.get_mut(self.index) {
                 let overlays = Overlays { arcs: overlay, points: &[] };
                 let sets: Vec<&Markers> = shown[self.index].iter().map(|&i| &markers[i]).collect();
-                view.prepare(core, &modes[*current], &sets, device, queue, self.viewport_px, overlays);
+                let label_sets: Vec<&Labels> = shown_labels[self.index].iter().map(|&i| &labels[i]).collect();
+                view.prepare(core, &modes[*current], &sets, &label_sets, device, queue, self.viewport_px, overlays);
             }
         }
         Vec::new()
@@ -377,6 +394,7 @@ fn country_styles(map: &Map) -> CountryStyles {
 //showcase 5's world: which provinces are sea (a fixed pattern of continents), and who owns each land province. owner is the group, so the mode reclassifies the borders around a province when it changes hands
 struct Political {
     owner: Vec<u32>, //per AreaId; WATER for the sea
+    nations: u32,    //the nations are groups 0..nations
     last_tick: Instant,
     flips: usize, //provinces that changed hands on the last tick
 }
@@ -422,6 +440,7 @@ impl Political {
         }
         Self {
             owner,
+            nations,
             last_tick: Instant::now(),
             flips: 0,
         }
@@ -456,8 +475,12 @@ impl Political {
         }
     }
 
-    //the mode's whole state for this world, written once: groups, colours, the border styles, and the sea's own province lines hidden per edge
-    fn style(&self, map: &Map, mode: &mut MapMode) {
+    //the mode's whole state for this world, written once: groups, colours, the border styles, the sea's own province lines hidden per edge, and each nation's name as its group's label, which every view moves to follow the nation's borders as provinces change hands
+    fn style(&self, map: &Map, mode: &mut MapMode, font: FontId) {
+        let name = AreaLabelStyle::new(font, NATION_NAME, 10.0, 34.0).with_halo(NAME_HALO, 2.0);
+        for nation in 0..self.nations {
+            mode.set_group_label(nation, Some(AreaLabel::new(place_name(nation as u64, Script::Latin, 3), name)));
+        }
         mode.set_area_groups(&self.owner);
         let colors: Vec<_> = self
             .owner
@@ -970,6 +993,111 @@ impl IconsDemo {
     }
 }
 
+//the scripts the showcase names places in
+#[derive(Clone, Copy)]
+enum Script {
+    Latin,
+    Cyrillic,
+    Greek,
+}
+
+//a made-up place name of a few syllables, the same for the same seed
+fn place_name(seed: u64, script: Script, syllables: usize) -> String {
+    const LATIN: [&str; 16] = [
+        "val", "dor", "ka", "mar", "sel", "tin", "bra", "nor", "ul", "vey", "os", "ria", "len", "gar", "mo", "thi",
+    ];
+    const CYRILLIC: [&str; 12] = ["но", "во", "гра", "бе", "ло", "яр", "поль", "ми", "ра", "ла", "зе", "ск"];
+    const GREEK: [&str; 12] = ["αρ", "γυ", "ρο", "πο", "λη", "θα", "λα", "σι", "νε", "κο", "ρι", "μη"];
+    let table: &[&str] = match script {
+        Script::Latin => &LATIN,
+        Script::Cyrillic => &CYRILLIC,
+        Script::Greek => &GREEK,
+    };
+    let mut rng = Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1);
+    for _ in 0..3 {
+        rng.next_u64(); //decorrelate neighbouring seeds
+    }
+    let name: String = (0..syllables).map(|_| table[rng.below(table.len())]).collect();
+    let mut chars = name.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+//showcase 9's point labels: a set of cities, each named below its disc in one of three scripts, ranked by population, the largest the capital, whose label carries its population, rewritten every frame. the countries' and provinces' names are labels on the showcase's mode
+struct LabelsDemo {
+    cities: usize, //the cities' index among the showcase's marker sets
+    names: usize,  //their names' index among its label sets
+    capital: LabelId,
+    capital_name: String,
+}
+
+impl LabelsDemo {
+    //the cities and their names, appended to sets and labels, scattered around centre
+    fn new(sets: &mut Vec<Markers>, labels: &mut Vec<Labels>, font: FontId, centre: DVec3, rng: &mut Rng) -> Self {
+        let mut cities = Markers::new();
+        let mut names = Labels::new();
+        let mut capital = None;
+        let mut capital_name = String::new();
+        for i in 0..LABEL_CITIES {
+            let pos = travel(
+                centre,
+                std::f64::consts::TAU * rng.unit() as f64,
+                LABEL_CITY_REACH * (rng.unit() as f64).sqrt(),
+            );
+            let script = [Script::Latin, Script::Cyrillic, Script::Greek][i % 3];
+            let name = place_name(1000 + i as u64, script, 2 + i % 2);
+            let large = i < 6;
+            cities.add(Marker::new(pos, MarkerStyle::disc(CITY_COLOR, if large { 5.0 } else { 3.5 })));
+            let style = LabelStyle::new(font, if large { 15.0 } else { 12.0 }, WHITE).with_halo(NAME_HALO, 2.0);
+            let id = names.add(Label {
+                offset_px: CITY_NAME_OFFSET,
+                priority: CITY_PRIORITY + (LABEL_CITIES - i) as i32,
+                ..Label::new(pos, name.clone(), style)
+            });
+            if i == 0 {
+                (capital, capital_name) = (Some(id), name);
+            }
+        }
+        sets.push(cities);
+        labels.push(names);
+        Self {
+            cities: sets.len() - 1,
+            names: labels.len() - 1,
+            capital: capital.expect("there are cities"),
+            capital_name,
+        }
+    }
+
+    //the capital's population grows; its label's new text lays out only cached glyphs and rewrites the label in place
+    fn step(&self, labels: &mut [Labels], seconds: f64) {
+        let population = (CAPITAL_POPULATION * (GROWTH_PER_SECOND * seconds).exp()) as u64;
+        labels[self.names].set_text(self.capital, &format!("{} · {}", self.capital_name, population));
+    }
+}
+
+//showcase 9's mode: the countries map, every country named by its group's label and every province by its own, the country names hiding once they would grow past their maximum, so the provinces' show when zoomed in
+fn style_labelled_countries(mode: &mut MapMode, map: &Map, countries: &CountryStyles, font: FontId) {
+    mode.set_area_groups(&countries.groups);
+    mode.set_area_colors(&countries.colors);
+    mode.set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
+    mode.set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
+    let country = AreaLabelStyle::new(font, NATION_NAME, 12.0, 44.0)
+        .with_halo(NAME_HALO, 2.0)
+        .with_priority(COUNTRY_PRIORITY)
+        .hiding_above_max();
+    let province = AreaLabelStyle::new(font, [0.08, 0.06, 0.1, 0.9], 9.0, 13.0).with_halo([1.0, 1.0, 1.0, 0.45], 1.5);
+    let mut named = std::collections::HashSet::new();
+    for a in 0..map.areas().len() as u32 {
+        let group = countries.groups[a as usize];
+        if group >= u32::MAX - 1 {
+            continue; //the polar caps
+        }
+        mode.set_area_label(AreaId(a), Some(AreaLabel::new(place_name(a as u64, Script::Latin, 2), province)));
+        if named.insert(group) {
+            mode.set_group_label(group, Some(AreaLabel::new(place_name(group as u64 + 7, Script::Latin, 3), country)));
+        }
+    }
+}
+
 //showcase 4's routes as overlay arcs: a great circle per pair, cut in two so neither half is antipodal-ambiguous
 fn route_arcs() -> Vec<OverlayArc> {
     let unit = |(lat, lon): (f64, f64)| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
@@ -981,6 +1109,12 @@ fn route_arcs() -> Vec<OverlayArc> {
             [OverlayArc { a, b: mid, style: ROUTE }, OverlayArc { a: mid, b, style: ROUTE }]
         })
         .collect()
+}
+
+//showcase 9's slow zoom at a given second: in to where province names show, out to where country names do
+fn labels_anchor(seconds: f64) -> (f64, f64, f64) {
+    let phase = seconds / LABEL_ZOOM_PERIOD * std::f64::consts::TAU;
+    (0.35, 0.4, 1.8 + 1.1 * phase.sin())
 }
 
 //decode the embedded equirectangular world map once for the background pass
@@ -1013,6 +1147,7 @@ struct ShowcaseApp {
     armies: Armies,              //showcase 6's simulation; its marker sets live on the Showcase from startup on
     picking: Picking,            //showcase 7; its marker sets follow the armies' on the Showcase
     icons: IconsDemo,            //showcase 8; its marker set follows the picking showcase's
+    labels: LabelsDemo,          //showcase 9; its marker set follows the icons showcase's
 }
 
 impl ShowcaseApp {
@@ -1031,20 +1166,27 @@ impl ShowcaseApp {
         modes[3].set_area_colors(&countries.colors);
         modes[3].set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
         modes[3].set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
+        let mut core = Bruhl::new(&wgpu.device, wgpu.target_format);
+        let font = core
+            .add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
+            .expect("the embedded font parses");
         let political = Political::new(&province_map, &mut rng);
-        political.style(&province_map, &mut modes[4]);
+        political.style(&province_map, &mut modes[4], font);
         modes[5].set_background(Some(BG_ID));
         modes[6].set_area_groups(&countries.groups);
         modes[6].set_area_colors(&countries.colors);
         modes[6].set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
         modes[6].set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
         modes[7].set_background(Some(BG_ID));
-        let mut core = Bruhl::new(&wgpu.device, wgpu.target_format);
+        style_labelled_countries(&mut modes[8], &province_map, &countries, font);
         let icons = Icons::add(&mut core);
         let mut armies = Armies::new(icons, &mut rng);
         let mut markers = std::mem::take(&mut armies.sets);
         let picking = Picking::new(&mut markers, &mut rng);
         let icons = IconsDemo::new(&mut markers, icons);
+        let mut label_sets = Vec::new();
+        let (lat, lon, _) = labels_anchor(0.0);
+        let labels = LabelsDemo::new(&mut markers, &mut label_sets, font, lat_lon_to_unit(lat, lon), &mut rng);
         {
             let mut renderer = wgpu.renderer.write();
             let views = (0..PANEL_COUNT).map(|_| MapView::new(&wgpu.device, &core)).collect();
@@ -1055,6 +1197,8 @@ impl ShowcaseApp {
                 views,
                 markers,
                 shown: Default::default(),
+                labels: label_sets,
+                shown_labels: Default::default(),
                 overlay: Vec::new(),
             });
         }
@@ -1075,6 +1219,7 @@ impl ShowcaseApp {
             armies,
             picking,
             icons,
+            labels,
         }
     }
 
@@ -1100,6 +1245,7 @@ impl ShowcaseApp {
                 let phase = self.start.elapsed().as_secs_f64() / ZOOM_PERIOD * std::f64::consts::TAU;
                 (0.47, -0.1, 1.9 + 0.7 * phase.sin())
             }
+            8 => labels_anchor(self.start.elapsed().as_secs_f64()),
             _ => (0.0, 0.0, 2.8),
         }
     }
@@ -1174,6 +1320,8 @@ impl eframe::App for ShowcaseApp {
                 views,
                 markers,
                 shown,
+                labels,
+                shown_labels,
                 overlay,
             }) = renderer.callback_resources.get_mut::<Showcase>()
             {
@@ -1185,7 +1333,7 @@ impl eframe::App for ShowcaseApp {
                 *current = self.current; //binding a different mode re-syncs each view to it
                 let mode = &mut modes[self.current];
                 overlay.clear();
-                for panel in shown.iter_mut() {
+                for panel in shown.iter_mut().chain(shown_labels.iter_mut()) {
                     panel.clear();
                 }
                 match self.current {
@@ -1254,7 +1402,7 @@ impl eframe::App for ShowcaseApp {
                             self.political.last_tick = Instant::now();
                         }
                         readout = Some(format!(
-                            "{} provinces changed hands on the last tick; the views reclassified only the borders around them",
+                            "{} provinces changed hands on the last tick; the views reclassified only the borders around them, and moved the names of the nations they joined and left",
                             self.political.flips
                         ));
                     }
@@ -1280,6 +1428,18 @@ impl eframe::App for ShowcaseApp {
                         }
                         readout = Some(
                             "the ring's arrows face outward by Rotation::Bearing in every projection, the red needle turns by Rotation::Screen; the units share one icon and one mask in each faction's colour; orange discs are MarkerSize::Px, cyan ones MarkerSize::Surface"
+                                .to_owned(),
+                        );
+                    }
+                    8 => {
+                        core.set_map(self.province_map.clone());
+                        self.labels.step(labels, self.start.elapsed().as_secs_f64());
+                        for (panel, label_panel) in shown.iter_mut().zip(shown_labels.iter_mut()) {
+                            *panel = vec![self.labels.cities];
+                            *label_panel = vec![self.labels.names];
+                        }
+                        readout = Some(
+                            "country names (group labels) give way to province names (area labels) as the view zooms in; city names, in Latin, Cyrillic and Greek, are placed by population; the capital's population label changes text every frame"
                                 .to_owned(),
                         );
                     }
@@ -1320,7 +1480,7 @@ impl eframe::App for ShowcaseApp {
                     egui::Color32::from_white_alpha(200),
                 );
             }
-            if matches!(self.current, 2 | 4 | 5 | 6 | 7) {
+            if matches!(self.current, 2 | 4 | 5 | 6 | 7 | 8) {
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y - 8.0),
                     egui::Align2::CENTER_BOTTOM,
@@ -1553,5 +1713,38 @@ mod tests {
                 "a province goes to a neighbour"
             );
         }
+    }
+
+    //a name is the same for the same seed, starts with a capital in every script, and differs between seeds
+    #[test]
+    fn place_names_are_stable_and_capitalised() {
+        for script in [Script::Latin, Script::Cyrillic, Script::Greek] {
+            let name = place_name(42, script, 3);
+            assert_eq!(name, place_name(42, script, 3));
+            let first = name.chars().next().unwrap();
+            assert!(first.is_uppercase(), "{name}");
+        }
+        let names: std::collections::HashSet<String> = (0..50).map(|seed| place_name(seed, Script::Latin, 3)).collect();
+        assert!(names.len() > 40, "{} distinct names of 50", names.len());
+    }
+
+    //every city has its name in the label set, the largest ones ranked first, and the capital's label counts its growing population
+    #[test]
+    fn the_labels_demo_names_every_city_and_counts_the_capital() {
+        let mut rng = Rng(0x2545f4914f6cdd1d);
+        let (mut sets, mut labels) = (Vec::new(), Vec::new());
+        let demo = LabelsDemo::new(&mut sets, &mut labels, FontId::default(), lat_lon_to_unit(0.3, 0.4), &mut rng);
+        assert_eq!((sets[demo.cities].len(), labels[demo.names].len()), (LABEL_CITIES, LABEL_CITIES));
+        let capital = labels[demo.names].get(demo.capital).unwrap().clone();
+        assert!(
+            labels[demo.names]
+                .iter()
+                .all(|(_, l)| l.priority <= capital.priority && l.priority > CITY_PRIORITY)
+        );
+        demo.step(&mut labels, 0.0);
+        let text = |labels: &[Labels]| labels[demo.names].get(demo.capital).unwrap().text.clone();
+        assert!(text(&labels).ends_with(&format!("{}", CAPITAL_POPULATION as u64)), "{}", text(&labels));
+        demo.step(&mut labels, 100.0);
+        assert!(text(&labels).starts_with(&demo.capital_name) && !text(&labels).ends_with("1204331"));
     }
 }

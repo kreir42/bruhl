@@ -1,4 +1,4 @@
-//screen-space math the sprite pass places markers with: a marker's on-screen bearing direction and the view's local scale around it. prepended after projection.wgsl to sprites.wgsl, and to the parity harness in projection_parity.rs; pick.rs mirrors local_px_per_rad on the CPU
+//screen-space math the sprite and text passes place markers and labels with: a marker's on-screen bearing direction and the view's local scales around a point. prepended after projection.wgsl to sprites.wgsl and text.wgsl, and to the parity harness in projection_parity.rs; pick.rs mirrors local_scales on the CPU
 
 const TANGENT_STEP: f32 = 1e-3; //radians stepped along the surface to read a direction or scale off the screen
 const MIN_SCREEN_STEP: f32 = 1e-6; //physical pixels; a step foreshortened below this names no direction
@@ -38,11 +38,17 @@ fn local_east(p: vec3<f32>) -> vec3<f32> {
     return normalize(e);
 }
 
-//physical pixels per radian of surface around p: the larger of the north-south and east-west scales
-fn local_px_per_rad(f: ScreenFrame, p: vec3<f32>) -> f32 {
+//physical pixels per radian of surface around p: north-south in x, east-west in y
+fn local_scales(f: ScreenFrame, p: vec3<f32>) -> vec2<f32> {
     let east = local_east(p);
     let north = cross(p, east);
-    return max(length(screen_step(f, p, north)), length(screen_step(f, p, east))) / TANGENT_STEP;
+    return vec2<f32>(length(screen_step(f, p, north)), length(screen_step(f, p, east))) / TANGENT_STEP;
+}
+
+//the larger of the two local scales
+fn local_px_per_rad(f: ScreenFrame, p: vec3<f32>) -> f32 {
+    let s = local_scales(f, p);
+    return max(s.x, s.y);
 }
 
 //the unit screen direction (y up) of bearing radians clockwise from north at p; screen up at a pole, where a bearing names no direction, and where the step foreshortens to nothing

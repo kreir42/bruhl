@@ -212,8 +212,16 @@ impl Screen {
         })
     }
 
-    //where the unit point p draws, or None behind the globe
-    fn project(&self, p: DVec3) -> Option<DVec2> {
+    //whether the unit point p is on the drawn map: in front of the globe's horizon, or within the flat map's top and bottom edges
+    pub(crate) fn on_map(&self, p: DVec3) -> bool {
+        match self.proj {
+            ScreenProjection::Globe { eye_dir, horizon, .. } => p.dot(eye_dir) >= horizon,
+            ScreenProjection::Flat { proj, params, .. } => proj.unit_to_map(p, params).y.abs() <= proj.y_limit(params),
+        }
+    }
+
+    //where the unit point p draws, in the cursor's logical points, or None behind the globe
+    pub(crate) fn project(&self, p: DVec3) -> Option<DVec2> {
         match self.proj {
             ScreenProjection::Globe {
                 view_proj,
@@ -258,6 +266,12 @@ impl Screen {
 
     //logical pixels per radian of surface around the unit point p: the larger of the north-south and east-west scales. mirrors local_px_per_rad in sprite_screen.wgsl, which works in physical pixels
     pub(crate) fn local_px_per_rad(&self, p: DVec3) -> f64 {
+        let (north, east) = self.local_scales(p);
+        north.max(east)
+    }
+
+    //logical pixels per radian of surface around the unit point p, north-south and east-west. mirrors local_scales in sprite_screen.wgsl
+    pub(crate) fn local_scales(&self, p: DVec3) -> (f64, f64) {
         let e = DVec3::Y.cross(p);
         let east = if e.length() < 1e-6 { DVec3::NEG_Z } else { e.normalize() };
         let north = p.cross(east);
@@ -266,7 +280,7 @@ impl Screen {
             ScreenProjection::Flat { proj, params, .. } => proj.unit_to_map(p, params).x,
         };
         let step = |t: DVec3| (self.surface_point((p + t * SURFACE_STEP_RAD).normalize(), lon) - self.surface_point(p, lon)).length();
-        step(north).max(step(east)) / SURFACE_STEP_RAD
+        (step(north) / SURFACE_STEP_RAD, step(east) / SURFACE_STEP_RAD)
     }
 
     //where the unit point p draws, in logical pixels from an origin fixed for this screen, on or behind the globe; in the flat view its longitude is unwrapped to the period nearest near_lon. mirrors screen_point in sprite_screen.wgsl
@@ -892,5 +906,19 @@ mod tests {
             Some(HitTarget::Edge(EdgeId(0)))
         );
         assert_eq!(pick_at(on_edge + Vec2::new(tolerance + 0.5, 0.0), &view, &map, &mode, &[]), None);
+    }
+
+    //a point is on the drawn map in front of the globe's horizon, and on a flat map within its top and bottom edges: past the Mercator edge it is off the map, wherever it projects
+    #[test]
+    fn on_map_follows_the_horizon_and_the_map_edges() {
+        let rect = rect_400();
+        let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
+        let globe = screen(&Viewport::globe(Camera::default()));
+        let front = Camera::default().eye().normalize();
+        assert!(globe.on_map(front) && !globe.on_map(-front));
+        let mercator = screen(&flat(0.0, 0.0, 2.0, Projection::Mercator));
+        assert!(mercator.on_map(deg(80.0, 0.0)) && !mercator.on_map(deg(87.0, 0.0)));
+        let equirectangular = screen(&flat(0.0, 0.0, 2.0, Projection::Equirectangular));
+        assert!(equirectangular.on_map(deg(89.9, 0.0)), "the whole sphere is on an equirectangular map");
     }
 }

@@ -83,6 +83,7 @@ impl CallbackTrait for BruhlShim {
                 core,
                 mode,
                 &[vertices],
+                &[],
                 device,
                 queue,
                 self.viewport_px,

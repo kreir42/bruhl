@@ -1,0 +1,395 @@
+use crate::{render::fonts::FontId, sphere::primitives::is_unit};
+use glam::DVec3;
+use slotmap::{SlotMap, new_key_type};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_LABELS_ID: AtomicU64 = AtomicU64::new(0); //hands each Labels set a process-unique id
+
+new_key_type! {
+    //a label's handle in its Labels set, generational like MarkerId
+    pub struct LabelId;
+}
+
+//an outline drawn around text from the same distance field, so the text reads over any background. its width is in logical pixels, capped at what the glyph atlas's field reaches: a quarter of the text's em size
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Halo {
+    pub color: [f32; 4],
+    pub width_px: f32,
+}
+
+//how a point label's text draws: its font (from Bruhl::add_font), its em size in logical pixels, its colour and an optional halo
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelStyle {
+    pub font: FontId,
+    pub size_px: f32,
+    pub color: [f32; 4],
+    pub halo: Option<Halo>,
+}
+
+impl LabelStyle {
+    pub const fn new(font: FontId, size_px: f32, color: [f32; 4]) -> Self {
+        Self {
+            font,
+            size_px,
+            color,
+            halo: None,
+        }
+    }
+
+    pub const fn with_halo(self, color: [f32; 4], width_px: f32) -> Self {
+        Self {
+            halo: Some(Halo { color, width_px }),
+            ..self
+        }
+    }
+}
+
+//one retained point label (a city's name, a counter): one line of text, left to right, screen-aligned and centred on its anchor shifted by offset_px (logical pixels, x right, y down), so a label can sit beside its marker. each view draws the labels it is handed that fit: it hides those whose anchor is behind the globe or off the map and those off screen, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed
+#[derive(Clone, Debug, PartialEq)]
+pub struct Label {
+    pub anchor: DVec3,
+    pub text: String,
+    pub style: LabelStyle,
+    pub offset_px: [f32; 2],
+    pub priority: i32,
+}
+
+impl Label {
+    //a label centred on its anchor at priority 0; set the rest with struct update syntax
+    pub fn new(anchor: DVec3, text: impl Into<String>, style: LabelStyle) -> Self {
+        Self {
+            anchor,
+            text: text.into(),
+            style,
+            offset_px: [0.0; 2],
+            priority: 0,
+        }
+    }
+}
+
+//how an area or group label (MapMode::set_area_label / set_group_label) draws: sized to fill the largest circle around its anchor that stays inside the area (the text box's diagonal across the circle, measured on screen at the smaller of the view's two local scales, so it shrinks where the projection foreshortens), hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a label of this priority then takes part in the view's placement with the point labels
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AreaLabelStyle {
+    pub font: FontId,
+    pub color: [f32; 4],
+    pub halo: Option<Halo>,
+    pub min_px: f32,
+    pub max_px: f32,
+    pub hide_above_max: bool,
+    pub priority: i32,
+}
+
+impl AreaLabelStyle {
+    pub const fn new(font: FontId, color: [f32; 4], min_px: f32, max_px: f32) -> Self {
+        Self {
+            font,
+            color,
+            halo: None,
+            min_px,
+            max_px,
+            hide_above_max: false,
+            priority: 0,
+        }
+    }
+
+    pub const fn with_halo(self, color: [f32; 4], width_px: f32) -> Self {
+        Self {
+            halo: Some(Halo { color, width_px }),
+            ..self
+        }
+    }
+
+    pub const fn with_priority(self, priority: i32) -> Self {
+        Self { priority, ..self }
+    }
+
+    pub const fn hiding_above_max(self) -> Self {
+        Self {
+            hide_above_max: true,
+            ..self
+        }
+    }
+}
+
+//the text and style of an area's or a group's label
+#[derive(Clone, Debug, PartialEq)]
+pub struct AreaLabel {
+    pub text: String,
+    pub style: AreaLabelStyle,
+}
+
+impl AreaLabel {
+    pub fn new(text: impl Into<String>, style: AreaLabelStyle) -> Self {
+        Self { text: text.into(), style }
+    }
+}
+
+//how a label's em size is found: the style's pixels, or fitted to a clearance around its anchor (an area label)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Sizing {
+    Px,
+    Fit {
+        clearance: f64, //radians
+        min_px: f32,
+        max_px: f32,
+        hide_above: bool,
+    },
+}
+
+struct LabelSlot {
+    label: Label,
+    sizing: Sizing,
+    seq: u64,   //order of addition, the tie-break under equal priority
+    stamp: u64, //the set's stamp at this label's latest drawn change
+    shape: u64, //the set's stamp when its text or font last changed, which lays it out again
+}
+
+//what the layer that draws a label reads of it
+pub(crate) struct SlotView<'a> {
+    pub id: LabelId,
+    pub label: &'a Label,
+    pub sizing: Sizing,
+    pub seq: u64,
+    pub stamp: u64,
+    pub shape: u64,
+}
+
+//a set of retained point labels, owned by the embedder like Markers: no GPU state, so several can be held and each view draws the sets it is handed (city names on the main view, none on a minimap). every drawn change stamps the label, so any number of views catch up on what changed since they last looked: a moved or restyled label rewrites its own glyphs, and a new text lays out only cached glyphs (a glyph's distance field is made once per font, for every size), rewriting the label's glyphs in place while it has no more glyphs than its first text had. adding or removing a label re-uploads each view's glyphs for the set
+pub struct Labels {
+    id: u64,
+    labels: SlotMap<LabelId, LabelSlot>,
+    stamp: u64,  //the latest stamp handed out
+    layout: u64, //the stamp of the latest add or remove
+    next_seq: u64,
+}
+
+impl Default for Labels {
+    fn default() -> Self {
+        Self {
+            id: NEXT_LABELS_ID.fetch_add(1, Ordering::Relaxed),
+            labels: SlotMap::with_key(),
+            stamp: 0,
+            layout: 0,
+            next_seq: 0,
+        }
+    }
+}
+
+//every setter below is a no-op when the value is unchanged or the id is stale, so an embedder can re-push unchanged state every tick
+impl Labels {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    //process-unique; each view keeps one GPU buffer per set it is handed, keyed on this
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn add(&mut self, label: Label) -> LabelId {
+        self.add_sized(label, Sizing::Px)
+    }
+
+    pub fn remove(&mut self, id: LabelId) -> Option<Label> {
+        let slot = self.labels.remove(id)?;
+        self.layout = self.bump();
+        Some(slot.label)
+    }
+
+    pub fn get(&self, id: LabelId) -> Option<&Label> {
+        self.labels.get(id).map(|slot| &slot.label)
+    }
+
+    pub fn set_anchor(&mut self, id: LabelId, anchor: DVec3) {
+        debug_assert!(is_unit(anchor), "Labels::set_anchor: the anchor is not a unit vector");
+        self.update(id, |l| l.anchor = anchor);
+    }
+
+    //a new text lays out again; a counter that changes every tick stays cheap, since its glyphs are cached
+    pub fn set_text(&mut self, id: LabelId, text: &str) {
+        if self.labels.get(id).is_some_and(|slot| slot.label.text != text) {
+            self.update(id, |l| l.text = text.to_owned());
+            self.labels[id].shape = self.stamp;
+        }
+    }
+
+    pub fn set_style(&mut self, id: LabelId, style: LabelStyle) {
+        let font_changes = self.labels.get(id).is_some_and(|slot| slot.label.style.font != style.font);
+        self.update(id, |l| l.style = style);
+        if font_changes {
+            self.labels[id].shape = self.stamp;
+        }
+    }
+
+    pub fn set_offset(&mut self, id: LabelId, offset_px: [f32; 2]) {
+        self.update(id, |l| l.offset_px = offset_px);
+    }
+
+    pub fn set_priority(&mut self, id: LabelId, priority: i32) {
+        if let Some(slot) = self.labels.get_mut(id) {
+            slot.label.priority = priority; //placement reads the set itself every frame, so it stamps nothing
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.labels.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.labels.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (LabelId, &Label)> {
+        self.labels.iter().map(|(id, slot)| (id, &slot.label))
+    }
+
+    //remove every label; their ids all go stale
+    pub fn clear(&mut self) {
+        if !self.labels.is_empty() {
+            self.labels.clear();
+            self.layout = self.bump();
+        }
+    }
+
+    pub(crate) fn add_sized(&mut self, label: Label, sizing: Sizing) -> LabelId {
+        debug_assert!(is_unit(label.anchor), "Labels::add: the anchor is not a unit vector");
+        let stamp = self.bump();
+        self.layout = stamp;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.labels.insert(LabelSlot {
+            label,
+            sizing,
+            seq,
+            stamp,
+            shape: stamp,
+        })
+    }
+
+    pub(crate) fn set_sizing(&mut self, id: LabelId, sizing: Sizing) {
+        if let Some(slot) = self.labels.get(id)
+            && slot.sizing != sizing
+        {
+            let stamp = self.bump();
+            let slot = &mut self.labels[id];
+            slot.sizing = sizing;
+            slot.stamp = stamp;
+        }
+    }
+
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    pub(crate) fn layout(&self) -> u64 {
+        self.layout
+    }
+
+    pub(crate) fn slot(&self, id: LabelId) -> Option<SlotView<'_>> {
+        self.labels.get(id).map(|s| view(id, s))
+    }
+
+    pub(crate) fn slots(&self) -> impl Iterator<Item = SlotView<'_>> {
+        self.labels.iter().map(|(id, s)| view(id, s))
+    }
+
+    fn bump(&mut self) -> u64 {
+        self.stamp += 1;
+        self.stamp
+    }
+
+    fn update(&mut self, id: LabelId, change: impl FnOnce(&mut Label)) {
+        let Some(slot) = self.labels.get(id) else { return };
+        let mut label = slot.label.clone();
+        change(&mut label);
+        if label != slot.label {
+            let stamp = self.bump();
+            let slot = &mut self.labels[id];
+            slot.label = label;
+            slot.stamp = stamp;
+        }
+    }
+}
+
+fn view(id: LabelId, s: &LabelSlot) -> SlotView<'_> {
+    SlotView {
+        id,
+        label: &s.label,
+        sizing: s.sizing,
+        seq: s.seq,
+        stamp: s.stamp,
+        shape: s.shape,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sphere::primitives::lat_lon_to_unit;
+
+    fn style() -> LabelStyle {
+        LabelStyle::new(FontId::default(), 12.0, [1.0; 4])
+    }
+
+    //a move or restyle stamps the label alone, a new text or font also marks it for a new layout, and the priority stamps nothing
+    #[test]
+    fn changes_stamp_the_label_and_text_its_shape() {
+        let mut set = Labels::new();
+        let id = set.add(Label::new(lat_lon_to_unit(0.0, 0.1), "Paris", style()));
+        let other = set.add(Label::new(lat_lon_to_unit(0.0, 0.2), "Lyon", style()));
+        let layout = set.layout();
+        let stamp = set.stamp();
+        set.set_text(id, "Paris");
+        set.set_style(id, style());
+        set.set_anchor(id, lat_lon_to_unit(0.0, 0.1));
+        set.set_priority(id, 5);
+        assert_eq!(set.stamp(), stamp, "unchanged writes and priorities stamp nothing");
+        assert_eq!(set.get(id).unwrap().priority, 5);
+        set.set_anchor(id, lat_lon_to_unit(0.1, 0.1));
+        let slot = set.slot(id).unwrap();
+        assert_eq!((slot.stamp, slot.shape < slot.stamp), (set.stamp(), true), "a move lays nothing out");
+        set.set_text(id, "Paris 2");
+        let slot = set.slot(id).unwrap();
+        assert_eq!((slot.stamp, slot.shape), (set.stamp(), set.stamp()));
+        set.set_style(other, LabelStyle { size_px: 20.0, ..style() });
+        assert!(
+            set.slot(other).unwrap().shape < set.stamp(),
+            "a new size keeps the layout, which is in em"
+        );
+        assert_eq!(set.layout(), layout, "nothing was added or removed");
+    }
+
+    #[test]
+    fn removals_and_clears_stale_ids_and_move_the_layout() {
+        let mut set = Labels::new();
+        let id = set.add(Label::new(DVec3::X, "a", style()));
+        assert_eq!(set.layout(), set.stamp());
+        assert!(set.remove(id).is_some() && set.remove(id).is_none());
+        assert_eq!(set.layout(), set.stamp());
+        let stamp = set.stamp();
+        set.set_text(id, "b");
+        assert_eq!(set.stamp(), stamp, "a stale id changes nothing");
+        set.add(Label::new(DVec3::X, "c", style()));
+        set.clear();
+        assert!(set.is_empty());
+        assert_eq!(set.layout(), set.stamp());
+        assert_ne!(Labels::new().id(), set.id());
+    }
+
+    #[test]
+    fn a_new_sizing_stamps_the_label() {
+        let mut set = Labels::new();
+        let fit = Sizing::Fit {
+            clearance: 0.1,
+            min_px: 8.0,
+            max_px: 30.0,
+            hide_above: false,
+        };
+        let id = set.add_sized(Label::new(DVec3::X, "a", style()), fit);
+        let stamp = set.stamp();
+        set.set_sizing(id, fit);
+        assert_eq!(set.stamp(), stamp);
+        set.set_sizing(id, Sizing::Px);
+        assert_eq!(set.slot(id).unwrap().stamp, set.stamp());
+    }
+}

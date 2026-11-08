@@ -202,7 +202,7 @@ fn forward_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     outputs[i] = vec4<f32>(unit_to_flat(u32(inputs[i].w), inputs[i].xyz, inputs[n + i].x), 0.0, 0.0);
 }
 
-//inputs: rows 0-3 the view_proj columns, row 4 (viewport.x, viewport.y, mode, proj_param), then one row per point: xyz = unit point, w = bearing. outputs: x = local_px_per_rad, yz = bearing_dir
+//inputs: rows 0-3 the view_proj columns, row 4 (viewport.x, viewport.y, mode, proj_param), then one row per point: xyz = unit point, w = bearing. outputs: x = local_px_per_rad, yz = bearing_dir, w = the smaller local scale
 @compute @workgroup_size(64)
 fn screen_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -211,7 +211,8 @@ fn screen_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let f = ScreenFrame(mat4x4<f32>(inputs[0], inputs[1], inputs[2], inputs[3]), inputs[4].xy, u32(inputs[4].z), inputs[4].w);
     let p = inputs[i + 5u];
-    outputs[i] = vec4<f32>(local_px_per_rad(f, p.xyz), bearing_dir(f, p.xyz, p.w), 0.0);
+    let s = local_scales(f, p.xyz);
+    outputs[i] = vec4<f32>(local_px_per_rad(f, p.xyz), bearing_dir(f, p.xyz, p.w), min(s.x, s.y));
 }
 "#;
 
@@ -387,7 +388,7 @@ fn gpu_forward_projection_matches_cpu() {
     }
 }
 
-//the sprite pass sizes a surface-sized marker by sprite_screen.wgsl's local scale and picking by pick.rs's f64 mirror: they agree through the real shader, in every view. bearing_dir turns north up and east right at the middle of a view facing north
+//the sprite pass sizes a surface-sized marker by sprite_screen.wgsl's local scale, the text pass a fitted label by the smaller one, and picking and label placement by pick.rs's f64 mirror: they agree through the real shader, in every view. bearing_dir turns north up and east right at the middle of a view facing north
 #[test]
 fn gpu_sprite_screen_math_matches_pick() {
     use crate::{
@@ -435,6 +436,14 @@ fn gpu_sprite_screen_math_matches_pick() {
                 "{:?} at {p:?}: GPU {} px/rad vs pick {cpu}",
                 viewport.view,
                 got[0]
+            );
+            let (north, east) = screen.local_scales(p);
+            let smaller = north.min(east);
+            assert!(
+                (got[3] as f64 - smaller).abs() < 2e-3 * smaller,
+                "{:?} at {p:?}: GPU smaller scale {} vs pick {smaller}",
+                viewport.view,
+                got[3]
             );
             assert!(((got[1] * got[1] + got[2] * got[2]).sqrt() - 1.0).abs() < 1e-4, "a unit direction");
         }

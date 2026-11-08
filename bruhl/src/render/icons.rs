@@ -1,9 +1,10 @@
-use crate::render::background::{DecodedImage, image_format};
+use crate::render::{
+    atlas::{AtlasRect, PAD, ShelfPacker, atlas_texture, padded, repack, write_slot},
+    background::{DecodedImage, image_format},
+};
 use slotmap::{SlotMap, new_key_type};
 
 const INITIAL_SIDE: u32 = 256; //the atlas starts this many texels square and doubles its side when an icon does not fit
-const PAD: u32 = 1; //texels around each icon, copied from its edge, so bilinear filtering at the icon's border never reads a neighbour
-
 new_key_type! {
     //an icon's handle in a Bruhl's atlas. generational, so the id of a removed icon never names a later one
     pub struct IconId;
@@ -20,73 +21,6 @@ impl std::fmt::Display for AtlasFull {
 }
 
 impl std::error::Error for AtlasFull {}
-
-//an icon's texels in the atlas, padding excluded
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AtlasRect {
-    pub x: u32,
-    pub y: u32,
-    pub w: u32,
-    pub h: u32,
-}
-
-//a shelf packer: rows of slots, each row as tall as the first slot placed in it, filled left to right. a freed slot is reclaimed only when the atlas repacks
-struct ShelfPacker {
-    side: u32,
-    shelves: Vec<Shelf>,
-}
-
-struct Shelf {
-    y: u32,
-    height: u32,
-    x: u32, //where the next slot starts
-}
-
-impl ShelfPacker {
-    fn new(side: u32) -> Self {
-        Self { side, shelves: Vec::new() }
-    }
-
-    //the top-left corner of a free w × h slot, if one is left. the shelf that wastes the least height takes it, unless it would waste more than the slot's own height and a new shelf still fits below
-    fn insert(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        if w > self.side {
-            return None;
-        }
-        let best = self
-            .shelves
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.height >= h && s.x + w <= self.side)
-            .min_by_key(|(_, s)| s.height - h)
-            .map(|(i, _)| i);
-        let top = self.shelves.last().map_or(0, |s| s.y + s.height);
-        let room_below = top + h <= self.side;
-        if let Some(i) = best
-            && (self.shelves[i].height - h <= h || !room_below)
-        {
-            let shelf = &mut self.shelves[i];
-            let at = (shelf.x, shelf.y);
-            shelf.x += w;
-            Some(at)
-        } else if room_below {
-            self.shelves.push(Shelf { y: top, height: h, x: w });
-            Some((0, top))
-        } else {
-            None
-        }
-    }
-
-    //an icon's content rect in a free padded slot
-    fn place(&mut self, w: u32, h: u32) -> Option<AtlasRect> {
-        let (x, y) = self.insert(w + 2 * PAD, h + 2 * PAD)?;
-        Some(AtlasRect {
-            x: x + PAD,
-            y: y + PAD,
-            w,
-            h,
-        })
-    }
-}
 
 struct Icon {
     image: DecodedImage, //kept to re-upload on a repack
@@ -141,28 +75,14 @@ impl IconAtlas {
             self.pending.push(id);
             return Ok(id);
         }
-        let mut sizes: Vec<(Option<IconId>, u32, u32)> = self.icons.iter().map(|(id, i)| (Some(id), i.image.width, i.image.height)).collect();
-        sizes.push((None, image.width, image.height));
-        sizes.sort_by_key(|&(_, w, h)| std::cmp::Reverse((h, w))); //tallest first, so each shelf is filled by icons of about its height
-        let mut side = self.packer.side;
-        let (packer, rects) = loop {
-            let mut packer = ShelfPacker::new(side);
-            let rects: Option<Vec<_>> = sizes.iter().map(|&(id, w, h)| packer.place(w, h).map(|r| (id, r))).collect();
-            if let Some(rects) = rects {
-                break (packer, rects);
-            }
-            if side >= self.max_side {
-                return Err(AtlasFull);
-            }
-            side = (side * 2).min(self.max_side);
-        };
+        let mut ids: Vec<IconId> = self.icons.keys().collect();
+        let mut sizes: Vec<(u32, u32)> = ids.iter().map(|&id| (self.icons[id].image.width, self.icons[id].image.height)).collect();
+        sizes.push((image.width, image.height));
+        let (packer, mut rects) = repack(&sizes, self.packer.side(), self.max_side).ok_or(AtlasFull)?;
         self.packer = packer;
-        let mut new_rect = None;
-        for (id, rect) in rects {
-            match id {
-                Some(id) => self.icons[id].rect = rect,
-                None => new_rect = Some(rect),
-            }
+        let new_rect = rects.pop();
+        for (id, rect) in ids.drain(..).zip(rects) {
+            self.icons[id].rect = rect;
         }
         let id = self.icons.insert(Icon {
             image,
@@ -188,7 +108,7 @@ impl IconAtlas {
     }
 
     pub(crate) fn side(&self) -> u32 {
-        self.packer.side
+        self.packer.side()
     }
 
     pub(crate) fn layout(&self) -> u64 {
@@ -281,23 +201,10 @@ fn create(
     format: wgpu::TextureFormat,
     side: u32,
 ) -> (wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
-    let texture = |label, format| {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width: side,
-                height: side,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        })
-    };
-    let (color, mask) = (texture("icons.atlas", format), texture("icons.mask", wgpu::TextureFormat::R8Unorm));
+    let (color, mask) = (
+        atlas_texture(device, "icons.atlas", format, side),
+        atlas_texture(device, "icons.mask", wgpu::TextureFormat::R8Unorm, side),
+    );
     let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
     let mask_view = mask.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -319,49 +226,6 @@ fn create(
         ],
     });
     (color, mask, bind_group)
-}
-
-//write a padded slot's texels (bpp bytes each) around rect
-fn write_slot(queue: &wgpu::Queue, texture: &wgpu::Texture, rect: AtlasRect, texels: &[u8], bpp: u32) {
-    let (w, h) = (rect.w + 2 * PAD, rect.h + 2 * PAD);
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d {
-                x: rect.x - PAD,
-                y: rect.y - PAD,
-                z: 0,
-            },
-            aspect: wgpu::TextureAspect::All,
-        },
-        texels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(bpp * w),
-            rows_per_image: Some(h),
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
-}
-
-//a width × height image of bpp-byte texels with PAD texels around it, each a copy of the nearest edge texel
-fn padded(texels: &[u8], width: u32, height: u32, bpp: usize) -> Vec<u8> {
-    let (w, h) = (width + 2 * PAD, height + 2 * PAD);
-    let mut out = Vec::with_capacity(bpp * (w * h) as usize);
-    for y in 0..h {
-        let sy = y.saturating_sub(PAD).min(height - 1);
-        for x in 0..w {
-            let sx = x.saturating_sub(PAD).min(width - 1);
-            let i = bpp * (sy * width + sx) as usize;
-            out.extend_from_slice(&texels[i..i + bpp]);
-        }
-    }
-    out
 }
 
 //straight-alpha RGBA8 texels to premultiplied ones. an sRGB texture is premultiplied in linear light and re-encoded, since its sampler decodes before it filters and so blends in linear light
@@ -409,23 +273,9 @@ mod tests {
         }
     }
 
-    fn padded_overlap(a: &AtlasRect, b: &AtlasRect) -> bool {
-        let span = |r: &AtlasRect| (r.x - PAD, r.y - PAD, r.x + r.w + PAD, r.y + r.h + PAD);
-        let (a, b) = (span(a), span(b));
-        a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
-    }
-
     fn assert_disjoint_and_inside(atlas: &IconAtlas) {
         let rects: Vec<AtlasRect> = atlas.icons.values().map(|i| i.rect).collect();
-        for (i, a) in rects.iter().enumerate() {
-            assert!(
-                a.x >= PAD && a.y >= PAD && a.x + a.w + PAD <= atlas.side() && a.y + a.h + PAD <= atlas.side(),
-                "{a:?}"
-            );
-            for b in &rects[..i] {
-                assert!(!padded_overlap(a, b), "{a:?} overlaps {b:?}");
-            }
-        }
+        crate::render::atlas::tests::assert_disjoint_and_inside(&rects, atlas.side());
     }
 
     #[test]
@@ -478,23 +328,6 @@ mod tests {
         assert_eq!(atlas.add_bare(image(600, 10)), Err(AtlasFull));
         assert_eq!((atlas.side(), atlas.layout(), atlas.epoch, atlas.rect(kept)), (INITIAL_SIDE, 0, 0, rect));
         assert_eq!(atlas.icons.len(), 1);
-    }
-
-    #[test]
-    fn padding_copies_the_edge_texels() {
-        let img = DecodedImage {
-            width: 2,
-            height: 1,
-            rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
-        };
-        let out = padded(&img.rgba, img.width, img.height, 4);
-        assert_eq!(out.len(), 4 * 4 * 3);
-        let row: Vec<u8> = vec![1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8];
-        assert_eq!(
-            out,
-            [row.clone(), row.clone(), row].concat(),
-            "every row repeats the image's one row, edges doubled"
-        );
     }
 
     #[test]

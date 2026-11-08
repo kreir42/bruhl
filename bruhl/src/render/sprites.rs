@@ -219,13 +219,18 @@ impl SpriteProgram {
         }
     }
 
+    //the camera uniform's layout (group 0), which the text pass shares
+    pub(crate) fn camera_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.bind_group_layout
+    }
+
     //upload what the icon atlas gained since the last sync; called by Bruhl::prepare before any view draws
     pub(crate) fn sync_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut IconAtlas) {
         self.atlas.sync(device, queue, &self.atlas_layout, &self.sampler, atlas);
     }
 }
 
-//one view's sprite-pass state: its camera uniform + bind group and the per-frame overlay sprites. the marker sets' sprite buffers live in the view's marker layers and draw through draw
+//one view's sprite-pass state: its camera uniform + bind group (shared with the text pass) and the per-frame overlay sprites. the marker sets' sprite buffers live in the view's marker layers and draw through draw
 pub(crate) struct SpriteLayer {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -276,6 +281,11 @@ impl SpriteLayer {
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         self.overlay_buffer.upload(device, queue, overlay)
+    }
+
+    //this view's camera uniform bind group, which the text pass binds too
+    pub(crate) fn camera(&self) -> &wgpu::BindGroup {
+        &self.bind_group
     }
 
     pub(crate) fn paint_overlay(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &SpriteProgram, view: View, count: u32) {

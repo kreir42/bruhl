@@ -1,8 +1,8 @@
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
-    Bruhl, Camera2D, Dash, DecodedImage, LineStyle, MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays,
-    Projection, Rotation, View, Viewport,
+    AreaLabel, AreaLabelStyle, Bruhl, Camera2D, Dash, DecodedImage, FontId, Label, LabelStyle, Labels, LineStyle, MapMode, MapView, Marker,
+    MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Projection, Rotation, View, Viewport,
     map::{Area, AreaId, BorderClass, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
@@ -41,6 +41,7 @@ struct Rig {
     views: [MapView; 2],
     markers: Vec<Markers>,
     shown: [Vec<usize>; 2],
+    labels: Vec<Labels>,                //every view draws every label set
     _gpu_lock: MutexGuard<'static, ()>, //declared last: held until the device above has dropped
 }
 
@@ -59,6 +60,7 @@ impl Rig {
             views,
             markers: Vec::new(),
             shown: [Vec::new(), Vec::new()],
+            labels: Vec::new(),
             _gpu_lock: gpu_lock,
         })
     }
@@ -96,10 +98,12 @@ impl Rig {
         view.set_viewport(viewport);
         self.core.prepare(&self.device, &self.queue);
         let sets: Vec<&Markers> = self.shown[which].iter().map(|&i| &self.markers[i]).collect();
+        let labels: Vec<&Labels> = self.labels.iter().collect();
         view.prepare(
-            &self.core,
+            &mut self.core,
             &self.mode,
             &sets,
+            &labels,
             &self.device,
             &self.queue,
             Vec2::splat(SIZE as f32),
@@ -871,4 +875,123 @@ fn a_seam_crossing_line_does_not_streak() {
             "{proj:?}: {drawn} pixels"
         );
     }
+}
+
+const TEXT: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
+const HALO: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+
+//Hack Regular: its stems are thick enough at test sizes to cover whole pixels
+fn test_font(rig: &mut Rig) -> FontId {
+    rig.core.add_font(epaint_default_fonts::HACK_REGULAR.to_vec()).expect("Hack parses")
+}
+
+//the bounding box (x0, y0, x1, y1) of a colour's pixels, None without any
+fn extent(frame: &Frame, color: [f32; 4]) -> Option<(u32, u32, u32, u32)> {
+    let mut b: Option<(u32, u32, u32, u32)> = None;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            if frame.is(x, y, color) {
+                b = Some(b.map_or((x, y, x, y), |(x0, y0, x1, y1)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y))));
+            }
+        }
+    }
+    b
+}
+
+//a label's text draws centred on its anchor in every view, over a halo cut from the same field
+#[test]
+fn a_label_draws_its_text_over_its_halo_at_its_anchor() {
+    let Some(mut rig) = Rig::new("a_label_draws_its_text_over_its_halo_at_its_anchor", Map::default()) else {
+        return;
+    };
+    let font = test_font(&mut rig);
+    let mut set = Labels::new();
+    set.add(Label::new(DVec3::X, "HH", LabelStyle::new(font, 48.0, TEXT).with_halo(HALO, 3.0)));
+    rig.labels.push(set);
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        let frame = rig.draw(&format!("label_{i}"), view, Overlays::default());
+        let (x0, y0, x1, y1) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the text draws"));
+        let centre = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+        assert!(
+            (centre.0 - SIZE as f32 / 2.0).abs() < 3.0 && (centre.1 - SIZE as f32 / 2.0).abs() < 3.0,
+            "{view:?}: centred, {centre:?}"
+        );
+        assert!(
+            x1 - x0 > 40 && x1 - x0 < 64 && y1 - y0 > 25 && y1 - y0 < 40,
+            "{view:?}: two caps at 48 px, {:?}",
+            (x0, y0, x1, y1)
+        );
+        let (h0, _, h1, _) = extent(&frame, HALO).expect("the halo draws");
+        assert!(h0 < x0 && h1 > x1, "{view:?}: the halo rings the text");
+        assert!(frame.count(HALO) > 100);
+    }
+}
+
+//of two labels on one anchor only the higher priority draws; a new priority or text shows on the next frame, and a label behind the globe gives way
+#[test]
+fn overlapping_labels_draw_only_the_higher_priority() {
+    let Some(mut rig) = Rig::new("overlapping_labels_draw_only_the_higher_priority", Map::default()) else {
+        return;
+    };
+    let font = test_font(&mut rig);
+    let mut set = Labels::new();
+    let low = set.add(Label {
+        priority: 1,
+        ..Label::new(DVec3::X, "II", LabelStyle::new(font, 40.0, FILL))
+    });
+    set.add(Label {
+        priority: 2,
+        ..Label::new(DVec3::X, "HH", LabelStyle::new(font, 40.0, OTHER_FILL))
+    });
+    rig.labels.push(set);
+    let frame = rig.draw("priority_0", View::Globe, Overlays::default());
+    assert!(frame.count(OTHER_FILL) > 50 && frame.count(FILL) == 0);
+    rig.labels[0].set_priority(low, 3);
+    let frame = rig.draw("priority_1", View::Globe, Overlays::default());
+    let narrow = frame.count(FILL);
+    assert!(narrow > 20 && frame.count(OTHER_FILL) == 0, "the raised label shows alone");
+    rig.labels[0].set_text(low, "IIII");
+    let frame = rig.draw("priority_2", View::Globe, Overlays::default());
+    assert!(frame.count(FILL) > narrow * 3 / 2, "the longer text draws more");
+    rig.labels[0].set_anchor(low, -DVec3::X);
+    let frame = rig.draw("priority_3", View::Globe, Overlays::default());
+    assert!(
+        frame.count(FILL) == 0 && frame.count(OTHER_FILL) > 50,
+        "behind the globe, it no longer blocks the other"
+    );
+}
+
+//an area label fits inside its area at its pole, hides once zoomed out below its minimum size, and a group label draws for the group's areas
+#[test]
+fn area_and_group_labels_fit_their_areas() {
+    let Some(mut rig) = Rig::new("area_and_group_labels_fit_their_areas", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    let font = test_font(&mut rig);
+    style_all_edges(&mut rig.mode, None);
+    let style = AreaLabelStyle::new(font, TEXT, 14.0, 200.0);
+    rig.mode.set_area_label(AreaId(0), Some(AreaLabel::new("Mid", style)));
+    let half_px = (8f64.to_radians() * SIZE as f64 / SPAN) as u32; //the square's half width at the view centre
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        let frame = rig.draw(&format!("area_label_{i}"), view, Overlays::default());
+        let (x0, y0, x1, y1) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the label draws"));
+        let (lo, hi) = (SIZE / 2 - half_px, SIZE / 2 + half_px);
+        assert!(
+            x0 >= lo && x1 <= hi && y0 >= lo && y1 <= hi,
+            "{view:?}: inside the square, {:?}",
+            (x0, y0, x1, y1)
+        );
+        assert!(x1 - x0 > half_px, "{view:?}: and spans much of it");
+    }
+    let mut far = Viewport::default();
+    far.set_anchor(0.0, 0.0, 8.0 * SPAN); //the globe's farthest: the label would fit at about 10 px
+    let frame = rig.draw_at("area_label_far", far, Overlays::default());
+    let yellowish = frame.pixels.chunks_exact(4).filter(|p| p[0] > 120 && p[1] > 120 && p[2] < 100).count();
+    assert_eq!(yellowish, 0, "too small to show");
+    rig.mode.set_area_label(AreaId(0), None);
+    rig.mode.set_area_group(AreaId(0), 5);
+    rig.mode.set_group_label(5, Some(AreaLabel::new("G", style)));
+    let frame = rig.draw("group_label", View::Globe, Overlays::default());
+    let (x0, _, x1, _) = extent(&frame, TEXT).expect("the group's label draws");
+    assert!((x0 + x1) / 2 > SIZE / 2 - 4 && (x0 + x1) / 2 < SIZE / 2 + 4, "at its one area's pole");
 }

@@ -1,23 +1,30 @@
+pub(crate) mod atlas;
 pub mod background;
 pub(crate) mod buffer;
 pub mod camera;
 pub mod faces;
 pub mod flat;
+pub mod fonts;
 pub mod globe;
 pub(crate) mod graticule;
 pub mod icons;
+pub(crate) mod label_layer;
+pub mod labels;
 pub mod lines;
 pub(crate) mod marker_layer;
 pub mod markers;
 pub(crate) mod renderer;
 pub mod sprites;
+pub mod text;
 pub(crate) mod tracked;
 pub mod viewport;
 
 pub use background::{BackgroundFrame, DecodedImage};
 pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
 pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
+pub use fonts::{FontId, InvalidFont};
 pub use icons::{AtlasFull, IconId};
+pub use labels::{AreaLabel, AreaLabelStyle, Halo, Label, LabelId, LabelStyle, Labels};
 pub use lines::{Dash, LineStyle, OverlayArc};
 pub use markers::{Marker, MarkerId, MarkerSize, MarkerStyle, Markers, PathId, Rotation};
 pub use renderer::{Bruhl, MapMode, MapView, Overlays};
@@ -66,5 +73,6 @@ mod shader_tests {
         validate("faces.wgsl (+projection)", super::faces::SHADER_SOURCE);
         validate("lines.wgsl", include_str!("lines.wgsl"));
         validate("sprites.wgsl (+projection, sprite_screen)", super::sprites::SHADER_SOURCE);
+        validate("text.wgsl (+projection, sprite_screen)", super::text::SHADER_SOURCE);
     }
 }

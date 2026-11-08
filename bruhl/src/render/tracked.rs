@@ -12,6 +12,12 @@ pub(crate) struct Tracked<T> {
 }
 
 impl<T: Copy + PartialEq> Tracked<T> {
+    pub(crate) fn get(&self, i: usize) -> T {
+        *self.get_ref(i)
+    }
+}
+
+impl<T: Clone + PartialEq> Tracked<T> {
     pub(crate) fn new(default: T) -> Self {
         Self {
             values: Vec::new(),
@@ -21,17 +27,17 @@ impl<T: Copy + PartialEq> Tracked<T> {
         }
     }
 
-    pub(crate) fn get(&self, i: usize) -> T {
-        self.values.get(i).copied().unwrap_or(self.default)
+    pub(crate) fn get_ref(&self, i: usize) -> &T {
+        self.values.get(i).unwrap_or(&self.default)
     }
 
     //a write of the value already held changes nothing, so an embedder can re-push unchanged state every tick
     pub(crate) fn set(&mut self, i: usize, value: T) {
-        if self.get(i) == value {
+        if *self.get_ref(i) == value {
             return;
         }
         if i >= self.values.len() {
-            self.values.resize(i + 1, self.default);
+            self.values.resize(i + 1, self.default.clone());
         }
         self.values[i] = value;
         self.stamp += 1;
@@ -45,7 +51,7 @@ impl<T: Copy + PartialEq> Tracked<T> {
     //replace every element: those past the end of values return to the default
     pub(crate) fn set_all(&mut self, values: &[T]) {
         for i in 0..values.len().max(self.values.len()) {
-            self.set(i, values.get(i).copied().unwrap_or(self.default));
+            self.set(i, values.get(i).unwrap_or(&self.default).clone());
         }
         self.values.truncate(values.len());
     }

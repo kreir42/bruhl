@@ -1,22 +1,26 @@
 use crate::{
     map::{AreaId, BorderClass, EdgeId, Map},
-    pick::{Hit, PickOptions, Rect, pick},
+    pick::{Hit, PickOptions, Rect, Screen, pick},
     render::{
         BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer,
         LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport, default_light_dir,
         faces::bake_faces,
+        fonts::{FontId, GlyphAtlas, InvalidFont},
         graticule::graticule_lines,
         icons::{AtlasFull, IconAtlas, IconId},
+        label_layer::{GroupChanges, LabelGlyphs, LabelLayer, LabelsSeen, ModeLabels, place},
+        labels::{AreaLabel, Labels},
         lines::{EDGE_STYLE, HIDDEN, LineInstance, push_arc, tessellate_arcs},
         marker_layer::MarkerLayer,
         sprites::SpriteInstance,
+        text::TextProgram,
         tracked::Tracked,
     },
     sphere::primitives::{arc_is_well_defined, is_unit},
 };
 use glam::{Mat4, Vec2, Vec3};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -29,7 +33,7 @@ const TRANSPARENT: [f32; 4] = [0.0; 4];
 
 static NEXT_MODE_ID: AtomicU64 = AtomicU64::new(0); //hands each MapMode a process-unique id
 
-//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the Map being drawn, the background image pool, the icon atlas, and the baked face geometry (boundary rings plus one instance per area)
+//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the Map being drawn, the background image pool, the icon atlas, the fonts with their glyph atlas, and the baked face geometry (boundary rings plus one instance per area)
 pub struct Bruhl {
     //shared GPU programs, one per pass
     globe: GlobeProgram,
@@ -37,27 +41,32 @@ pub struct Bruhl {
     faces: FacesProgram,
     lines: LineProgram,
     sprites: SpriteProgram,
+    text: TextProgram,
     //retained model
     map: Arc<Map>,
     epsilon: f64,                               //minimum feature size, the single tolerance derived values come from
     backgrounds: HashMap<u32, BackgroundFrame>, //reference image pool keyed by id; a MapMode draws one by id, and several modes/views can share one upload
     icons: IconAtlas,                           //the marker icons, packed into the sprite program's atlas texture
+    glyphs: GlyphAtlas,                         //the fonts and every glyph laid out so far, packed into the text program's atlas texture
     faces_built_for: Option<u64>, //the map id the faces program's geometry and instances were baked from; colour-independent, so a recolour never re-bakes
 }
 
-//one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colours and groups, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
+//one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colours, groups and labels, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
 pub struct MapMode {
-    id: u64,                                 //process-unique; a MapView re-syncs everything when a different mode is bound
-    background: Option<u32>,                 //which background pool id to draw, or None for no reference image
-    background_color: [f32; 4],              //the unlit globe/flat-map surface
-    graticule: Option<LineStyle>,            //None hides the graticule
-    border_styles: [Option<LineStyle>; 3],   //per BorderClass, indexed by its discriminant; None hides the class
-    area_colors: Tracked<[f32; 4]>,          //per AreaId; transparent by default, so nothing is filled until the embedder colours an area
-    area_groups: Tracked<u32>,               //per AreaId; all in group 0 by default, so every border between two areas is WithinGroup
-    edge_styles: Tracked<Option<LineStyle>>, //per EdgeId; None takes the style of the edge's class
+    id: u64,                                       //process-unique; a MapView re-syncs everything when a different mode is bound
+    background: Option<u32>,                       //which background pool id to draw, or None for no reference image
+    background_color: [f32; 4],                    //the unlit globe/flat-map surface
+    graticule: Option<LineStyle>,                  //None hides the graticule
+    border_styles: [Option<LineStyle>; 3],         //per BorderClass, indexed by its discriminant; None hides the class
+    area_colors: Tracked<[f32; 4]>,                //per AreaId; transparent by default, so nothing is filled until the embedder colours an area
+    area_groups: Tracked<u32>,                     //per AreaId; all in group 0 by default, so every border between two areas is WithinGroup
+    edge_styles: Tracked<Option<LineStyle>>,       //per EdgeId; None takes the style of the edge's class
+    area_labels: Tracked<Option<AreaLabel>>,       //per AreaId; none by default
+    group_labels: BTreeMap<u32, (AreaLabel, u64)>, //per labelled group, its label and the stamp of its latest change
+    group_labels_stamp: u64,                       //the latest stamp handed to a group label, set or cleared
 }
 
-//one view of a shared Bruhl under a given MapMode, drawing the Markers sets it is handed: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line buffers + its area colours), one marker layer per set, and the view-dependent edge tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
+//one view of a shared Bruhl under a given MapMode, drawing the Markers and Labels sets it is handed: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line buffers + its area colours), one marker layer per marker set, one label layer per label set plus one for the mode's area and group labels, and the view-dependent edge tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
 pub struct MapView {
     viewport: Viewport,    //this view's active view plus both cameras
     pixels_per_point: f32, //physical pixels per logical pixel; scales every _px width, radius and dash length
@@ -67,6 +76,9 @@ pub struct MapView {
     lines: LineLayer,
     sprites: SpriteLayer,
     marker_layers: Vec<MarkerLayer>,                    //one per Markers set the last prepare was handed, in draw order
+    label_layers: Vec<LabelLayer>,                      //one per Labels set the last prepare was handed, in draw order
+    mode_labels: ModeLabels,                            //the mode's area and group labels, fitted to their areas under this view's groups
+    mode_label_layer: LabelLayer,                       //and the layer drawing them
     tessellated: Option<(u64, View, ProjectionParams)>, //(map id, view, projection params) the edges were last tessellated for; a change re-bakes them
     synced: Option<Synced>,                             //the mode state the retained styles reflect
     graticule_built: Option<(View, ProjectionParams, LineStyle)>, //what the graticule lines were last built for; None when the mode hides it
@@ -92,6 +104,7 @@ struct Synced {
     area_groups: u64,
     edge_styles: u64,
     border_styles: [Option<LineStyle>; 3],
+    labels: LabelsSeen,
 }
 
 //one view's ephemeral, world-space overlays for a frame: interaction feedback (hover highlights, ghost geometry) tessellated fresh each frame, never retained, and drawn over everything else. empty by default
@@ -149,16 +162,20 @@ impl CameraFrame {
 
 impl Bruhl {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let sprites = SpriteProgram::new(device, target_format);
+        let glyphs = GlyphAtlas::new(device.limits().max_texture_dimension_2d);
         Self {
             globe: GlobeProgram::new(device, target_format),
             background: BackgroundProgram::new(device, target_format),
             faces: FacesProgram::new(device, target_format),
             lines: LineProgram::new(device, target_format),
-            sprites: SpriteProgram::new(device, target_format),
+            text: TextProgram::new(device, target_format, sprites.camera_layout(), glyphs.side()),
+            sprites,
             map: Arc::new(Map::default()),
             epsilon: DEFAULT_EPSILON,
             backgrounds: HashMap::new(),
             icons: IconAtlas::new(device.limits().max_texture_dimension_2d),
+            glyphs,
             faces_built_for: None,
         }
     }
@@ -192,12 +209,17 @@ impl Bruhl {
         self.icons.remove(id)
     }
 
+    //add a TrueType or OpenType font for labels to draw in (LabelStyle::font, AreaLabelStyle::font). its glyphs are made as they are first laid out: one signed distance field per glyph, shared by every size and every view, so changing a label's text or size makes nothing new once its glyphs have been drawn
+    pub fn add_font(&mut self, bytes: Vec<u8>) -> Result<FontId, InvalidFont> {
+        self.glyphs.add_font(bytes)
+    }
+
     //the minimum feature size (the embedder's topology tolerance). derived values like the face pass's exterior-reference nudge follow from it, so it must match the CPU picking tolerance
     pub fn set_epsilon(&mut self, epsilon: f64) {
         self.epsilon = epsilon;
     }
 
-    //bake the shared, view-independent state for this frame: the face geometry and per-area instances (re-baked only on a map change), the background texture pool (re-uploaded only when an image changes, dropped when removed) and the icon atlas (uploading only the icons added since, or the whole atlas after a repack). cheap and idempotent if nothing changed
+    //bake the shared, view-independent state for this frame: the face geometry and per-area instances (re-baked only on a map change), the background texture pool (re-uploaded only when an image changes, dropped when removed), the icon atlas (uploading only the icons added since, or the whole atlas after a repack) and the glyph atlas (the same; each view also uploads the glyphs its own labels make). cheap and idempotent if nothing changed
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let map_id = self.map.id();
         if self.faces_built_for != Some(map_id) {
@@ -207,6 +229,7 @@ impl Bruhl {
         }
         self.background.sync(device, queue, &self.backgrounds);
         self.sprites.sync_atlas(device, queue, &mut self.icons);
+        self.text.sync_atlas(device, queue, &mut self.glyphs);
     }
 
     //exterior-reference nudge off a boundary edge for the face pass, a quarter of the feature size so it can never overshoot the thinnest legal feature
@@ -226,6 +249,9 @@ impl Default for MapMode {
             area_colors: Tracked::new(TRANSPARENT),
             area_groups: Tracked::new(0),
             edge_styles: Tracked::new(None),
+            area_labels: Tracked::new(None),
+            group_labels: BTreeMap::new(),
+            group_labels_stamp: 0,
         }
     }
 }
@@ -286,6 +312,57 @@ impl MapMode {
         self.edge_styles.set_all(styles);
     }
 
+    //an area's label, drawn at its pole of inaccessibility and fitted to the largest circle there that stays inside it (see AreaLabelStyle), or None for none, the default
+    pub fn set_area_label(&mut self, id: AreaId, label: Option<AreaLabel>) {
+        self.area_labels.set(id.index(), label);
+    }
+
+    //every area's label, indexed by AreaId; areas past the end of labels lose theirs
+    pub fn set_area_labels(&mut self, labels: &[Option<AreaLabel>]) {
+        self.area_labels.set_all(labels);
+    }
+
+    //a group's label (a country's name over its provinces), or None for none, the default: drawn at the point of the group's areas farthest from the group's boundary and fitted to the circle that distance spans, like an area label. a view finds that point again for a group only when its areas change, so the label follows the group's borders as areas change hands
+    pub fn set_group_label(&mut self, group: u32, label: Option<AreaLabel>) {
+        if self.group_labels.get(&group).map(|(l, _)| l) == label.as_ref() {
+            return;
+        }
+        self.group_labels_stamp += 1;
+        match label {
+            Some(label) => {
+                self.group_labels.insert(group, (label, self.group_labels_stamp));
+            }
+            None => {
+                self.group_labels.remove(&group);
+            }
+        }
+    }
+
+    pub(crate) fn area_label(&self, a: usize) -> Option<&AreaLabel> {
+        self.area_labels.get_ref(a).as_ref()
+    }
+
+    pub(crate) fn area_label_changes(&self, seen: u64, len: usize) -> Vec<std::ops::Range<usize>> {
+        self.area_labels.changed_since(seen, len)
+    }
+
+    pub(crate) fn group_label(&self, group: u32) -> Option<&AreaLabel> {
+        self.group_labels.get(&group).map(|(l, _)| l)
+    }
+
+    //every group label with the stamp of its latest change
+    pub(crate) fn group_labels(&self) -> impl Iterator<Item = (u32, &AreaLabel, u64)> {
+        self.group_labels.iter().map(|(&g, (l, stamp))| (g, l, *stamp))
+    }
+
+    pub(crate) fn area_labels_stamp(&self) -> u64 {
+        self.area_labels.stamp()
+    }
+
+    pub(crate) fn group_labels_stamp(&self) -> u64 {
+        self.group_labels_stamp
+    }
+
     fn edge_style(&self, e: usize, class: BorderClass) -> LineStyle {
         self.edge_styles.get(e).or(self.border_styles[class as usize]).unwrap_or(HIDDEN)
     }
@@ -300,6 +377,7 @@ impl MapMode {
 
 impl MapView {
     pub fn new(device: &wgpu::Device, core: &Bruhl) -> Self {
+        let mode_labels = ModeLabels::default();
         Self {
             viewport: Viewport::default(),
             pixels_per_point: 1.0,
@@ -309,6 +387,9 @@ impl MapView {
             lines: LineLayer::new(device, &core.lines),
             sprites: SpriteLayer::new(device, &core.sprites),
             marker_layers: Vec::new(),
+            label_layers: Vec::new(),
+            mode_label_layer: LabelLayer::new(device, mode_labels.store.id()),
+            mode_labels,
             tessellated: None,
             synced: None,
             graticule_built: None,
@@ -339,13 +420,14 @@ impl MapView {
         pick(cursor, rect, &self.viewport, map, mode, markers, options)
     }
 
-    //upload this view's retained state under the given mode, the marker sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); a set not handed in is dropped with its GPU buffers. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
+    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels the placement shows or hides (see Label); a set not handed in is dropped with its GPU buffers. the mode's area and group labels are found again only where their labels or the groups' areas changed. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
-        core: &Bruhl,
+        core: &mut Bruhl,
         mode: &MapMode,
         markers: &[&Markers],
+        labels: &[&Labels],
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         viewport_px: Vec2,
@@ -372,7 +454,8 @@ impl MapView {
         let same_map = seen.filter(|s| s.map == map.id());
         self.sync_area_colors(map, mode, same_map.map(|s| s.area_colors), device, queue);
         let edges_seen = same_map.filter(|s| !tessellate && s.border_styles == mode.border_styles);
-        self.sync_edges(map, mode, edges_seen, device, queue);
+        let regrouped = self.sync_edges(map, mode, edges_seen, device, queue);
+        self.mode_labels.sync(map, mode, same_map.map(|s| s.labels), &self.area_groups, regrouped);
         self.synced = Some(Synced {
             mode: mode.id,
             map: map.id(),
@@ -380,8 +463,13 @@ impl MapView {
             area_groups: mode.area_groups.stamp(),
             edge_styles: mode.edge_styles.stamp(),
             border_styles: mode.border_styles,
+            labels: LabelsSeen {
+                areas: mode.area_labels_stamp(),
+                groups: mode.group_labels_stamp(),
+            },
         });
         self.sync_markers(markers, &core.icons, view, params, device, queue);
+        self.sync_labels(core, labels, viewport_px, device, queue);
         self.globe.prepare(queue, &cam, mode.background_color);
         self.background_id = None;
         if let Some(id) = mode.background
@@ -413,6 +501,47 @@ impl MapView {
             .collect();
         self.overlay_line_count = self.lines.prepare(device, queue, &cam, &arc_lines);
         self.overlay_sprite_count = self.sprites.prepare(device, queue, &cam, &sprites);
+    }
+
+    //one label layer per set handed in, in the order given, synced like the marker layers, plus the mode's: each lays out what changed, the glyphs that made are uploaded, and the view's placement then shows or hides every label, before each layer uploads its frame's changes. a repack of the glyph atlas while laying out moves glyphs the layers synced before it name, so they sync again until it holds still
+    fn sync_labels(&mut self, core: &mut Bruhl, labels: &[&Labels], viewport_px: Vec2, device: &wgpu::Device, queue: &wgpu::Queue) {
+        debug_assert!(
+            labels.iter().enumerate().all(|(i, l)| labels[..i].iter().all(|m| m.id() != l.id())),
+            "MapView::prepare: a Labels set is handed in twice"
+        );
+        let mut old = std::mem::take(&mut self.label_layers);
+        for set in labels {
+            let layer = match old.iter().position(|l| l.id == set.id()) {
+                Some(i) => old.swap_remove(i),
+                None => LabelLayer::new(device, set.id()),
+            };
+            self.label_layers.push(layer);
+        }
+        loop {
+            let atlas = core.glyphs.layout();
+            self.mode_label_layer.sync(&self.mode_labels.store, &mut core.glyphs);
+            for (layer, set) in self.label_layers.iter_mut().zip(labels) {
+                layer.sync(set, &mut core.glyphs);
+            }
+            if core.glyphs.layout() == atlas {
+                break;
+            }
+        }
+        core.text.sync_atlas(device, queue, &mut core.glyphs);
+        let size = (viewport_px / self.pixels_per_point.max(1e-6)).as_dvec2();
+        let rect = Rect {
+            min: Vec2::ZERO,
+            size: size.as_vec2(),
+        };
+        if let Some(screen) = Screen::new(rect.size * 0.5, rect, &self.viewport) {
+            let mut layers: Vec<(&mut LabelGlyphs, &Labels)> = vec![(&mut self.mode_label_layer.glyphs, &self.mode_labels.store)];
+            layers.extend(self.label_layers.iter_mut().map(|l| &mut l.glyphs).zip(labels.iter().copied()));
+            place(&mut layers, &screen, size);
+        }
+        self.mode_label_layer.flush(device, queue);
+        for layer in &mut self.label_layers {
+            layer.flush(device, queue);
+        }
     }
 
     //one marker layer per set handed in, in the order given: an existing layer catches up on what changed, a new set gets a fresh one, and the layers of sets no longer handed in are dropped
@@ -454,11 +583,23 @@ impl MapView {
         }
     }
 
-    //the edge classes and styles, whole when seen is None. otherwise reclassify the edges of each area whose group changed and restyle those whose class or own style changed, uploading only their instances
-    fn sync_edges(&mut self, map: &Map, mode: &MapMode, seen: Option<Synced>, device: &wgpu::Device, queue: &wgpu::Queue) {
+    //the edge classes and styles, whole when seen is None. otherwise reclassify the edges of each area whose group changed and restyle those whose class or own style changed, uploading only their instances. returns the groups an area left or joined
+    fn sync_edges(&mut self, map: &Map, mode: &MapMode, seen: Option<Synced>, device: &wgpu::Device, queue: &wgpu::Queue) -> GroupChanges {
         let edge_count = map.edges().len();
         let Some(seen) = seen else {
+            let old = std::mem::take(&mut self.area_groups);
             self.area_groups = (0..map.areas().len()).map(|a| mode.area_groups.get(a)).collect();
+            let regrouped = if old.len() == self.area_groups.len() {
+                GroupChanges::Some(
+                    old.iter()
+                        .zip(&self.area_groups)
+                        .filter(|(o, n)| o != n)
+                        .flat_map(|(&o, &n)| [o, n])
+                        .collect(),
+                )
+            } else {
+                GroupChanges::All
+            };
             let groups = &self.area_groups;
             self.edge_classes = (0..edge_count)
                 .map(|e| map.edge_sides(EdgeId(e as u32)).class(|a| groups[a.index()]))
@@ -467,15 +608,17 @@ impl MapView {
                 restyle_edge(&mut self.arc_lines, &self.edge_starts, e, &mode.edge_style(e, self.edge_classes[e]));
             }
             self.lines.upload_static(device, queue, &self.arc_lines);
-            return;
+            return regrouped;
         };
         let mut dirty = Vec::new();
+        let mut regrouped = Vec::new();
         for run in mode.area_groups.changed_since(seen.area_groups, map.areas().len()) {
             for a in run {
                 let group = mode.area_groups.get(a);
                 if group == self.area_groups[a] {
                     continue;
                 }
+                regrouped.extend([self.area_groups[a], group]);
                 self.area_groups[a] = group;
                 for &(e, _) in map.areas()[a].cycles.iter().flatten() {
                     let class = map.edge_sides(e).class(|b| self.area_groups[b.index()]);
@@ -508,9 +651,10 @@ impl MapView {
         if let Some((s, e)) = run {
             self.lines.write_static(queue, s, &self.arc_lines[s..e]);
         }
+        GroupChanges::Some(regrouped)
     }
 
-    //draw order: shaded globe, background image, face fills, graticule, edges, then each marker set's paths and sprites in the order prepare was handed them, then the overlay arcs and points. draws with the shared core's pipelines + face geometry and this view's own camera/buffers, as staged by the last prepare
+    //draw order: shaded globe, background image, face fills, graticule, edges, the mode's area and group labels, then each marker set's paths and sprites in the order prepare was handed them, then each label set's labels in that order, then the overlay arcs and points. draws with the shared core's pipelines + face geometry and this view's own camera/buffers, as staged by the last prepare. a label layer laid out before another view's labels repacked the glyph atlas this frame names moved glyphs, so it sits this frame out
     pub fn paint(&self, core: &Bruhl, render_pass: &mut wgpu::RenderPass<'static>) {
         let view = self.viewport.view;
         self.globe.paint(render_pass, &core.globe);
@@ -523,10 +667,19 @@ impl MapView {
         }
         self.lines
             .paint_map(render_pass, &core.lines, view, self.graticule_count, self.edge_count);
+        let text = |render_pass: &mut wgpu::RenderPass<'static>, layer: &LabelLayer| {
+            if layer.current(&core.glyphs) {
+                core.text.draw(render_pass, self.sprites.camera(), view, &layer.buffer, layer.count());
+            }
+        };
+        text(render_pass, &self.mode_label_layer);
         for layer in &self.marker_layers {
             self.lines.draw(render_pass, &core.lines, view, &layer.path_buffer, layer.path_count());
             self.sprites
                 .draw(render_pass, &core.sprites, view, &layer.sprite_buffer, layer.sprite_count());
+        }
+        for layer in &self.label_layers {
+            text(render_pass, layer);
         }
         self.lines.paint_overlay(render_pass, &core.lines, view, self.overlay_line_count);
         self.sprites.paint_overlay(render_pass, &core.sprites, view, self.overlay_sprite_count);

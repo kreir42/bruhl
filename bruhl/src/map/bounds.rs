@@ -3,7 +3,7 @@ use crate::sphere::primitives::{arc_lat_extremes, spherical_distance};
 use glam::DVec3;
 use std::f64::consts::{PI, TAU};
 
-const OUTER_PROBE_OFFSET: f64 = 1e-7; //reference nudge for the outer-face test: far above f64 noise, and thinner than any feature a map can sensibly hold (0.6 m on Earth)
+pub(super) const OUTER_PROBE_OFFSET: f64 = 1e-7; //reference nudge for the outer-face test: far above f64 noise, and thinner than any feature a map can sensibly hold (0.6 m on Earth)
 
 //an area's bounds, computed once at build. the cap and the lon/lat box cover its boundary; the interior stays inside them only when outer is false
 #[derive(Clone, Copy, Debug, PartialEq)]
