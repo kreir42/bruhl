@@ -737,6 +737,23 @@ fn nearest_edge_takes_the_closest_and_clamps_to_endpoints() {
     assert!(m.nearest_edge(deg(0.0, 3.5), r).is_none(), "too far past the endpoint");
 }
 
+#[test]
+fn edges_within_lists_every_edge_in_the_radius_once() {
+    let vertices = [deg(0.0, 0.0), deg(0.0, 2.0), deg(1.0, 0.0), deg(1.0, 2.0), deg(5.0, 0.0), deg(5.0, 2.0)];
+    let m = build(&vertices, vec![edge(0, 1, 100), edge(2, 3, 101), edge(4, 5, 102)], vec![]);
+    let q = deg(0.5, 1.0);
+    let mut near: Vec<EdgeId> = m.edges_within(q, 0.6_f64.to_radians()).into_iter().map(|(id, _)| id).collect();
+    near.sort_unstable();
+    assert_eq!(near, vec![EdgeId(0), EdgeId(1)], "the far edge stays out");
+    for (id, on_arc) in m.edges_within(q, 0.6_f64.to_radians()) {
+        let e = &m.edges()[id.index()];
+        let (a, b) = (m.vertices()[e.v0.index()].pos, m.vertices()[e.v1.index()].pos);
+        assert!(spherical_distance(on_arc, nearest_point_on_arc(q, a, b)) < 1e-12);
+    }
+    assert!(m.edges_within(q, 0.4_f64.to_radians()).is_empty());
+    assert!(Map::default().edges_within(q, PI).is_empty());
+}
+
 //long arcs are sampled densely, so a query near the end of a long arc, far from its midpoint, still finds it
 #[test]
 fn nearest_edge_finds_a_long_edge_away_from_its_midpoint() {

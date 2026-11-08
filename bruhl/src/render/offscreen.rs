@@ -444,10 +444,8 @@ fn swapping_modes_redraws_each_in_full() {
 
 fn disc(pos: DVec3, color: [f32; 4], z: i32) -> Marker {
     Marker {
-        pos,
-        style: MarkerStyle { color, radius_px: 6.0 },
         z,
-        tag: 0,
+        ..Marker::new(pos, MarkerStyle { color, radius_px: 6.0 })
     }
 }
 

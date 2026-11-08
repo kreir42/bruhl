@@ -1,5 +1,6 @@
 use crate::{
     map::{AreaId, BorderClass, EdgeId, Map},
+    pick::{Hit, PickOptions, Rect, pick},
     render::{
         BackgroundFrame, BackgroundLayer, BackgroundProgram, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer, LineProgram, LineStyle,
         Markers, OverlayArc, OverlayPoint, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport, default_light_dir,
@@ -275,6 +276,13 @@ impl MapMode {
     fn edge_style(&self, e: usize, class: BorderClass) -> LineStyle {
         self.edge_styles.get(e).or(self.border_styles[class as usize]).unwrap_or(HIDDEN)
     }
+
+    //whether an edge of map draws under this mode, so a pick skips the hidden ones
+    pub(crate) fn edge_shown(&self, map: &Map, e: EdgeId) -> bool {
+        let class = map.edge_sides(e).class(|a| self.area_groups.get(a.index()));
+        let style = self.edge_style(e.index(), class);
+        style.color[3] > 0.0 && style.width_px > 0.0
+    }
 }
 
 impl MapView {
@@ -311,6 +319,11 @@ impl MapView {
     //the host's display scale (e.g. egui's pixels_per_point), so line widths, dash lengths and marker radii are given in logical pixels; 1.0 by default. applied in the shaders, so a change re-tessellates nothing
     pub fn set_pixels_per_point(&mut self, pixels_per_point: f32) {
         self.pixels_per_point = pixels_per_point;
+    }
+
+    //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, so it matches what the view draws: the topmost marker, else the nearest path, else the nearest edge, else the area (see pick::pick). map, mode and markers should be what this view draws: the mode decides which edges are hidden and so unpickable, and a Hit::Marker or Hit::Path names its set by its index in markers
+    pub fn pick(&self, cursor: Vec2, rect: Rect, map: &Map, mode: &MapMode, markers: &[&Markers], options: PickOptions) -> Option<Hit> {
+        pick(cursor, rect, &self.viewport, map, mode, markers, options)
     }
 
     //upload this view's retained state under the given mode, the marker sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it; a set not handed in is dropped with its GPU buffers. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view

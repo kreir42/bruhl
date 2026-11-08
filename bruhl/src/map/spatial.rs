@@ -50,14 +50,21 @@ impl SpatialIndex {
         (dist <= radius).then_some((VertexId(nearest), dist))
     }
 
-    //narrows to candidates by a radius query, then refines each against the true arc
     pub(super) fn nearest_edge(&self, vertices: &[Vertex], edges: &[Edge], p: DVec3, radius: f64) -> Option<(EdgeId, DVec3)> {
+        self.edges_within(vertices, edges, p, radius)
+            .into_iter()
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(id, on_arc, _)| (id, on_arc))
+    }
+
+    //every edge within radius of p, once each, as (id, nearest point on its arc, angular distance), in no order. narrows to candidates by a radius query, then refines each against the true arc
+    pub(super) fn edges_within(&self, vertices: &[Vertex], edges: &[Edge], p: DVec3, radius: f64) -> Vec<(EdgeId, DVec3, f64)> {
         if edges.is_empty() {
-            return None;
+            return Vec::new();
         }
         let chord_sq = chord_sq_for_angle((radius + EDGE_QUERY_MARGIN_RAD).min(std::f64::consts::PI));
         let mut seen: HashSet<u32> = HashSet::new();
-        let mut best: Option<(EdgeId, DVec3, f64)> = None;
+        let mut out = Vec::new();
         for sample in self.edge_samples.within_unsorted::<SquaredEuclidean>(&p.to_array(), chord_sq) {
             let edge = self.sample_edges[sample.item as usize];
             if !seen.insert(edge) {
@@ -66,10 +73,10 @@ impl SpatialIndex {
             let e = &edges[edge as usize];
             let on_arc = nearest_point_on_arc(p, vertices[e.v0.index()].pos, vertices[e.v1.index()].pos);
             let d = spherical_distance(p, on_arc);
-            if d <= radius && best.is_none_or(|(_, _, best_d)| d < best_d) {
-                best = Some((EdgeId(edge), on_arc, d));
+            if d <= radius {
+                out.push((EdgeId(edge), on_arc, d));
             }
         }
-        best.map(|(id, on_arc, _)| (id, on_arc))
+        out
     }
 }

@@ -22,13 +22,27 @@ pub struct MarkerStyle {
     pub radius_px: f32,
 }
 
-//one retained marker (a unit, a city): a unit-sphere position, its style, its draw order within its set (higher z draws on top, ties in the order the markers were added) and the embedder's own tag
+//one retained marker (a unit, a city): a unit-sphere position, its style, its draw order within its set (higher z draws on top, ties in the order the markers were added), whether MapView::pick can hit it (an unpickable one, e.g. a decorative halo, lets the pick fall through to what lies under it) and the embedder's own tag
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Marker {
     pub pos: DVec3,
     pub style: MarkerStyle,
     pub z: i32,
+    pub pickable: bool,
     pub tag: u64,
+}
+
+impl Marker {
+    //a pickable marker at z 0 with tag 0; set the rest with struct update syntax
+    pub fn new(pos: DVec3, style: MarkerStyle) -> Self {
+        Self {
+            pos,
+            style,
+            z: 0,
+            pickable: true,
+            tag: 0,
+        }
+    }
 }
 
 struct MarkerSlot {
@@ -118,6 +132,12 @@ impl Markers {
     pub fn set_tag(&mut self, id: MarkerId, tag: u64) {
         if let Some(slot) = self.markers.get_mut(id) {
             slot.marker.tag = tag; //views draw nothing from the tag, so it stamps nothing
+        }
+    }
+
+    pub fn set_pickable(&mut self, id: MarkerId, pickable: bool) {
+        if let Some(slot) = self.markers.get_mut(id) {
+            slot.marker.pickable = pickable; //picking reads the set itself, so it stamps nothing
         }
     }
 
@@ -263,10 +283,8 @@ mod tests {
 
     fn marker(lon: f64) -> Marker {
         Marker {
-            pos: lat_lon_to_unit(0.0, lon),
-            style: STYLE,
-            z: 0,
             tag: 7,
+            ..Marker::new(lat_lon_to_unit(0.0, lon), STYLE)
         }
     }
 
@@ -279,8 +297,10 @@ mod tests {
         set.set_style(id, STYLE);
         set.set_z(id, 0);
         set.set_tag(id, 9);
+        set.set_pickable(id, false);
         assert_eq!(set.stamp(), stamp);
         assert_eq!(set.get(id).unwrap().tag, 9);
+        assert!(!set.get(id).unwrap().pickable);
         set.remove(id);
         let stamp = set.stamp();
         set.set_pos(id, lat_lon_to_unit(0.0, 0.2));

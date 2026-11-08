@@ -1,6 +1,6 @@
 use bruhl::{
-    Area, AreaId, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, LineStyle, Map, MapBuilder, MapMode, MapView, Marker,
-    MarkerId, MarkerStyle, Markers, OverlayArc, Overlays, PathId, Projection, Rect, Vertex, VertexId, View, Viewport, cursor_to_surface,
+    Area, AreaId, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, HitTarget, LineStyle, Map, MapBuilder, MapMode, MapView,
+    Marker, MarkerId, MarkerStyle, Markers, OverlayArc, Overlays, PathId, PickOptions, Projection, Rect, Vertex, VertexId, View, Viewport,
     geo::{lat_lon_to_unit, slerp, spherical_distance, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
@@ -14,7 +14,15 @@ use std::{
 };
 
 const PANEL_COUNT: usize = 3;
-const SHOWCASE_NAMES: [&str; 6] = ["World map", "Regions", "Provinces", "Borders", "Political map", "Moving armies"];
+const SHOWCASE_NAMES: [&str; 7] = [
+    "World map",
+    "Regions",
+    "Provinces",
+    "Borders",
+    "Political map",
+    "Moving armies",
+    "Picking",
+];
 const TRANSPARENT: [f32; 4] = [0.0; 4];
 const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in showcase 2
 const PAN_RATE: f64 = 0.15; //showcase 1 orbit/pan speed, radians of longitude per second
@@ -65,6 +73,15 @@ const CAPITAL_RADIUS: f32 = 6.5;
 const ROUTE_LEGS: usize = 3;
 const ROUTE_DASH: Dash = Dash { on_px: 4.0, off_px: 3.0 };
 const SCOUTED_FACTION: usize = 0; //the faction whose view the Mercator panel shows
+const PICK_CITIES: usize = 30;
+const PICK_ARMIES: usize = 24;
+const HALO: MarkerStyle = MarkerStyle {
+    color: [1.0, 1.0, 1.0, 0.18],
+    radius_px: 16.0,
+};
+const PICKED_MARKER: [f32; 4] = [1.0, 0.45, 0.1, 1.0];
+const PICKED_ROUTE: LineStyle = LineStyle::solid([1.0, 0.45, 0.1, 1.0], 4.0);
+const PICKED_AREA: [f32; 4] = [1.0, 0.9, 0.5, 1.0];
 
 //the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), the marker sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
 struct Showcase {
@@ -499,13 +516,15 @@ impl Armies {
         for i in 0..CITIES {
             let capital = i < FACTION_COLORS.len();
             cities.add(Marker {
-                pos: random_unit(rng),
-                style: MarkerStyle {
-                    color: CITY_COLOR,
-                    radius_px: if capital { CAPITAL_RADIUS } else { CITY_RADIUS },
-                },
                 z: capital as i32,
                 tag: i as u64,
+                ..Marker::new(
+                    random_unit(rng),
+                    MarkerStyle {
+                        color: CITY_COLOR,
+                        radius_px: if capital { CAPITAL_RADIUS } else { CITY_RADIUS },
+                    },
+                )
             });
         }
         let mut sets = vec![cities];
@@ -518,13 +537,15 @@ impl Armies {
                 let (route, heading) = plan_route(start, std::f64::consts::TAU * rng.unit() as f64, rng);
                 let general = i == 0;
                 let marker = set.add(Marker {
-                    pos: start,
-                    style: MarkerStyle {
-                        color,
-                        radius_px: if general { GENERAL_RADIUS } else { ARMY_RADIUS },
-                    },
                     z: general as i32,
                     tag: i as u64,
+                    ..Marker::new(
+                        start,
+                        MarkerStyle {
+                            color,
+                            radius_px: if general { GENERAL_RADIUS } else { ARMY_RADIUS },
+                        },
+                    )
                 });
                 let path = set.add_path(route.clone(), route_style(faction));
                 armies.push(Army {
@@ -576,6 +597,130 @@ impl Armies {
     }
 }
 
+//showcase 7's scene over the country map: cities, each drawn over a halo that is not pickable, so a pick on the halo falls through to the province under it, and armies standing on their routes. whatever the cursor picks is highlighted, and put back when the cursor moves on
+struct Picking {
+    first_set: usize,                            //the cities' index among the showcase's marker sets; the armies' set is the next one
+    hovered: Option<(HitTarget, Option<Saved>)>, //the hit names its set as in [cities, armies], with the style its highlight replaced
+    pick_time: f64,                              //seconds the last pick took
+}
+
+#[derive(Clone, Copy)]
+enum Saved {
+    Marker(MarkerStyle),
+    Path(LineStyle),
+}
+
+impl Picking {
+    //the cities' and armies' sets, appended to sets
+    fn new(sets: &mut Vec<Markers>, rng: &mut Rng) -> Self {
+        let first_set = sets.len();
+        let mut cities = Markers::new();
+        for i in 0..PICK_CITIES {
+            let pos = random_unit(rng);
+            let capital = i < FACTION_COLORS.len();
+            cities.add(Marker {
+                z: -1,
+                pickable: false,
+                ..Marker::new(pos, HALO)
+            });
+            cities.add(Marker {
+                z: capital as i32,
+                tag: i as u64,
+                ..Marker::new(
+                    pos,
+                    MarkerStyle {
+                        color: CITY_COLOR,
+                        radius_px: if capital { CAPITAL_RADIUS } else { CITY_RADIUS },
+                    },
+                )
+            });
+        }
+        let mut armies = Markers::new();
+        for i in 0..PICK_ARMIES {
+            let faction = i % FACTION_COLORS.len();
+            let (route, _) = plan_route(random_unit(rng), std::f64::consts::TAU * rng.unit() as f64, rng);
+            armies.add(Marker {
+                tag: i as u64,
+                ..Marker::new(
+                    route[0],
+                    MarkerStyle {
+                        color: FACTION_COLORS[faction],
+                        radius_px: GENERAL_RADIUS,
+                    },
+                )
+            });
+            let [r, g, b, _] = FACTION_COLORS[faction];
+            armies.add_path(route, LineStyle::dashed([r, g, b, 0.9], 2.5, ROUTE_DASH));
+        }
+        sets.push(cities);
+        sets.push(armies);
+        Self {
+            first_set,
+            hovered: None,
+            pick_time: 0.0,
+        }
+    }
+
+    //move the highlight to what is now under the cursor; nothing is written while it stays on the same thing
+    fn hover(&mut self, target: Option<HitTarget>, sets: &mut [Markers], mode: &mut MapMode) {
+        if self.hovered.map(|(t, _)| t) == target {
+            return;
+        }
+        if let Some((old, saved)) = self.hovered.take() {
+            match (old, saved) {
+                (HitTarget::Marker { set, id }, Some(Saved::Marker(style))) => sets[set].set_style(id, style),
+                (HitTarget::Path { set, id }, Some(Saved::Path(style))) => sets[set].set_path_style(id, style),
+                (HitTarget::Edge(e), _) => mode.set_edge_style(e, None),
+                (HitTarget::Area(a), _) => mode.set_area_color(a, group_color(country_of(a))),
+                _ => {}
+            }
+        }
+        let Some(target) = target else { return };
+        let saved = match target {
+            HitTarget::Marker { set, id } => sets[set].get(id).map(|m| m.style).map(|style| {
+                sets[set].set_style(
+                    id,
+                    MarkerStyle {
+                        color: PICKED_MARKER,
+                        radius_px: style.radius_px + 3.0,
+                    },
+                );
+                Saved::Marker(style)
+            }),
+            HitTarget::Path { set, id } => sets[set].path_style(id).map(|style| {
+                sets[set].set_path_style(id, PICKED_ROUTE);
+                Saved::Path(style)
+            }),
+            HitTarget::Edge(e) => {
+                mode.set_edge_style(e, Some(HOVER_BORDER));
+                None
+            }
+            HitTarget::Area(a) => {
+                mode.set_area_color(a, PICKED_AREA);
+                None
+            }
+        };
+        self.hovered = Some((target, saved));
+    }
+
+    //what the highlight is on, for the readout
+    fn describe(&self, sets: &[Markers], map: &Map) -> String {
+        let what = match self.hovered.map(|(t, _)| t) {
+            None => return "hover a city, an army, its route, a border or a province; a city's halo is not pickable".to_owned(),
+            Some(HitTarget::Marker { set: 0, id }) => format!("city {}", sets[0].get(id).map_or(0, |m| m.tag)),
+            Some(HitTarget::Marker { id, .. }) => format!("army {}", sets[1].get(id).map_or(0, |m| m.tag)),
+            Some(HitTarget::Path { .. }) => "an army's route".to_owned(),
+            Some(HitTarget::Edge(e)) => {
+                let sides = map.edge_sides(e);
+                let (l, r) = (sides.left.map_or(0, country_of), sides.right.map_or(0, country_of));
+                format!("edge {}: a {} border", e.0, if l == r { "province" } else { "country" })
+            }
+            Some(HitTarget::Area(a)) => format!("province {} of country {}", a.0, country_of(a)),
+        };
+        format!("{what}, picked in {:.1} µs", self.pick_time * 1e6)
+    }
+}
+
 //showcase 4's routes as overlay arcs: a great circle per pair, cut in two so neither half is antipodal-ambiguous
 fn route_arcs() -> Vec<OverlayArc> {
     let unit = |(lat, lon): (f64, f64)| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
@@ -617,6 +762,7 @@ struct ShowcaseApp {
     routes: Vec<OverlayArc>,     //showcase 4
     political: Political,        //showcase 5
     armies: Armies,              //showcase 6's simulation; its marker sets live on the Showcase from startup on
+    picking: Picking,            //showcase 7; its marker sets follow the armies' on the Showcase
 }
 
 impl ShowcaseApp {
@@ -638,8 +784,13 @@ impl ShowcaseApp {
         let political = Political::new(&province_map, &mut rng);
         political.style(&province_map, &mut modes[4]);
         modes[5].set_background(Some(BG_ID));
+        modes[6].set_area_groups(&countries.groups);
+        modes[6].set_area_colors(&countries.colors);
+        modes[6].set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
+        modes[6].set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
         let mut armies = Armies::new(&mut rng);
-        let markers = std::mem::take(&mut armies.sets);
+        let mut markers = std::mem::take(&mut armies.sets);
+        let picking = Picking::new(&mut markers, &mut rng);
         {
             let mut renderer = wgpu.renderer.write();
             let core = Bruhl::new(&wgpu.device, wgpu.target_format);
@@ -669,6 +820,7 @@ impl ShowcaseApp {
             routes: route_arcs(),
             political,
             armies,
+            picking,
         }
     }
 
@@ -745,37 +897,16 @@ impl eframe::App for ShowcaseApp {
                 vp.clamp(aspect);
                 vp
             });
-            //showcase 3: find the province under the cursor, in whichever panel it is over
-            let mut readout = None;
-            let mut hovered = None;
-            if self.current == 2
-                && let Some(cursor) = response.hover_pos()
-                && let Some(panel) = sub_rects.iter().position(|r| r.contains(cursor))
-            {
-                let panel_rect = Rect {
+            //the panel under the cursor, with the cursor and the panel's rect in bruhl's terms; a pick goes through that panel's view, so it matches what the panel draws
+            let under_cursor = response.hover_pos().and_then(|cursor| {
+                let panel = sub_rects.iter().position(|r| r.contains(cursor))?;
+                let rect = Rect {
                     min: glam::Vec2::new(sub_rects[panel].min.x, sub_rects[panel].min.y),
                     size: glam::Vec2::new(sub_rects[panel].width(), sub_rects[panel].height()),
                 };
-                if let Some(hit) = cursor_to_surface(glam::Vec2::new(cursor.x, cursor.y), panel_rect, &viewports[panel]) {
-                    let started = Instant::now();
-                    hovered = self.province_map.area_at(hit.point, PROBE_OFFSET);
-                    let query_time = started.elapsed();
-                    readout = hovered.map(|area| {
-                        format!(
-                            "province {}: {} neighbours, {} border edges, found in {:.1} µs among {} provinces",
-                            self.province_map.area_tag(area),
-                            self.province_map.neighbors(area).len(),
-                            self.province_map
-                                .neighbors(area)
-                                .iter()
-                                .map(|&n| self.province_map.border_edges(area, n).len())
-                                .sum::<usize>(),
-                            query_time.as_secs_f64() * 1e6,
-                            self.province_map.areas().len(),
-                        )
-                    });
-                }
-            }
+                Some((panel, glam::Vec2::new(cursor.x, cursor.y), rect))
+            });
+            let mut readout = None;
             //push the retained draw state before queuing the callbacks. the map lives on the shared core; what to show and in what styles lives on the showcase's own mode, written only where its state changed; only the per-view camera differs across panels
             let mut renderer = self.render_state.renderer.write();
             if let Some(Showcase {
@@ -788,6 +919,10 @@ impl eframe::App for ShowcaseApp {
                 overlay,
             }) = renderer.callback_resources.get_mut::<Showcase>()
             {
+                for (view, &vp) in views.iter_mut().zip(&viewports) {
+                    view.set_viewport(vp);
+                    view.set_pixels_per_point(ppp);
+                }
                 core.set_background(BG_ID, self.world_map_frame()); //the static world map; sync dedups by Arc identity, so this re-uploads nothing
                 *current = self.current; //binding a different mode re-syncs each view to it
                 let mode = &mut modes[self.current];
@@ -807,6 +942,34 @@ impl eframe::App for ShowcaseApp {
                     }
                     2 => {
                         core.set_map(self.province_map.clone());
+                        //the province under the cursor, in whichever panel it is over
+                        let started = Instant::now();
+                        let options = PickOptions {
+                            edges: false,
+                            area_offset: PROBE_OFFSET,
+                            ..PickOptions::default()
+                        };
+                        let hovered = under_cursor
+                            .and_then(|(panel, cursor, rect)| views[panel].pick(cursor, rect, &self.province_map, mode, &[], options))
+                            .and_then(|hit| match hit.target {
+                                HitTarget::Area(area) => Some(area),
+                                _ => None,
+                            });
+                        let query_time = started.elapsed();
+                        readout = hovered.map(|area| {
+                            format!(
+                                "province {}: {} neighbours, {} border edges, picked in {:.1} µs among {} provinces",
+                                self.province_map.area_tag(area),
+                                self.province_map.neighbors(area).len(),
+                                self.province_map
+                                    .neighbors(area)
+                                    .iter()
+                                    .map(|&n| self.province_map.border_edges(area, n).len())
+                                    .sum::<usize>(),
+                                query_time.as_secs_f64() * 1e6,
+                                self.province_map.areas().len(),
+                            )
+                        });
                         if hovered != self.highlighted {
                             if let Some(old) = self.highlighted {
                                 set_highlight(mode, &self.province_map, old, false);
@@ -837,7 +1000,7 @@ impl eframe::App for ShowcaseApp {
                             self.political.flips
                         ));
                     }
-                    _ => {
+                    5 => {
                         core.set_map(self.empty_map.clone());
                         self.armies.step(markers, &mut self.rng);
                         //every set on the globe and the equirectangular map; the Mercator panel is one faction's view: the cities and its own armies
@@ -851,10 +1014,23 @@ impl eframe::App for ShowcaseApp {
                             self.armies.replans
                         ));
                     }
-                }
-                for (view, &vp) in views.iter_mut().zip(&viewports) {
-                    view.set_viewport(vp);
-                    view.set_pixels_per_point(ppp);
+                    _ => {
+                        core.set_map(self.province_map.clone());
+                        //one pick through the panel's view finds a marker (honouring z and skipping the unpickable halos), a route, a border or a province, in that order
+                        let first = self.picking.first_set;
+                        let sets = &mut markers[first..first + 2];
+                        let target = under_cursor.and_then(|(panel, cursor, rect)| {
+                            let started = Instant::now();
+                            let hit = views[panel].pick(cursor, rect, &self.province_map, mode, &[&sets[0], &sets[1]], PickOptions::default());
+                            self.picking.pick_time = started.elapsed().as_secs_f64();
+                            hit.map(|hit| hit.target)
+                        });
+                        self.picking.hover(target, sets, mode);
+                        for panel in shown.iter_mut() {
+                            *panel = vec![first, first + 1];
+                        }
+                        readout = Some(self.picking.describe(sets, &self.province_map));
+                    }
                 }
             }
             //draw each panel: dark fill, the bruhl callback scoped to the sub-rect, and a label
@@ -875,7 +1051,7 @@ impl eframe::App for ShowcaseApp {
                     egui::Color32::from_white_alpha(200),
                 );
             }
-            if matches!(self.current, 2 | 4 | 5) {
+            if matches!(self.current, 2 | 4 | 5 | 6) {
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y - 8.0),
                     egui::Align2::CENTER_BOTTOM,

@@ -3,7 +3,10 @@ use crate::{
     scene::project,
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
-use bruhl::{AreaId, Map, Marker, geo::antipodal};
+use bruhl::{
+    AreaId, Hit, HitTarget, Map, Marker, Markers,
+    geo::{antipodal, nearest_point_on_arc},
+};
 use glam::DVec3;
 use slotmap::{Key, KeyData};
 use std::sync::Arc;
@@ -131,7 +134,7 @@ impl Editor {
 
     //resolve what the cursor at point snaps to, vertex > edge > empty, querying the baked map and mapping its ids back to graph ids through their tags. the snap *policy* (priority, the move-tool exclusions below) is the editor's; the geometry is bruhl's
     pub fn resolve_snap(&self, point: DVec3, snap_radius: f64) -> SnapTarget {
-        if let Some(v) = self.pick_vertex(point, snap_radius) {
+        if let Some(v) = self.snap_vertex(point, snap_radius) {
             return SnapTarget::Vertex(v);
         }
         if let Some((edge, on_arc)) = self.map.nearest_edge(point, snap_radius) {
@@ -144,7 +147,7 @@ impl Editor {
     }
 
     //nearest vertex within snap_radius of point, via the baked map
-    fn pick_vertex(&self, point: DVec3, snap_radius: f64) -> Option<VertexId> {
+    fn snap_vertex(&self, point: DVec3, snap_radius: f64) -> Option<VertexId> {
         let (vertex, _) = self.map.nearest_vertex(point, snap_radius)?;
         Some(VertexId::from(KeyData::from_ffi(self.map.vertex_tag(vertex))))
     }
@@ -166,28 +169,35 @@ impl Editor {
         self.move_drag = None;
     }
 
-    //a left-click resolved to a snap target, dispatched by the active tool, then the map is re-baked if the edit changed the geometry
+    //a left-click resolved to a snap target, dispatched by the active tool, then the map is re-baked if the edit changed the geometry. the Label tool picks with select_area instead
     pub fn on_click(&mut self, snap: SnapTarget) {
         match self.tool {
             Tool::Add => self.add_click(snap),
             Tool::Remove => self.remove_click(snap),
-            Tool::Move => {}
-            Tool::Label => self.label_click(snap),
+            Tool::Move | Tool::Label => {}
         }
         self.sync();
     }
 
-    //label tool: pick the face under the cursor through the baked map (bruhl's area_at, the same membership test the highlight uses). snapping is disabled for this tool, so the target is the raw sphere point. the Vertex/Edge arms are defensive and use the snapped position
-    fn label_click(&mut self, snap: SnapTarget) {
-        let p = match snap {
-            SnapTarget::Empty(p) => p,
-            SnapTarget::Edge { point, .. } => point,
-            SnapTarget::Vertex(v) => self.graph.vertex_position(v),
-        };
-        self.selected_face = self
-            .map
-            .area_at(p, self.graph.probe_offset())
-            .map(|area| FaceId::from(KeyData::from_ffi(self.map.area_tag(area))));
+    //a MapView pick as a snap target, mapped back to graph ids through the tags: a sprite of vertices (each tagged like its vertex), or an edge at its nearest point to the cursor's surface point. None for any other hit
+    pub fn snap_from_hit(&self, hit: Hit, vertices: &Markers) -> Option<SnapTarget> {
+        match hit.target {
+            HitTarget::Marker { id, .. } => Some(SnapTarget::Vertex(VertexId::from(KeyData::from_ffi(vertices.get(id)?.tag)))),
+            HitTarget::Edge(e) => {
+                let edge = &self.map.edges()[e.index()];
+                let (a, b) = (self.map.vertices()[edge.v0.index()].pos, self.map.vertices()[edge.v1.index()].pos);
+                Some(SnapTarget::Edge {
+                    id: EdgeId::from(KeyData::from_ffi(self.map.edge_tag(e))),
+                    point: nearest_point_on_arc(hit.point?, a, b),
+                })
+            }
+            HitTarget::Path { .. } | HitTarget::Area(_) => None,
+        }
+    }
+
+    //label tool: select the face of the picked area of the current map, or none
+    pub fn select_area(&mut self, area: Option<AreaId>) {
+        self.selected_face = area.map(|area| FaceId::from(KeyData::from_ffi(self.map.area_tag(area))));
     }
 
     //the area of the current map the Label tool tints, and its tint; None with no pick. every other area stays at the MapMode's transparent default
@@ -366,11 +376,6 @@ impl Editor {
     //true while a move-tool vertex drag is in progress
     pub fn move_active(&self) -> bool {
         self.move_drag.is_some()
-    }
-
-    //the vertex a move drag starting under the cursor would grab
-    pub fn move_hover_candidate(&self, point: DVec3, snap_radius: f64) -> Option<VertexId> {
-        self.pick_vertex(point, snap_radius)
     }
 
     //begin dragging v: capture its real edges (walking through derived crossings)
@@ -1534,7 +1539,7 @@ mod tests {
         ed.on_click(snap_at(&ed, a)); //close the triangle, yielding an interior face
         ed.set_tool(Tool::Label);
         let inside = lat_lon_to_unit(0.1, 0.05);
-        ed.on_click(SnapTarget::Empty(inside)); //pick the interior face
+        ed.select_area(ed.map().area_at(inside, ed.graph.probe_offset())); //pick the interior face
         assert!(ed.selected_face.is_some());
         let (tinted, _) = ed.tinted_area().expect("the pick is tinted");
         assert_eq!(
@@ -1553,6 +1558,32 @@ mod tests {
         assert_eq!(ed.selected_face_label(), None);
     }
 
+    //a pick on a vertex sprite or an edge maps back to the graph's ids through the tags; other hits are no snap target
+    #[test]
+    fn picks_map_back_to_graph_ids() {
+        let mut ed = Editor::new();
+        ed.on_click(snap_at(&ed, lat_lon_to_unit(0.0, 0.0)));
+        ed.on_click(snap_at(&ed, lat_lon_to_unit(0.0, 0.2)));
+        let mut vertices = Markers::new();
+        let ids: Vec<_> = ed.vertex_markers().iter().map(|&m| vertices.add(m)).collect();
+        let at = |target| Hit {
+            target,
+            point: Some(lat_lon_to_unit(0.001, 0.1)),
+        };
+        for (i, &id) in ids.iter().enumerate() {
+            let Some(SnapTarget::Vertex(v)) = ed.snap_from_hit(at(HitTarget::Marker { set: 0, id }), &vertices) else {
+                panic!("a vertex sprite picks its vertex");
+            };
+            assert_eq!(ed.graph.vertex_position(v), ed.vertex_markers()[i].pos);
+        }
+        let Some(SnapTarget::Edge { id, point }) = ed.snap_from_hit(at(HitTarget::Edge(bruhl::EdgeId(0))), &vertices) else {
+            panic!("an edge pick snaps to the edge");
+        };
+        assert!(ed.graph.edges.contains_key(id));
+        assert!((point - lat_lon_to_unit(0.0, 0.1)).length() < 1e-9, "at its nearest point to the cursor");
+        assert_eq!(ed.snap_from_hit(at(HitTarget::Area(AreaId(0))), &vertices), None);
+    }
+
     #[test]
     fn label_tool_picks_the_whole_sphere_face_around_a_dangling_chain() {
         let mut ed = Editor::new();
@@ -1561,7 +1592,7 @@ mod tests {
         ed.on_click(snap_at(&ed, lat_lon_to_unit(0.2, 0.0)));
         assert_eq!(ed.graph.edges.len(), 1);
         ed.set_tool(Tool::Label);
-        ed.on_click(SnapTarget::Empty(lat_lon_to_unit(-0.5, 1.0)));
+        ed.select_area(ed.map().area_at(lat_lon_to_unit(-0.5, 1.0), ed.graph.probe_offset()));
         assert_eq!(ed.selected_face, ed.graph.faces.keys().next(), "the sphere's only face is picked");
         assert!(ed.selected_face.is_some());
     }

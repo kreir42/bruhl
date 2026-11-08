@@ -6,13 +6,13 @@ use crate::{
         project::{self, BackgroundConfig, BackgroundImage},
         topojson::{TopoJsonExportOptions, export_topojson},
     },
-    scene::{EDGE_STYLE, GRATICULE_STYLE, arcs, vertices},
+    scene::{EDGE_STYLE, GRATICULE_STYLE, VERTEX_RADIUS, arcs, vertices},
     ui,
     ui::MenuAction,
 };
 use bruhl::{
-    AreaId, BackgroundFrame, BorderClass, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, Markers, OverlayArc, OverlayPoint,
-    Overlays, PITCH_LIMIT, Projection, View, geo::unit_to_lat_lon, mercator_max_lat,
+    AreaId, BackgroundFrame, BorderClass, Bruhl, DecodedImage, Hit, HitTarget, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, Markers, OverlayArc,
+    OverlayPoint, Overlays, PITCH_LIMIT, PickOptions, Projection, View, geo::unit_to_lat_lon, mercator_max_lat,
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -28,6 +28,35 @@ struct MapRenderer {
 }
 
 const BACKGROUND_ID: u32 = 0; //the single reference-image slot in the Bruhl pool this editor uses
+
+impl MapRenderer {
+    //an edit (or a load) bakes a map with a new id, renumbering its dense ids: hand it to the core and refill the vertex sprites from it
+    fn sync_map(&mut self, editor: &Editor) {
+        if self.core.map().id() == editor.map().id() {
+            return;
+        }
+        self.core.set_map(editor.map());
+        self.vertices.clear();
+        for &marker in editor.vertex_markers() {
+            self.vertices.add(marker);
+        }
+        self.mode.set_area_colors(&[]);
+        self.tinted = None;
+    }
+}
+
+//the Move and Remove tools pick what they act on: a vertex sprite reaches DEFAULT_SNAP_RADIUS_PX from its centre, an edge as far from its centre line, as snapping's pixel term does
+fn hover_pick(edges: bool) -> PickOptions {
+    PickOptions {
+        markers: true,
+        paths: false,
+        edges,
+        areas: false,
+        marker_margin_px: DEFAULT_SNAP_RADIUS_PX as f32 - VERTEX_RADIUS,
+        line_tolerance_px: DEFAULT_SNAP_RADIUS_PX as f32,
+        ..PickOptions::default()
+    }
+}
 
 //the per-frame ephemeral overlays handed to the renderer. the retained state is pushed via Bruhl/MapMode/MapView setters before the callback is queued
 struct BruhlShim {
@@ -199,14 +228,46 @@ impl GlobeTilerApp {
     }
 
     //resolve the cursor's snap target for this frame, per tool and gesture phase
-    fn frame_snap(&self, tool: Tool, ctrl: bool, snap_radius: f64) -> Option<SnapTarget> {
-        let hit = self.last_hit?;
+    //what the cursor targets this frame, per tool and gesture phase: what a placement snaps to (Add, a Move drag's destination), or what the cursor picks (Move hover, Remove). None off the globe, and for the Label tool, which picks its face with pick_area
+    fn frame_snap(&self, tool: Tool, ctrl: bool, snap_radius: f64, cursor: Option<egui::Pos2>, rect: bruhl::Rect) -> Option<SnapTarget> {
+        let picked = |options| cursor.and_then(|c| self.pick(c, rect, options, |hit, vertices| self.editor.snap_from_hit(hit, vertices)));
         match (tool, self.drag) {
-            (Tool::Move, DragKind::MoveVertex) => Some(self.editor.move_destination_snap(hit.point, ctrl, snap_radius)), //dragging a vertex: snap the destination (vertex > edge), excluding the vertex's own geometry; Ctrl disables
-            (Tool::Move, _) => self.editor.move_hover_candidate(hit.point, snap_radius).map(SnapTarget::Vertex), //hovering in Move mode: only vertices are draggable, so highlight the nearest vertex (if any)
-            _ if (tool == Tool::Add && ctrl) || tool == Tool::Label => Some(SnapTarget::Empty(hit.point)), //Add suppresses snapping while Ctrl is held; Label always picks the raw point
-            _ => Some(self.editor.resolve_snap(hit.point, snap_radius)),
+            (Tool::Move, DragKind::MoveVertex) => Some(self.editor.move_destination_snap(self.last_hit?.point, ctrl, snap_radius)), //dragging a vertex: snap the destination (vertex > edge), excluding the vertex's own geometry; Ctrl disables
+            (Tool::Move, _) => picked(hover_pick(false)), //hovering in Move mode: only vertices are draggable, so highlight the vertex under the cursor (if any)
+            (Tool::Remove, _) => picked(hover_pick(true)).or(Some(SnapTarget::Empty(self.last_hit?.point))),
+            (Tool::Label, _) => None,
+            (Tool::Add, _) if ctrl => Some(SnapTarget::Empty(self.last_hit?.point)), //Add suppresses snapping while Ctrl is held
+            (Tool::Add, _) => Some(self.editor.resolve_snap(self.last_hit?.point, snap_radius)),
         }
+    }
+
+    //pick under the cursor through the view, over the editor's current map and the vertex sprites (both synced first, so a pick right after an edit sees the new map), then read the hit with them
+    fn pick<R>(&self, cursor: egui::Pos2, rect: bruhl::Rect, options: PickOptions, read: impl FnOnce(Hit, &Markers) -> Option<R>) -> Option<R> {
+        let mut renderer = self.render_state.renderer.write();
+        let r = renderer.callback_resources.get_mut::<MapRenderer>()?;
+        r.sync_map(&self.editor);
+        r.view.set_viewport(self.viewport);
+        let map = self.editor.map();
+        let hit = r
+            .view
+            .pick(glam::Vec2::new(cursor.x, cursor.y), rect, &map, &r.mode, &[&r.vertices], options)?;
+        read(hit, &r.vertices)
+    }
+
+    //the Label tool's pick: the area under the cursor, if any
+    fn pick_area(&self, cursor: egui::Pos2, rect: bruhl::Rect) -> Option<AreaId> {
+        let options = PickOptions {
+            markers: false,
+            paths: false,
+            edges: false,
+            areas: true,
+            area_offset: self.editor.graph.probe_offset(),
+            ..PickOptions::default()
+        };
+        self.pick(cursor, rect, options, |hit, _| match hit.target {
+            HitTarget::Area(area) => Some(area),
+            _ => None,
+        })
     }
 
     //the Label tool's centered edit dialog: type a label, Enter/OK confirms, Esc/backdrop/Cancel dismisses
@@ -583,10 +644,10 @@ impl eframe::App for GlobeTilerApp {
                 let grab = (tool == Tool::Move)
                     .then(|| {
                         let p = ui.input(|i| i.pointer.press_origin())?;
-                        let hit = cursor_to_surface(glam::Vec2::new(p.x, p.y), brect, view_ref)?;
-                        let r = pixel_radius_to_rad(glam::Vec2::new(p.x, p.y), brect, view_ref, DEFAULT_SNAP_RADIUS_PX)
-                            .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
-                        self.editor.move_hover_candidate(hit.point, r)
+                        match self.pick(p, brect, hover_pick(false), |hit, vertices| self.editor.snap_from_hit(hit, vertices))? {
+                            SnapTarget::Vertex(v) => Some(v),
+                            _ => None,
+                        }
                     })
                     .flatten();
                 if let Some(v) = grab {
@@ -638,23 +699,25 @@ impl eframe::App for GlobeTilerApp {
                 }
             }
             //resolve what the cursor is snapped to this frame, per tool and gesture phase
-            let mut snap = self.frame_snap(tool, ctrl, snap_radius);
+            let mut snap = self.frame_snap(tool, ctrl, snap_radius, cursor, brect);
             //a clean left-click drives click-based tools (Move acts on drags, so its on_click is a no-op); re-resolve afterwards so hover/preview reflect any edit
             if response.clicked()
                 && let Some(target) = snap
             {
                 self.editor.on_click(target);
-                snap = self.frame_snap(tool, ctrl, snap_radius);
+                snap = self.frame_snap(tool, ctrl, snap_radius, cursor, brect);
             }
-            //Label tool: double-click the picked face to edit its label, prefilled with the current one
-            if tool == Tool::Label && response.double_clicked() {
-                if let Some(target) = snap {
-                    self.editor.on_click(target);
-                }
-                if self.editor.selected_face.is_some() {
-                    let text = self.editor.selected_face_label().unwrap_or_default().to_owned();
-                    self.label_dialog = Some(LabelDialog { text, just_opened: true });
-                }
+            //Label tool: a click on the globe selects the face under it (none on a boundary); a double-click also opens its label for editing, prefilled with the current one
+            if tool == Tool::Label
+                && (response.clicked() || response.double_clicked())
+                && self.last_hit.is_some()
+                && let Some(p) = cursor
+            {
+                self.editor.select_area(self.pick_area(p, brect));
+            }
+            if tool == Tool::Label && response.double_clicked() && self.editor.selected_face.is_some() {
+                let text = self.editor.selected_face_label().unwrap_or_default().to_owned();
+                self.label_dialog = Some(LabelDialog { text, just_opened: true });
             }
             //on release, a move drag commits at the destination snap (or cancels if released off the globe)
             if response.drag_stopped_by(egui::PointerButton::Primary) {
@@ -711,24 +774,11 @@ impl eframe::App for GlobeTilerApp {
             };
             //push the retained draw state into the renderer, then queue the callback carrying only this frame's ephemeral overlays
             let mut renderer = self.render_state.renderer.write();
-            if let Some(MapRenderer {
-                core,
-                mode,
-                view,
-                vertices,
-                tinted,
-            }) = renderer.callback_resources.get_mut::<MapRenderer>()
-            {
-                //an edit (or a load) bakes a map with a new id, renumbering its dense ids
-                if core.map().id() != self.editor.map().id() {
-                    core.set_map(self.editor.map());
-                    vertices.clear();
-                    for &marker in self.editor.vertex_markers() {
-                        vertices.add(marker);
-                    }
-                    mode.set_area_colors(&[]);
-                    *tinted = None;
-                }
+            if let Some(r) = renderer.callback_resources.get_mut::<MapRenderer>() {
+                r.sync_map(&self.editor);
+                let MapRenderer {
+                    core, mode, view, tinted, ..
+                } = r;
                 //the Label tool's pick: clear the previous tint, then tint the current one. both writes are no-ops when nothing changed
                 let want = self.editor.tinted_area();
                 if let Some(old) = *tinted

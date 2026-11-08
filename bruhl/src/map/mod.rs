@@ -422,6 +422,13 @@ impl Map {
         self.spatial().nearest_edge(&self.vertices, &self.edges, p, radius)
     }
 
+    //every edge within radius of p, once each, as (id, exact nearest point on its arc), in no order
+    pub fn edges_within(&self, p: DVec3, radius: f64) -> Vec<(EdgeId, DVec3)> {
+        debug_assert!(is_unit(p), "Map::edges_within: {p:?} is not a unit vector");
+        let edges = self.spatial().edges_within(&self.vertices, &self.edges, p, radius);
+        edges.into_iter().map(|(id, on_arc, _)| (id, on_arc)).collect()
+    }
+
     fn spatial(&self) -> &SpatialIndex {
         self.spatial.get_or_init(|| SpatialIndex::build(&self.vertices, &self.edges))
     }

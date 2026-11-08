@@ -200,13 +200,14 @@ mod tests {
 
     fn marker(lon: f64, z: i32) -> Marker {
         Marker {
-            pos: lat_lon_to_unit(0.0, lon),
-            style: MarkerStyle {
-                color: [1.0; 4],
-                radius_px: 4.0,
-            },
             z,
-            tag: 0,
+            ..Marker::new(
+                lat_lon_to_unit(0.0, lon),
+                MarkerStyle {
+                    color: [1.0; 4],
+                    radius_px: 4.0,
+                },
+            )
         }
     }
 

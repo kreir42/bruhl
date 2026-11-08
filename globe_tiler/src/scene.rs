@@ -15,7 +15,7 @@ const VERTEX_DERIVED_COLOR: [f32; 4] = [0.55, 0.85, 0.95, 1.0];
 const VERTEX_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
 const GHOST_VERTEX_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.65];
 const GHOST_VERTEX_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.8]; //a click/release that the committer would refuse
-const VERTEX_RADIUS: f32 = 5.0;
+pub const VERTEX_RADIUS: f32 = 5.0;
 const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
 
 //the DCEL baked into bruhl's runtime model, plus the vertex markers drawn over it
@@ -79,17 +79,18 @@ pub fn project(graph: &Graph) -> Projected {
         .iter()
         .zip(graph.vertices.values())
         .map(|(v, vertex)| Marker {
-            pos: v.pos,
-            style: MarkerStyle {
-                color: if matches!(vertex.kind, VertexKind::Derived { .. }) {
-                    VERTEX_DERIVED_COLOR
-                } else {
-                    VERTEX_COLOR
-                },
-                radius_px: VERTEX_RADIUS,
-            },
-            z: 0,
             tag: v.tag,
+            ..Marker::new(
+                v.pos,
+                MarkerStyle {
+                    color: if matches!(vertex.kind, VertexKind::Derived { .. }) {
+                        VERTEX_DERIVED_COLOR
+                    } else {
+                        VERTEX_COLOR
+                    },
+                    radius_px: VERTEX_RADIUS,
+                },
+            )
         })
         .collect();
     Projected {

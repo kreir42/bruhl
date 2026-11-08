@@ -1,8 +1,263 @@
 use crate::{
-    render::{Camera, Camera2D, Projection, View, Viewport},
-    sphere::primitives::lat_lon_to_unit,
+    map::{AreaId, EdgeId, Map},
+    render::{Camera, Camera2D, MapMode, MarkerId, Markers, PathId, Projection, ProjectionParams, View, Viewport, renderer::DEFAULT_EPSILON},
+    sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, spherical_distance},
 };
-use glam::{DMat3, DVec3, Vec2};
+use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, Vec2};
+use std::f64::consts::TAU;
+
+const CANDIDATE_SLACK: f64 = 2.0; //widens the angular search radius around the cursor past pixel_radius_to_rad's, whose four axis samples undershoot a foreshortened circle tilted off the axes; candidates are then measured on screen
+const TANGENT_STEP_RAD: f64 = 1e-6; //the step along an arc whose projection gives the arc's screen direction at a point
+
+//what a pick looks for, and how close the cursor has to be. the default picks everything
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickOptions {
+    pub markers: bool,
+    pub paths: bool,
+    pub edges: bool,
+    pub areas: bool,
+    pub marker_margin_px: f32,  //how far past a marker's drawn radius it is still hit, in logical pixels
+    pub line_tolerance_px: f32, //how far from a path's or edge's centre line it is hit, in logical pixels. measured from the centre line, so at least half the widest line's width makes every drawn pixel of a line hit it
+    pub area_offset: f64,       //Map::area_at's probe nudge off a boundary edge
+}
+
+impl Default for PickOptions {
+    fn default() -> Self {
+        Self {
+            markers: true,
+            paths: true,
+            edges: true,
+            areas: true,
+            marker_margin_px: 2.0,
+            line_tolerance_px: 4.0,
+            area_offset: DEFAULT_EPSILON * 0.25,
+        }
+    }
+}
+
+//what a pick hit. a marker or path names its set by its index in the slice of sets the pick was handed
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitTarget {
+    Marker { set: usize, id: MarkerId },
+    Path { set: usize, id: PathId },
+    Edge(EdgeId),
+    Area(AreaId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub target: HitTarget,
+    pub point: Option<DVec3>, //the surface point under the cursor; None only for a marker hit where its disc overhangs the globe's limb or the map's top or bottom edge
+}
+
+//what lies under the cursor in this viewport, in priority order: the topmost marker whose disc (its pixel radius plus marker_margin_px) covers the cursor, topmost by the draw order (a later set over an earlier one, then z, then order of addition); else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
+pub(crate) fn pick(
+    cursor: Vec2,
+    rect: Rect,
+    viewport: &Viewport,
+    map: &Map,
+    mode: &MapMode,
+    markers: &[&Markers],
+    options: PickOptions,
+) -> Option<Hit> {
+    let screen = Screen::new(cursor, rect, viewport)?;
+    let point = cursor_to_surface(cursor, rect, viewport).map(|hit| hit.point);
+    let hit = |target| Some(Hit { target, point });
+    if options.markers
+        && let Some(target) = pick_marker(&screen, markers, options.marker_margin_px as f64)
+    {
+        return hit(target);
+    }
+    let p = point?;
+    let tolerance = options.line_tolerance_px as f64;
+    if (options.paths || options.edges)
+        && tolerance > 0.0
+        && let Some(reach) = pixel_radius_to_rad(cursor, rect, viewport, tolerance).map(|r| r * CANDIDATE_SLACK)
+    {
+        if options.paths
+            && let Some(target) = pick_path(&screen, p, reach, tolerance, markers)
+        {
+            return hit(target);
+        }
+        if options.edges
+            && let Some(target) = pick_edge(&screen, p, reach, tolerance, map, mode)
+        {
+            return hit(target);
+        }
+    }
+    if options.areas {
+        return hit(HitTarget::Area(map.area_at(p, options.area_offset)?));
+    }
+    None
+}
+
+fn pick_marker(screen: &Screen, markers: &[&Markers], margin: f64) -> Option<HitTarget> {
+    let mut best: Option<((usize, i32, u64), HitTarget)> = None;
+    for (set, markers) in markers.iter().enumerate() {
+        for (id, marker, (z, seq), _) in markers.marker_slots() {
+            let key = (set, z, seq);
+            if !marker.pickable || marker.style.color[3] <= 0.0 || marker.style.radius_px <= 0.0 || best.is_some_and(|(b, _)| key < b) {
+                continue;
+            }
+            let Some(at) = screen.project(marker.pos) else { continue };
+            let reach = marker.style.radius_px as f64 + margin;
+            if at.distance_squared(screen.cursor) <= reach * reach {
+                best = Some((key, HitTarget::Marker { set, id }));
+            }
+        }
+    }
+    best.map(|(_, target)| target)
+}
+
+//p is the surface point under the cursor; reach bounds the angular distance a path within tolerance pixels can be from it
+fn pick_path(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, markers: &[&Markers]) -> Option<HitTarget> {
+    let mut best: Option<(f64, HitTarget)> = None;
+    for (set, markers) in markers.iter().enumerate() {
+        for (id, points, style, ..) in markers.path_slots() {
+            if style.color[3] <= 0.0 || style.width_px <= 0.0 {
+                continue;
+            }
+            for w in points.windows(2) {
+                let q = nearest_point_on_arc(p, w[0], w[1]);
+                if spherical_distance(p, q) > reach {
+                    continue;
+                }
+                if let Some(d) = screen.arc_distance(q, w[0], w[1])
+                    && d <= tolerance
+                    && best.is_none_or(|(b, _)| d <= b)
+                {
+                    best = Some((d, HitTarget::Path { set, id }));
+                }
+            }
+        }
+    }
+    best.map(|(_, target)| target)
+}
+
+fn pick_edge(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, map: &Map, mode: &MapMode) -> Option<HitTarget> {
+    let mut best: Option<(f64, EdgeId)> = None;
+    for (e, q) in map.edges_within(p, reach) {
+        if !mode.edge_shown(map, e) {
+            continue;
+        }
+        let edge = &map.edges()[e.index()];
+        let (a, b) = (map.vertices()[edge.v0.index()].pos, map.vertices()[edge.v1.index()].pos);
+        if let Some(d) = screen.arc_distance(q, a, b)
+            && d <= tolerance
+            && best.is_none_or(|(b, best_e)| d < b || (d == b && e < best_e))
+        {
+            best = Some((d, e));
+        }
+    }
+    best.map(|(_, e)| HitTarget::Edge(e))
+}
+
+//places sphere points on screen as the view's shaders do, in the cursor's logical points. the flat view draws everything once per period, so a point lands on its copy nearest the cursor
+struct Screen {
+    cursor: DVec2,
+    proj: ScreenProjection,
+}
+
+enum ScreenProjection {
+    Globe {
+        view_proj: DMat4,
+        eye_dir: DVec3,
+        horizon: f64, //a unit point is in front of the horizon iff its dot with eye_dir is at least this, as in the shaders
+        min: DVec2,
+        size: DVec2,
+    },
+    Flat {
+        proj: Projection,
+        params: ProjectionParams,
+        cursor_map: DVec2, //the map-plane point under the cursor, longitude unwrapped
+        px_per_unit: f64,
+    },
+}
+
+impl Screen {
+    fn new(cursor: Vec2, rect: Rect, viewport: &Viewport) -> Option<Self> {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
+        let proj = match viewport.view {
+            View::Globe => {
+                let camera = &viewport.globe;
+                let eye = camera.eye();
+                ScreenProjection::Globe {
+                    view_proj: camera.projection((rect.width() / rect.height()) as f64) * camera.view(),
+                    eye_dir: eye.normalize(),
+                    horizon: 1.0 / eye.length().max(1.001),
+                    min: rect.min.as_dvec2(),
+                    size: rect.size.as_dvec2(),
+                }
+            }
+            View::Flat(proj) => ScreenProjection::Flat {
+                proj,
+                params: viewport.flat.params,
+                cursor_map: cursor_map_point(cursor, rect, &viewport.flat)?,
+                px_per_unit: rect.height() as f64 / viewport.flat.height,
+            },
+        };
+        Some(Self {
+            cursor: cursor.as_dvec2(),
+            proj,
+        })
+    }
+
+    //where the unit point p draws, or None behind the globe
+    fn project(&self, p: DVec3) -> Option<DVec2> {
+        match self.proj {
+            ScreenProjection::Globe {
+                view_proj,
+                eye_dir,
+                horizon,
+                min,
+                size,
+            } => {
+                if p.dot(eye_dir) < horizon {
+                    return None;
+                }
+                let clip = view_proj * DVec4::new(p.x, p.y, p.z, 1.0);
+                if clip.w <= 0.0 {
+                    return None;
+                }
+                let ndc = DVec2::new(clip.x, clip.y) / clip.w;
+                Some(min + DVec2::new(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * size)
+            }
+            ScreenProjection::Flat {
+                proj,
+                params,
+                cursor_map,
+                px_per_unit,
+            } => {
+                let m = proj.unit_to_map(p, params);
+                let dx = m.x - cursor_map.x;
+                let dx = dx - TAU * (dx / TAU).round(); //the copy nearest the cursor
+                Some(self.cursor + DVec2::new(dx, cursor_map.y - m.y) * px_per_unit)
+            }
+        }
+    }
+
+    //the screen distance from the cursor to the arc a->b, given q, the arc's nearest point to the surface point under the cursor. the arc is taken as straight on screen around q, which holds within a pick tolerance
+    fn arc_distance(&self, q: DVec3, a: DVec3, b: DVec3) -> Option<f64> {
+        let at = self.project(q)?;
+        let to_cursor = self.cursor - at;
+        let point_distance = Some(to_cursor.length());
+        if q == a || q == b {
+            return point_distance; //past an end, the nearest point is the end itself
+        }
+        let Some(tangent) = a.cross(b).cross(q).try_normalize() else {
+            return point_distance;
+        };
+        let Some(dir) = self
+            .project((q + tangent * TANGENT_STEP_RAD).normalize())
+            .and_then(|ahead| (ahead - at).try_normalize())
+        else {
+            return point_distance;
+        };
+        Some(dir.perp_dot(to_cursor).abs())
+    }
+}
 
 //a viewport rectangle in logical points
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +291,17 @@ pub fn cursor_to_surface(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport) 
 //invert the orthographic map window: cursor -> map (lon, y) -> (lon, lat) -> unit vector
 //None above/below the map. longitude wraps, so any horizontal position is on the map
 fn cursor_to_map(cursor_in_rect: Vec2, rect: Rect, camera: &Camera2D, proj: Projection) -> Option<SphereHit> {
+    let m = cursor_map_point(cursor_in_rect, rect, camera)?;
+    if m.y.abs() > proj.y_limit(camera.params) {
+        return None;
+    }
+    Some(SphereHit {
+        point: lat_lon_to_unit(proj.y_to_lat(m.y, camera.params), m.x),
+    })
+}
+
+//the map-plane point (lon, y) under the cursor, on or off the map; None for an empty rect
+fn cursor_map_point(cursor_in_rect: Vec2, rect: Rect, camera: &Camera2D) -> Option<DVec2> {
     let width = rect.width() as f64;
     let height = rect.height() as f64;
     if width <= 0.0 || height <= 0.0 {
@@ -46,14 +312,10 @@ fn cursor_to_map(cursor_in_rect: Vec2, rect: Rect, camera: &Camera2D, proj: Proj
     let cy = (cursor_in_rect.y - rect.min.y) as f64; //0 == top
     let ndc_x = 2.0 * cx / width - 1.0; //[0, width] -> [-1, 1]
     let ndc_y = 1.0 - 2.0 * cy / height; //[0, height] -> [1, -1]
-    let lon = camera.center_lon + ndc_x * camera.height * aspect / 2.0;
-    let y = camera.center_y + ndc_y * camera.height / 2.0;
-    if y.abs() > proj.y_limit(camera.params) {
-        return None;
-    }
-    Some(SphereHit {
-        point: lat_lon_to_unit(proj.y_to_lat(y, camera.params), lon),
-    })
+    Some(DVec2::new(
+        camera.center_lon + ndc_x * camera.height * aspect / 2.0,
+        camera.center_y + ndc_y * camera.height / 2.0,
+    ))
 }
 
 //construct a ray from the cursor and intersect it with the sphere
@@ -117,8 +379,7 @@ pub fn pixel_radius_to_rad(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sphere::primitives::lat_lon_to_unit;
-    use crate::{Projection, ProjectionParams};
+    use crate::{Area, Edge, MapBuilder, Marker, MarkerStyle, Vertex, VertexId};
     use std::f64::consts::PI;
 
     fn rect_100() -> Rect {
@@ -270,5 +531,260 @@ mod tests {
             (r - vertical).abs() < 1e-6,
             "expected the vertical offset {vertical} to dominate, got {r}"
         );
+    }
+
+    const SIDE: f32 = 400.0;
+
+    fn rect_400() -> Rect {
+        Rect {
+            min: Vec2::new(10.0, 20.0), //off the origin, so a rect-relative slip shows
+            size: Vec2::new(SIDE, SIDE),
+        }
+    }
+
+    fn deg(lat: f64, lon: f64) -> DVec3 {
+        lat_lon_to_unit(lat.to_radians(), lon.to_radians())
+    }
+
+    fn style(radius_px: f32) -> MarkerStyle {
+        MarkerStyle { color: [1.0; 4], radius_px }
+    }
+
+    //the sphere cut in two along the equator: north is AreaId(0), south AreaId(1), and EdgeId(0) runs east from lon 0 to lon 120
+    fn hemispheres() -> Map {
+        let vertices = [(0.0, 0), (120.0, 1), (-120.0, 2)]
+            .map(|(lon, tag)| Vertex { pos: deg(0.0, lon), tag })
+            .to_vec();
+        let edge = |v0, v1| Edge {
+            v0: VertexId(v0),
+            v1: VertexId(v1),
+            tag: v0 as u64,
+        };
+        let north = vec![(EdgeId(0), false), (EdgeId(1), false), (EdgeId(2), false)];
+        let south = vec![(EdgeId(2), true), (EdgeId(1), true), (EdgeId(0), true)];
+        MapBuilder {
+            vertices,
+            edges: vec![edge(0, 1), edge(1, 2), edge(2, 0)],
+            areas: vec![Area { cycles: vec![north], tag: 0 }, Area { cycles: vec![south], tag: 1 }],
+        }
+        .build()
+    }
+
+    //where p draws in the viewport
+    fn screen_of(p: DVec3, viewport: &Viewport) -> Vec2 {
+        let rect = rect_400();
+        let screen = Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
+        screen.project(p).expect("in front of the globe").as_vec2()
+    }
+
+    fn pick_at(cursor: Vec2, viewport: &Viewport, map: &Map, mode: &MapMode, markers: &[&Markers]) -> Option<HitTarget> {
+        pick(cursor, rect_400(), viewport, map, mode, markers, PickOptions::default()).map(|hit| hit.target)
+    }
+
+    fn flat(center_lat: f64, center_lon: f64, height: f64, proj: Projection) -> Viewport {
+        let params = ProjectionParams::default();
+        Viewport::flat(
+            Camera2D {
+                center_lon,
+                center_y: proj.lat_to_y(center_lat, params),
+                height,
+                params,
+            },
+            proj,
+        )
+    }
+
+    //the CPU projection the pick measures with is the inverse of the cursor inversion, in every view, across the flat seam too
+    #[test]
+    fn the_screen_projection_inverts_cursor_to_surface() {
+        let viewports = [
+            Viewport::globe(Camera {
+                yaw: 0.4,
+                pitch: -0.3,
+                ..Camera::default()
+            }),
+            flat(0.2, PI - 0.1, 1.5, Projection::Equirectangular),
+            flat(0.6, -2.0, 0.8, Projection::Mercator),
+        ];
+        for viewport in &viewports {
+            let (lat, lon) = viewport.center_lat_lon();
+            for (dlat, dlon) in [(0.0, 0.0), (0.2, 0.3), (-0.25, -0.4), (0.1, 0.5)] {
+                let p = lat_lon_to_unit(lat + dlat, lon + dlon);
+                let at = screen_of(p, viewport);
+                let back = cursor_to_surface(at, rect_400(), viewport).expect("on the surface").point;
+                assert!(spherical_distance(back, p) < 1e-5, "{:?}: {p:?} came back as {back:?}", viewport.view);
+            }
+        }
+    }
+
+    #[test]
+    fn markers_hit_within_their_pixel_radius_and_the_margin() {
+        let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
+        let mut set = Markers::new();
+        let pos = deg(10.0, 10.0);
+        let id = set.add(Marker::new(pos, style(6.0)));
+        let at = screen_of(pos, &view);
+        let reach = 6.0 + PickOptions::default().marker_margin_px;
+        let hit = pick_at(at + Vec2::new(reach - 0.5, 0.0), &view, &map, &mode, &[&set]);
+        assert_eq!(hit, Some(HitTarget::Marker { set: 0, id }));
+        let miss = pick_at(at + Vec2::new(reach + 0.5, 0.0), &view, &map, &mode, &[&set]);
+        assert_eq!(miss, Some(HitTarget::Area(AreaId(0))), "past the disc the pick falls through to the area");
+        let full = pick(at, rect_400(), &view, &map, &mode, &[&set], PickOptions::default()).unwrap();
+        assert!(spherical_distance(full.point.unwrap(), pos) < 1e-6, "the hit carries the surface point");
+    }
+
+    //overlapping markers resolve by the draw order: a later set over an earlier one, then z, then the order of addition; skipped markers let the pick fall through
+    #[test]
+    fn the_topmost_drawn_marker_wins() {
+        let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
+        let pos = deg(10.0, 10.0);
+        let at = screen_of(pos, &view);
+        let mut lower = Markers::new();
+        let raised = lower.add(Marker {
+            z: 1,
+            ..Marker::new(pos, style(6.0))
+        });
+        let first = lower.add(Marker::new(pos, style(6.0)));
+        let later = lower.add(Marker::new(pos, style(6.0)));
+        let mut upper = Markers::new();
+        let sunk = upper.add(Marker {
+            z: -5,
+            ..Marker::new(pos, style(6.0))
+        });
+        assert_eq!(pick_at(at, &view, &map, &mode, &[&lower]), Some(HitTarget::Marker { set: 0, id: raised }));
+        assert_eq!(
+            pick_at(at, &view, &map, &mode, &[&lower, &upper]),
+            Some(HitTarget::Marker { set: 1, id: sunk })
+        );
+        lower.set_z(raised, 0);
+        assert_eq!(pick_at(at, &view, &map, &mode, &[&lower]), Some(HitTarget::Marker { set: 0, id: later }));
+        upper.set_pickable(sunk, false);
+        lower.set_pickable(later, false);
+        assert_eq!(
+            pick_at(at, &view, &map, &mode, &[&lower, &upper]),
+            Some(HitTarget::Marker { set: 0, id: first })
+        );
+        for id in [raised, first] {
+            lower.set_style(
+                id,
+                MarkerStyle {
+                    color: [1.0, 1.0, 1.0, 0.0],
+                    radius_px: 6.0,
+                },
+            );
+        }
+        assert_eq!(
+            pick_at(at, &view, &map, &mode, &[&lower, &upper]),
+            Some(HitTarget::Area(AreaId(0))),
+            "a transparent marker is not drawn"
+        );
+    }
+
+    #[test]
+    fn a_marker_behind_the_globe_is_not_hit() {
+        let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
+        let mut set = Markers::new();
+        let front = deg(10.0, 10.0);
+        set.add(Marker::new(-front, style(6.0))); //straight behind front, on the line of sight
+        assert_eq!(
+            pick_at(screen_of(front, &view), &view, &map, &mode, &[&set]),
+            Some(HitTarget::Area(AreaId(0)))
+        );
+    }
+
+    #[test]
+    fn edges_hit_within_the_pixel_tolerance_unless_hidden() {
+        let (map, view) = (hemispheres(), Viewport::globe(Camera::default()));
+        let mut mode = MapMode::new();
+        let on_edge = screen_of(deg(0.0, 20.0), &view);
+        let tolerance = PickOptions::default().line_tolerance_px;
+        let north = |px: f32| on_edge - Vec2::new(0.0, px);
+        assert_eq!(pick_at(north(tolerance - 0.5), &view, &map, &mode, &[]), Some(HitTarget::Edge(EdgeId(0))));
+        assert_eq!(pick_at(north(tolerance + 0.5), &view, &map, &mode, &[]), Some(HitTarget::Area(AreaId(0))));
+        assert_eq!(
+            pick_at(on_edge + Vec2::new(0.0, tolerance + 0.5), &view, &map, &mode, &[]),
+            Some(HitTarget::Area(AreaId(1)))
+        );
+        let areas_only = PickOptions {
+            edges: false,
+            ..PickOptions::default()
+        };
+        let hit = pick(north(1.0), rect_400(), &view, &map, &mode, &[], areas_only).map(|hit| hit.target);
+        assert_eq!(hit, Some(HitTarget::Area(AreaId(0))));
+        for class in crate::BorderClass::ALL {
+            mode.set_border_style(class, None);
+        }
+        assert_eq!(
+            pick_at(north(1.0), &view, &map, &mode, &[]),
+            Some(HitTarget::Area(AreaId(0))),
+            "a hidden edge is not hit"
+        );
+        mode.set_edge_style(EdgeId(0), Some(crate::LineStyle::solid([1.0; 4], 2.0)));
+        assert_eq!(
+            pick_at(north(1.0), &view, &map, &mode, &[]),
+            Some(HitTarget::Edge(EdgeId(0))),
+            "its own style shows it"
+        );
+    }
+
+    #[test]
+    fn a_path_wins_over_an_edge_under_it() {
+        let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
+        let mut set = Markers::new();
+        let route = set.add_path(
+            vec![deg(0.0, 10.0), deg(0.0, 30.0), deg(5.0, 40.0)],
+            crate::LineStyle::solid([1.0; 4], 2.0),
+        );
+        let at = screen_of(deg(0.0, 20.0), &view);
+        assert_eq!(pick_at(at, &view, &map, &mode, &[&set]), Some(HitTarget::Path { set: 0, id: route }));
+        assert_eq!(
+            pick_at(screen_of(deg(4.0, 38.0), &view), &view, &map, &mode, &[&set]),
+            Some(HitTarget::Path { set: 0, id: route }),
+            "its second leg"
+        );
+        set.set_path_style(route, crate::LineStyle::solid([1.0, 1.0, 1.0, 0.0], 2.0));
+        assert_eq!(
+            pick_at(at, &view, &map, &mode, &[&set]),
+            Some(HitTarget::Edge(EdgeId(0))),
+            "a transparent path is not drawn"
+        );
+    }
+
+    //the flat view draws each marker once per period, so one stored just east of the seam is hit there with the antimeridian mid-window
+    #[test]
+    fn flat_picks_wrap_across_the_seam() {
+        let (map, mode) = (hemispheres(), MapMode::new());
+        let view = flat(0.0, PI, 1.0, Projection::Equirectangular);
+        let mut set = Markers::new();
+        let id = set.add(Marker::new(lat_lon_to_unit(0.1, -PI + 0.05), style(4.0)));
+        let px_per_rad = SIDE / 1.0;
+        let centre = rect_400().min + rect_400().size * 0.5;
+        let at = centre + Vec2::new(0.05 * px_per_rad, -0.1 * px_per_rad);
+        assert_eq!(pick_at(at, &view, &map, &mode, &[&set]), Some(HitTarget::Marker { set: 0, id }));
+    }
+
+    //the tolerance holds on screen whatever the projection's distortion: at 80° north on an equirectangular map a pixel east spans a sixth of the arc a pixel north does
+    #[test]
+    fn the_line_tolerance_is_in_screen_pixels_under_distortion() {
+        let vertices = vec![Vertex { pos: deg(70.0, 0.0), tag: 0 }, Vertex { pos: deg(85.0, 0.0), tag: 1 }];
+        let map = MapBuilder {
+            vertices,
+            edges: vec![Edge {
+                v0: VertexId(0),
+                v1: VertexId(1),
+                tag: 0,
+            }],
+            areas: vec![],
+        }
+        .build();
+        let mode = MapMode::new();
+        let view = flat(80f64.to_radians(), 0.0, 0.2, Projection::Equirectangular);
+        let on_edge = screen_of(deg(80.0, 0.0), &view);
+        let tolerance = PickOptions::default().line_tolerance_px;
+        assert_eq!(
+            pick_at(on_edge + Vec2::new(tolerance - 0.5, 0.0), &view, &map, &mode, &[]),
+            Some(HitTarget::Edge(EdgeId(0)))
+        );
+        assert_eq!(pick_at(on_edge + Vec2::new(tolerance + 0.5, 0.0), &view, &map, &mode, &[]), None);
     }
 }
