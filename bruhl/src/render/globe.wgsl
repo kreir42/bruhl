@@ -5,7 +5,7 @@ struct Uniforms {
     eye: vec3<f32>,  //camera world position
     center_lon: f32, //flat mode: the 2D camera's center longitude, so the map quad follows the wrapped pan
     proj_param: f32, //flat mode: projection tunable (see projection.wgsl flat_half_height)
-    base_color: vec4<f32>, //the unlit globe/map surface colour (rgb; a unused), set via Bruhl::set_background_color
+    base_color: vec4<f32>, //the unlit globe/map surface colour (rgb; a unused), set via MapMode::set_background_color
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
