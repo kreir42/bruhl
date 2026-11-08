@@ -11,8 +11,8 @@ use crate::{
     ui::MenuAction,
 };
 use bruhl::{
-    BackgroundFrame, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT, Projection,
-    View, geo::unit_to_lat_lon, mercator_max_lat,
+    AreaId, BackgroundFrame, BorderClass, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, OverlayArc, OverlayPoint, Overlays,
+    PITCH_LIMIT, Projection, View, geo::unit_to_lat_lon, mercator_max_lat,
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -23,6 +23,7 @@ struct MapRenderer {
     core: Bruhl,
     mode: MapMode,
     view: MapView,
+    tinted: Option<AreaId>, //the area the mode currently tints for the Label tool, so a new pick can clear it
 }
 
 const BACKGROUND_ID: u32 = 0; //the single reference-image slot in the Bruhl pool this editor uses
@@ -43,7 +44,7 @@ impl CallbackTrait for BruhlShim {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(MapRenderer { core, mode, view }) = callback_resources.get_mut::<MapRenderer>() {
+        if let Some(MapRenderer { core, mode, view, .. }) = callback_resources.get_mut::<MapRenderer>() {
             core.prepare(device, queue);
             view.prepare(
                 core,
@@ -145,8 +146,15 @@ impl GlobeTilerApp {
         let core = Bruhl::new(&wgpu.device, wgpu.target_format);
         let view = MapView::new(&wgpu.device, &core);
         let mut mode = MapMode::new();
-        mode.set_arc_style(EDGE_STYLE);
-        renderer.callback_resources.insert(MapRenderer { core, mode, view });
+        for class in BorderClass::ALL {
+            mode.set_border_style(class, Some(EDGE_STYLE)); //the editor draws every edge alike, whatever it separates
+        }
+        renderer.callback_resources.insert(MapRenderer {
+            core,
+            mode,
+            view,
+            tinted: None,
+        });
         let max_texture_size = wgpu.device.limits().max_texture_dimension_2d;
         drop(renderer);
         Self {
@@ -697,17 +705,29 @@ impl eframe::App for GlobeTilerApp {
             };
             //push the retained draw state into the renderer, then queue the callback carrying only this frame's ephemeral overlays
             let mut renderer = self.render_state.renderer.write();
-            if let Some(MapRenderer { core, mode, view }) = renderer.callback_resources.get_mut::<MapRenderer>() {
-                //an edit (or a load) bakes a map with a new id
+            if let Some(MapRenderer { core, mode, view, tinted }) = renderer.callback_resources.get_mut::<MapRenderer>() {
+                //an edit (or a load) bakes a map with a new id, renumbering its dense ids
                 if core.map().id() != self.editor.map().id() {
                     core.set_map(self.editor.map());
                     core.set_points(self.editor.points().to_vec());
+                    mode.set_point_colors(self.editor.point_colors());
+                    mode.set_area_colors(&[]);
+                    *tinted = None;
                 }
+                //the Label tool's pick: clear the previous tint, then tint the current one. both writes are no-ops when nothing changed
+                let want = self.editor.tinted_area();
+                if let Some(old) = *tinted
+                    && want.is_none_or(|(area, _)| area != old)
+                {
+                    mode.set_area_color(old, [0.0; 4]);
+                }
+                if let Some((area, color)) = want {
+                    mode.set_area_color(area, color);
+                }
+                *tinted = want.map(|(area, _)| area);
                 core.set_epsilon(self.editor.graph.epsilon());
                 view.set_viewport(self.viewport);
                 view.set_pixels_per_point(ppp);
-                mode.set_point_overrides(self.editor.point_overrides()); //idempotent; only re-resolves colours when they actually change
-                mode.set_face_overrides(self.editor.face_overrides()); //idempotent; the default face colour stays transparent
                 mode.set_graticule(self.show_graticule.then_some(GRATICULE_STYLE));
                 //one reference image slot: upload it if present and point the mode at it, else clear both
                 match background {

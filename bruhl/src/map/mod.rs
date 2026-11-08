@@ -67,6 +67,34 @@ pub struct EdgeSides {
     pub right: Option<AreaId>,
 }
 
+//what an edge separates, given a grouping of the areas (e.g. owner or country, one group standing for water)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BorderClass {
+    BetweenGroups, //two areas in different groups, e.g. a country border
+    WithinGroup,   //two areas in the same group, e.g. a province border
+    OneSided, //the same area on both sides (a spur, a dangling chain) or no area on a side (the edge of a map that leaves part of the sphere uncovered)
+}
+
+impl BorderClass {
+    pub const ALL: [BorderClass; 3] = [BorderClass::BetweenGroups, BorderClass::WithinGroup, BorderClass::OneSided];
+}
+
+impl EdgeSides {
+    //this edge's class when each area belongs to group(area)
+    pub fn class(self, group: impl Fn(AreaId) -> u32) -> BorderClass {
+        match (self.left, self.right) {
+            (Some(a), Some(b)) if a != b => {
+                if group(a) == group(b) {
+                    BorderClass::WithinGroup
+                } else {
+                    BorderClass::BetweenGroups
+                }
+            }
+            _ => BorderClass::OneSided,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Border {
     edges: Vec<EdgeId>,

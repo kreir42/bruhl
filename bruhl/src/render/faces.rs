@@ -3,7 +3,7 @@ use crate::{
     render::{buffer::GrowableBuffer, globe::LIMB_VERTEX_COUNT, renderer::CameraFrame},
 };
 use bytemuck::{Pod, Zeroable};
-use std::f64::consts::PI;
+use std::{f64::consts::PI, ops::Range};
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("faces.wgsl")); //shared projection math prepended to this pass's own source
 
@@ -11,22 +11,11 @@ pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), 
 const GLOBE_FULL: u32 = 1; //cap too large (or whole-sphere face): use the full silhouette disk on the globe
 const FLAT_FULL: u32 = 2; //face wraps the antimeridian / a pole (or is whole-sphere): use the full map quad on the flat view
 const CAP_FULL_RADIUS: f64 = 1.4; //cap angular radius beyond which the globe proxy falls back to the full silhouette disk
+const RUN_GAP: u32 = 32; //transparent areas one draw may span to join two runs of visible ones: each spanned area costs a proxy collapsed in the vertex shader, each separate run a draw call
 
-//per-face render metadata narrowed from the map, view-independent. the faces pass turns the non-transparent ones into instances. cycle_start/count index bake_faces's flat cycles list
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FaceMeta {
-    pub tag: u64,
-    pub cap_center: [f32; 3], //unit cap centre (globe proxy)
-    pub cap_radius: f32,      //cap angular radius, radians
-    pub bbox: [f32; 4],       //lon_min, lon_max, lat_min, lat_max (flat proxy)
-    pub cycle_start: u32,
-    pub cycle_count: u32,
-    pub flags: u32,
-}
-
-//narrow every area's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + filament flag), the (start, count) per cycle into them, and one FaceMeta per area (proxy bounds + cycle range). view-independent: membership runs on unit-sphere points in both views, so this is keyed only on the map. each MapView resolves each face's colour and skips the transparent ones before drawing
+//narrow every area's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + filament flag), the (start, count) per cycle into them, and one FaceInstance per area, in AreaId order (proxy bounds + cycle range). view- and mode-independent: membership runs on unit-sphere points in both views and the colour comes from each view's own buffer, so this is keyed only on the map
 //each vertex's .w marks whether the directed edge leaving it is a filament edge (its reverse is also in the cycle: a spur woven into a real ring, or the bridge joining a hole to its outer ring). pip excludes those from its exterior-reference search, and the flag spares the shader an O(count) reverse-scan per edge per fragment, every frame
-pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceMeta>) {
+pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceInstance>) {
     let (ring_points, ring_filament, ring_spans) = map.ring_buffers();
     let points = ring_points
         .iter()
@@ -34,11 +23,8 @@ pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceMe
         .map(|(p, &filament)| [p.x as f32, p.y as f32, p.z as f32, if filament { 1.0 } else { 0.0 }])
         .collect();
     let cycles = ring_spans.iter().map(|span| [span.start, span.end - span.start]).collect();
-    let meta = map
-        .areas()
-        .iter()
-        .enumerate()
-        .map(|(a, area)| {
+    let instances = (0..map.areas().len())
+        .map(|a| {
             let b = map.area_bounds(crate::map::AreaId(a as u32));
             let mut flags = 0;
             if b.outer {
@@ -51,18 +37,18 @@ pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceMe
                 flags |= FLAT_FULL; //spans over half the globe in longitude (antimeridian/pole face): fill the whole map width/height
             }
             let span = map.area_ring_span(a);
-            FaceMeta {
-                tag: area.tag,
-                cap_center: b.cap_center.as_vec3().to_array(),
-                cap_radius: b.cap_radius as f32,
+            let c = b.cap_center.as_vec3();
+            FaceInstance {
+                cap: [c.x, c.y, c.z, b.cap_radius as f32],
                 bbox: [b.lon_min, b.lon_max, b.lat_min, b.lat_max].map(|v| v as f32),
                 cycle_start: span.start,
                 cycle_count: span.end - span.start,
                 flags,
+                _pad: 0,
             }
         })
         .collect();
-    (points, cycles, meta)
+    (points, cycles, instances)
 }
 
 #[repr(C)]
@@ -75,17 +61,19 @@ struct Uniforms {
     params: [f32; 4],      //.0 = flat-mode projection tunable (see projection.wgsl flat_half_height); .1-.3 padding
 }
 
-//one drawn face: its proxy bounds + colour + range into the shared cycles buffer. matches the instance attributes in faces.wgsl
+//one area's proxy bounds + range into the shared cycles buffer, at instance index = its AreaId. its colour arrives from the view's colour buffer at the same instance index. matches the instance attributes in faces.wgsl
 #[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub(crate) struct FaceInstance {
-    pub cap: [f32; 4],   //.012 = cap centre (unit vector), .3 = cap angular radius (globe proxy)
-    pub bbox: [f32; 4],  //lon_min, lon_max, lat_min, lat_max (flat proxy)
-    pub color: [f32; 4], //resolved RGBA
-    pub meta: [u32; 4],  //.0 = first cycle index, .1 = cycle count, .2 = flags, .3 = padding
+    pub cap: [f32; 4],  //.012 = cap centre (unit vector), .3 = cap angular radius (globe proxy)
+    pub bbox: [f32; 4], //lon_min, lon_max, lat_min, lat_max (flat proxy)
+    pub cycle_start: u32,
+    pub cycle_count: u32,
+    pub flags: u32,
+    _pad: u32,
 }
 
-//shared GPU program for the faces pass: the pipeline and the baked boundary geometry
+//shared GPU program for the faces pass: the pipeline, the baked boundary geometry and one instance per area
 pub(crate) struct FacesProgram {
     pipeline: wgpu::RenderPipeline,
     uniform_bgl: wgpu::BindGroupLayout,  //group 0: per-view camera uniform
@@ -93,6 +81,8 @@ pub(crate) struct FacesProgram {
     points_buffer: GrowableBuffer,       //all baked boundary vertices; edits-only, sized to an exact fit
     cycles_buffer: GrowableBuffer,       //all baked boundary cycles; edits-only, sized to an exact fit
     storage_bind_group: wgpu::BindGroup, //group 1, rebuilt when upload_geometry reallocates a storage buffer
+    instance_buffer: GrowableBuffer,     //one FaceInstance per area, in AreaId order; edits-only, sized to an exact fit
+    instance_count: u32,
 }
 
 //rebuild the shared group-1 bind group from the current storage buffers. called at construction and whenever upload_geometry may have reallocated a storage buffer (an overflow swaps the wgpu::Buffer, invalidating the old bind group)
@@ -180,11 +170,19 @@ impl FacesProgram {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<FaceInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Uint32x4],
-                }],
+                buffers: &[
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<FaceInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Uint32x4],
+                    },
+                    //the view's per-area colour, read at the same instance index
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<[f32; 4]>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![3 => Float32x4],
+                    },
+                ],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -218,23 +216,34 @@ impl FacesProgram {
             points_buffer,
             cycles_buffer,
             storage_bind_group,
+            instance_buffer: GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "faces.instances"),
+            instance_count: 0,
         }
     }
 
-    //replace the baked face geometry
-    pub(crate) fn upload_geometry(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, points: &[[f32; 4]], cycles: &[[u32; 2]]) {
+    //replace the baked face geometry and the per-area instances
+    pub(crate) fn upload_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        points: &[[f32; 4]],
+        cycles: &[[u32; 2]],
+        instances: &[FaceInstance],
+    ) {
         self.points_buffer.upload(device, queue, points);
         self.cycles_buffer.upload(device, queue, cycles);
         self.storage_bind_group = make_storage_bind_group(device, &self.storage_bgl, &self.points_buffer, &self.cycles_buffer);
+        self.instance_count = self.instance_buffer.upload(device, queue, instances);
     }
 }
 
-//one view's faces-pass state: its camera uniform + group-0 bind group, plus its own per-face instance list. the instances are colour-dependent (so they vary by MapMode), but the boundary storage they index lives shared in the FacesProgram
+//one view's faces-pass state: its camera uniform + group-0 bind group, plus one colour per area under the view's MapMode and the runs of areas worth drawing. the instances and the boundary storage they index live shared in the FacesProgram
 pub(crate) struct FacesLayer {
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
-    instance_buffer: GrowableBuffer, //one per drawn face; rebuilt on a map/colour change, sized to an exact fit
-    instance_count: u32,
+    color_buffer: GrowableBuffer, //one RGBA per area, in AreaId order; replaced on a map or mode change, patched per changed range otherwise
+    visible: Vec<bool>,           //per AreaId, whether its colour has any alpha
+    runs: Vec<Range<u32>>,        //the instance ranges drawn: visible_runs(visible), rebuilt only when an area turns visible or transparent
 }
 
 impl FacesLayer {
@@ -253,18 +262,34 @@ impl FacesLayer {
                 resource: uniform_buffer.as_entire_binding(),
             }],
         });
-        let instance_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "faces.instances");
+        let color_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "faces.colors");
         Self {
             uniform_buffer,
             uniform_bind_group,
-            instance_buffer,
-            instance_count: 0,
+            color_buffer,
+            visible: Vec::new(),
+            runs: Vec::new(),
         }
     }
 
-    //replace this view's instance list (one per non-transparent face under the active MapMode). rebuilt only on a map/colour change
-    pub(crate) fn upload_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[FaceInstance]) {
-        self.instance_count = self.instance_buffer.upload(device, queue, instances);
+    //replace every area's colour, sized to the map
+    pub(crate) fn upload_colors(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, colors: &[[f32; 4]]) {
+        self.color_buffer.upload(device, queue, colors);
+        self.visible = colors.iter().map(|c| c[3] > 0.0).collect();
+        self.runs = visible_runs(&self.visible);
+    }
+
+    //overwrite the colours of the areas from start on
+    pub(crate) fn write_colors(&mut self, queue: &wgpu::Queue, start: usize, colors: &[[f32; 4]]) {
+        self.color_buffer.write(queue, start, colors);
+        let mut flipped = false;
+        for (seen, c) in self.visible[start..start + colors.len()].iter_mut().zip(colors) {
+            flipped |= *seen != (c[3] > 0.0);
+            *seen = c[3] > 0.0;
+        }
+        if flipped {
+            self.runs = visible_runs(&self.visible);
+        }
     }
 
     //write the per-frame camera uniform. reference_offset is the exterior-reference nudge off a boundary edge (graph.probe_offset(), epsilon/4), matching CPU picking
@@ -279,16 +304,35 @@ impl FacesLayer {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
+    //one draw per run of visible areas; instance index = AreaId throughout, so both vertex buffers are read at the area's own slot. the MapView draws only when its colours were sized for the map the program baked
     pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &FacesProgram) {
-        if self.instance_count == 0 {
+        if self.runs.is_empty() {
             return;
         }
         render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
         render_pass.set_bind_group(1, &program.storage_bind_group, &[]);
-        render_pass.set_vertex_buffer(0, self.instance_buffer.buffer().slice(..));
-        render_pass.draw(0..LIMB_VERTEX_COUNT, 0..self.instance_count);
+        render_pass.set_vertex_buffer(0, program.instance_buffer.buffer().slice(..));
+        render_pass.set_vertex_buffer(1, self.color_buffer.buffer().slice(..));
+        for run in &self.runs {
+            let run = run.start.min(program.instance_count)..run.end.min(program.instance_count);
+            if !run.is_empty() {
+                render_pass.draw(0..LIMB_VERTEX_COUNT, run);
+            }
+        }
     }
+}
+
+//the instance ranges covering every visible area, joining two runs across at most RUN_GAP transparent ones
+fn visible_runs(visible: &[bool]) -> Vec<Range<u32>> {
+    let mut runs: Vec<Range<u32>> = Vec::new();
+    for a in (0..visible.len() as u32).filter(|&a| visible[a as usize]) {
+        match runs.last_mut() {
+            Some(run) if a - run.end <= RUN_GAP => run.end = a + 1,
+            _ => runs.push(a..a + 1),
+        }
+    }
+    runs
 }
 
 #[cfg(test)]
@@ -329,6 +373,18 @@ mod tests {
     }
 
     #[test]
+    fn visible_runs_join_across_short_transparent_gaps() {
+        let gap = RUN_GAP as usize;
+        let mut visible = vec![false; 4 * gap];
+        assert!(visible_runs(&visible).is_empty(), "nothing visible, nothing drawn");
+        visible[1] = true;
+        visible[2] = true;
+        visible[3 + gap] = true; //exactly RUN_GAP transparent areas after the first run
+        visible[5 + 2 * gap] = true; //one more than that
+        assert_eq!(visible_runs(&visible), vec![1..4 + RUN_GAP, 5 + 2 * RUN_GAP..6 + 2 * RUN_GAP]);
+    }
+
+    #[test]
     fn expands_each_area_into_one_ring() {
         let a = lat_lon_to_unit(0.1, -0.1); //NW
         let b = lat_lon_to_unit(0.1, 0.1); //NE
@@ -345,7 +401,7 @@ mod tests {
         );
         let (points, cycles, meta) = bake_faces(&m);
         assert_eq!(meta.len(), 2, "two areas, two instances");
-        let m1 = meta.iter().find(|m| m.tag == 1).expect("area 1 baked");
+        let m1 = meta[0];
         assert_eq!(m1.cycle_count, 1, "triangle abc has one boundary cycle");
         let rng = cycles[m1.cycle_start as usize];
         assert_eq!(rng, [0, 3], "one cycle of three vertices starting at index 0");
@@ -358,10 +414,10 @@ mod tests {
             assert!((*g - want).length() < 1e-6, "ring vertex {g:?} != {want:?}");
         }
         //the two triangles bake into disjoint cycle ranges
-        let m2 = meta.iter().find(|m| m.tag == 2).expect("area 2 baked");
+        let m2 = meta[1];
         assert_ne!(m1.cycle_start, m2.cycle_start, "the two faces own distinct cycle ranges");
         //the cap centre points outward toward the faces' shared region near (lat 0, lon 0) ~ +X
-        assert!(DVec3::new(m1.cap_center[0] as f64, m1.cap_center[1] as f64, m1.cap_center[2] as f64).dot(DVec3::X) > 0.9);
+        assert!(DVec3::new(m1.cap[0] as f64, m1.cap[1] as f64, m1.cap[2] as f64).dot(DVec3::X) > 0.9);
         assert_eq!(m1.flags, 0, "a small face needs neither full-disk nor full-map fallback");
     }
 
@@ -418,8 +474,8 @@ mod tests {
         );
         let (_pts, _cyc, meta) = bake_faces(&m);
         //exactly the outer face (whichever orientation it is) reaches its own antipode, so only it falls back to the full-screen proxies
-        let full: Vec<u64> = meta.iter().filter(|m| m.flags & (GLOBE_FULL | FLAT_FULL) != 0).map(|m| m.tag).collect();
-        assert_eq!(full.len(), 1, "exactly one face is the outer one");
+        let full = meta.iter().filter(|m| m.flags & (GLOBE_FULL | FLAT_FULL) != 0).count();
+        assert_eq!(full, 1, "exactly one face is the outer one");
     }
 
     //an area with no boundary is inside everywhere, so it fills both views

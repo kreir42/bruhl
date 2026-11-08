@@ -7,6 +7,7 @@ pub mod globe;
 pub(crate) mod graticule;
 pub mod lines;
 pub(crate) mod renderer;
+pub(crate) mod tracked;
 pub mod vertices;
 pub mod viewport;
 
@@ -17,10 +18,6 @@ pub use lines::{Dash, LineStyle, OverlayArc};
 pub use renderer::{Bruhl, MapMode, MapView, Overlays};
 pub use vertices::{OverlayPoint, Point};
 pub use viewport::Viewport;
-
-const PLACEHOLDER_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.0]; //placeholder written into tessellated geometry; each MapView overwrites it before upload, so it never reaches the GPU
-
-pub(crate) type ColorSpan = (u64, usize, usize); //(feature tag, start, len) into a tessellated instance list, so a MapView can restyle one feature's range without re-tessellating
 
 //internal to Bruhl/MapView; not part of the public surface
 pub(crate) use background::{BackgroundLayer, BackgroundProgram};

@@ -3,10 +3,9 @@ use crate::{
     scene::project,
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
-use bruhl::{Map, Point, geo::antipodal};
+use bruhl::{AreaId, Map, Point, geo::antipodal};
 use glam::DVec3;
 use slotmap::{Key, KeyData};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 const FACE_HIGHLIGHT_COLOR: [f32; 4] = [1.0, 0.9, 0.45, 0.28]; //translucent tint the Label tool paints over the picked face
@@ -59,14 +58,14 @@ struct MoveDrag {
 pub struct Editor {
     pub graph: Graph,
     pub tool: Tool,
-    pub always_cascade: bool,                //remove tool option: if true, never bridge a degree-2 vertex, always cascade
-    pub selected_face: Option<FaceId>,       //label tool: the face the user last picked
-    add_prev: Option<VertexId>,              //add tool's previous vertex: None = first-placement, Some = chaining
-    move_drag: Option<MoveDrag>,             //move tool: Some only while a vertex drag is in progress
-    geometry_dirty: bool,                    //set whenever the geometry changed; drained by sync into the baked map
+    pub always_cascade: bool,            //remove tool option: if true, never bridge a degree-2 vertex, always cascade
+    pub selected_face: Option<FaceId>,   //label tool: the face the user last picked
+    add_prev: Option<VertexId>,          //add tool's previous vertex: None = first-placement, Some = chaining
+    move_drag: Option<MoveDrag>,         //move tool: Some only while a vertex drag is in progress
+    geometry_dirty: bool,                //set whenever the geometry changed; drained by sync into the baked map
     map: Arc<Map>, //bruhl's baked runtime model, re-projected from the graph after every edit; cursor picking queries it. Arc so the editor and the resident Bruhl share one copy
     points: Vec<Point>, //the vertex sprites, re-derived with the map; pushed to Bruhl::set_points when the map changes
-    point_overrides: HashMap<u64, [f32; 4]>, //per-tag vertex colours (derived vertices), re-derived with the map; pushed to MapMode::set_point_overrides
+    point_colors: Vec<Option<[f32; 4]>>, //per bruhl VertexId (derived vertices' colour), re-derived with the map; pushed to MapMode::set_point_colors
 }
 
 impl Default for Editor {
@@ -102,7 +101,7 @@ impl Editor {
             geometry_dirty: true,
             map: Arc::new(Map::default()),
             points: Vec::new(),
-            point_overrides: HashMap::new(),
+            point_colors: Vec::new(),
         };
         ed.sync();
         ed
@@ -120,7 +119,7 @@ impl Editor {
         let projected = project(&self.graph);
         self.map = Arc::new(projected.map);
         self.points = projected.points;
-        self.point_overrides = projected.point_overrides;
+        self.point_colors = projected.point_colors;
     }
 
     //the baked runtime map, cloned cheaply for the per-frame render callback
@@ -133,9 +132,9 @@ impl Editor {
         &self.points
     }
 
-    //per-tag vertex colour overrides for the current map; pushed to the MapMode alongside the map
-    pub fn point_overrides(&self) -> HashMap<u64, [f32; 4]> {
-        self.point_overrides.clone()
+    //per-VertexId sprite colours for the current map, None taking the MapMode's default; pushed to the MapMode alongside the map
+    pub fn point_colors(&self) -> &[Option<[f32; 4]>] {
+        &self.point_colors
     }
 
     //resolve what the cursor at point snaps to, vertex > edge > empty, querying the baked map and mapping its ids back to graph ids through their tags. the snap *policy* (priority, the move-tool exclusions below) is the editor's; the geometry is bruhl's
@@ -199,11 +198,10 @@ impl Editor {
             .map(|area| FaceId::from(KeyData::from_ffi(self.map.area_tag(area))));
     }
 
-    //per-tag face colour overrides pushed to the MapMode: the picked face tinted, every other area left at the MapMode's transparent default. empty with no pick (a stale tag simply matches no baked face)
-    pub fn face_overrides(&self) -> HashMap<u64, [f32; 4]> {
-        self.selected_face
-            .map(|f| HashMap::from([(f.data().as_ffi(), FACE_HIGHLIGHT_COLOR)]))
-            .unwrap_or_default()
+    //the area of the current map the Label tool tints, and its tint; None with no pick. every other area stays at the MapMode's transparent default
+    pub fn tinted_area(&self) -> Option<(AreaId, [f32; 4])> {
+        let area = self.map.area_by_tag(self.selected_face?.data().as_ffi())?;
+        Some((area, FACE_HIGHLIGHT_COLOR))
     }
 
     //the selected face's label name, or None when no face is selected or the selected face is unlabeled
@@ -1543,8 +1541,15 @@ mod tests {
         ed.on_click(snap_at(&ed, c));
         ed.on_click(snap_at(&ed, a)); //close the triangle, yielding an interior face
         ed.set_tool(Tool::Label);
-        ed.on_click(SnapTarget::Empty(lat_lon_to_unit(0.1, 0.05))); //pick the interior face
+        let inside = lat_lon_to_unit(0.1, 0.05);
+        ed.on_click(SnapTarget::Empty(inside)); //pick the interior face
         assert!(ed.selected_face.is_some());
+        let (tinted, _) = ed.tinted_area().expect("the pick is tinted");
+        assert_eq!(
+            Some(tinted),
+            ed.map().area_at(inside, ed.graph.probe_offset()),
+            "the tint lands on the picked area's AreaId"
+        );
         assert_eq!(ed.selected_face_label(), None, "a fresh face is unlabeled");
         ed.set_selected_face_label("France");
         assert_eq!(ed.selected_face_label(), Some("France"));

@@ -1,11 +1,12 @@
 use crate::{
-    map::Map,
+    map::{AreaId, BorderClass, EdgeId, Map, VertexId},
     render::{
-        BackgroundFrame, BackgroundLayer, BackgroundProgram, ColorSpan, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer, LineProgram,
-        LineStyle, OverlayArc, OverlayPoint, Point, ProjectionParams, VertexLayer, VertexProgram, View, Viewport, default_light_dir,
-        faces::{FaceInstance, FaceMeta, bake_faces},
+        BackgroundFrame, BackgroundLayer, BackgroundProgram, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer, LineProgram, LineStyle,
+        OverlayArc, OverlayPoint, Point, ProjectionParams, VertexLayer, VertexProgram, View, Viewport, default_light_dir,
+        faces::bake_faces,
         graticule::graticule_lines,
-        lines::{EDGE_STYLE, LineInstance, push_arc, tessellate_arcs},
+        lines::{EDGE_STYLE, HIDDEN, LineInstance, push_arc, tessellate_arcs},
+        tracked::Tracked,
         vertices::{VERTEX_COLOR, VertexInstance, push_instances, tessellate_points},
     },
     sphere::primitives::{arc_is_well_defined, is_unit},
@@ -21,10 +22,11 @@ use std::{
 
 pub const DEFAULT_EPSILON: f64 = 1e-3; //default minimum feature size; the embedder overrides it via set_epsilon to match its own topology tolerance; TODO max/min limits
 const DEFAULT_BACKGROUND: [f32; 4] = [0.22, 0.38, 0.62, 1.0]; //the default surface colour of the unlit globe/map; matches the former hard-coded globe.wgsl base
+const TRANSPARENT: [f32; 4] = [0.0; 4];
 
 static NEXT_MODE_ID: AtomicU64 = AtomicU64::new(0); //hands each MapMode a process-unique id
 
-//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the Map being drawn, the retained points, the background image pool, and the baked face boundary geometry
+//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the Map being drawn, the retained points, the background image pool, and the baked face geometry (boundary rings plus one instance per area)
 pub struct Bruhl {
     //shared GPU programs, one per pass
     globe: GlobeProgram,
@@ -38,24 +40,24 @@ pub struct Bruhl {
     points_gen: u64,                            //bumped by set_points; a MapView re-tessellates its sprites when it sees this move
     epsilon: f64,                               //minimum feature size, the single tolerance derived values come from
     backgrounds: HashMap<u32, BackgroundFrame>, //reference image pool keyed by id; a MapMode draws one by id, and several modes/views can share one upload
-    //baked face boundary geometry, view and colour-independent: the membership test runs on unit-sphere points in both views, so this is keyed only on the map id. each MapView turns face_meta into its own coloured instances under its MapMode
-    faces_built_for: Option<u64>,
-    face_meta: Vec<FaceMeta>,
+    faces_built_for: Option<u64>, //the map id the faces program's geometry and instances were baked from; colour-independent, so a recolour never re-bakes
 }
 
-//one map configuration: what to draw and in what styles, independent of any camera or projection
+//one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colours and groups, per-edge styles, per-vertex point colours), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
 pub struct MapMode {
-    id: u64,                      //process-unique; a MapView keys its restyle cache on (id, color_gen)
-    background: Option<u32>,      //which background pool id to draw, or None for no reference image
-    graticule: Option<LineStyle>, //None hides the graticule
-    colors: Colors,
-    point_overrides: HashMap<u64, [f32; 4]>, //vertex tag -> colour, overriding colors.point
-    arc_overrides: HashMap<u64, LineStyle>,  //edge tag -> style, overriding colors.arc
-    face_overrides: HashMap<u64, [f32; 4]>,  //area tag -> colour, overriding colors.face
-    color_gen: u64, //bumped on any style/override change that touches resolved geometry; a MapView re-resolves its static edge styles and vertex colours and rebuilds its face instances when it sees this (or the mode id) move
+    id: u64,                                 //process-unique; a MapView re-syncs everything when a different mode is bound
+    background: Option<u32>,                 //which background pool id to draw, or None for no reference image
+    background_color: [f32; 4],              //the unlit globe/flat-map surface
+    graticule: Option<LineStyle>,            //None hides the graticule
+    border_styles: [Option<LineStyle>; 3],   //per BorderClass, indexed by its discriminant; None hides the class
+    point_color: [f32; 4],                   //points with no per-VertexId colour
+    area_colors: Tracked<[f32; 4]>,          //per AreaId; transparent by default, so nothing is filled until the embedder colours an area
+    area_groups: Tracked<u32>,               //per AreaId; all in group 0 by default, so every border between two areas is WithinGroup
+    edge_styles: Tracked<Option<LineStyle>>, //per EdgeId; None takes the style of the edge's class
+    point_colors: Tracked<Option<[f32; 4]>>, //per point index (the VertexId, for points that follow the map's vertices); None takes point_color
 }
 
-//one view of a shared Bruhl under a given MapMode: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line/sprite/face buffers), and the view-dependent arc/point tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
+//one view of a shared Bruhl under a given MapMode: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line/sprite buffers + its area colours), and the view-dependent arc/point tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
 pub struct MapView {
     viewport: Viewport,    //this view's active view plus both cameras
     pixels_per_point: f32, //physical pixels per logical pixel; scales every _px width, radius and dash length
@@ -64,14 +66,15 @@ pub struct MapView {
     faces: FacesLayer,
     lines: LineLayer,
     vertices: VertexLayer,
-    last_built: Option<(u64, u64, View, ProjectionParams)>, //(map id, points generation, view, projection params) the retained positions were last tessellated for; a change re-bakes them
-    applied: Option<(u64, u64)>,                            //(mode id, colour generation) the static styles + face instances were last resolved for
+    tessellated: Option<(u64, u64, View, ProjectionParams)>, //(map id, points generation, view, projection params) the retained positions were last tessellated for; a change re-bakes them
+    synced: Option<Synced>,                                  //the mode state the retained styles reflect
     graticule_built: Option<(View, ProjectionParams, LineStyle)>, //what the graticule lines were last built for; None when the mode hides it
-    //cached tessellated geometry with placeholder styles, plus the per-feature spans the restyle pass writes into. rebuilt only when last_built changes
+    //cached tessellated geometry, restyled in place from the mode. rebuilt only when tessellated changes
     arc_lines: Vec<LineInstance>,
-    arc_spans: Vec<ColorSpan>,
-    point_insts: Vec<VertexInstance>,
-    point_spans: Vec<ColorSpan>,
+    edge_starts: Vec<u32>,            //edge e's instances are arc_lines[edge_starts[e]..edge_starts[e + 1]]
+    edge_classes: Vec<BorderClass>,   //per EdgeId, under area_groups
+    area_groups: Vec<u32>,            //per AreaId, the groups edge_classes were derived from
+    point_insts: Vec<VertexInstance>, //instance i is point i
     graticule_count: u32,
     arc_static_count: u32,
     vertex_static_count: u32,
@@ -81,30 +84,24 @@ pub struct MapView {
     background_id: Option<u32>, //the background pool id this frame's prepare staged, or None if the mode drew no image
 }
 
+//what a MapView's retained styles last took in from a mode: which mode and map, each per-element array's change stamp, and the mode-wide styles they were resolved against
+#[derive(Clone, Copy)]
+struct Synced {
+    mode: u64,
+    map: u64,
+    area_colors: u64,
+    area_groups: u64,
+    edge_styles: u64,
+    point_colors: u64,
+    border_styles: [Option<LineStyle>; 3],
+    point_color: [f32; 4],
+}
+
 //one view's ephemeral, world-space overlays for a frame: interaction feedback (hover highlights, ghost geometry) tessellated and projected fresh each frame, never retained. empty by default
 #[derive(Clone, Copy, Default)]
 pub struct Overlays<'a> {
     pub arcs: &'a [OverlayArc],
     pub points: &'a [OverlayPoint],
-}
-
-//a MapMode's default feature styles; a feature uses its default unless the embedder overrides it by tag
-struct Colors {
-    background: [f32; 4], //the globe/flat-map surface
-    point: [f32; 4],      //vertices with no per-tag override
-    arc: LineStyle,       //edges with no per-tag override
-    face: [f32; 4],       //areas with no per-tag override; transparent by default, so nothing is filled until the embedder colours a face
-}
-
-impl Default for Colors {
-    fn default() -> Self {
-        Self {
-            background: DEFAULT_BACKGROUND,
-            point: VERTEX_COLOR,
-            arc: EDGE_STYLE,
-            face: [0.0, 0.0, 0.0, 0.0],
-        }
-    }
 }
 
 //camera-derived uniforms shared across passes for one frame, built once by a MapView from its active view's camera and handed to every layer
@@ -167,7 +164,6 @@ impl Bruhl {
             epsilon: DEFAULT_EPSILON,
             backgrounds: HashMap::new(),
             faces_built_for: None,
-            face_meta: Vec::new(),
         }
     }
 
@@ -180,7 +176,7 @@ impl Bruhl {
         &self.map
     }
 
-    //the retained sprites, whole-replace. every call re-tessellates each view's sprites, so call it on a change rather than every frame
+    //the retained sprites, whole-replace. every call re-tessellates each view's sprites, so call it on a change rather than every frame. a MapMode colours point i by its per-VertexId colour at VertexId(i)
     pub fn set_points(&mut self, points: Vec<Point>) {
         debug_assert!(points.iter().all(|p| is_unit(p.pos)), "Bruhl::set_points: a point is not a unit vector");
         self.points = points;
@@ -202,13 +198,12 @@ impl Bruhl {
         self.epsilon = epsilon;
     }
 
-    //bake the shared, view-independent state for this frame: the face boundary geometry (re-baked only on a map change) and the background texture pool (re-uploaded only when an image changes, dropped when removed). cheap and idempotent if nothing changed
+    //bake the shared, view-independent state for this frame: the face geometry and per-area instances (re-baked only on a map change) and the background texture pool (re-uploaded only when an image changes, dropped when removed). cheap and idempotent if nothing changed
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let map_id = self.map.id();
         if self.faces_built_for != Some(map_id) {
-            let (face_points, face_cycles, face_meta) = bake_faces(&self.map);
-            self.face_meta = face_meta;
-            self.faces.upload_geometry(device, queue, &face_points, &face_cycles);
+            let (points, cycles, instances) = bake_faces(&self.map);
+            self.faces.upload_geometry(device, queue, &points, &cycles, &instances);
             self.faces_built_for = Some(map_id);
         }
         self.background.sync(device, queue, &self.backgrounds);
@@ -225,16 +220,19 @@ impl Default for MapMode {
         Self {
             id: NEXT_MODE_ID.fetch_add(1, Ordering::Relaxed),
             background: None,
+            background_color: DEFAULT_BACKGROUND,
             graticule: None,
-            colors: Colors::default(),
-            point_overrides: HashMap::new(),
-            arc_overrides: HashMap::new(),
-            face_overrides: HashMap::new(),
-            color_gen: 0,
+            border_styles: [Some(EDGE_STYLE); 3],
+            point_color: VERTEX_COLOR,
+            area_colors: Tracked::new(TRANSPARENT),
+            area_groups: Tracked::new(0),
+            edge_styles: Tracked::new(None),
+            point_colors: Tracked::new(None),
         }
     }
 }
 
+//every per-element setter below is a no-op when the value is unchanged, so an embedder can re-push unchanged state every tick; an id past the current map's end is kept for a later map that has it
 impl MapMode {
     pub fn new() -> Self {
         Self::default()
@@ -252,45 +250,65 @@ impl MapMode {
 
     //the unlit globe/flat-map surface colour. pushed to the globe pass every frame, so no rebuild is needed
     pub fn set_background_color(&mut self, color: [f32; 4]) {
-        self.colors.background = color;
+        self.background_color = color;
     }
 
-    //the default colour for areas that carry no per-tag override; transparent by default, so faces are filled only where the embedder overrides them
-    pub fn set_face_color(&mut self, color: [f32; 4]) {
-        self.colors.face = color;
-        self.color_gen += 1;
+    //an area's fill; a transparent one (the default) is not drawn. a view uploads 16 bytes per changed area
+    pub fn set_area_color(&mut self, id: AreaId, color: [f32; 4]) {
+        self.area_colors.set(id.index(), color);
     }
 
-    //the default colour for vertices that carry no per-tag override
-    pub fn set_point_color(&mut self, color: [f32; 4]) {
-        self.colors.point = color;
-        self.color_gen += 1;
+    //every area's fill, indexed by AreaId; areas past the end of colors turn transparent
+    pub fn set_area_colors(&mut self, colors: &[[f32; 4]]) {
+        self.area_colors.set_all(colors);
     }
 
-    //the default style for edges that carry no per-tag override
-    pub fn set_arc_style(&mut self, style: LineStyle) {
-        self.colors.arc = style;
-        self.color_gen += 1;
+    //an area's group (e.g. its owner or country; one group can stand for water), which classifies the borders around it. a view reclassifies only the edges of areas whose group changed
+    pub fn set_area_group(&mut self, id: AreaId, group: u32) {
+        self.area_groups.set(id.index(), group);
     }
 
-    //replace the per-tag overrides wholesale. idempotent: a no-op replacement does not bump the colour generation, so this is safe to call every frame
-    pub fn set_point_overrides(&mut self, overrides: HashMap<u64, [f32; 4]>) {
-        if self.point_overrides != overrides {
-            self.point_overrides = overrides;
-            self.color_gen += 1;
-        }
+    //every area's group, indexed by AreaId; areas past the end of groups return to group 0
+    pub fn set_area_groups(&mut self, groups: &[u32]) {
+        self.area_groups.set_all(groups);
     }
-    pub fn set_arc_overrides(&mut self, overrides: HashMap<u64, LineStyle>) {
-        if self.arc_overrides != overrides {
-            self.arc_overrides = overrides;
-            self.color_gen += 1;
-        }
+
+    //the style of every edge of a class that has no per-edge style, or None to hide them. every class draws in bruhl's default edge style until set
+    pub fn set_border_style(&mut self, class: BorderClass, style: Option<LineStyle>) {
+        self.border_styles[class as usize] = style;
     }
-    pub fn set_face_overrides(&mut self, overrides: HashMap<u64, [f32; 4]>) {
-        if self.face_overrides != overrides {
-            self.face_overrides = overrides;
-            self.color_gen += 1;
-        }
+
+    //one edge's own style, over its class's; None returns it to its class. a fully transparent style hides it
+    pub fn set_edge_style(&mut self, id: EdgeId, style: Option<LineStyle>) {
+        self.edge_styles.set(id.index(), style);
+    }
+
+    //every edge's own style, indexed by EdgeId; edges past the end of styles return to their class
+    pub fn set_edge_styles(&mut self, styles: &[Option<LineStyle>]) {
+        self.edge_styles.set_all(styles);
+    }
+
+    //the colour of points with no colour of their own
+    pub fn set_default_point_color(&mut self, color: [f32; 4]) {
+        self.point_color = color;
+    }
+
+    //the sprite colour of point id.index() in Bruhl::set_points, over the default; None returns it to the default
+    pub fn set_point_color(&mut self, id: VertexId, color: Option<[f32; 4]>) {
+        self.point_colors.set(id.index(), color);
+    }
+
+    //every point's own colour, indexed like set_point_color; points past the end of colors return to the default
+    pub fn set_point_colors(&mut self, colors: &[Option<[f32; 4]>]) {
+        self.point_colors.set_all(colors);
+    }
+
+    fn edge_style(&self, e: usize, class: BorderClass) -> LineStyle {
+        self.edge_styles.get(e).or(self.border_styles[class as usize]).unwrap_or(HIDDEN)
+    }
+
+    fn point_color(&self, i: usize) -> [f32; 4] {
+        self.point_colors.get(i).unwrap_or(self.point_color)
     }
 }
 
@@ -304,13 +322,14 @@ impl MapView {
             faces: FacesLayer::new(device, &core.faces),
             lines: LineLayer::new(device, &core.lines),
             vertices: VertexLayer::new(device, &core.vertices),
-            last_built: None,
-            applied: None,
+            tessellated: None,
+            synced: None,
             graticule_built: None,
             arc_lines: Vec::new(),
-            arc_spans: Vec::new(),
+            edge_starts: Vec::new(),
+            edge_classes: Vec::new(),
+            area_groups: Vec::new(),
             point_insts: Vec::new(),
-            point_spans: Vec::new(),
             graticule_count: 0,
             arc_static_count: 0,
             vertex_static_count: 0,
@@ -330,7 +349,7 @@ impl MapView {
         self.pixels_per_point = pixels_per_point;
     }
 
-    //upload this view's retained state under the given mode plus this frame's ephemeral overlays; call after the core's prepare and before this view's paint. re-tessellates positions only when the map/points/view/params changed; re-resolves styles + face instances only when the mode (or its colour generation) changed; rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates and projects them for its active view
+    //upload this view's retained state under the given mode plus this frame's ephemeral overlays; call after the core's prepare and before this view's paint. re-tessellates positions only when the map/points/view/params changed. under the same mode, uploads only the area colours, edge styles and point colours written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a mode-wide style change re-syncs everything. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates and projects them for its active view
     pub fn prepare(&mut self, core: &Bruhl, mode: &MapMode, device: &wgpu::Device, queue: &wgpu::Queue, viewport_px: Vec2, overlays: Overlays) {
         let aspect = if viewport_px.y > 0.0 {
             (viewport_px.x / viewport_px.y) as f64
@@ -340,26 +359,35 @@ impl MapView {
         let params = self.viewport.flat.params;
         let view = self.viewport.view;
         let cam = CameraFrame::build(&self.viewport, aspect, viewport_px, self.pixels_per_point);
-        //re-tessellate only on a geometry/view/params change; restyle (cheap, no densify) on that or a mode/colour change
-        let key = (core.map.id(), core.points_gen, view, params);
-        let geometry_changed = self.last_built != Some(key);
-        if geometry_changed {
-            (self.arc_lines, self.arc_spans) = tessellate_arcs(&core.map, view, params);
-            (self.point_insts, self.point_spans) = tessellate_points(&core.points, view, params);
+        let map = &core.map;
+        let key = (map.id(), core.points_gen, view, params);
+        let tessellate = self.tessellated != Some(key);
+        if tessellate {
+            (self.arc_lines, self.edge_starts) = tessellate_arcs(map, view, params);
+            self.point_insts = tessellate_points(&core.points, view, params);
             self.arc_static_count = self.arc_lines.len() as u32;
             self.vertex_static_count = self.point_insts.len() as u32;
-            self.last_built = Some(key);
+            self.tessellated = Some(key);
         }
-        let color_key = (mode.id, mode.color_gen);
-        if geometry_changed || self.applied != Some(color_key) {
-            self.apply_styles(mode);
-            self.lines.upload_static(device, queue, &self.arc_lines);
-            self.vertices.upload_static(device, queue, &self.point_insts);
-            let instances = self.face_instances(core, mode);
-            self.faces.upload_instances(device, queue, &instances);
-            self.applied = Some(color_key);
-        }
-        self.globe.prepare(queue, &cam, mode.colors.background);
+        //what this view already holds of the mode, per array; None re-syncs that array whole
+        let seen = self.synced.filter(|s| s.mode == mode.id);
+        let same_map = seen.filter(|s| s.map == map.id());
+        self.sync_area_colors(map, mode, same_map.map(|s| s.area_colors), device, queue);
+        let edges_seen = same_map.filter(|s| !tessellate && s.border_styles == mode.border_styles);
+        self.sync_edges(map, mode, edges_seen, device, queue);
+        let points_seen = seen.filter(|s| !tessellate && s.point_color == mode.point_color);
+        self.sync_points(mode, points_seen.map(|s| s.point_colors), device, queue);
+        self.synced = Some(Synced {
+            mode: mode.id,
+            map: map.id(),
+            area_colors: mode.area_colors.stamp(),
+            area_groups: mode.area_groups.stamp(),
+            edge_styles: mode.edge_styles.stamp(),
+            point_colors: mode.point_colors.stamp(),
+            border_styles: mode.border_styles,
+            point_color: mode.point_color,
+        });
+        self.globe.prepare(queue, &cam, mode.background_color);
         self.background_id = None;
         if let Some(id) = mode.background
             && let Some(bg) = core.backgrounds.get(&id)
@@ -389,36 +417,95 @@ impl MapView {
         self.vertex_dynamic_count = self.vertices.prepare(device, queue, &cam, &point_verts);
     }
 
-    //resolve every static feature's style (override, else default) into the cached geometry, in place, reading the mode's styles. walks the per-feature spans, so it never re-tessellates
-    fn apply_styles(&mut self, mode: &MapMode) {
-        for &(tag, start, len) in &self.arc_spans {
-            let style = mode.arc_overrides.get(&tag).unwrap_or(&mode.colors.arc);
-            for line in &mut self.arc_lines[start..start + len] {
-                line.set_style(style);
-            }
-        }
-        for &(tag, start, len) in &self.point_spans {
-            let c = mode.point_overrides.get(&tag).copied().unwrap_or(mode.colors.point);
-            for inst in &mut self.point_insts[start..start + len] {
-                inst.color = c;
+    //the per-area colours, whole when seen is None, else only the chunks written after the stamp seen
+    fn sync_area_colors(&mut self, map: &Map, mode: &MapMode, seen: Option<u64>, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let count = map.areas().len();
+        let colors = |run: std::ops::Range<usize>| run.map(|a| mode.area_colors.get(a)).collect::<Vec<_>>();
+        match seen {
+            None => self.faces.upload_colors(device, queue, &colors(0..count)),
+            Some(stamp) => {
+                for run in mode.area_colors.changed_since(stamp, count) {
+                    self.faces.write_colors(queue, run.start, &colors(run));
+                }
             }
         }
     }
 
-    //build this view's instance list for the faces pass from the core's baked face metadata under this mode: one per area whose resolved colour isn't transparent
-    fn face_instances(&self, core: &Bruhl, mode: &MapMode) -> Vec<FaceInstance> {
-        core.face_meta
-            .iter()
-            .filter_map(|m| {
-                let color = mode.face_overrides.get(&m.tag).copied().unwrap_or(mode.colors.face);
-                (color[3] > 0.0).then_some(FaceInstance {
-                    cap: [m.cap_center[0], m.cap_center[1], m.cap_center[2], m.cap_radius],
-                    bbox: m.bbox,
-                    color,
-                    meta: [m.cycle_start, m.cycle_count, m.flags, 0],
-                })
-            })
-            .collect()
+    //the edge classes and styles, whole when seen is None. otherwise reclassify the edges of each area whose group changed and restyle those whose class or own style changed, uploading only their instances
+    fn sync_edges(&mut self, map: &Map, mode: &MapMode, seen: Option<Synced>, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let edge_count = map.edges().len();
+        let Some(seen) = seen else {
+            self.area_groups = (0..map.areas().len()).map(|a| mode.area_groups.get(a)).collect();
+            let groups = &self.area_groups;
+            self.edge_classes = (0..edge_count)
+                .map(|e| map.edge_sides(EdgeId(e as u32)).class(|a| groups[a.index()]))
+                .collect();
+            for e in 0..edge_count {
+                restyle_edge(&mut self.arc_lines, &self.edge_starts, e, &mode.edge_style(e, self.edge_classes[e]));
+            }
+            self.lines.upload_static(device, queue, &self.arc_lines);
+            return;
+        };
+        let mut dirty = Vec::new();
+        for run in mode.area_groups.changed_since(seen.area_groups, map.areas().len()) {
+            for a in run {
+                let group = mode.area_groups.get(a);
+                if group == self.area_groups[a] {
+                    continue;
+                }
+                self.area_groups[a] = group;
+                for &(e, _) in map.areas()[a].cycles.iter().flatten() {
+                    let class = map.edge_sides(e).class(|b| self.area_groups[b.index()]);
+                    if class != self.edge_classes[e.index()] {
+                        self.edge_classes[e.index()] = class;
+                        dirty.push(e.index());
+                    }
+                }
+            }
+        }
+        for run in mode.edge_styles.changed_since(seen.edge_styles, edge_count) {
+            dirty.extend(run);
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        //upload each run of adjacent restyled edges in one write
+        let mut run: Option<(usize, usize)> = None; //instance range
+        for e in dirty {
+            restyle_edge(&mut self.arc_lines, &self.edge_starts, e, &mode.edge_style(e, self.edge_classes[e]));
+            let (start, end) = (self.edge_starts[e] as usize, self.edge_starts[e + 1] as usize);
+            run = match run {
+                Some((s, end_so_far)) if end_so_far == start => Some((s, end)),
+                Some((s, end_so_far)) => {
+                    self.lines.write_static(queue, s, &self.arc_lines[s..end_so_far]);
+                    Some((start, end))
+                }
+                None => Some((start, end)),
+            };
+        }
+        if let Some((s, e)) = run {
+            self.lines.write_static(queue, s, &self.arc_lines[s..e]);
+        }
+    }
+
+    //the point colours, whole when seen is None, else only the chunks written after the stamp seen
+    fn sync_points(&mut self, mode: &MapMode, seen: Option<u64>, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let count = self.point_insts.len();
+        match seen {
+            None => {
+                for (i, inst) in self.point_insts.iter_mut().enumerate() {
+                    inst.color = mode.point_color(i);
+                }
+                self.vertices.upload_static(device, queue, &self.point_insts);
+            }
+            Some(stamp) => {
+                for run in mode.point_colors.changed_since(stamp, count) {
+                    for i in run.clone() {
+                        self.point_insts[i].color = mode.point_color(i);
+                    }
+                    self.vertices.write_static(queue, run.start, &self.point_insts[run]);
+                }
+            }
+        }
     }
 
     //draw order: shaded globe, background image, face fills, graticule, edges, edge overlays, vertex sprites. draws with the shared core's pipelines + face geometry and this view's own camera/buffers, as staged by the last prepare
@@ -427,7 +514,10 @@ impl MapView {
         if let Some(id) = self.background_id {
             self.background.paint(render_pass, &core.background, id);
         }
-        self.faces.paint(render_pass, &core.faces);
+        //the colours index the core's instances by AreaId, so they must have been sized for the map the core baked
+        if self.synced.is_some_and(|s| core.faces_built_for == Some(s.map)) {
+            self.faces.paint(render_pass, &core.faces);
+        }
         self.lines.paint(
             render_pass,
             &core.lines,
@@ -436,5 +526,12 @@ impl MapView {
         );
         self.vertices
             .paint(render_pass, &core.vertices, self.vertex_static_count, self.vertex_dynamic_count);
+    }
+}
+
+//write one edge's style into its tessellated instances
+fn restyle_edge(lines: &mut [LineInstance], starts: &[u32], e: usize, style: &LineStyle) {
+    for line in &mut lines[starts[e] as usize..starts[e + 1] as usize] {
+        line.set_style(style);
     }
 }

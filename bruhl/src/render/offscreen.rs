@@ -2,15 +2,12 @@
 
 use crate::{
     Bruhl, Camera2D, Dash, LineStyle, MapMode, MapView, OverlayArc, OverlayPoint, Overlays, Point, Projection, View, Viewport,
-    map::{Area, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
+    map::{Area, AreaId, BorderClass, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
     sphere::primitives::lat_lon_to_unit,
 };
 use glam::{DVec3, Vec2};
 use std::f64::consts::PI;
-use std::{
-    collections::HashMap,
-    sync::{Arc, MutexGuard},
-};
+use std::sync::{Arc, MutexGuard};
 
 const SIZE: u32 = 256;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -19,7 +16,6 @@ const SPAN: f64 = 1.2; //the angular span every test's viewport shows, centred o
 const VIEWS: [View; 3] = [View::Globe, View::Flat(Projection::Equirectangular), View::Flat(Projection::Mercator)];
 const FILL: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
 const OTHER_FILL: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
-const HIDDEN: LineStyle = LineStyle::solid([0.0, 0.0, 0.0, 0.0], 1.0);
 
 fn gpu(test: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -34,13 +30,13 @@ fn gpu(test: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
     Some(device)
 }
 
-//the renderer trio over one Map, viewing the middle of the map
+//the renderer trio over one Map, viewing the middle of the map, plus a second view of it sharing the mode
 struct Rig {
     device: wgpu::Device,
     queue: wgpu::Queue,
     core: Bruhl,
     mode: MapMode,
-    view: MapView,
+    views: [MapView; 2],
     _gpu_lock: MutexGuard<'static, ()>, //declared last: held until the device above has dropped
 }
 
@@ -50,31 +46,40 @@ impl Rig {
         let (device, queue) = gpu(test)?;
         let mut core = Bruhl::new(&device, FORMAT);
         core.set_map(Arc::new(map));
-        let view = MapView::new(&device, &core);
+        let views = [MapView::new(&device, &core), MapView::new(&device, &core)];
         Some(Self {
             device,
             queue,
             core,
             mode: MapMode::new(),
-            view,
+            views,
             _gpu_lock: gpu_lock,
         })
     }
 
     //draw one frame in the given view. name labels the PNG, when one is written
     fn draw(&mut self, name: &str, view: View, overlays: Overlays) -> Frame {
+        self.draw_on(0, name, view, overlays)
+    }
+
+    //draw one frame through the first or second MapView
+    fn draw_on(&mut self, which: usize, name: &str, view: View, overlays: Overlays) -> Frame {
         let mut viewport = Viewport { view, ..Viewport::default() };
         viewport.set_anchor(0.0, 0.0, SPAN);
-        self.draw_at(name, viewport, overlays)
+        self.render(which, name, viewport, overlays)
     }
 
     //draw one frame through the given viewport, clamped to the frame's square aspect
-    fn draw_at(&mut self, name: &str, mut viewport: Viewport, overlays: Overlays) -> Frame {
+    fn draw_at(&mut self, name: &str, viewport: Viewport, overlays: Overlays) -> Frame {
+        self.render(0, name, viewport, overlays)
+    }
+
+    fn render(&mut self, which: usize, name: &str, mut viewport: Viewport, overlays: Overlays) -> Frame {
         viewport.clamp(1.0);
-        self.view.set_viewport(viewport);
+        let view = &mut self.views[which];
+        view.set_viewport(viewport);
         self.core.prepare(&self.device, &self.queue);
-        self.view
-            .prepare(&self.core, &self.mode, &self.device, &self.queue, Vec2::splat(SIZE as f32), overlays);
+        view.prepare(&self.core, &self.mode, &self.device, &self.queue, Vec2::splat(SIZE as f32), overlays);
         let extent = wgpu::Extent3d {
             width: SIZE,
             height: SIZE,
@@ -117,7 +122,7 @@ impl Rig {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            self.view.paint(&self.core, &mut pass);
+            view.paint(&self.core, &mut pass);
         }
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
@@ -213,8 +218,23 @@ fn square_on_a_sphere(half_deg: f64) -> Map {
     .build()
 }
 
-fn overrides<T: Copy>(pairs: &[(u64, T)]) -> HashMap<u64, T> {
-    pairs.iter().copied().collect()
+//every border class in one style, or hidden
+fn style_all_edges(mode: &mut MapMode, style: Option<LineStyle>) {
+    for class in BorderClass::ALL {
+        mode.set_border_style(class, style);
+    }
+}
+
+//the square's sides by EdgeId, as seen in an unrotated frame: 0 south, 1 east, 2 north, 3 west. whether the colour shows on the frame's middle column or row on that side of the centre
+fn side_shows(frame: &Frame, edge: u32, color: [f32; 4]) -> bool {
+    let half = SIZE / 2;
+    let (lower, upper) = (0..half - 4, half + 4..SIZE);
+    match edge {
+        0 => upper.clone().any(|y| frame.is(half, y, color)),
+        1 => upper.clone().any(|x| frame.is(x, half, color)),
+        2 => lower.clone().any(|y| frame.is(half, y, color)),
+        _ => lower.clone().any(|x| frame.is(x, half, color)),
+    }
 }
 
 //one meridian edge through the middle of every test viewport
@@ -238,8 +258,8 @@ fn an_area_fill_lands_where_area_at_says_in_every_view() {
     let Some(mut rig) = Rig::new("an_area_fill_lands_where_area_at_says_in_every_view", map) else {
         return;
     };
-    rig.mode.set_face_overrides(overrides(&[(1, FILL)]));
-    rig.mode.set_arc_style(HIDDEN);
+    rig.mode.set_area_color(AreaId(0), FILL);
+    style_all_edges(&mut rig.mode, None);
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("area_fill_{i}"), view, Overlays::default());
         assert_eq!(frame.center(), rgba(FILL), "{view:?}: the square fills the middle of the frame");
@@ -255,8 +275,8 @@ fn the_outer_face_fills_around_the_square() {
     let Some(mut rig) = Rig::new("the_outer_face_fills_around_the_square", square_on_a_sphere(8.0)) else {
         return;
     };
-    rig.mode.set_face_overrides(overrides(&[(1, FILL), (2, OTHER_FILL)]));
-    rig.mode.set_arc_style(HIDDEN);
+    rig.mode.set_area_colors(&[FILL, OTHER_FILL]);
+    style_all_edges(&mut rig.mode, None);
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("outer_face_{i}"), view, Overlays::default());
         assert_eq!(frame.center(), rgba(FILL), "{view:?}");
@@ -273,7 +293,7 @@ fn set_map_rebakes_fills_and_edges() {
     let Some(mut rig) = Rig::new("set_map_rebakes_fills_and_edges", square_on_a_sphere(8.0)) else {
         return;
     };
-    rig.mode.set_face_overrides(overrides(&[(1, FILL)]));
+    rig.mode.set_area_color(AreaId(0), FILL);
     for view in VIEWS {
         let small = rig.draw("rebake_small", view, Overlays::default()).count(FILL);
         rig.core.set_map(Arc::new(square_on_a_sphere(16.0)));
@@ -290,17 +310,111 @@ fn set_map_rebakes_fills_and_edges() {
 }
 
 #[test]
-fn edges_draw_in_the_mode_colour_and_recolour_by_tag() {
-    let Some(mut rig) = Rig::new("edges_draw_in_the_mode_colour_and_recolour_by_tag", square_on_a_sphere(8.0)) else {
+fn edges_draw_in_their_class_style_and_take_per_edge_styles() {
+    let Some(mut rig) = Rig::new("edges_draw_in_their_class_style_and_take_per_edge_styles", square_on_a_sphere(8.0)) else {
         return;
     };
-    rig.mode.set_arc_style(LineStyle::solid(FILL, 3.0));
-    rig.mode.set_arc_overrides(overrides(&[(100, LineStyle::solid(OTHER_FILL, 3.0))]));
+    style_all_edges(&mut rig.mode, Some(LineStyle::solid(FILL, 3.0)));
+    rig.mode.set_edge_style(EdgeId(0), Some(LineStyle::solid(OTHER_FILL, 3.0)));
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("edges_{i}"), view, Overlays::default());
-        assert!(frame.count(FILL) > 40, "{view:?}: three edges in the mode's colour");
-        assert!(frame.count(OTHER_FILL) > 12, "{view:?}: and the overridden one in its own");
+        assert!(frame.count(FILL) > 40, "{view:?}: three edges in their class's style");
+        assert!(frame.count(OTHER_FILL) > 12, "{view:?}: and the styled one in its own");
         assert_ne!(frame.center(), rgba(FILL), "{view:?}: the middle of the square has no line through it");
+    }
+}
+
+//per-edge styles patch only the restyled edges' instances, in runs; every edge must still land in the right style after scattered writes and clears
+#[test]
+fn scattered_edge_restyles_each_land_on_their_own_edge() {
+    let Some(mut rig) = Rig::new("scattered_edge_restyles_each_land_on_their_own_edge", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    let view = View::Flat(Projection::Equirectangular);
+    style_all_edges(&mut rig.mode, Some(LineStyle::solid(FILL, 3.0)));
+    rig.draw("restyle_before", view, Overlays::default());
+    let other = Some(LineStyle::solid(OTHER_FILL, 3.0));
+    for (step, styled) in [vec![0, 2], vec![1, 2], vec![3], vec![]].into_iter().enumerate() {
+        let styles: Vec<_> = (0..4).map(|e| if styled.contains(&e) { other } else { None }).collect();
+        rig.mode.set_edge_styles(&styles);
+        let frame = rig.draw(&format!("restyle_{step}"), view, Overlays::default());
+        for e in 0..4 {
+            let want = if styled.contains(&e) { OTHER_FILL } else { FILL };
+            assert!(side_shows(&frame, e, want), "step {step}: edge {e} should be {want:?}");
+        }
+    }
+}
+
+//the default groups make every border between two areas a WithinGroup one; regrouping an area turns its borders into BetweenGroups, and back
+#[test]
+fn borders_reclassify_when_an_area_changes_group() {
+    let Some(mut rig) = Rig::new("borders_reclassify_when_an_area_changes_group", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    rig.mode.set_border_style(BorderClass::WithinGroup, Some(LineStyle::solid(FILL, 3.0)));
+    rig.mode
+        .set_border_style(BorderClass::BetweenGroups, Some(LineStyle::solid(OTHER_FILL, 3.0)));
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        let within = rig.draw(&format!("groups_within_{i}"), view, Overlays::default());
+        assert!(
+            within.count(FILL) > 40 && within.count(OTHER_FILL) == 0,
+            "{view:?}: one group, so province borders"
+        );
+        rig.mode.set_area_group(AreaId(1), 1);
+        let between = rig.draw(&format!("groups_between_{i}"), view, Overlays::default());
+        assert!(
+            between.count(OTHER_FILL) > 40 && between.count(FILL) == 0,
+            "{view:?}: two groups, so country borders"
+        );
+        rig.mode.set_border_style(BorderClass::BetweenGroups, None);
+        let hidden = rig.draw(&format!("groups_hidden_{i}"), view, Overlays::default());
+        assert_eq!(hidden.count(OTHER_FILL), 0, "{view:?}: a hidden class draws nothing");
+        rig.mode
+            .set_border_style(BorderClass::BetweenGroups, Some(LineStyle::solid(OTHER_FILL, 3.0)));
+        rig.mode.set_area_group(AreaId(1), 0);
+    }
+}
+
+//two views drawing one mode each catch up on a write on their own, whichever prepares first
+#[test]
+fn a_recolour_reaches_every_view_of_the_mode() {
+    let Some(mut rig) = Rig::new("a_recolour_reaches_every_view_of_the_mode", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    style_all_edges(&mut rig.mode, None);
+    rig.mode.set_area_color(AreaId(0), FILL);
+    for which in 0..2 {
+        assert_eq!(rig.draw_on(which, "views_before", View::Globe, Overlays::default()).center(), rgba(FILL));
+    }
+    rig.mode.set_area_color(AreaId(0), OTHER_FILL);
+    for which in 0..2 {
+        let frame = rig.draw_on(which, &format!("views_after_{which}"), View::Globe, Overlays::default());
+        assert_eq!(frame.center(), rgba(OTHER_FILL), "view {which}");
+    }
+    rig.mode.set_area_color(AreaId(0), [0.0; 4]);
+    assert_eq!(rig.draw_on(1, "views_cleared", View::Globe, Overlays::default()).count(OTHER_FILL), 0);
+}
+
+//a view switching between two modes shows each one whole, whatever was written to the other in between
+#[test]
+fn swapping_modes_redraws_each_in_full() {
+    let Some(mut rig) = Rig::new("swapping_modes_redraws_each_in_full", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    let mut second = MapMode::new();
+    for mode in [&mut rig.mode, &mut second] {
+        style_all_edges(mode, None);
+    }
+    rig.mode.set_area_color(AreaId(0), FILL);
+    second.set_area_color(AreaId(1), OTHER_FILL);
+    for round in 0..2 {
+        let first = rig.draw(&format!("modes_first_{round}"), View::Globe, Overlays::default());
+        assert!(first.count(FILL) > 400 && first.count(OTHER_FILL) == 0, "round {round}");
+        std::mem::swap(&mut rig.mode, &mut second);
+        let other = rig.draw(&format!("modes_second_{round}"), View::Globe, Overlays::default());
+        assert!(other.count(OTHER_FILL) > 400 && other.count(FILL) == 0, "round {round}");
+        std::mem::swap(&mut rig.mode, &mut second);
+        second.set_area_color(AreaId(0), [0.0; 4]); //a write to the mode not bound
     }
 }
 
@@ -309,18 +423,40 @@ fn points_draw_at_their_position_and_set_points_replaces_them() {
     let Some(mut rig) = Rig::new("points_draw_at_their_position_and_set_points_replaces_them", square_on_a_sphere(8.0)) else {
         return;
     };
-    rig.mode.set_point_color(FILL);
-    rig.mode.set_arc_style(HIDDEN);
+    rig.mode.set_default_point_color(FILL);
+    style_all_edges(&mut rig.mode, None);
     for view in VIEWS {
-        rig.core.set_points(vec![Point {
-            pos: DVec3::X,
-            radius: 6.0,
-            tag: 1,
-        }]);
+        rig.core.set_points(vec![Point { pos: DVec3::X, radius: 6.0 }]);
         assert_eq!(rig.draw("point", view, Overlays::default()).center(), rgba(FILL), "{view:?}");
         rig.core.set_points(vec![]);
         assert_eq!(rig.draw("no_point", view, Overlays::default()).count(FILL), 0, "{view:?}");
     }
+}
+
+//point i takes the colour set for VertexId(i), and clearing it returns it to the default
+#[test]
+fn points_take_their_per_vertex_colour() {
+    let Some(mut rig) = Rig::new("points_take_their_per_vertex_colour", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    rig.mode.set_default_point_color(FILL);
+    style_all_edges(&mut rig.mode, None);
+    rig.core.set_points(vec![
+        Point {
+            pos: lat_lon_to_unit(0.0, -0.2),
+            radius: 6.0,
+        },
+        Point {
+            pos: lat_lon_to_unit(0.0, 0.2),
+            radius: 6.0,
+        },
+    ]);
+    rig.draw("point_colours_before", View::Globe, Overlays::default());
+    rig.mode.set_point_color(VertexId(1), Some(OTHER_FILL));
+    let frame = rig.draw("point_colours", View::Globe, Overlays::default());
+    assert!(frame.count(FILL) > 20 && frame.count(OTHER_FILL) > 20);
+    rig.mode.set_point_color(VertexId(1), None);
+    assert_eq!(rig.draw("point_colours_cleared", View::Globe, Overlays::default()).count(OTHER_FILL), 0);
 }
 
 #[test]
@@ -359,13 +495,13 @@ fn line_width_is_constant_on_screen_and_scales_with_pixels_per_point() {
     //the width of the line across the middle row, in fully covered pixels
     let across = |frame: &Frame| (0..SIZE).filter(|&x| frame.is(x, SIZE / 2, FILL)).count();
     for (i, view) in VIEWS.into_iter().enumerate() {
-        rig.mode.set_arc_style(LineStyle::solid(FILL, 2.0));
+        style_all_edges(&mut rig.mode, Some(LineStyle::solid(FILL, 2.0)));
         let thin = across(&rig.draw(&format!("width_thin_{i}"), view, Overlays::default()));
-        rig.mode.set_arc_style(LineStyle::solid(FILL, 8.0));
+        style_all_edges(&mut rig.mode, Some(LineStyle::solid(FILL, 8.0)));
         let wide = across(&rig.draw(&format!("width_wide_{i}"), view, Overlays::default()));
-        rig.view.set_pixels_per_point(2.0);
+        rig.views[0].set_pixels_per_point(2.0);
         let scaled = across(&rig.draw(&format!("width_scaled_{i}"), view, Overlays::default()));
-        rig.view.set_pixels_per_point(1.0);
+        rig.views[0].set_pixels_per_point(1.0);
         let mut zoomed_in = Viewport { view, ..Viewport::default() };
         zoomed_in.set_anchor(0.0, 0.0, SPAN / 4.0);
         let zoomed = across(&rig.draw_at(&format!("width_zoomed_{i}"), zoomed_in, Overlays::default()));
@@ -388,9 +524,9 @@ fn dashed_lines_leave_gaps() {
     //the fully covered pixels down the line's middle column
     let down = |frame: &Frame| (0..SIZE).filter(|&y| frame.is(SIZE / 2, y, FILL)).count();
     for (i, view) in VIEWS.into_iter().enumerate() {
-        rig.mode.set_arc_style(LineStyle::solid(FILL, 4.0));
+        style_all_edges(&mut rig.mode, Some(LineStyle::solid(FILL, 4.0)));
         let solid = down(&rig.draw(&format!("dash_solid_{i}"), view, Overlays::default()));
-        rig.mode.set_arc_style(LineStyle::dashed(FILL, 4.0, Dash { on_px: 8.0, off_px: 8.0 }));
+        style_all_edges(&mut rig.mode, Some(LineStyle::dashed(FILL, 4.0, Dash { on_px: 8.0, off_px: 8.0 })));
         let frame = rig.draw(&format!("dash_dashed_{i}"), view, Overlays::default());
         let dashed = down(&frame);
         let runs = (1..SIZE)

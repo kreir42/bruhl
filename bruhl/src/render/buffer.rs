@@ -3,7 +3,7 @@ use bytemuck::Pod;
 const MIN_BYTES: u64 = 256; //a floor so a buffer is never zero-sized and tiny maps don't churn the allocator
 pub(crate) const DYNAMIC_BUFFER_GROWTH_FACTOR: f64 = 1.5; //headroom for per-frame data whose size jitters
 
-//a wgpu buffer that resizes to fit its uploads, like a GPU-side Vec. it never shrinks; on overflow it reallocates to needed*growth bytes. growth 1.0 grows to an exact fit (edits-only static geometry), DYNAMIC_BUFFER_GROWTH_FACTOR leaves headroom for per-frame data whose size jitters (the hover/ghost overlays). the buffer is bound by .buffer(), re-fetched after each upload
+//a wgpu buffer that resizes to fit its uploads, like a GPU-side Vec. it never shrinks; on overflow it reallocates to needed*growth bytes. growth 1.0 grows to an exact fit (edits-only static geometry), DYNAMIC_BUFFER_GROWTH_FACTOR leaves headroom for per-frame data whose size jitters (the hover/ghost overlays). the buffer is bound by .buffer(), re-fetched after each upload. write patches a range of what an upload put there, so a restyle uploads only what changed
 pub(crate) struct GrowableBuffer {
     buffer: wgpu::Buffer,
     capacity: u64, //bytes
@@ -35,6 +35,18 @@ impl GrowableBuffer {
             queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(data));
         }
         data.len() as u32
+    }
+
+    //overwrite the elements from index start on, in place; they must lie within what the last upload held
+    pub(crate) fn write<T: Pod>(&self, queue: &wgpu::Queue, start: usize, data: &[T]) {
+        let offset = (start * std::mem::size_of::<T>()) as u64;
+        debug_assert!(
+            offset + std::mem::size_of_val(data) as u64 <= self.capacity,
+            "GrowableBuffer::write past the end"
+        );
+        if !data.is_empty() {
+            queue.write_buffer(&self.buffer, offset, bytemuck::cast_slice(data));
+        }
     }
 
     pub(crate) fn buffer(&self) -> &wgpu::Buffer {

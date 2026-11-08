@@ -276,6 +276,19 @@ fn edge_sides_put_one_area_on_both_sides_of_a_spur() {
 }
 
 #[test]
+fn border_class_compares_the_groups_on_either_side() {
+    let (a, b) = (Some(AreaId(0)), Some(AreaId(1)));
+    let sides = |left, right| EdgeSides { left, right };
+    let same = |_: AreaId| 7;
+    let own = |area: AreaId| area.0;
+    assert_eq!(sides(a, b).class(same), BorderClass::WithinGroup);
+    assert_eq!(sides(a, b).class(own), BorderClass::BetweenGroups);
+    assert_eq!(sides(a, a).class(own), BorderClass::OneSided, "a spur");
+    assert_eq!(sides(a, None).class(own), BorderClass::OneSided, "the map's edge");
+    assert_eq!(sides(None, None).class(own), BorderClass::OneSided, "an edge no area runs along");
+}
+
+#[test]
 fn neighbors_are_sorted_and_exclude_self_and_non_adjacent_areas() {
     let (m, ..) = nested_squares();
     let id = |tag| m.area_by_tag(tag).unwrap();

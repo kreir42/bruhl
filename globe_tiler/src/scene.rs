@@ -20,8 +20,8 @@ const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
 //the DCEL baked into bruhl's runtime model, plus the vertex sprites drawn over it
 pub struct Projected {
     pub map: Map,
-    pub points: Vec<Point>,                      //one per vertex; the vertex sprites
-    pub point_overrides: HashMap<u64, [f32; 4]>, //per-tag colours (derived vertices); regular vertices take the MapMode's default point colour. handed to MapMode::set_point_overrides, decoupled from the geometry so a recolour never re-tessellates
+    pub points: Vec<Point>,                  //one per map vertex, in VertexId order; the vertex sprites
+    pub point_colors: Vec<Option<[f32; 4]>>, //per VertexId: derived vertices' colour, None for regular vertices, which take the MapMode's default. handed to MapMode::set_point_colors, decoupled from the geometry so a recolour never re-tessellates
 }
 
 //turn the DCEL into bruhl's runtime model: shared vertices + edges + one Area per face. tags carry the graph ids so a picking query maps a hit back to the topology
@@ -80,19 +80,17 @@ pub fn project(graph: &Graph) -> Projected {
         .map(|v| Point {
             pos: v.pos,
             radius: VERTEX_RADIUS,
-            tag: v.tag,
         })
         .collect();
-    let point_overrides = graph
+    let point_colors = graph
         .vertices
-        .iter()
-        .filter(|(_, vertex)| matches!(vertex.kind, VertexKind::Derived { .. }))
-        .map(|(v, _)| (v.data().as_ffi(), VERTEX_DERIVED_COLOR))
+        .values()
+        .map(|vertex| matches!(vertex.kind, VertexKind::Derived { .. }).then_some(VERTEX_DERIVED_COLOR))
         .collect();
     Projected {
         map: MapBuilder { vertices, edges, areas }.build(),
         points,
-        point_overrides,
+        point_colors,
     }
 }
 
@@ -209,17 +207,18 @@ mod project_tests {
         assert_eq!(projected.points.len(), 2);
         assert_eq!(map.edges().len(), 1);
         assert!(projected.points.iter().all(|p| p.radius == VERTEX_RADIUS));
-        assert!(
-            projected.point_overrides.is_empty(),
-            "two regular vertices take the default colour, so no per-tag overrides"
-        );
+        assert_eq!(projected.point_colors, vec![None, None], "two regular vertices take the default colour");
         //the edge's endpoints index real vertex positions, and tags round-trip the graph ids so a picking query maps a hit back to the topology
         let edge = map.edges()[0];
         assert_eq!(edge.tag, e.data().as_ffi());
         assert_eq!(map.edge_by_tag(edge.tag), Some(bruhl::EdgeId(0)));
         let v0 = &map.vertices()[edge.v0.index()];
         assert!((v0.pos - g.vertex_position(a)).length() < 1e-9 || (v0.pos - g.vertex_position(b)).length() < 1e-9);
-        let mut tags: Vec<u64> = projected.points.iter().map(|p| p.tag).collect();
+        //point i is the sprite of VertexId(i)
+        for (point, vertex) in projected.points.iter().zip(map.vertices()) {
+            assert_eq!(point.pos, vertex.pos);
+        }
+        let mut tags: Vec<u64> = map.vertices().iter().map(|v| v.tag).collect();
         tags.sort_unstable();
         let mut want = vec![a.data().as_ffi(), b.data().as_ffi()];
         want.sort_unstable();
@@ -228,7 +227,7 @@ mod project_tests {
     }
 
     #[test]
-    fn project_overrides_only_derived_vertices() {
+    fn project_colours_only_derived_vertices() {
         let mut g = Graph::new();
         let a0 = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
         let a1 = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
@@ -238,8 +237,17 @@ mod project_tests {
         g.add_edge(b0, b1).unwrap(); //crosses a0-a1, deriving a vertex
         let projected = project(&g);
         assert_eq!(projected.points.len(), 5);
-        assert_eq!(projected.point_overrides.len(), 1);
-        assert!(projected.point_overrides.values().all(|&c| c == VERTEX_DERIVED_COLOR));
+        let derived: Vec<usize> = (0..5).filter(|&i| projected.point_colors[i].is_some()).collect();
+        assert_eq!(derived.len(), 1);
+        assert_eq!(projected.point_colors[derived[0]], Some(VERTEX_DERIVED_COLOR));
+        let tag = projected.map.vertices()[derived[0]].tag;
+        assert!(
+            matches!(
+                g.vertices[VertexId::from(slotmap::KeyData::from_ffi(tag))].kind,
+                VertexKind::Derived { .. }
+            ),
+            "the colour sits at the derived vertex's own VertexId"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //per-fragment face fill: shade the real sphere surface, tinting fragments that lie inside a coloured polyarea
 //membership uses point-in-spherical-polygon on the raw boundary vertices as great-circle arcs, so edges are exact and no densification is needed
-//one instance per coloured face: its proxy (a sphere-cap fan on the globe, a lon/lat quad on the flat map) bounds where the membership test runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
+//one instance per area, at instance index = its AreaId: its proxy (a sphere-cap fan on the globe, a lon/lat quad on the flat map) bounds where the membership test runs, and a transparent area collapses its proxy before any fragment runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
 
 const EPS: f32 = 1e-10;   //degeneracy guard: an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
 const CAP_MARGIN: f32 = 0.02; //angular slack on a cap's proxy so the fan's straight chords still cover the cap rim
@@ -97,12 +97,16 @@ fn vs_main(
     @builtin(vertex_index) vi: u32,
     @location(0) cap: vec4<f32>,  //.xyz = cap centre (unit), .w = cap angular radius (globe)
     @location(1) bbox: vec4<f32>, //lon_min, lon_max, lat_min, lat_max (flat)
-    @location(2) color: vec4<f32>,
-    @location(3) info: vec4<u32>, //.x = first cycle index, .y = cycle count, .z = flags
+    @location(2) info: vec4<u32>, //.x = first cycle index, .y = cycle count, .z = flags
+    @location(3) color: vec4<f32>, //from the view's colour buffer
 ) -> VsOut {
     var out: VsOut;
     out.color = color;
     out.rng = info.xy;
+    if color.a <= 0.0 {
+        out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0); //transparent: collapse the proxy so it rasterizes nothing
+        return out;
+    }
     let flags = info.z;
     var pos: vec3<f32>;
     if u.counts.x != 0u {

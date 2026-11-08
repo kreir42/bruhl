@@ -1,19 +1,20 @@
 use bruhl::{
-    Area, AreaId, BackgroundFrame, Bruhl, Dash, DecodedImage, Edge, EdgeId, LineStyle, Map, MapBuilder, MapMode, MapView, OverlayArc, Overlays,
-    Projection, Rect, Vertex, VertexId, View, Viewport, cursor_to_surface,
+    Area, AreaId, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, LineStyle, Map, MapBuilder, MapMode, MapView, OverlayArc,
+    Overlays, Projection, Rect, Vertex, VertexId, View, Viewport, cursor_to_surface,
     geo::{lat_lon_to_unit, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     f64::consts::FRAC_PI_2,
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 const PANEL_COUNT: usize = 3;
-const SHOWCASE_NAMES: [&str; 4] = ["World map", "Regions", "Provinces", "Borders"];
+const SHOWCASE_NAMES: [&str; 5] = ["World map", "Regions", "Provinces", "Borders", "Political map"];
+const TRANSPARENT: [f32; 4] = [0.0; 4];
 const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in showcase 2
 const PAN_RATE: f64 = 0.15; //showcase 1 orbit/pan speed, radians of longitude per second
 const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(8, 10, 16); //dark fill behind each panel, shown where the globe silhouette doesn't cover
@@ -38,11 +39,20 @@ const ROUTES_DEG: [((f64, f64), (f64, f64)); 3] = [
     ((-33.9, 151.2), (21.3, -157.9)),
     ((61.2, -149.9), (-36.8, 174.8)),
 ];
+//showcase 5: nations on the province grid trading border provinces every tick, over a sea that never changes hands
+const NATIONS: usize = 24;
+const POLITICAL_TICK: f64 = 1.0; //seconds between border shifts
+const FLIPS_PER_TICK: usize = 60; //frontier provinces that change hands each tick
+const WATER: u32 = u32::MAX; //the sea's group
+const WATER_COLOR: [f32; 4] = [0.12, 0.22, 0.42, 1.0];
+const NATION_BORDER: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 1.0], 2.0);
+const PROVINCE_LINE: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 0.25], 0.5);
 
-//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool), one MapMode styling them all this frame, one MapView per panel (the panels differ only in projection), and the frame's overlay arcs, shared by every panel
+//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), and the frame's overlay arcs, shared by every panel
 struct Showcase {
     core: Bruhl,
-    mode: MapMode,
+    modes: Vec<MapMode>,
+    current: usize,
     views: Vec<MapView>,
     overlay: Vec<OverlayArc>,
 }
@@ -64,11 +74,18 @@ impl CallbackTrait for ShowcaseShim {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(Showcase { core, mode, views, overlay }) = callback_resources.get_mut::<Showcase>() {
+        if let Some(Showcase {
+            core,
+            modes,
+            current,
+            views,
+            overlay,
+        }) = callback_resources.get_mut::<Showcase>()
+        {
             core.prepare(device, queue); //bakes the shared faces/texture once; cheap no-op on the later panels of the same frame
             if let Some(view) = views.get_mut(self.index) {
                 let overlays = Overlays { arcs: overlay, points: &[] };
-                view.prepare(core, mode, device, queue, self.viewport_px, overlays);
+                view.prepare(core, &modes[*current], device, queue, self.viewport_px, overlays);
             }
         }
         Vec::new()
@@ -106,12 +123,17 @@ impl Rng {
     fn unit(&mut self) -> f32 {
         (self.next_u64() >> 11) as f32 / (1u64 << 53) as f32
     }
+
+    //an index in 0..n
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
 }
 
-//return a random opaque colour per face tag, biased away from black so every region stays visible
-fn random_face_colors(tags: &[u64], rng: &mut Rng) -> HashMap<u64, [f32; 4]> {
-    tags.iter()
-        .map(|&t| (t, [0.25 + 0.7 * rng.unit(), 0.25 + 0.7 * rng.unit(), 0.25 + 0.7 * rng.unit(), 1.0]))
+//a random opaque colour per area, indexed by AreaId, biased away from black so every region stays visible
+fn random_area_colors(count: usize, rng: &mut Rng) -> Vec<[f32; 4]> {
+    (0..count)
+        .map(|_| [0.25 + 0.7 * rng.unit(), 0.25 + 0.7 * rng.unit(), 0.25 + 0.7 * rng.unit(), 1.0])
         .collect()
 }
 
@@ -125,13 +147,12 @@ fn quad_corners(lat0: f64, lat1: f64, lon0: f64, lon1: f64) -> [glam::DVec3; 4] 
     ]
 }
 
-//build showcase 2's static map: a grid of disjoint lat/lon quads, each its own area. they don't share edges (faces bake per-area; adjacency is unused here), so each quad is four vertices + four edges + one cycle. returns the map and the list of face tags to colour
-fn build_polyarea_map() -> (Map, Vec<u64>) {
+//build showcase 2's static map: a grid of disjoint lat/lon quads, each its own area. they don't share edges (faces bake per-area; adjacency is unused here), so each quad is four vertices + four edges + one cycle, and every edge is OneSided, with no area outside it
+fn build_polyarea_map() -> Map {
     let lon_edges = [-120.0_f64, -60.0, 0.0, 60.0, 120.0]; //away from the antimeridian
     let lat_edges = [-60.0_f64, -20.0, 20.0, 60.0];
     let inset = 5.0_f64; //degrees trimmed off each cell edge, leaving gaps between regions
     let mut builder = MapBuilder::default();
-    let mut tags = Vec::new();
     let mut edge_tag = 1000_u64;
     let mut area_tag = 1_u64;
     for li in 0..lat_edges.len() - 1 {
@@ -162,11 +183,10 @@ fn build_polyarea_map() -> (Map, Vec<u64>) {
                 cycles: vec![(first_edge..first_edge + 4).map(|e| (EdgeId(e), false)).collect()],
                 tag: area_tag,
             });
-            tags.push(area_tag);
             area_tag += 1;
         }
     }
-    (builder.build(), tags)
+    builder.build()
 }
 
 //build showcase 3's static map: a partition of the whole sphere into lat/lon provinces with shared edges, plus one cap around each pole, so every edge has a province on both sides. tags are the dense ids here, since nothing else names them
@@ -229,19 +249,26 @@ fn build_province_map() -> Map {
     builder.build()
 }
 
-//showcase 3's per-frame styling for a hovered province: it and its neighbours filled, the borders it shares picked out. every lookup is a table the Map derived at build time
-fn province_highlight(map: &Map, hovered: Option<AreaId>) -> (HashMap<u64, [f32; 4]>, HashMap<u64, LineStyle>) {
-    let (mut faces, mut arcs) = (HashMap::new(), HashMap::new());
-    if let Some(area) = hovered {
-        faces.insert(map.area_tag(area), HOVERED_COLOR);
-        for &neighbor in map.neighbors(area) {
-            faces.insert(map.area_tag(neighbor), NEIGHBOR_COLOR);
-            for &edge in map.border_edges(area, neighbor) {
-                arcs.insert(map.edge_tag(edge), HOVER_BORDER);
-            }
-        }
+//showcase 3's styling for a hovered province: it and its neighbours filled, the borders it shares picked out. every lookup is a table the Map derived at build time
+fn province_highlight(map: &Map, area: AreaId) -> (Vec<(AreaId, [f32; 4])>, Vec<EdgeId>) {
+    let mut areas = vec![(area, HOVERED_COLOR)];
+    let mut edges = Vec::new();
+    for &neighbor in map.neighbors(area) {
+        areas.push((neighbor, NEIGHBOR_COLOR));
+        edges.extend_from_slice(map.border_edges(area, neighbor));
     }
-    (faces, arcs)
+    (areas, edges)
+}
+
+//write a hovered province's highlight into the mode, or take it back out. only the handful of areas and edges around it change, so a view uploads just those
+fn set_highlight(mode: &mut MapMode, map: &Map, area: AreaId, on: bool) {
+    let (areas, edges) = province_highlight(map, area);
+    for (a, color) in areas {
+        mode.set_area_color(a, if on { color } else { TRANSPARENT });
+    }
+    for e in edges {
+        mode.set_edge_style(e, on.then_some(HOVER_BORDER));
+    }
 }
 
 //showcase 4's "country" of a province: the COUNTRY_DEG block it sits in, with each polar cap a country of its own
@@ -255,46 +282,140 @@ fn country_of(area: AreaId) -> u32 {
     (r * step + step) / COUNTRY_DEG * 100 + c * step / COUNTRY_DEG
 }
 
-//showcase 4's static styling: each province filled in its country's colour, the edges whose two sides lie in different countries styled as country borders, and the front line's edges, restyled every frame
+//a stable pseudo-random opaque colour for a group id
+fn group_color(group: u32) -> [f32; 4] {
+    let mut rng = Rng((group as u64).wrapping_mul(0x9e3779b97f4a7c15) | 1);
+    for _ in 0..2 {
+        rng.next_u64(); //decorrelate neighbouring seeds
+    }
+    [0.35 + 0.5 * rng.unit(), 0.35 + 0.5 * rng.unit(), 0.35 + 0.5 * rng.unit(), 1.0]
+}
+
+//showcase 4's static styling: each province in its country's group and colour, and the front line's edges, restyled every frame. the mode tells country borders from province borders itself, from the groups
 struct CountryStyles {
-    faces: HashMap<u64, [f32; 4]>,
-    borders: HashMap<u64, LineStyle>,
-    front_line: Vec<u64>,
+    groups: Vec<u32>,
+    colors: Vec<[f32; 4]>,
+    front_line: Vec<EdgeId>,
 }
 
 fn country_styles(map: &Map) -> CountryStyles {
-    let faces = (0..map.areas().len() as u32)
-        .map(|a| {
-            let mut rng = Rng((country_of(AreaId(a)) as u64).wrapping_mul(0x9e3779b97f4a7c15) | 1);
-            for _ in 0..2 {
-                rng.next_u64(); //decorrelate neighbouring seeds
-            }
-            let color = [0.35 + 0.5 * rng.unit(), 0.35 + 0.5 * rng.unit(), 0.35 + 0.5 * rng.unit(), 1.0];
-            (map.area_tag(AreaId(a)), color)
+    let groups: Vec<u32> = (0..map.areas().len() as u32).map(|a| country_of(AreaId(a))).collect();
+    let colors = groups.iter().map(|&g| group_color(g)).collect();
+    let front_line = (0..map.edges().len() as u32)
+        .map(EdgeId)
+        .filter(|&e| {
+            let edge = map.edges()[e.index()];
+            let ends = [edge.v0, edge.v1].map(|v| unit_to_lat_lon(map.vertices()[v.index()].pos));
+            ends.iter()
+                .all(|&(lat, lon)| lat.abs() < 1e-9 && lon.abs().to_degrees() >= FRONT_MIN_LON_DEG - 1e-9)
         })
         .collect();
-    let mut borders = HashMap::new();
-    let mut front = Vec::new();
-    for (i, edge) in map.edges().iter().enumerate() {
-        let id = EdgeId(i as u32);
-        let sides = map.edge_sides(id);
-        if let (Some(left), Some(right)) = (sides.left, sides.right)
-            && country_of(left) != country_of(right)
-        {
-            borders.insert(map.edge_tag(id), COUNTRY_BORDER);
+    CountryStyles { groups, colors, front_line }
+}
+
+//showcase 5's world: which provinces are sea (a fixed pattern of continents), and who owns each land province. owner is the group, so the mode reclassifies the borders around a province when it changes hands
+struct Political {
+    owner: Vec<u32>, //per AreaId; WATER for the sea
+    last_tick: Instant,
+    flips: usize, //provinces that changed hands on the last tick
+}
+
+impl Political {
+    //sea where a few interfering waves dip low, and around the poles; the rest is land
+    fn is_water(map: &Map, a: AreaId) -> bool {
+        let (lat, lon) = unit_to_lat_lon(map.area_bounds(a).cap_center);
+        let wave = (2.0 * lon).sin() * (3.0 * lat).cos() + 0.6 * (5.0 * lon + 1.0).sin() * (4.0 * lat + 0.5).sin();
+        lat.abs() > 65f64.to_radians() || wave < -0.35
+    }
+
+    //NATIONS seeds on land, grown breadth-first over the province adjacency; land a seed cannot reach becomes a nation of its own
+    fn new(map: &Map, rng: &mut Rng) -> Self {
+        let count = map.areas().len();
+        let mut owner: Vec<u32> = (0..count)
+            .map(|a| if Self::is_water(map, AreaId(a as u32)) { WATER } else { u32::MAX - 1 })
+            .collect();
+        let unowned = |owner: &[u32], a: usize| owner[a] == u32::MAX - 1;
+        let mut queue = VecDeque::new();
+        let mut nations: u32 = 0;
+        for _ in 0..NATIONS * 20 {
+            let a = rng.below(count);
+            if (nations as usize) < NATIONS && unowned(&owner, a) {
+                owner[a] = nations;
+                queue.push_back(a);
+                nations += 1;
+            }
         }
-        let ends = [edge.v0, edge.v1].map(|v| unit_to_lat_lon(map.vertices()[v.index()].pos));
-        if ends
-            .iter()
-            .all(|&(lat, lon)| lat.abs() < 1e-9 && lon.abs().to_degrees() >= FRONT_MIN_LON_DEG - 1e-9)
-        {
-            front.push(map.edge_tag(id));
+        loop {
+            while let Some(a) = queue.pop_front() {
+                for &n in map.neighbors(AreaId(a as u32)) {
+                    if unowned(&owner, n.index()) {
+                        owner[n.index()] = owner[a];
+                        queue.push_back(n.index());
+                    }
+                }
+            }
+            let Some(island) = (0..count).find(|&a| unowned(&owner, a)) else { break };
+            owner[island] = nations;
+            queue.push_back(island);
+            nations += 1;
+        }
+        Self {
+            owner,
+            last_tick: Instant::now(),
+            flips: 0,
         }
     }
-    CountryStyles {
-        faces,
-        borders,
-        front_line: front,
+
+    //every land province with a land neighbour of another nation, paired with that neighbour's owner
+    fn frontier(&self, map: &Map) -> Vec<(AreaId, u32)> {
+        (0..self.owner.len() as u32)
+            .map(AreaId)
+            .filter(|a| self.owner[a.index()] != WATER)
+            .filter_map(|a| {
+                let mine = self.owner[a.index()];
+                map.neighbors(a)
+                    .iter()
+                    .map(|n| self.owner[n.index()])
+                    .find(|&theirs| theirs != WATER && theirs != mine)
+                    .map(|theirs| (a, theirs))
+            })
+            .collect()
+    }
+
+    //hand FLIPS_PER_TICK random frontier provinces to the neighbour across their border, writing just those into the mode
+    fn tick(&mut self, map: &Map, mode: &mut MapMode, rng: &mut Rng) {
+        let mut frontier = self.frontier(map);
+        self.flips = 0;
+        for _ in 0..FLIPS_PER_TICK.min(frontier.len()) {
+            let (a, theirs) = frontier.swap_remove(rng.below(frontier.len()));
+            self.owner[a.index()] = theirs;
+            mode.set_area_group(a, theirs);
+            mode.set_area_color(a, group_color(theirs));
+            self.flips += 1;
+        }
+    }
+
+    //the mode's whole state for this world, written once: groups, colours, the border styles, and the sea's own province lines hidden per edge
+    fn style(&self, map: &Map, mode: &mut MapMode) {
+        mode.set_area_groups(&self.owner);
+        let colors: Vec<_> = self
+            .owner
+            .iter()
+            .map(|&o| if o == WATER { WATER_COLOR } else { group_color(o) })
+            .collect();
+        mode.set_area_colors(&colors);
+        mode.set_border_style(BorderClass::BetweenGroups, Some(NATION_BORDER));
+        mode.set_border_style(BorderClass::WithinGroup, Some(PROVINCE_LINE));
+        mode.set_border_style(BorderClass::OneSided, None);
+        for e in 0..map.edges().len() as u32 {
+            let sides = map.edge_sides(EdgeId(e));
+            if [sides.left, sides.right]
+                .iter()
+                .all(|s| s.is_some_and(|a| self.owner[a.index()] == WATER))
+            {
+                mode.set_edge_style(EdgeId(e), Some(LineStyle::solid(TRANSPARENT, 0.0)));
+            }
+        }
     }
 }
 
@@ -325,40 +446,51 @@ fn decode_world_map() -> DecodedImage {
 }
 
 struct ShowcaseApp {
-    render_state: egui_wgpu::RenderState, //handle to egui's renderer; reaches the Showcase (core + views) each frame
+    render_state: egui_wgpu::RenderState, //handle to egui's renderer; reaches the Showcase (core + modes + views) each frame
     current: usize,                       //active showcase, 0-based
     start: Instant,                       //animation clock
     last_recolor: Instant,
     rng: Rng,
     world_map: Arc<DecodedImage>,
-    empty_map: Arc<Map>,    //showcase 1: just the world-map background
-    poly_map: Arc<Map>,     //showcase 2: the coloured regions
-    province_map: Arc<Map>, //showcase 3: the hoverable provinces
-    face_tags: Vec<u64>,
-    face_colors: HashMap<u64, [f32; 4]>,
-    countries: CountryStyles, //showcase 4's static styling
-    routes: Vec<OverlayArc>,
+    empty_map: Arc<Map>,         //showcase 1: just the world-map background
+    poly_map: Arc<Map>,          //showcase 2: the coloured regions
+    province_map: Arc<Map>,      //showcases 3-5: the province grid
+    highlighted: Option<AreaId>, //showcase 3: the province whose highlight is written into its mode
+    front_line: Vec<EdgeId>,     //showcase 4: the edges restyled every frame
+    routes: Vec<OverlayArc>,     //showcase 4
+    political: Political,        //showcase 5
 }
 
 impl ShowcaseApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let wgpu = cc.wgpu_render_state.clone().expect("eframe was started without the wgpu backend");
+        let poly_map = build_polyarea_map();
+        let province_map = build_province_map();
+        let mut rng = Rng::from_time();
+        //each showcase's mode carries its static styling from the start; the frame loop only writes what changes
+        let mut modes: Vec<MapMode> = SHOWCASE_NAMES.iter().map(|_| MapMode::new()).collect();
+        modes[0].set_background(Some(BG_ID));
+        modes[0].set_graticule(Some(GRATICULE));
+        modes[1].set_area_colors(&random_area_colors(poly_map.areas().len(), &mut rng));
+        let countries = country_styles(&province_map);
+        modes[3].set_area_groups(&countries.groups);
+        modes[3].set_area_colors(&countries.colors);
+        modes[3].set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
+        modes[3].set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
+        let political = Political::new(&province_map, &mut rng);
+        political.style(&province_map, &mut modes[4]);
         {
             let mut renderer = wgpu.renderer.write();
             let core = Bruhl::new(&wgpu.device, wgpu.target_format);
             let views = (0..PANEL_COUNT).map(|_| MapView::new(&wgpu.device, &core)).collect();
             renderer.callback_resources.insert(Showcase {
                 core,
-                mode: MapMode::new(),
+                modes,
+                current: 0,
                 views,
                 overlay: Vec::new(),
             });
         }
-        let (poly_map, face_tags) = build_polyarea_map();
-        let province_map = build_province_map();
-        let countries = country_styles(&province_map);
-        let mut rng = Rng::from_time();
-        let face_colors = random_face_colors(&face_tags, &mut rng);
         Self {
             render_state: wgpu,
             current: 0,
@@ -369,10 +501,10 @@ impl ShowcaseApp {
             empty_map: Arc::new(Map::default()),
             poly_map: Arc::new(poly_map),
             province_map: Arc::new(province_map),
-            face_tags,
-            face_colors,
-            countries,
+            highlighted: None,
+            front_line: countries.front_line,
             routes: route_arcs(),
+            political,
         }
     }
 
@@ -418,13 +550,7 @@ impl ShowcaseApp {
 
 impl eframe::App for ShowcaseApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui.ctx().request_repaint(); //keep animating / ticking the recolour timer
-
-        //every RECOLOR_PERIOD seconds, pick fresh random face colours
-        if self.last_recolor.elapsed().as_secs_f64() >= RECOLOR_PERIOD {
-            self.face_colors = random_face_colors(&self.face_tags, &mut self.rng);
-            self.last_recolor = Instant::now();
-        }
+        ui.ctx().request_repaint(); //keep animating / ticking the timers
 
         //bottom control panel
         self.show_controls(ui);
@@ -455,7 +581,7 @@ impl eframe::App for ShowcaseApp {
                 vp
             });
             //showcase 3: find the province under the cursor, in whichever panel it is over
-            let mut query_readout = None;
+            let mut readout = None;
             let mut hovered = None;
             if self.current == 2
                 && let Some(cursor) = response.hover_pos()
@@ -469,7 +595,7 @@ impl eframe::App for ShowcaseApp {
                     let started = Instant::now();
                     hovered = self.province_map.area_at(hit.point, PROBE_OFFSET);
                     let query_time = started.elapsed();
-                    query_readout = hovered.map(|area| {
+                    readout = hovered.map(|area| {
                         format!(
                             "province {}: {} neighbours, {} border edges, found in {:.1} µs among {} provinces",
                             self.province_map.area_tag(area),
@@ -485,47 +611,61 @@ impl eframe::App for ShowcaseApp {
                     });
                 }
             }
-            //push the retained draw state before queuing the callbacks. the map lives on the shared core; what to show (background choice, face colours) lives on the mode; only the per-view camera differs across panels
+            //push the retained draw state before queuing the callbacks. the map lives on the shared core; what to show and in what styles lives on the showcase's own mode, written only where its state changed; only the per-view camera differs across panels
             let mut renderer = self.render_state.renderer.write();
-            if let Some(Showcase { core, mode, views, overlay }) = renderer.callback_resources.get_mut::<Showcase>() {
+            if let Some(Showcase {
+                core,
+                modes,
+                current,
+                views,
+                overlay,
+            }) = renderer.callback_resources.get_mut::<Showcase>()
+            {
                 core.set_background(BG_ID, self.world_map_frame()); //the static world map; sync dedups by Arc identity, so this re-uploads nothing
-                mode.set_graticule(None);
-                mode.set_arc_style(LineStyle::solid([0.78, 0.84, 0.92, 1.0], 1.0));
+                *current = self.current; //binding a different mode re-syncs each view to it
+                let mode = &mut modes[self.current];
                 overlay.clear();
                 match self.current {
-                    0 => {
-                        core.set_map(self.empty_map.clone());
-                        mode.set_background(Some(BG_ID));
-                        mode.set_graticule(Some(GRATICULE));
-                        mode.set_face_overrides(HashMap::new());
-                        mode.set_arc_overrides(HashMap::new());
-                    }
+                    0 => core.set_map(self.empty_map.clone()),
                     1 => {
                         core.set_map(self.poly_map.clone());
-                        mode.set_background(None);
-                        mode.set_face_overrides(self.face_colors.clone());
-                        mode.set_arc_overrides(HashMap::new());
+                        //every RECOLOR_PERIOD seconds, fresh random area colours: one 16-byte write per area
+                        if self.last_recolor.elapsed().as_secs_f64() >= RECOLOR_PERIOD {
+                            mode.set_area_colors(&random_area_colors(self.poly_map.areas().len(), &mut self.rng));
+                            self.last_recolor = Instant::now();
+                        }
                     }
                     2 => {
                         core.set_map(self.province_map.clone());
-                        mode.set_background(None);
-                        let (faces, arcs) = province_highlight(&self.province_map, hovered);
-                        mode.set_face_overrides(faces);
-                        mode.set_arc_overrides(arcs);
+                        if hovered != self.highlighted {
+                            if let Some(old) = self.highlighted {
+                                set_highlight(mode, &self.province_map, old, false);
+                            }
+                            if let Some(new) = hovered {
+                                set_highlight(mode, &self.province_map, new, true);
+                            }
+                            self.highlighted = hovered;
+                        }
+                    }
+                    3 => {
+                        core.set_map(self.province_map.clone());
+                        //restyling the front line every frame rewrites those edges' instances in place; nothing is re-tessellated
+                        let pulse = 3.0 + 1.5 * (self.start.elapsed().as_secs_f32() * 3.0).sin();
+                        for &e in &self.front_line {
+                            mode.set_edge_style(e, Some(LineStyle::dashed(FRONT_COLOR, pulse, FRONT_DASH)));
+                        }
+                        overlay.extend_from_slice(&self.routes);
                     }
                     _ => {
                         core.set_map(self.province_map.clone());
-                        mode.set_background(None);
-                        mode.set_face_overrides(self.countries.faces.clone());
-                        mode.set_arc_style(PROVINCE_BORDER);
-                        //restyling the front line every frame rewrites the edges' styles in place; nothing is re-tessellated
-                        let pulse = 3.0 + 1.5 * (self.start.elapsed().as_secs_f32() * 3.0).sin();
-                        let mut borders = self.countries.borders.clone();
-                        for &tag in &self.countries.front_line {
-                            borders.insert(tag, LineStyle::dashed(FRONT_COLOR, pulse, FRONT_DASH));
+                        if self.political.last_tick.elapsed().as_secs_f64() >= POLITICAL_TICK {
+                            self.political.tick(&self.province_map, mode, &mut self.rng);
+                            self.political.last_tick = Instant::now();
                         }
-                        mode.set_arc_overrides(borders);
-                        overlay.extend_from_slice(&self.routes);
+                        readout = Some(format!(
+                            "{} provinces changed hands on the last tick; the views reclassified only the borders around them",
+                            self.political.flips
+                        ));
                     }
                 }
                 for (view, &vp) in views.iter_mut().zip(&viewports) {
@@ -551,11 +691,11 @@ impl eframe::App for ShowcaseApp {
                     egui::Color32::from_white_alpha(200),
                 );
             }
-            if self.current == 2 {
+            if self.current == 2 || self.current == 4 {
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y - 8.0),
                     egui::Align2::CENTER_BOTTOM,
-                    query_readout.as_deref().unwrap_or("hover a province"),
+                    readout.as_deref().unwrap_or("hover a province"),
                     egui::FontId::proportional(14.0),
                     egui::Color32::from_white_alpha(200),
                 );
@@ -606,9 +746,8 @@ mod tests {
     //the built map has one area per grid cell, each a single 4-edge cycle that survives the build (i.e. none is dropped as a filament)
     #[test]
     fn polyarea_map_builds_one_quad_face_per_cell() {
-        let (map, tags) = build_polyarea_map();
+        let map = build_polyarea_map();
         assert_eq!(map.areas().len(), 12, "3 lat bands x 4 lon bands");
-        assert_eq!(tags.len(), 12);
         assert!(map.areas().iter().all(|a| a.cycles.len() == 1 && a.cycles[0].len() == 4));
     }
 
@@ -634,33 +773,62 @@ mod tests {
     #[test]
     fn province_highlight_covers_the_hovered_neighbourhood() {
         let map = build_province_map();
-        let (faces, arcs) = province_highlight(&map, None);
-        assert!(faces.is_empty() && arcs.is_empty());
         let area = map
             .area_at(lat_lon_to_unit(0.02, 0.02), PROBE_OFFSET)
             .expect("the provinces cover the sphere");
-        let (faces, arcs) = province_highlight(&map, Some(area));
-        assert_eq!(faces.len(), 5);
-        assert_eq!(faces[&map.area_tag(area)], HOVERED_COLOR);
-        assert_eq!(arcs.len(), 4);
+        let (areas, edges) = province_highlight(&map, area);
+        assert_eq!(areas.len(), 5);
+        assert_eq!(areas[0], (area, HOVERED_COLOR));
+        assert_eq!(edges.len(), 4);
     }
 
-    //country borders are exactly the edges on the 30-degree grid (plus the polar caps' rims), and the front line is the equator's edges beyond FRONT_MIN_LON_DEG on both sides of the antimeridian
+    //under the country groups, bruhl's BetweenGroups class is exactly the edges on the 30-degree grid (plus the polar caps' rims), and the front line is the equator's edges beyond FRONT_MIN_LON_DEG on both sides of the antimeridian
     #[test]
-    fn country_styles_pick_out_the_coarse_grid_and_the_front() {
+    fn country_groups_classify_the_coarse_grid_as_borders() {
         let map = build_province_map();
-        let CountryStyles {
-            faces,
-            borders,
-            front_line: front,
-        } = country_styles(&map);
-        assert_eq!(faces.len(), map.areas().len());
+        let CountryStyles { groups, colors, front_line } = country_styles(&map);
+        assert_eq!((groups.len(), colors.len()), (map.areas().len(), map.areas().len()));
+        let class = |e: EdgeId| map.edge_sides(e).class(|a| groups[a.index()]);
+        let borders: Vec<EdgeId> = (0..map.edges().len() as u32)
+            .map(EdgeId)
+            .filter(|&e| class(e) == BorderClass::BetweenGroups)
+            .collect();
         let cols = (360 / PROVINCE_STEP_DEG) as usize;
         let meridians = (360 / COUNTRY_DEG) as usize * (180 / PROVINCE_STEP_DEG - 2) as usize;
         let parallels = (180 / COUNTRY_DEG - 1) as usize * cols + 2 * cols; //interior 30-degree parallels, plus the two cap rims
         assert_eq!(borders.len(), meridians + parallels);
         let span = (180.0 - FRONT_MIN_LON_DEG) / PROVINCE_STEP_DEG as f64;
-        assert_eq!(front.len(), 2 * span as usize);
-        assert!(front.iter().all(|t| borders.contains_key(t)), "the front runs along a country border");
+        assert_eq!(front_line.len(), 2 * span as usize);
+        assert!(front_line.iter().all(|t| borders.contains(t)), "the front runs along a country border");
+    }
+
+    //every land province gets a nation and the sea none; a tick hands frontier provinces across, each to a nation it borders
+    #[test]
+    fn political_world_partitions_the_land_and_ticks_along_frontiers() {
+        let map = build_province_map();
+        let mut rng = Rng(0x2545f4914f6cdd1d);
+        let mut world = Political::new(&map, &mut rng);
+        let water = world.owner.iter().filter(|&&o| o == WATER).count();
+        assert!(water > 0 && water < map.areas().len() / 2, "{water} sea provinces");
+        assert!(world.owner.iter().all(|&o| o == WATER || o < u32::MAX - 1), "all land is owned");
+        for a in 0..map.areas().len() {
+            assert_eq!(world.owner[a] == WATER, Political::is_water(&map, AreaId(a as u32)));
+        }
+        let before = world.owner.clone();
+        let frontier = world.frontier(&map);
+        assert!(frontier.len() > FLIPS_PER_TICK, "nations border each other");
+        let mut mode = MapMode::new();
+        world.tick(&map, &mut mode, &mut rng);
+        assert_eq!(world.flips, FLIPS_PER_TICK);
+        let changed: Vec<usize> = (0..map.areas().len()).filter(|&a| world.owner[a] != before[a]).collect();
+        assert_eq!(changed.len(), FLIPS_PER_TICK);
+        for a in changed {
+            assert_ne!(before[a], WATER, "the sea never changes hands");
+            let new = world.owner[a];
+            assert!(
+                map.neighbors(AreaId(a as u32)).iter().any(|n| before[n.index()] == new),
+                "a province goes to a neighbour"
+            );
+        }
     }
 }

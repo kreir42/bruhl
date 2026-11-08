@@ -1,7 +1,6 @@
 use crate::{
     map::Map,
     render::{
-        ColorSpan, PLACEHOLDER_COLOR,
         buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
         flat::{FLAT_RENDER_MAX_DEV, FlatChord, ProjectionParams, View},
         renderer::CameraFrame,
@@ -13,7 +12,8 @@ use glam::{DVec2, DVec3};
 
 const RENDER_MAX_DEV: f64 = 5e-4; //max sagitta deviation when tessellating an arc for display
 
-pub(crate) const EDGE_STYLE: LineStyle = LineStyle::solid([0.78, 0.84, 0.92, 1.0], 1.0); //MapMode's default edge style
+pub(crate) const EDGE_STYLE: LineStyle = LineStyle::solid([0.78, 0.84, 0.92, 1.0], 1.0); //MapMode's default style for every border class
+pub(crate) const HIDDEN: LineStyle = LineStyle::solid([0.0, 0.0, 0.0, 0.0], 0.0); //an edge whose class is hidden: zero alpha, so the vertex shader collapses it
 
 //how a line draws: colour, width in logical pixels (see MapView::set_pixels_per_point), and an optional dash pattern. the width stays constant on screen at any zoom; joins and caps are round
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -213,9 +213,14 @@ impl LineLayer {
         self.graticule_buffer.upload(device, queue, lines)
     }
 
-    //replace the retained edge geometry. the owning MapView calls this only when the map/view/params or the edge styles changed
+    //replace the retained edge geometry. the owning MapView calls this when it re-tessellates or restyles every edge
     pub(crate) fn upload_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lines: &[LineInstance]) {
         self.static_buffer.upload(device, queue, lines);
+    }
+
+    //overwrite the retained edge instances from start on, after a restyle of some edges
+    pub(crate) fn write_static(&self, queue: &wgpu::Queue, start: usize, lines: &[LineInstance]) {
+        self.static_buffer.write(queue, start, lines);
     }
 
     //write the camera uniforms and upload the ephemeral overlay; returns the ephemeral instance count to draw
@@ -301,25 +306,17 @@ pub(crate) fn push_arc(out: &mut Vec<LineInstance>, a: DVec3, b: DVec3, style: &
     }
 }
 
-//densify every edge of a map into line instances. instances carry a placeholder style, which MapView fills from its mode's default + per-tag overrides in a separate pass, so a restyle never re-tessellates. the returned spans map each edge tag to its (start, len) range into the instance list. called by MapView only when the map/view/params changed
-pub(crate) fn tessellate_arcs(map: &Map, view: View, params: ProjectionParams) -> (Vec<LineInstance>, Vec<ColorSpan>) {
-    let placeholder = LineStyle::solid(PLACEHOLDER_COLOR, 0.0);
+//densify every edge of a map into line instances, hidden until MapView styles them from its mode in a separate pass, so a restyle never re-tessellates. edge e's instances are starts[e]..starts[e + 1]. called by MapView only when the map/view/params changed
+pub(crate) fn tessellate_arcs(map: &Map, view: View, params: ProjectionParams) -> (Vec<LineInstance>, Vec<u32>) {
     let vertices = map.vertices();
     let mut out = Vec::new();
-    let mut spans = Vec::with_capacity(map.edges().len());
+    let mut starts = Vec::with_capacity(map.edges().len() + 1);
     for e in map.edges() {
-        let start = out.len();
-        push_arc(
-            &mut out,
-            vertices[e.v0.index()].pos,
-            vertices[e.v1.index()].pos,
-            &placeholder,
-            view,
-            params,
-        );
-        spans.push((e.tag, start, out.len() - start));
+        starts.push(out.len() as u32);
+        push_arc(&mut out, vertices[e.v0.index()].pos, vertices[e.v1.index()].pos, &HIDDEN, view, params);
     }
-    (out, spans)
+    starts.push(out.len() as u32);
+    (out, starts)
 }
 
 #[cfg(test)]
@@ -360,15 +357,15 @@ mod tests {
     }
 
     #[test]
-    fn spans_cover_every_edge_contiguously_in_both_views() {
+    fn edge_ranges_cover_every_edge_contiguously_in_both_views() {
         let m = two_edges();
         for view in [View::Globe, View::Flat(Projection::Equirectangular)] {
-            let (lines, spans) = tessellate_arcs(&m, view, ProjectionParams::default());
-            assert_eq!(spans.iter().map(|s| s.0).collect::<Vec<_>>(), vec![100, 200], "one span per edge, by tag");
-            assert_eq!(spans[0].1, 0);
-            assert_eq!(spans[0].1 + spans[0].2, spans[1].1);
-            assert_eq!(spans[1].1 + spans[1].2, lines.len());
-            assert!(lines.iter().all(|l| l.color == PLACEHOLDER_COLOR));
+            let (lines, starts) = tessellate_arcs(&m, view, ProjectionParams::default());
+            assert_eq!(starts.len(), 3, "{view:?}: one range per edge, by EdgeId");
+            assert_eq!(starts[0], 0);
+            assert!(starts[0] < starts[1] && starts[1] < starts[2], "{view:?}: each edge has instances");
+            assert_eq!(starts[2] as usize, lines.len());
+            assert!(lines.iter().all(|l| l.color[3] == 0.0), "{view:?}: hidden until styled");
         }
     }
 
