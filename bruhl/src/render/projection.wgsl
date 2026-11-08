@@ -33,6 +33,22 @@ fn lat_lon_to_unit(lat: f32, lon: f32) -> vec3<f32> {
     return vec3<f32>(cos(lat) * cos(lon), sin(lat), -cos(lat) * sin(lon));
 }
 
+const MERCATOR_LAT_CAP: f32 = 1.5706963; //pi/2 - 1e-4: Mercator's y runs to infinity at the poles, so a pole maps far off the map edge instead
+
+//unit sphere point -> flat map (x = lon in [-PI, PI], y = map-y); the forward map, mirroring Projection::unit_to_map in flat.rs. p is proj_param, as in flat_lat_to_y. a pole gets lon = 0, the CPU's convention, since atan2(0, 0) is undefined in WGSL
+fn unit_to_flat(mode: u32, pos: vec3<f32>, p: f32) -> vec2<f32> {
+    let r = length(pos.xz);
+    var lat = atan2(pos.y, r);
+    if mode == 2u {
+        lat = clamp(lat, -MERCATOR_LAT_CAP, MERCATOR_LAT_CAP);
+    }
+    var lon = 0.0;
+    if r > 0.0 {
+        lon = atan2(-pos.z, pos.x);
+    }
+    return vec2<f32>(lon, flat_lat_to_y(mode, lat, p));
+}
+
 //in flat mode the first 6 vertices form a quad covering one full map period centered on the camera; the visible width is capped at one period, so this always fills the window horizontally. the rest of the fan degenerates to a point
 fn flat_map_vertex(vi: u32, center_lon: f32, half_h: f32) -> vec3<f32> {
     var corners = array<vec2<f32>, 6>(

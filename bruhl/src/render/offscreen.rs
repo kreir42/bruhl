@@ -1,8 +1,9 @@
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
-    Bruhl, Camera2D, Dash, LineStyle, MapMode, MapView, OverlayArc, OverlayPoint, Overlays, Point, Projection, View, Viewport,
+    Bruhl, Camera2D, Dash, LineStyle, MapMode, MapView, Marker, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Projection, View, Viewport,
     map::{Area, AreaId, BorderClass, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
+    render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
 };
 use glam::{DVec3, Vec2};
@@ -30,13 +31,15 @@ fn gpu(test: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
     Some(device)
 }
 
-//the renderer trio over one Map, viewing the middle of the map, plus a second view of it sharing the mode
+//the renderer trio over one Map, viewing the middle of the map, plus a second view of it sharing the mode, and the marker sets each view is handed (by index into markers, in draw order)
 struct Rig {
     device: wgpu::Device,
     queue: wgpu::Queue,
     core: Bruhl,
     mode: MapMode,
     views: [MapView; 2],
+    markers: Vec<Markers>,
+    shown: [Vec<usize>; 2],
     _gpu_lock: MutexGuard<'static, ()>, //declared last: held until the device above has dropped
 }
 
@@ -53,6 +56,8 @@ impl Rig {
             core,
             mode: MapMode::new(),
             views,
+            markers: Vec::new(),
+            shown: [Vec::new(), Vec::new()],
             _gpu_lock: gpu_lock,
         })
     }
@@ -74,12 +79,31 @@ impl Rig {
         self.render(0, name, viewport, overlays)
     }
 
+    //a new marker set, shown on every view after the sets already shown
+    fn add_markers(&mut self) -> usize {
+        self.markers.push(Markers::new());
+        let i = self.markers.len() - 1;
+        for shown in &mut self.shown {
+            shown.push(i);
+        }
+        i
+    }
+
     fn render(&mut self, which: usize, name: &str, mut viewport: Viewport, overlays: Overlays) -> Frame {
         viewport.clamp(1.0);
         let view = &mut self.views[which];
         view.set_viewport(viewport);
         self.core.prepare(&self.device, &self.queue);
-        view.prepare(&self.core, &self.mode, &self.device, &self.queue, Vec2::splat(SIZE as f32), overlays);
+        let sets: Vec<&Markers> = self.shown[which].iter().map(|&i| &self.markers[i]).collect();
+        view.prepare(
+            &self.core,
+            &self.mode,
+            &sets,
+            &self.device,
+            &self.queue,
+            Vec2::splat(SIZE as f32),
+            overlays,
+        );
         let extent = wgpu::Extent3d {
             width: SIZE,
             height: SIZE,
@@ -418,45 +442,131 @@ fn swapping_modes_redraws_each_in_full() {
     }
 }
 
-#[test]
-fn points_draw_at_their_position_and_set_points_replaces_them() {
-    let Some(mut rig) = Rig::new("points_draw_at_their_position_and_set_points_replaces_them", square_on_a_sphere(8.0)) else {
-        return;
-    };
-    rig.mode.set_default_point_color(FILL);
-    style_all_edges(&mut rig.mode, None);
-    for view in VIEWS {
-        rig.core.set_points(vec![Point { pos: DVec3::X, radius: 6.0 }]);
-        assert_eq!(rig.draw("point", view, Overlays::default()).center(), rgba(FILL), "{view:?}");
-        rig.core.set_points(vec![]);
-        assert_eq!(rig.draw("no_point", view, Overlays::default()).count(FILL), 0, "{view:?}");
+fn disc(pos: DVec3, color: [f32; 4], z: i32) -> Marker {
+    Marker {
+        pos,
+        style: MarkerStyle { color, radius_px: 6.0 },
+        z,
+        tag: 0,
     }
 }
 
-//point i takes the colour set for VertexId(i), and clearing it returns it to the default
+//the sprite pass projects each marker on the GPU, so one stored position lands in the right place in every view, and a move rewrites just that marker
 #[test]
-fn points_take_their_per_vertex_colour() {
-    let Some(mut rig) = Rig::new("points_take_their_per_vertex_colour", square_on_a_sphere(8.0)) else {
+fn markers_draw_where_they_are_and_follow_their_moves() {
+    let Some(mut rig) = Rig::new("markers_draw_where_they_are_and_follow_their_moves", square_on_a_sphere(8.0)) else {
         return;
     };
-    rig.mode.set_default_point_color(FILL);
     style_all_edges(&mut rig.mode, None);
-    rig.core.set_points(vec![
-        Point {
-            pos: lat_lon_to_unit(0.0, -0.2),
-            radius: 6.0,
+    let set = rig.add_markers();
+    let id = rig.markers[set].add(disc(DVec3::X, FILL, 0));
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        rig.markers[set].set_pos(id, DVec3::X);
+        assert_eq!(
+            rig.draw(&format!("marker_{i}"), view, Overlays::default()).center(),
+            rgba(FILL),
+            "{view:?}"
+        );
+        rig.markers[set].set_pos(id, lat_lon_to_unit(0.25, 0.25));
+        let moved = rig.draw(&format!("marker_moved_{i}"), view, Overlays::default());
+        assert_ne!(moved.center(), rgba(FILL), "{view:?}: it left the centre");
+        assert!(moved.count(FILL) > 20, "{view:?}: and draws up and to the right");
+        assert!(
+            (0..SIZE / 2).all(|y| (0..SIZE / 2).all(|x| !moved.is(x, y + SIZE / 2, FILL))),
+            "{view:?}: not down or left"
+        );
+    }
+    rig.markers[set].remove(id);
+    assert_eq!(rig.draw("marker_removed", View::Globe, Overlays::default()).count(FILL), 0);
+}
+
+//within a set a higher z draws on top, and a later set draws over an earlier one
+#[test]
+fn markers_stack_by_z_and_by_set_order() {
+    let Some(mut rig) = Rig::new("markers_stack_by_z_and_by_set_order", Map::default()) else {
+        return;
+    };
+    let (low, high) = (rig.add_markers(), rig.add_markers());
+    let under = rig.markers[low].add(disc(DVec3::X, FILL, 0));
+    rig.markers[low].add(disc(DVec3::X, OTHER_FILL, 1));
+    assert_eq!(rig.draw("z_before", View::Globe, Overlays::default()).center(), rgba(OTHER_FILL));
+    rig.markers[low].set_z(under, 2);
+    assert_eq!(rig.draw("z_after", View::Globe, Overlays::default()).center(), rgba(FILL));
+    const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    rig.markers[high].add(disc(DVec3::X, BLUE, -5));
+    assert_eq!(
+        rig.draw("sets_on_top", View::Globe, Overlays::default()).center(),
+        rgba(BLUE),
+        "the later set wins whatever its z"
+    );
+    rig.shown[0] = vec![high, low];
+    assert_eq!(rig.draw("sets_swapped", View::Globe, Overlays::default()).center(), rgba(FILL));
+}
+
+//each view draws the sets it is handed, a move reaches every view drawing the set, and a set no longer handed in stops drawing
+#[test]
+fn each_view_draws_only_its_own_marker_sets() {
+    let Some(mut rig) = Rig::new("each_view_draws_only_its_own_marker_sets", Map::default()) else {
+        return;
+    };
+    let (shared, own) = (rig.add_markers(), rig.add_markers());
+    rig.shown = [vec![shared], vec![shared, own]];
+    let a = rig.markers[shared].add(disc(lat_lon_to_unit(0.0, -0.2), FILL, 0));
+    rig.markers[own].add(disc(lat_lon_to_unit(0.0, 0.2), OTHER_FILL, 0));
+    for which in 0..2 {
+        let frame = rig.draw_on(which, &format!("sets_view_{which}"), View::Globe, Overlays::default());
+        assert!(frame.count(FILL) > 20, "view {which}: the shared set");
+        assert_eq!(frame.count(OTHER_FILL) > 20, which == 1, "view {which}: its own set");
+    }
+    rig.markers[shared].set_pos(a, DVec3::X);
+    for which in 0..2 {
+        let frame = rig.draw_on(which, &format!("sets_moved_{which}"), View::Globe, Overlays::default());
+        assert_eq!(frame.center(), rgba(FILL), "view {which} saw the move");
+    }
+    rig.shown[1] = vec![];
+    let frame = rig.draw_on(1, "sets_dropped", View::Globe, Overlays::default());
+    assert_eq!(frame.count(FILL) + frame.count(OTHER_FILL), 0);
+}
+
+//at the Mercator full zoom-out the window spans one whole period, and a marker on the seam behind the camera shows on both edges
+#[test]
+fn a_marker_on_the_seam_shows_on_both_edges() {
+    let Some(mut rig) = Rig::new("a_marker_on_the_seam_shows_on_both_edges", Map::default()) else {
+        return;
+    };
+    let set = rig.add_markers();
+    rig.markers[set].add(disc(lat_lon_to_unit(0.0, PI), FILL, 0));
+    let whole = Viewport::flat(
+        Camera2D {
+            height: 2.0 * MERCATOR_Y_MAX,
+            ..Camera2D::default()
         },
-        Point {
-            pos: lat_lon_to_unit(0.0, 0.2),
-            radius: 6.0,
-        },
-    ]);
-    rig.draw("point_colours_before", View::Globe, Overlays::default());
-    rig.mode.set_point_color(VertexId(1), Some(OTHER_FILL));
-    let frame = rig.draw("point_colours", View::Globe, Overlays::default());
-    assert!(frame.count(FILL) > 20 && frame.count(OTHER_FILL) > 20);
-    rig.mode.set_point_color(VertexId(1), None);
-    assert_eq!(rig.draw("point_colours_cleared", View::Globe, Overlays::default()).count(OTHER_FILL), 0);
+        Projection::Mercator,
+    );
+    let frame = rig.draw_at("marker_seam", whole, Overlays::default());
+    assert!(frame.is(0, SIZE / 2, FILL) && frame.is(SIZE - 1, SIZE / 2, FILL), "on both edges");
+}
+
+//a path draws through the line pass under its marker set, and a restyle reaches it
+#[test]
+fn paths_draw_and_restyle() {
+    let Some(mut rig) = Rig::new("paths_draw_and_restyle", Map::default()) else {
+        return;
+    };
+    let set = rig.add_markers();
+    let points = vec![lat_lon_to_unit(-0.4, 0.0), lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.4, 0.0)];
+    let path = rig.markers[set].add_path(points, LineStyle::solid(FILL, 4.0));
+    let down = |frame: &Frame, color| (0..SIZE).filter(|&y| frame.is(SIZE / 2, y, color)).count();
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        rig.markers[set].set_path_style(path, LineStyle::solid(FILL, 4.0));
+        let frame = rig.draw(&format!("path_{i}"), view, Overlays::default());
+        assert!(down(&frame, FILL) > 150, "{view:?}: {}", down(&frame, FILL));
+        rig.markers[set].set_path_style(path, LineStyle::solid(OTHER_FILL, 4.0));
+        let frame = rig.draw(&format!("path_restyled_{i}"), view, Overlays::default());
+        assert!(down(&frame, OTHER_FILL) > 150 && frame.count(FILL) == 0, "{view:?}");
+    }
+    rig.markers[set].remove_path(path);
+    assert_eq!(rig.draw("path_removed", View::Globe, Overlays::default()).count(OTHER_FILL), 0);
 }
 
 #[test]
@@ -472,7 +582,7 @@ fn overlays_draw_without_touching_the_map() {
     let points = [OverlayPoint {
         pos: lat_lon_to_unit(0.0, 0.3),
         color: OTHER_FILL,
-        radius: 5.0,
+        radius_px: 5.0,
     }];
     for (i, view) in VIEWS.into_iter().enumerate() {
         let overlays = Overlays {

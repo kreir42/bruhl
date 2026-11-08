@@ -11,18 +11,19 @@ use crate::{
     ui::MenuAction,
 };
 use bruhl::{
-    AreaId, BackgroundFrame, BorderClass, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, OverlayArc, OverlayPoint, Overlays,
-    PITCH_LIMIT, Projection, View, geo::unit_to_lat_lon, mercator_max_lat,
+    AreaId, BackgroundFrame, BorderClass, Bruhl, DecodedImage, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, Markers, OverlayArc, OverlayPoint,
+    Overlays, PITCH_LIMIT, Projection, View, geo::unit_to_lat_lon, mercator_max_lat,
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use std::sync::Arc;
 
-//the shared Bruhl. globe_tiler is single-viewport, so it holds exactly one mode and one view
+//the shared Bruhl. globe_tiler is single-viewport, so it holds exactly one mode and one view, which draws one marker set: the vertex sprites
 struct MapRenderer {
     core: Bruhl,
     mode: MapMode,
     view: MapView,
+    vertices: Markers,
     tinted: Option<AreaId>, //the area the mode currently tints for the Label tool, so a new pick can clear it
 }
 
@@ -44,11 +45,15 @@ impl CallbackTrait for BruhlShim {
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(MapRenderer { core, mode, view, .. }) = callback_resources.get_mut::<MapRenderer>() {
+        if let Some(MapRenderer {
+            core, mode, view, vertices, ..
+        }) = callback_resources.get_mut::<MapRenderer>()
+        {
             core.prepare(device, queue);
             view.prepare(
                 core,
                 mode,
+                &[vertices],
                 device,
                 queue,
                 self.viewport_px,
@@ -153,6 +158,7 @@ impl GlobeTilerApp {
             core,
             mode,
             view,
+            vertices: Markers::new(),
             tinted: None,
         });
         let max_texture_size = wgpu.device.limits().max_texture_dimension_2d;
@@ -705,12 +711,21 @@ impl eframe::App for GlobeTilerApp {
             };
             //push the retained draw state into the renderer, then queue the callback carrying only this frame's ephemeral overlays
             let mut renderer = self.render_state.renderer.write();
-            if let Some(MapRenderer { core, mode, view, tinted }) = renderer.callback_resources.get_mut::<MapRenderer>() {
+            if let Some(MapRenderer {
+                core,
+                mode,
+                view,
+                vertices,
+                tinted,
+            }) = renderer.callback_resources.get_mut::<MapRenderer>()
+            {
                 //an edit (or a load) bakes a map with a new id, renumbering its dense ids
                 if core.map().id() != self.editor.map().id() {
                     core.set_map(self.editor.map());
-                    core.set_points(self.editor.points().to_vec());
-                    mode.set_point_colors(self.editor.point_colors());
+                    vertices.clear();
+                    for &marker in self.editor.vertex_markers() {
+                        vertices.add(marker);
+                    }
                     mode.set_area_colors(&[]);
                     *tinted = None;
                 }

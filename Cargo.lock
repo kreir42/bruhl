@@ -254,6 +254,7 @@ dependencies = [
  "naga",
  "pollster",
  "serde",
+ "slotmap",
  "tracing",
  "wgpu",
 ]

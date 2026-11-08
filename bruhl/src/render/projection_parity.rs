@@ -3,6 +3,7 @@
 
 use super::flat::{Projection, ProjectionParams, View, mercator_max_lat};
 use crate::sphere::primitives::lat_lon_to_unit;
+use glam::DVec3;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 //f32 mirrors of projection.wgsl: must keep in sync line-for-line with the WGSL!!
@@ -39,6 +40,22 @@ fn test_params() -> ProjectionParams {
         equirect_std_parallel: 0.5,
         ..ProjectionParams::default()
     }
+}
+
+const WGSL_MERCATOR_LAT_CAP: f32 = 1.5706963; //mirrors "const MERCATOR_LAT_CAP"
+
+//mirrors fn unit_to_flat
+fn gpu_unit_to_flat(mode: u32, pos: [f32; 3], p: f32) -> [f32; 2] {
+    let r = (pos[0] * pos[0] + pos[2] * pos[2]).sqrt();
+    let mut lat = pos[1].atan2(r);
+    if mode == 2 {
+        lat = lat.clamp(-WGSL_MERCATOR_LAT_CAP, WGSL_MERCATOR_LAT_CAP);
+    }
+    let mut lon = 0.0;
+    if r > 0.0 {
+        lon = (-pos[2]).atan2(pos[0]);
+    }
+    [lon, gpu_flat_lat_to_y(mode, lat, p)]
 }
 
 //mirrors fn lat_lon_to_unit
@@ -114,6 +131,48 @@ fn wgsl_mirror_unit_vector_matches_primitives() {
     }
 }
 
+//unit points over the projection's mapped range, with longitudes on both sides of the seam; the poles are left out, where every longitude is the same point
+fn forward_samples(proj: Projection) -> Vec<DVec3> {
+    let lats = sample_lats(proj);
+    let mut out = Vec::new();
+    for &lat in &lats[1..lats.len() - 1] {
+        for lon in [-PI + 1e-3, -2.0, -0.5, 0.0, 1.0, PI - 1e-3] {
+            out.push(lat_lon_to_unit(lat, lon));
+        }
+    }
+    out
+}
+
+//two longitudes as the same angle, so -PI and PI agree
+fn lon_gap(a: f64, b: f64) -> f64 {
+    let d = (a - b).rem_euclid(std::f64::consts::TAU);
+    d.min(std::f64::consts::TAU - d)
+}
+
+#[test]
+fn wgsl_mirror_unit_to_flat_matches_f64() {
+    let params = test_params();
+    for proj in [Projection::Equirectangular, Projection::Mercator] {
+        let mode = View::Flat(proj).shader_mode();
+        let p = params.shader_param(proj);
+        for pos in forward_samples(proj) {
+            let gpu = gpu_unit_to_flat(mode, pos.as_vec3().into(), p);
+            let cpu = proj.unit_to_map(pos, params);
+            assert!(
+                lon_gap(gpu[0] as f64, cpu.x) < 1e-5 && (gpu[1] as f64 - cpu.y).abs() < 1e-5,
+                "{proj:?} {pos:?}: f32 forward {gpu:?} vs f64 {cpu:?}"
+            );
+        }
+    }
+    //the poles: Mercator sends them far past the map edge, never to a NaN or the wrong side
+    let merc = View::Flat(Projection::Mercator).shader_mode();
+    let edge = params.shader_param(Projection::Mercator);
+    let north = gpu_unit_to_flat(merc, [0.0, 1.0, 0.0], edge);
+    let south = gpu_unit_to_flat(merc, [0.0, -1.0, 0.0], edge);
+    assert!(north[1] > 2.0 * edge && south[1] < -2.0 * edge, "{north:?} {south:?}");
+    assert_eq!((north[0], south[0]), (0.0, 0.0), "a pole takes lon 0, like the CPU");
+}
+
 //compute dispatch through the real projection.wgsl
 
 //appended after projection.wgsl: pumps the sample inputs through the GPU implementation itself
@@ -130,6 +189,17 @@ fn test_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let mode = u32(inputs[i].x);
     let lat = flat_y_to_lat(mode, inputs[i].y, inputs[i].w);
     outputs[i] = vec4<f32>(lat_lon_to_unit(lat, inputs[i].z), lat);
+}
+
+//inputs: xyz = unit point, w = mode; outputs: xy = the flat map point. proj_param rides in the second half of the inputs, one per point
+@compute @workgroup_size(64)
+fn forward_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = arrayLength(&inputs) / 2u;
+    let i = gid.x;
+    if i >= n {
+        return;
+    }
+    outputs[i] = vec4<f32>(unit_to_flat(u32(inputs[i].w), inputs[i].xyz, inputs[n + i].x), 0.0, 0.0);
 }
 "#;
 
@@ -164,18 +234,16 @@ fn parity_samples() -> (Vec<[f32; 4]>, Vec<[f64; 4]>) {
     (inputs, expected)
 }
 
-#[test]
-fn gpu_projection_matches_cpu() {
-    let _gpu_lock = super::shader_tests::lock_gpu();
-    let (inputs, expected) = parity_samples();
+//run one harness entry point over inputs and read back one vec4 per output row, or None (with a notice) where no GPU adapter is available
+fn dispatch(test: &str, entry: &str, inputs: &[[f32; 4]], outputs: usize) -> Option<Vec<[f32; 4]>> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()); //headless: compute only, no surface
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
-        eprintln!("skipping gpu_projection_matches_cpu: no GPU adapter available (sandboxed run or headless CI)");
-        return;
+        eprintln!("skipping {test}: no GPU adapter available (sandboxed run or headless CI)");
+        return None;
     };
     let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
-        eprintln!("skipping gpu_projection_matches_cpu: GPU device creation failed");
-        return;
+        eprintln!("skipping {test}: GPU device creation failed");
+        return None;
     };
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -186,7 +254,7 @@ fn gpu_projection_matches_cpu() {
         label: Some("projection_parity.pipeline"),
         layout: None, //auto layout from the shader
         module: &shader,
-        entry_point: Some("test_main"),
+        entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,
     });
@@ -194,10 +262,10 @@ fn gpu_projection_matches_cpu() {
     use wgpu::util::DeviceExt as _;
     let input_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("projection_parity.inputs"),
-        contents: bytemuck::cast_slice(&inputs),
+        contents: bytemuck::cast_slice(inputs),
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let size = (inputs.len() * size_of::<[f32; 4]>()) as u64;
+    let size = (outputs * size_of::<[f32; 4]>()) as u64;
     let output_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("projection_parity.outputs"),
         size,
@@ -230,7 +298,7 @@ fn gpu_projection_matches_cpu() {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups((inputs.len() as u32).div_ceil(64), 1, 1);
+        pass.dispatch_workgroups((outputs as u32).div_ceil(64), 1, 1);
     }
     encoder.copy_buffer_to_buffer(&output_buf, 0, &readback, 0, size);
     queue.submit([encoder.finish()]);
@@ -241,14 +309,23 @@ fn gpu_projection_matches_cpu() {
     device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
     rx.recv().expect("map_async callback ran").expect("readback buffer mapped");
     let data = slice.get_mapped_range();
-    let results: &[[f32; 4]] = bytemuck::cast_slice(&data);
+    Some(bytemuck::cast_slice(&data).to_vec())
+}
 
-    //WGSL/Vulkan only guarantee ~2^-11 absolute precision for sin/cos, so this tolerance is loose compared to the f32-mirror tests above
-    const TOL: f64 = 2e-3;
-    for ((inp, exp), got) in inputs.iter().zip(&expected).zip(results) {
+//WGSL/Vulkan only guarantee ~2^-11 absolute precision for sin/cos, so this tolerance is loose compared to the f32-mirror tests above
+const GPU_TOL: f64 = 2e-3;
+
+#[test]
+fn gpu_projection_matches_cpu() {
+    let _gpu_lock = super::shader_tests::lock_gpu();
+    let (inputs, expected) = parity_samples();
+    let Some(results) = dispatch("gpu_projection_matches_cpu", "test_main", &inputs, inputs.len()) else {
+        return;
+    };
+    for ((inp, exp), got) in inputs.iter().zip(&expected).zip(&results) {
         for k in 0..4 {
             assert!(
-                (got[k] as f64 - exp[k]).abs() < TOL,
+                (got[k] as f64 - exp[k]).abs() < GPU_TOL,
                 "mode {} y {} lon {}: component {k} GPU {} vs CPU {}",
                 inp[0],
                 inp[1],
@@ -257,5 +334,38 @@ fn gpu_projection_matches_cpu() {
                 exp[k]
             );
         }
+    }
+}
+
+//the sprite pass's forward projection, unit point -> flat map, through the real shader
+#[test]
+fn gpu_forward_projection_matches_cpu() {
+    let _gpu_lock = super::shader_tests::lock_gpu();
+    let params = test_params();
+    let mut points = Vec::new();
+    let mut extra = Vec::new();
+    let mut expected = Vec::new();
+    for proj in [Projection::Equirectangular, Projection::Mercator] {
+        let mode = View::Flat(proj).shader_mode();
+        for pos in forward_samples(proj) {
+            let p = pos.as_vec3();
+            points.push([p.x, p.y, p.z, mode as f32]);
+            extra.push([params.shader_param(proj), 0.0, 0.0, 0.0]);
+            expected.push(proj.unit_to_map(pos, params));
+        }
+    }
+    let n = points.len();
+    points.extend(extra);
+    let Some(results) = dispatch("gpu_forward_projection_matches_cpu", "forward_main", &points, n) else {
+        return;
+    };
+    for ((inp, exp), got) in points.iter().zip(&expected).zip(&results) {
+        assert!(
+            lon_gap(got[0] as f64, exp.x) < GPU_TOL && (got[1] as f64 - exp.y).abs() < GPU_TOL,
+            "mode {} point {:?}: GPU {:?} vs CPU {exp:?}",
+            inp[3],
+            &inp[..3],
+            &got[..2]
+        );
     }
 }

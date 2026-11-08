@@ -1,0 +1,336 @@
+use crate::{
+    render::lines::LineStyle,
+    sphere::primitives::{arc_is_well_defined, is_unit},
+};
+use glam::DVec3;
+use slotmap::{SlotMap, new_key_type};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MARKERS_ID: AtomicU64 = AtomicU64::new(0); //hands each Markers set a process-unique id
+
+new_key_type! {
+    //a marker's handle in its Markers set. generational, so the id of a removed marker never names a later one
+    pub struct MarkerId;
+    //a path's handle in its Markers set, generational like MarkerId
+    pub struct PathId;
+}
+
+//how a marker draws: a disc of a radius in logical pixels (see MapView::set_pixels_per_point), constant on screen at any zoom
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarkerStyle {
+    pub color: [f32; 4],
+    pub radius_px: f32,
+}
+
+//one retained marker (a unit, a city): a unit-sphere position, its style, its draw order within its set (higher z draws on top, ties in the order the markers were added) and the embedder's own tag
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Marker {
+    pub pos: DVec3,
+    pub style: MarkerStyle,
+    pub z: i32,
+    pub tag: u64,
+}
+
+struct MarkerSlot {
+    marker: Marker,
+    seq: u64,   //order of addition, the tie-break under equal z
+    stamp: u64, //the set's stamp at this marker's latest change
+}
+
+struct PathSlot {
+    points: Vec<DVec3>,
+    style: LineStyle,
+    stamp: u64, //the set's stamp at this path's latest restyle
+    shape: u64, //the set's stamp when its points were last set
+}
+
+//a set of retained markers and paths, owned by the embedder like a MapMode: no GPU state, so several can be held, and each view draws the sets it is handed (all units on the main view, one player's on a minimap). every change stamps the element with a fresh, increasing number, so any number of views catch up on what changed since they last looked: a moved or restyled marker re-uploads one sprite instance, a restyled path rewrites its own line instances in place. adding or removing a marker or changing its z rebuilds each view's draw order for the set, and adding, removing or reshaping a path re-tessellates that path and re-uploads the set's paths
+pub struct Markers {
+    id: u64,
+    markers: SlotMap<MarkerId, MarkerSlot>,
+    paths: SlotMap<PathId, PathSlot>,
+    stamp: u64,         //the latest stamp handed out
+    marker_layout: u64, //the stamp of the latest marker add, remove or z change
+    path_layout: u64,   //the stamp of the latest path add, remove or point change
+    next_seq: u64,
+}
+
+impl Default for Markers {
+    fn default() -> Self {
+        Self {
+            id: NEXT_MARKERS_ID.fetch_add(1, Ordering::Relaxed),
+            markers: SlotMap::with_key(),
+            paths: SlotMap::with_key(),
+            stamp: 0,
+            marker_layout: 0,
+            path_layout: 0,
+            next_seq: 0,
+        }
+    }
+}
+
+//every setter below is a no-op when the value is unchanged or the id is stale, so an embedder can re-push unchanged state every tick
+impl Markers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    //process-unique; each view keeps one GPU buffer per set it is handed, keyed on this
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn add(&mut self, marker: Marker) -> MarkerId {
+        debug_assert!(is_unit(marker.pos), "Markers::add: the position is not a unit vector");
+        let stamp = self.bump();
+        self.marker_layout = stamp;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.markers.insert(MarkerSlot { marker, seq, stamp })
+    }
+
+    pub fn remove(&mut self, id: MarkerId) -> Option<Marker> {
+        let slot = self.markers.remove(id)?;
+        self.marker_layout = self.bump();
+        Some(slot.marker)
+    }
+
+    pub fn get(&self, id: MarkerId) -> Option<&Marker> {
+        self.markers.get(id).map(|slot| &slot.marker)
+    }
+
+    pub fn set_pos(&mut self, id: MarkerId, pos: DVec3) {
+        debug_assert!(is_unit(pos), "Markers::set_pos: the position is not a unit vector");
+        self.update(id, |m| m.pos = pos);
+    }
+
+    pub fn set_style(&mut self, id: MarkerId, style: MarkerStyle) {
+        self.update(id, |m| m.style = style);
+    }
+
+    pub fn set_z(&mut self, id: MarkerId, z: i32) {
+        if self.markers.get(id).is_some_and(|slot| slot.marker.z != z) {
+            self.update(id, |m| m.z = z);
+            self.marker_layout = self.stamp;
+        }
+    }
+
+    pub fn set_tag(&mut self, id: MarkerId, tag: u64) {
+        if let Some(slot) = self.markers.get_mut(id) {
+            slot.marker.tag = tag; //views draw nothing from the tag, so it stamps nothing
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.markers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.markers.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (MarkerId, &Marker)> {
+        self.markers.iter().map(|(id, slot)| (id, &slot.marker))
+    }
+
+    //remove every marker and path; their ids all go stale
+    pub fn clear(&mut self) {
+        if self.markers.is_empty() && self.paths.is_empty() {
+            return;
+        }
+        self.markers.clear();
+        self.paths.clear();
+        let stamp = self.bump();
+        (self.marker_layout, self.path_layout) = (stamp, stamp);
+    }
+
+    //a polyline of great-circle arcs through points (a route, a front line), drawn by the line pass in style. its dash pattern runs on unbroken across the points. fewer than two points draw nothing
+    pub fn add_path(&mut self, points: Vec<DVec3>, style: LineStyle) -> PathId {
+        debug_assert_path(&points);
+        let stamp = self.bump();
+        self.path_layout = stamp;
+        self.paths.insert(PathSlot {
+            points,
+            style,
+            stamp,
+            shape: stamp,
+        })
+    }
+
+    pub fn remove_path(&mut self, id: PathId) -> bool {
+        let removed = self.paths.remove(id).is_some();
+        if removed {
+            self.path_layout = self.bump();
+        }
+        removed
+    }
+
+    //replace a path's points; each view re-tessellates the path and re-uploads the set's paths
+    pub fn set_path_points(&mut self, id: PathId, points: Vec<DVec3>) {
+        debug_assert_path(&points);
+        if self.paths.get(id).is_some_and(|slot| slot.points != points) {
+            let stamp = self.bump();
+            let slot = &mut self.paths[id];
+            slot.points = points;
+            slot.shape = stamp;
+            self.path_layout = stamp;
+        }
+    }
+
+    //restyle a path; each view rewrites only its instances
+    pub fn set_path_style(&mut self, id: PathId, style: LineStyle) {
+        if self.paths.get(id).is_some_and(|slot| slot.style != style) {
+            let stamp = self.bump();
+            let slot = &mut self.paths[id];
+            slot.style = style;
+            slot.stamp = stamp;
+        }
+    }
+
+    pub fn path_points(&self, id: PathId) -> Option<&[DVec3]> {
+        self.paths.get(id).map(|slot| slot.points.as_slice())
+    }
+
+    pub fn path_style(&self, id: PathId) -> Option<LineStyle> {
+        self.paths.get(id).map(|slot| slot.style)
+    }
+
+    pub fn path_count(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = PathId> + '_ {
+        self.paths.keys()
+    }
+
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    pub(crate) fn marker_layout(&self) -> u64 {
+        self.marker_layout
+    }
+
+    pub(crate) fn path_layout(&self) -> u64 {
+        self.path_layout
+    }
+
+    //every marker with its draw-order key (z, then order of addition) and the stamp of its latest change
+    pub(crate) fn marker_slots(&self) -> impl Iterator<Item = (MarkerId, &Marker, (i32, u64), u64)> {
+        self.markers.iter().map(|(id, s)| (id, &s.marker, (s.marker.z, s.seq), s.stamp))
+    }
+
+    //every path with its points, style, and the stamps of its latest restyle and of its points
+    pub(crate) fn path_slots(&self) -> impl Iterator<Item = (PathId, &[DVec3], &LineStyle, u64, u64)> {
+        self.paths.iter().map(|(id, s)| (id, s.points.as_slice(), &s.style, s.stamp, s.shape))
+    }
+
+    fn bump(&mut self) -> u64 {
+        self.stamp += 1;
+        self.stamp
+    }
+
+    fn update(&mut self, id: MarkerId, change: impl FnOnce(&mut Marker)) {
+        let Some(slot) = self.markers.get(id) else { return };
+        let mut marker = slot.marker;
+        change(&mut marker);
+        if marker != slot.marker {
+            let stamp = self.bump();
+            let slot = &mut self.markers[id];
+            slot.marker = marker;
+            slot.stamp = stamp;
+        }
+    }
+}
+
+fn debug_assert_path(points: &[DVec3]) {
+    debug_assert!(points.iter().all(|&p| is_unit(p)), "Markers: a path point is not a unit vector");
+    debug_assert!(
+        points.windows(2).all(|w| arc_is_well_defined(w[0], w[1])),
+        "Markers: two consecutive path points are coincident or antipodal"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sphere::primitives::lat_lon_to_unit;
+
+    const STYLE: MarkerStyle = MarkerStyle {
+        color: [1.0; 4],
+        radius_px: 4.0,
+    };
+
+    fn marker(lon: f64) -> Marker {
+        Marker {
+            pos: lat_lon_to_unit(0.0, lon),
+            style: STYLE,
+            z: 0,
+            tag: 7,
+        }
+    }
+
+    #[test]
+    fn unchanged_writes_and_stale_ids_stamp_nothing() {
+        let mut set = Markers::new();
+        let id = set.add(marker(0.1));
+        let stamp = set.stamp();
+        set.set_pos(id, lat_lon_to_unit(0.0, 0.1));
+        set.set_style(id, STYLE);
+        set.set_z(id, 0);
+        set.set_tag(id, 9);
+        assert_eq!(set.stamp(), stamp);
+        assert_eq!(set.get(id).unwrap().tag, 9);
+        set.remove(id);
+        let stamp = set.stamp();
+        set.set_pos(id, lat_lon_to_unit(0.0, 0.2));
+        assert_eq!(set.stamp(), stamp, "a removed marker's id is stale");
+        assert!(set.get(id).is_none());
+    }
+
+    //a move or restyle stamps the marker alone; an add, remove or z change moves the layout a view rebuilds its draw order on
+    #[test]
+    fn moves_stamp_the_marker_and_structure_stamps_the_layout() {
+        let mut set = Markers::new();
+        let a = set.add(marker(0.1));
+        let b = set.add(marker(0.2));
+        let layout = set.marker_layout();
+        set.set_pos(b, lat_lon_to_unit(0.1, 0.2));
+        assert_eq!(set.marker_layout(), layout);
+        let stamps: Vec<_> = set.marker_slots().map(|(id, _, _, stamp)| (id, stamp)).collect();
+        assert!(stamps.contains(&(b, set.stamp())) && !stamps.contains(&(a, set.stamp())));
+        set.set_z(a, 3);
+        assert_eq!(set.marker_layout(), set.stamp());
+        let key = set.marker_slots().find(|s| s.0 == a).unwrap().2;
+        assert_eq!(key, (3, 0), "z first, then the order of addition");
+    }
+
+    #[test]
+    fn path_geometry_stamps_the_path_layout_and_a_restyle_the_path() {
+        let mut set = Markers::new();
+        let points = vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.3)];
+        let path = set.add_path(points.clone(), LineStyle::solid([1.0; 4], 2.0));
+        let layout = set.path_layout();
+        set.set_path_points(path, points);
+        set.set_path_style(path, LineStyle::solid([1.0; 4], 2.0));
+        assert_eq!(set.stamp(), layout, "unchanged writes stamp nothing");
+        set.set_path_style(path, LineStyle::solid([1.0; 4], 3.0));
+        assert_eq!(set.path_layout(), layout, "a restyle re-tessellates nothing");
+        set.set_path_points(path, vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.2, 0.3)]);
+        assert_eq!(set.path_layout(), set.stamp());
+        assert!(set.remove_path(path) && !set.remove_path(path));
+        assert_eq!(set.path_count(), 0);
+    }
+
+    #[test]
+    fn clear_stales_every_id() {
+        let mut set = Markers::new();
+        let id = set.add(marker(0.1));
+        let path = set.add_path(vec![], LineStyle::solid([1.0; 4], 2.0));
+        set.clear();
+        assert!(set.is_empty() && set.path_count() == 0);
+        assert!(set.get(id).is_none() && set.path_style(path).is_none());
+        assert_eq!((set.marker_layout(), set.path_layout()), (set.stamp(), set.stamp()));
+        assert_ne!(Markers::new().id(), set.id(), "every set has its own id");
+    }
+}

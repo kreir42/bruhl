@@ -1,5 +1,5 @@
 use crate::topo::graph::{EdgeId, Graph, VertexId, VertexKind};
-use bruhl::{Area, Dash, Edge, LineStyle, Map, MapBuilder, OverlayArc, OverlayPoint, Point, Vertex};
+use bruhl::{Area, Dash, Edge, LineStyle, Map, MapBuilder, Marker, MarkerStyle, OverlayArc, OverlayPoint, Vertex};
 use glam::DVec3;
 use slotmap::Key;
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ pub const GRATICULE_STYLE: LineStyle = LineStyle::solid([0.75, 0.88, 1.0, 0.35],
 const EDGE_HOVER_STYLE: LineStyle = LineStyle::solid([1.0, 0.86, 0.30, 1.0], 3.0);
 const GHOST_ARC_STYLE: LineStyle = LineStyle::solid([0.80, 0.90, 1.0, 0.55], 2.0);
 const GHOST_ARC_INVALID_STYLE: LineStyle = LineStyle::dashed([1.0, 0.35, 0.35, 0.8], 2.0, Dash { on_px: 6.0, off_px: 4.0 }); //a click/release that the committer would refuse
+const VERTEX_COLOR: [f32; 4] = [0.92, 0.93, 0.97, 1.0];
 const VERTEX_DERIVED_COLOR: [f32; 4] = [0.55, 0.85, 0.95, 1.0];
 const VERTEX_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
 const GHOST_VERTEX_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.65];
@@ -17,11 +18,10 @@ const GHOST_VERTEX_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.8]; //a click/r
 const VERTEX_RADIUS: f32 = 5.0;
 const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
 
-//the DCEL baked into bruhl's runtime model, plus the vertex sprites drawn over it
+//the DCEL baked into bruhl's runtime model, plus the vertex markers drawn over it
 pub struct Projected {
     pub map: Map,
-    pub points: Vec<Point>,                  //one per map vertex, in VertexId order; the vertex sprites
-    pub point_colors: Vec<Option<[f32; 4]>>, //per VertexId: derived vertices' colour, None for regular vertices, which take the MapMode's default. handed to MapMode::set_point_colors, decoupled from the geometry so a recolour never re-tessellates
+    pub vertex_markers: Vec<Marker>, //one per map vertex, in VertexId order and tagged like it, derived vertices in their own colour
 }
 
 //turn the DCEL into bruhl's runtime model: shared vertices + edges + one Area per face. tags carry the graph ids so a picking query maps a hit back to the topology
@@ -75,22 +75,26 @@ pub fn project(graph: &Graph) -> Projected {
             }
         })
         .collect();
-    let points = vertices
+    let vertex_markers = vertices
         .iter()
-        .map(|v| Point {
+        .zip(graph.vertices.values())
+        .map(|(v, vertex)| Marker {
             pos: v.pos,
-            radius: VERTEX_RADIUS,
+            style: MarkerStyle {
+                color: if matches!(vertex.kind, VertexKind::Derived { .. }) {
+                    VERTEX_DERIVED_COLOR
+                } else {
+                    VERTEX_COLOR
+                },
+                radius_px: VERTEX_RADIUS,
+            },
+            z: 0,
+            tag: v.tag,
         })
-        .collect();
-    let point_colors = graph
-        .vertices
-        .values()
-        .map(|vertex| matches!(vertex.kind, VertexKind::Derived { .. }).then_some(VERTEX_DERIVED_COLOR))
         .collect();
     Projected {
         map: MapBuilder { vertices, edges, areas }.build(),
-        points,
-        point_colors,
+        vertex_markers,
     }
 }
 
@@ -155,7 +159,7 @@ pub mod vertices {
             out.push(OverlayPoint {
                 pos: graph.vertex_position(v),
                 color: VERTEX_HOVER_COLOR,
-                radius: VERTEX_HIGHLIGHT_RADIUS,
+                radius_px: VERTEX_HIGHLIGHT_RADIUS,
             });
         }
         if let Some((p, valid)) = ghost_vertex {
@@ -163,7 +167,7 @@ pub mod vertices {
             out.push(OverlayPoint {
                 pos: p,
                 color,
-                radius: VERTEX_RADIUS,
+                radius_px: VERTEX_RADIUS,
             });
         }
         out
@@ -196,7 +200,7 @@ mod project_tests {
     use bruhl::geo::lat_lon_to_unit;
 
     #[test]
-    fn project_bakes_one_edge_per_edge_and_one_point_per_vertex_with_graph_tags() {
+    fn project_bakes_one_edge_per_edge_and_one_marker_per_vertex_with_graph_tags() {
         let mut g = Graph::new();
         let a = g.add_vertex(lat_lon_to_unit(0.0, 0.0));
         let b = g.add_vertex(lat_lon_to_unit(0.1, 0.1));
@@ -204,19 +208,22 @@ mod project_tests {
         let projected = project(&g);
         let map = &projected.map;
         assert_eq!(map.vertices().len(), 2);
-        assert_eq!(projected.points.len(), 2);
+        assert_eq!(projected.vertex_markers.len(), 2);
         assert_eq!(map.edges().len(), 1);
-        assert!(projected.points.iter().all(|p| p.radius == VERTEX_RADIUS));
-        assert_eq!(projected.point_colors, vec![None, None], "two regular vertices take the default colour");
+        assert!(projected.vertex_markers.iter().all(|m| m.style.radius_px == VERTEX_RADIUS));
+        assert!(
+            projected.vertex_markers.iter().all(|m| m.style.color == VERTEX_COLOR),
+            "two regular vertices in the regular colour"
+        );
         //the edge's endpoints index real vertex positions, and tags round-trip the graph ids so a picking query maps a hit back to the topology
         let edge = map.edges()[0];
         assert_eq!(edge.tag, e.data().as_ffi());
         assert_eq!(map.edge_by_tag(edge.tag), Some(bruhl::EdgeId(0)));
         let v0 = &map.vertices()[edge.v0.index()];
         assert!((v0.pos - g.vertex_position(a)).length() < 1e-9 || (v0.pos - g.vertex_position(b)).length() < 1e-9);
-        //point i is the sprite of VertexId(i)
-        for (point, vertex) in projected.points.iter().zip(map.vertices()) {
-            assert_eq!(point.pos, vertex.pos);
+        //marker i is the sprite of VertexId(i)
+        for (marker, vertex) in projected.vertex_markers.iter().zip(map.vertices()) {
+            assert_eq!((marker.pos, marker.tag), (vertex.pos, vertex.tag));
         }
         let mut tags: Vec<u64> = map.vertices().iter().map(|v| v.tag).collect();
         tags.sort_unstable();
@@ -236,17 +243,18 @@ mod project_tests {
         g.add_edge(a0, a1).unwrap();
         g.add_edge(b0, b1).unwrap(); //crosses a0-a1, deriving a vertex
         let projected = project(&g);
-        assert_eq!(projected.points.len(), 5);
-        let derived: Vec<usize> = (0..5).filter(|&i| projected.point_colors[i].is_some()).collect();
+        assert_eq!(projected.vertex_markers.len(), 5);
+        let derived: Vec<usize> = (0..5)
+            .filter(|&i| projected.vertex_markers[i].style.color == VERTEX_DERIVED_COLOR)
+            .collect();
         assert_eq!(derived.len(), 1);
-        assert_eq!(projected.point_colors[derived[0]], Some(VERTEX_DERIVED_COLOR));
         let tag = projected.map.vertices()[derived[0]].tag;
         assert!(
             matches!(
                 g.vertices[VertexId::from(slotmap::KeyData::from_ffi(tag))].kind,
                 VertexKind::Derived { .. }
             ),
-            "the colour sits at the derived vertex's own VertexId"
+            "the colour sits on the derived vertex's own marker"
         );
     }
 

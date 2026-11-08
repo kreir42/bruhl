@@ -3,7 +3,7 @@ use crate::{
     scene::project,
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
-use bruhl::{AreaId, Map, Point, geo::antipodal};
+use bruhl::{AreaId, Map, Marker, geo::antipodal};
 use glam::DVec3;
 use slotmap::{Key, KeyData};
 use std::sync::Arc;
@@ -58,14 +58,13 @@ struct MoveDrag {
 pub struct Editor {
     pub graph: Graph,
     pub tool: Tool,
-    pub always_cascade: bool,            //remove tool option: if true, never bridge a degree-2 vertex, always cascade
-    pub selected_face: Option<FaceId>,   //label tool: the face the user last picked
-    add_prev: Option<VertexId>,          //add tool's previous vertex: None = first-placement, Some = chaining
-    move_drag: Option<MoveDrag>,         //move tool: Some only while a vertex drag is in progress
-    geometry_dirty: bool,                //set whenever the geometry changed; drained by sync into the baked map
+    pub always_cascade: bool,          //remove tool option: if true, never bridge a degree-2 vertex, always cascade
+    pub selected_face: Option<FaceId>, //label tool: the face the user last picked
+    add_prev: Option<VertexId>,        //add tool's previous vertex: None = first-placement, Some = chaining
+    move_drag: Option<MoveDrag>,       //move tool: Some only while a vertex drag is in progress
+    geometry_dirty: bool,              //set whenever the geometry changed; drained by sync into the baked map
     map: Arc<Map>, //bruhl's baked runtime model, re-projected from the graph after every edit; cursor picking queries it. Arc so the editor and the resident Bruhl share one copy
-    points: Vec<Point>, //the vertex sprites, re-derived with the map; pushed to Bruhl::set_points when the map changes
-    point_colors: Vec<Option<[f32; 4]>>, //per bruhl VertexId (derived vertices' colour), re-derived with the map; pushed to MapMode::set_point_colors
+    vertex_markers: Vec<Marker>, //the vertex sprites, re-derived with the map; the app refills its Markers set from them when the map changes
 }
 
 impl Default for Editor {
@@ -100,8 +99,7 @@ impl Editor {
             move_drag: None,
             geometry_dirty: true,
             map: Arc::new(Map::default()),
-            points: Vec::new(),
-            point_colors: Vec::new(),
+            vertex_markers: Vec::new(),
         };
         ed.sync();
         ed
@@ -118,8 +116,7 @@ impl Editor {
         }
         let projected = project(&self.graph);
         self.map = Arc::new(projected.map);
-        self.points = projected.points;
-        self.point_colors = projected.point_colors;
+        self.vertex_markers = projected.vertex_markers;
     }
 
     //the baked runtime map, cloned cheaply for the per-frame render callback
@@ -127,14 +124,9 @@ impl Editor {
         self.map.clone()
     }
 
-    //the vertex sprites for the current map
-    pub fn points(&self) -> &[Point] {
-        &self.points
-    }
-
-    //per-VertexId sprite colours for the current map, None taking the MapMode's default; pushed to the MapMode alongside the map
-    pub fn point_colors(&self) -> &[Option<[f32; 4]>] {
-        &self.point_colors
+    //the vertex sprites for the current map, one per map vertex
+    pub fn vertex_markers(&self) -> &[Marker] {
+        &self.vertex_markers
     }
 
     //resolve what the cursor at point snaps to, vertex > edge > empty, querying the baked map and mapping its ids back to graph ids through their tags. the snap *policy* (priority, the move-tool exclusions below) is the editor's; the geometry is bruhl's

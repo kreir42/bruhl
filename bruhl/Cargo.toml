@@ -5,13 +5,14 @@ edition = "2024"
 
 [features]
 default = ["render"]
-render = ["dep:wgpu", "dep:bytemuck"]
+render = ["dep:wgpu", "dep:bytemuck", "dep:slotmap"]
 
 [dependencies]
 bytemuck = { version = "1.25.0", features = ["derive"], optional = true }
 glam = { version = "0.33.0", features = ["serde"] }
 kiddo = "5.3.1"
 serde = { version = "1.0.228", features = ["derive"] }
+slotmap = { version = "1.1.1", optional = true }
 tracing = "0.1.44"
 wgpu = { version = "29", optional = true }
 

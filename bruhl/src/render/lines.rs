@@ -173,7 +173,7 @@ impl LineProgram {
     }
 }
 
-//one view's line-pass state: its camera uniform + bind group plus the view-dependent line buffers, drawn in this order: the graticule and the map's edges (retained, re-uploaded only on a change) and the per-frame overlay. lines are densified per projection, so each view holds its own tessellation
+//one view's line-pass state: its camera uniform + bind group plus the view-dependent line buffers: the graticule and the map's edges (retained, re-uploaded only on a change) and the per-frame overlay. the marker sets' path buffers live in the view's marker layers and draw through draw. lines are densified per projection, so each view holds its own tessellation
 pub(crate) struct LineLayer {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -240,23 +240,29 @@ impl LineLayer {
         self.dynamic_buffer.upload(device, queue, ephemeral)
     }
 
-    //actual drawing, from the instance counts last uploaded. the flat view draws every instance twice, the copy one period over (see lines.wgsl)
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &LineProgram, view: View, counts: [u32; 3]) {
+    //the graticule, then the map's edges, from the instance counts last uploaded
+    pub(crate) fn paint_map(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &LineProgram, view: View, graticule: u32, edges: u32) {
+        self.draw(render_pass, program, view, &self.graticule_buffer, graticule);
+        self.draw(render_pass, program, view, &self.static_buffer, edges);
+    }
+
+    pub(crate) fn paint_overlay(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &LineProgram, view: View, count: u32) {
+        self.draw(render_pass, program, view, &self.dynamic_buffer, count);
+    }
+
+    //draw count line instances from buffer under this view's camera. the flat view draws every instance twice, the copy one period over (see lines.wgsl)
+    pub(crate) fn draw(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &LineProgram, view: View, buffer: &GrowableBuffer, count: u32) {
+        if count == 0 {
+            return;
+        }
         let vertices = match view {
             View::Globe => 0..6,
             View::Flat(_) => 0..12,
         };
         render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
-        for (buffer, count) in [&self.graticule_buffer, &self.static_buffer, &self.dynamic_buffer]
-            .into_iter()
-            .zip(counts)
-        {
-            if count > 0 {
-                render_pass.set_vertex_buffer(0, buffer.buffer().slice(..));
-                render_pass.draw(vertices.clone(), 0..count);
-            }
-        }
+        render_pass.set_vertex_buffer(0, buffer.buffer().slice(..));
+        render_pass.draw(vertices, 0..count);
     }
 }
 
@@ -280,13 +286,21 @@ pub(crate) fn push_polyline(out: &mut Vec<LineInstance>, points: &[DVec3], s: &[
     }
 }
 
-//densify a great-circle arc and append it to out: unit vectors for the globe view, map-plane positions (split at the antimeridian) for the flat view. the arc length runs from 0 at a
-pub(crate) fn push_arc(out: &mut Vec<LineInstance>, a: DVec3, b: DVec3, style: &LineStyle, view: View, params: ProjectionParams) {
+//densify a great-circle arc and append it to out: unit vectors for the globe view, map-plane positions (split at the antimeridian) for the flat view. the arc length runs from s_start at a, so a polyline's dash phase runs on across its points; returns the arc length at b
+pub(crate) fn push_arc(
+    out: &mut Vec<LineInstance>,
+    a: DVec3,
+    b: DVec3,
+    s_start: f64,
+    style: &LineStyle,
+    view: View,
+    params: ProjectionParams,
+) -> f64 {
     let poly = match view {
         View::Globe => arc_densify(a, b, RENDER_MAX_DEV), //bound the 3D sagitta: well-behaved under perspective
         View::Flat(proj) => proj.densify_for_map(a, b, FLAT_RENDER_MAX_DEV, RENDER_MAX_DEV, params), //bound the deviation after projection so the polyline follows the curved projected arc near the poles
     };
-    let mut s0 = 0.0;
+    let mut s0 = s_start;
     for seg in poly.windows(2) {
         let s1 = s0 + spherical_distance(seg[0], seg[1]);
         match view {
@@ -304,6 +318,7 @@ pub(crate) fn push_arc(out: &mut Vec<LineInstance>, a: DVec3, b: DVec3, style: &
         }
         s0 = s1;
     }
+    s0
 }
 
 //densify every edge of a map into line instances, hidden until MapView styles them from its mode in a separate pass, so a restyle never re-tessellates. edge e's instances are starts[e]..starts[e + 1]. called by MapView only when the map/view/params changed
@@ -313,7 +328,15 @@ pub(crate) fn tessellate_arcs(map: &Map, view: View, params: ProjectionParams) -
     let mut starts = Vec::with_capacity(map.edges().len() + 1);
     for e in map.edges() {
         starts.push(out.len() as u32);
-        push_arc(&mut out, vertices[e.v0.index()].pos, vertices[e.v1.index()].pos, &HIDDEN, view, params);
+        push_arc(
+            &mut out,
+            vertices[e.v0.index()].pos,
+            vertices[e.v1.index()].pos,
+            0.0,
+            &HIDDEN,
+            view,
+            params,
+        );
     }
     starts.push(out.len() as u32);
     (out, starts)
@@ -375,7 +398,7 @@ mod tests {
         let (a, b) = (lat_lon_to_unit(0.2, 3.0), lat_lon_to_unit(-0.1, -2.9));
         for view in [View::Globe, View::Flat(Projection::Equirectangular), View::Flat(Projection::Mercator)] {
             let mut out = Vec::new();
-            push_arc(&mut out, a, b, &STYLE, view, ProjectionParams::default());
+            push_arc(&mut out, a, b, 0.0, &STYLE, view, ProjectionParams::default());
             assert!(out.len() > 1, "{view:?}");
             assert_eq!(out[0].s0, 0.0, "{view:?}");
             for w in out.windows(2) {
@@ -393,7 +416,7 @@ mod tests {
         let (a, b) = (lat_lon_to_unit(0.3, PI - 0.05), lat_lon_to_unit(0.35, -(PI - 0.04)));
         for proj in [Projection::Equirectangular, Projection::Mercator] {
             let mut out = Vec::new();
-            push_arc(&mut out, a, b, &STYLE, View::Flat(proj), ProjectionParams::default());
+            push_arc(&mut out, a, b, 0.0, &STYLE, View::Flat(proj), ProjectionParams::default());
             assert!(out.iter().all(|l| (l.a[0] - l.b[0]).abs() < 0.5), "{proj:?}: a segment spans the map");
             let seam = out
                 .windows(2)
@@ -414,6 +437,7 @@ mod tests {
             &mut out,
             DVec3::X,
             lat_lon_to_unit(0.1, 0.0),
+            0.0,
             &STYLE,
             View::Globe,
             ProjectionParams::default(),

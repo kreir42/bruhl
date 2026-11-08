@@ -6,17 +6,20 @@ pub mod flat;
 pub mod globe;
 pub(crate) mod graticule;
 pub mod lines;
+pub(crate) mod marker_layer;
+pub mod markers;
 pub(crate) mod renderer;
+pub mod sprites;
 pub(crate) mod tracked;
-pub mod vertices;
 pub mod viewport;
 
 pub use background::{BackgroundFrame, DecodedImage};
 pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
 pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
 pub use lines::{Dash, LineStyle, OverlayArc};
+pub use markers::{Marker, MarkerId, MarkerStyle, Markers, PathId};
 pub use renderer::{Bruhl, MapMode, MapView, Overlays};
-pub use vertices::{OverlayPoint, Point};
+pub use sprites::OverlayPoint;
 pub use viewport::Viewport;
 
 //internal to Bruhl/MapView; not part of the public surface
@@ -24,7 +27,7 @@ pub(crate) use background::{BackgroundLayer, BackgroundProgram};
 pub(crate) use faces::{FacesLayer, FacesProgram};
 pub(crate) use globe::{GlobeLayer, GlobeProgram, default_light_dir};
 pub(crate) use lines::{LineLayer, LineProgram};
-pub(crate) use vertices::{VertexLayer, VertexProgram};
+pub(crate) use sprites::{SpriteLayer, SpriteProgram};
 
 #[cfg(test)]
 mod offscreen;
@@ -53,13 +56,13 @@ mod shader_tests {
 
     #[test]
     fn all_wgsl_shaders_parse_and_validate() {
-        //the three analytic-sphere passes validate the concatenated source, with projection.wgsl prepended
+        //the passes that use projection.wgsl validate the concatenated source, with it prepended
         //a const or function left behind in a per-pass file would fail here as a naga redefinition error
         validate("projection.wgsl", include_str!("projection.wgsl"));
         validate("globe.wgsl (+projection)", super::globe::SHADER_SOURCE);
         validate("background.wgsl (+projection)", super::background::SHADER_SOURCE);
         validate("faces.wgsl (+projection)", super::faces::SHADER_SOURCE);
         validate("lines.wgsl", include_str!("lines.wgsl"));
-        validate("vertices.wgsl", include_str!("vertices.wgsl"));
+        validate("sprites.wgsl (+projection)", super::sprites::SHADER_SOURCE);
     }
 }

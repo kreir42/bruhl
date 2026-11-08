@@ -1,10 +1,11 @@
 use bruhl::{
-    Area, AreaId, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, LineStyle, Map, MapBuilder, MapMode, MapView, OverlayArc,
-    Overlays, Projection, Rect, Vertex, VertexId, View, Viewport, cursor_to_surface,
-    geo::{lat_lon_to_unit, unit_to_lat_lon},
+    Area, AreaId, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, LineStyle, Map, MapBuilder, MapMode, MapView, Marker,
+    MarkerId, MarkerStyle, Markers, OverlayArc, Overlays, PathId, Projection, Rect, Vertex, VertexId, View, Viewport, cursor_to_surface,
+    geo::{lat_lon_to_unit, slerp, spherical_distance, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
+use glam::DVec3;
 use std::{
     collections::VecDeque,
     f64::consts::FRAC_PI_2,
@@ -13,7 +14,7 @@ use std::{
 };
 
 const PANEL_COUNT: usize = 3;
-const SHOWCASE_NAMES: [&str; 5] = ["World map", "Regions", "Provinces", "Borders", "Political map"];
+const SHOWCASE_NAMES: [&str; 6] = ["World map", "Regions", "Provinces", "Borders", "Political map", "Moving armies"];
 const TRANSPARENT: [f32; 4] = [0.0; 4];
 const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in showcase 2
 const PAN_RATE: f64 = 0.15; //showcase 1 orbit/pan speed, radians of longitude per second
@@ -47,13 +48,32 @@ const WATER: u32 = u32::MAX; //the sea's group
 const WATER_COLOR: [f32; 4] = [0.12, 0.22, 0.42, 1.0];
 const NATION_BORDER: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 1.0], 2.0);
 const PROVINCE_LINE: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 0.25], 0.5);
+//showcase 6: armies of four factions marching along great-circle routes between scattered cities. each faction is its own Markers set, drawn over the cities' set; the Mercator panel is one faction's view, handed only the cities and that faction
+const FACTION_COLORS: [[f32; 4]; 4] = [
+    [0.9, 0.2, 0.15, 1.0],
+    [0.2, 0.45, 0.95, 1.0],
+    [0.95, 0.8, 0.15, 1.0],
+    [0.2, 0.75, 0.3, 1.0],
+];
+const ARMIES_PER_FACTION: usize = 75;
+const CITIES: usize = 40;
+const ARMY_RADIUS: f32 = 3.5;
+const GENERAL_RADIUS: f32 = 6.0; //one army per faction, drawn over the rest of its set by its z
+const CITY_COLOR: [f32; 4] = [0.95, 0.95, 0.9, 1.0];
+const CITY_RADIUS: f32 = 4.0;
+const CAPITAL_RADIUS: f32 = 6.5;
+const ROUTE_LEGS: usize = 3;
+const ROUTE_DASH: Dash = Dash { on_px: 4.0, off_px: 3.0 };
+const SCOUTED_FACTION: usize = 0; //the faction whose view the Mercator panel shows
 
-//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), and the frame's overlay arcs, shared by every panel
+//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), the marker sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
 struct Showcase {
     core: Bruhl,
     modes: Vec<MapMode>,
     current: usize,
     views: Vec<MapView>,
+    markers: Vec<Markers>,
+    shown: [Vec<usize>; PANEL_COUNT],
     overlay: Vec<OverlayArc>,
 }
 
@@ -79,13 +99,16 @@ impl CallbackTrait for ShowcaseShim {
             modes,
             current,
             views,
+            markers,
+            shown,
             overlay,
         }) = callback_resources.get_mut::<Showcase>()
         {
             core.prepare(device, queue); //bakes the shared faces/texture once; cheap no-op on the later panels of the same frame
             if let Some(view) = views.get_mut(self.index) {
                 let overlays = Overlays { arcs: overlay, points: &[] };
-                view.prepare(core, &modes[*current], device, queue, self.viewport_px, overlays);
+                let sets: Vec<&Markers> = shown[self.index].iter().map(|&i| &markers[i]).collect();
+                view.prepare(core, &modes[*current], &sets, device, queue, self.viewport_px, overlays);
             }
         }
         Vec::new()
@@ -419,6 +442,140 @@ impl Political {
     }
 }
 
+//showcase 6's world: the cities' set and one set per faction, each army a marker following its route, which its set also draws as a path. on reaching the end of its route an army plans a new one from where it stands
+struct Armies {
+    sets: Vec<Markers>, //the cities, then one per faction
+    armies: Vec<Army>,
+    last_step: Instant,
+    replans: usize, //routes replanned on the last step
+}
+
+struct Army {
+    set: usize,
+    marker: MarkerId,
+    path: PathId,
+    route: Vec<DVec3>,
+    leg: usize,   //route[leg] -> route[leg + 1] is the current leg
+    along: f64,   //radians along the current leg
+    speed: f64,   //radians per second
+    heading: f64, //the bearing the next route sets out on
+}
+
+//a random unit point
+fn random_unit(rng: &mut Rng) -> DVec3 {
+    let z = 2.0 * rng.unit() as f64 - 1.0;
+    let lon = std::f64::consts::TAU * rng.unit() as f64;
+    let r = (1.0 - z * z).sqrt();
+    DVec3::new(r * lon.cos(), z, r * lon.sin())
+}
+
+//the point dist radians from p on the given bearing (0 = north, clockwise toward east)
+fn travel(p: DVec3, bearing: f64, dist: f64) -> DVec3 {
+    let east = DVec3::Y.cross(p).try_normalize().unwrap_or(DVec3::NEG_Z); //east is -Z at lon 0; a pole takes that one
+    let north = p.cross(east);
+    let dir = north * bearing.cos() + east * bearing.sin();
+    (p * dist.cos() + dir * dist.sin()).normalize()
+}
+
+//a few great-circle legs out from start, wandering around the heading; returns the route and the heading at its end
+fn plan_route(start: DVec3, heading: f64, rng: &mut Rng) -> (Vec<DVec3>, f64) {
+    let mut route = vec![start];
+    let mut heading = heading;
+    for _ in 0..ROUTE_LEGS {
+        heading += (rng.unit() as f64 - 0.5) * 1.6;
+        route.push(travel(*route.last().unwrap(), heading, 0.15 + 0.25 * rng.unit() as f64));
+    }
+    (route, heading)
+}
+
+fn route_style(faction: usize) -> LineStyle {
+    let [r, g, b, _] = FACTION_COLORS[faction];
+    LineStyle::dashed([r, g, b, 0.55], 1.25, ROUTE_DASH)
+}
+
+impl Armies {
+    fn new(rng: &mut Rng) -> Self {
+        let mut cities = Markers::new();
+        for i in 0..CITIES {
+            let capital = i < FACTION_COLORS.len();
+            cities.add(Marker {
+                pos: random_unit(rng),
+                style: MarkerStyle {
+                    color: CITY_COLOR,
+                    radius_px: if capital { CAPITAL_RADIUS } else { CITY_RADIUS },
+                },
+                z: capital as i32,
+                tag: i as u64,
+            });
+        }
+        let mut sets = vec![cities];
+        let mut armies = Vec::new();
+        for (faction, &color) in FACTION_COLORS.iter().enumerate() {
+            let mut set = Markers::new();
+            let home = random_unit(rng);
+            for i in 0..ARMIES_PER_FACTION {
+                let start = travel(home, std::f64::consts::TAU * rng.unit() as f64, 0.5 * rng.unit() as f64);
+                let (route, heading) = plan_route(start, std::f64::consts::TAU * rng.unit() as f64, rng);
+                let general = i == 0;
+                let marker = set.add(Marker {
+                    pos: start,
+                    style: MarkerStyle {
+                        color,
+                        radius_px: if general { GENERAL_RADIUS } else { ARMY_RADIUS },
+                    },
+                    z: general as i32,
+                    tag: i as u64,
+                });
+                let path = set.add_path(route.clone(), route_style(faction));
+                armies.push(Army {
+                    set: faction + 1,
+                    marker,
+                    path,
+                    route,
+                    leg: 0,
+                    along: 0.0,
+                    speed: 0.02 + 0.04 * rng.unit() as f64,
+                    heading,
+                });
+            }
+            sets.push(set);
+        }
+        Self {
+            sets,
+            armies,
+            last_step: Instant::now(),
+            replans: 0,
+        }
+    }
+
+    //march every army on by the time since the last step, writing each new position into its set; an army at the end of its route plans the next one, reshaping its path
+    fn step(&mut self, sets: &mut [Markers], rng: &mut Rng) {
+        let dt = self.last_step.elapsed().as_secs_f64().min(0.1);
+        self.last_step = Instant::now();
+        self.replans = 0;
+        for army in &mut self.armies {
+            army.along += army.speed * dt;
+            loop {
+                let leg = spherical_distance(army.route[army.leg], army.route[army.leg + 1]);
+                if army.along < leg {
+                    break;
+                }
+                army.along -= leg;
+                army.leg += 1;
+                if army.leg + 1 == army.route.len() {
+                    (army.route, army.heading) = plan_route(*army.route.last().unwrap(), army.heading, rng);
+                    army.leg = 0;
+                    sets[army.set].set_path_points(army.path, army.route.clone());
+                    self.replans += 1;
+                }
+            }
+            let (a, b) = (army.route[army.leg], army.route[army.leg + 1]);
+            let pos = slerp(a, b, army.along / spherical_distance(a, b));
+            sets[army.set].set_pos(army.marker, pos);
+        }
+    }
+}
+
 //showcase 4's routes as overlay arcs: a great circle per pair, cut in two so neither half is antipodal-ambiguous
 fn route_arcs() -> Vec<OverlayArc> {
     let unit = |(lat, lon): (f64, f64)| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
@@ -459,6 +616,7 @@ struct ShowcaseApp {
     front_line: Vec<EdgeId>,     //showcase 4: the edges restyled every frame
     routes: Vec<OverlayArc>,     //showcase 4
     political: Political,        //showcase 5
+    armies: Armies,              //showcase 6's simulation; its marker sets live on the Showcase from startup on
 }
 
 impl ShowcaseApp {
@@ -479,6 +637,9 @@ impl ShowcaseApp {
         modes[3].set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
         let political = Political::new(&province_map, &mut rng);
         political.style(&province_map, &mut modes[4]);
+        modes[5].set_background(Some(BG_ID));
+        let mut armies = Armies::new(&mut rng);
+        let markers = std::mem::take(&mut armies.sets);
         {
             let mut renderer = wgpu.renderer.write();
             let core = Bruhl::new(&wgpu.device, wgpu.target_format);
@@ -488,6 +649,8 @@ impl ShowcaseApp {
                 modes,
                 current: 0,
                 views,
+                markers,
+                shown: Default::default(),
                 overlay: Vec::new(),
             });
         }
@@ -505,6 +668,7 @@ impl ShowcaseApp {
             front_line: countries.front_line,
             routes: route_arcs(),
             political,
+            armies,
         }
     }
 
@@ -525,6 +689,7 @@ impl ShowcaseApp {
         match self.current {
             0 => (0.35, self.start.elapsed().as_secs_f64() * PAN_RATE, 1.6),
             3 => (0.2, std::f64::consts::PI, 1.8), //centred on the antimeridian
+            5 => (0.2, self.start.elapsed().as_secs_f64() * PAN_RATE * 0.5, 2.4),
             _ => (0.0, 0.0, 2.8),
         }
     }
@@ -618,6 +783,8 @@ impl eframe::App for ShowcaseApp {
                 modes,
                 current,
                 views,
+                markers,
+                shown,
                 overlay,
             }) = renderer.callback_resources.get_mut::<Showcase>()
             {
@@ -625,6 +792,9 @@ impl eframe::App for ShowcaseApp {
                 *current = self.current; //binding a different mode re-syncs each view to it
                 let mode = &mut modes[self.current];
                 overlay.clear();
+                for panel in shown.iter_mut() {
+                    panel.clear();
+                }
                 match self.current {
                     0 => core.set_map(self.empty_map.clone()),
                     1 => {
@@ -656,7 +826,7 @@ impl eframe::App for ShowcaseApp {
                         }
                         overlay.extend_from_slice(&self.routes);
                     }
-                    _ => {
+                    4 => {
                         core.set_map(self.province_map.clone());
                         if self.political.last_tick.elapsed().as_secs_f64() >= POLITICAL_TICK {
                             self.political.tick(&self.province_map, mode, &mut self.rng);
@@ -665,6 +835,20 @@ impl eframe::App for ShowcaseApp {
                         readout = Some(format!(
                             "{} provinces changed hands on the last tick; the views reclassified only the borders around them",
                             self.political.flips
+                        ));
+                    }
+                    _ => {
+                        core.set_map(self.empty_map.clone());
+                        self.armies.step(markers, &mut self.rng);
+                        //every set on the globe and the equirectangular map; the Mercator panel is one faction's view: the cities and its own armies
+                        let all: Vec<usize> = (0..markers.len()).collect();
+                        shown[0] = all.clone();
+                        shown[1] = all;
+                        shown[2] = vec![0, 1 + SCOUTED_FACTION];
+                        readout = Some(format!(
+                            "{} armies moved this frame, {} replanned their route; the Mercator panel draws only the cities and the red faction",
+                            self.armies.armies.len(),
+                            self.armies.replans
                         ));
                     }
                 }
@@ -691,7 +875,7 @@ impl eframe::App for ShowcaseApp {
                     egui::Color32::from_white_alpha(200),
                 );
             }
-            if self.current == 2 || self.current == 4 {
+            if matches!(self.current, 2 | 4 | 5) {
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y - 8.0),
                     egui::Align2::CENTER_BOTTOM,
@@ -800,6 +984,42 @@ mod tests {
         let span = (180.0 - FRONT_MIN_LON_DEG) / PROVINCE_STEP_DEG as f64;
         assert_eq!(front_line.len(), 2 * span as usize);
         assert!(front_line.iter().all(|t| borders.contains(t)), "the front runs along a country border");
+    }
+
+    //travel goes the given distance on the given bearing, north being +Y and east -Z at lon 0
+    #[test]
+    fn travel_follows_its_bearing() {
+        let p = lat_lon_to_unit(0.0, 0.0);
+        let north = travel(p, 0.0, 0.1);
+        let east = travel(p, FRAC_PI_2, 0.1);
+        assert!((spherical_distance(p, north) - 0.1).abs() < 1e-12);
+        let (lat, lon) = unit_to_lat_lon(north);
+        assert!((lat - 0.1).abs() < 1e-12 && lon.abs() < 1e-12);
+        let (lat, lon) = unit_to_lat_lon(east);
+        assert!(lat.abs() < 1e-12 && (lon - 0.1).abs() < 1e-12);
+    }
+
+    //every army starts on its route, as a marker and a path in its faction's set, and a step moves it along without leaving the sphere
+    #[test]
+    fn armies_march_along_their_routes() {
+        let mut rng = Rng(0x2545f4914f6cdd1d);
+        let mut armies = Armies::new(&mut rng);
+        let mut sets = std::mem::take(&mut armies.sets);
+        assert_eq!(sets.len(), 1 + FACTION_COLORS.len());
+        assert_eq!(sets[0].len(), CITIES);
+        for set in &sets[1..] {
+            assert_eq!((set.len(), set.path_count()), (ARMIES_PER_FACTION, ARMIES_PER_FACTION));
+        }
+        let before: Vec<DVec3> = armies.armies.iter().map(|a| sets[a.set].get(a.marker).unwrap().pos).collect();
+        armies.last_step = Instant::now() - std::time::Duration::from_millis(50);
+        armies.step(&mut sets, &mut rng);
+        for (army, &was) in armies.armies.iter().zip(&before) {
+            let pos = sets[army.set].get(army.marker).unwrap().pos;
+            assert!((pos.length() - 1.0).abs() < 1e-9);
+            let moved = spherical_distance(was, pos);
+            assert!(moved > 0.0 && moved < 0.01, "{moved}");
+            assert_eq!(sets[army.set].path_points(army.path), Some(army.route.as_slice()));
+        }
     }
 
     //every land province gets a nation and the sea none; a tick hands frontier provinces across, each to a nation it borders

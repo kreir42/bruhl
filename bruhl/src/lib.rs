@@ -10,7 +10,7 @@ pub use map::{Area, AreaBounds, AreaId, BorderClass, Edge, EdgeId, EdgeSides, Ma
 pub use pick::{Rect, SphereHit, cursor_to_surface, pixel_radius_to_rad};
 #[cfg(feature = "render")]
 pub use render::{
-    BackgroundFrame, Bruhl, Camera, Camera2D, Dash, DecodedImage, LineStyle, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, OverlayArc, OverlayPoint,
-    Overlays, PITCH_LIMIT, Point, Projection, ProjectionParams, View, Viewport, mercator_max_lat,
+    BackgroundFrame, Bruhl, Camera, Camera2D, Dash, DecodedImage, LineStyle, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, Marker, MarkerId,
+    MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT, PathId, Projection, ProjectionParams, View, Viewport, mercator_max_lat,
 };
 pub use sphere::primitives as geo;
