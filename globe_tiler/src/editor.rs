@@ -347,7 +347,8 @@ impl Editor {
                 valid: true,
             }); //coincident with the previous vertex: no-op
         }
-        if antipodal(prev_pos, target_pos, ANTIPODAL_EPS) {
+        //an unsnapped (Ctrl) target can sit right on the previous vertex, e.g. the frame after a Ctrl+click placed it: no arc to draw, and the click is refused as too close
+        if (target_pos - prev_pos).length() < 1e-9 || antipodal(prev_pos, target_pos, ANTIPODAL_EPS) {
             return Some(Preview {
                 ghost_vertex,
                 ghost_arc: None,
@@ -821,6 +822,17 @@ mod tests {
         assert!(pv.ghost_arc.is_some(), "the arc is well-defined and drawable");
         assert!(pv.ghost_vertex.is_some());
         assert!(!pv.valid, "shorter than the minimum feature size: the ghost arc and vertex are drawn red");
+    }
+
+    #[test]
+    fn preview_draws_no_arc_to_an_unsnapped_target_on_the_previous_vertex() {
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Add);
+        let p = lat_lon_to_unit(0.1, 0.1);
+        ed.on_click(SnapTarget::Empty(p)); //Ctrl+click: the cursor still sits on the vertex it just placed
+        let pv = ed.preview(SnapTarget::Empty(p)).expect("preview while chaining");
+        assert!(pv.ghost_arc.is_none(), "a zero-length arc is undrawable");
+        assert!(!pv.valid, "a click there is refused as too close to the previous vertex");
     }
 
     //helper: an Add-tool editor holding an isolated vertex at (0.3,0) and an edge (0,-0.2)-(0,0.2), in radians (lat, lon)
