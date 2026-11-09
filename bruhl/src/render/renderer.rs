@@ -4,7 +4,7 @@ use crate::{
     render::{
         BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer,
         LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport, default_light_dir,
-        faces::bake_faces,
+        faces::{AreaPattern, DEFAULT_PATTERN_PERIOD_PX, PatternInstance, bake_faces},
         fonts::{FontId, GlyphAtlas, InvalidFont},
         graticule::graticule_lines,
         icons::{AtlasFull, IconAtlas, IconId},
@@ -51,7 +51,7 @@ pub struct Bruhl {
     faces_built_for: Option<u64>, //the map id the faces program's geometry and instances were baked from; colour-independent, so a recolour never re-bakes
 }
 
-//one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colours, groups and labels, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
+//one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colours, patterns, groups and labels, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
 pub struct MapMode {
     id: u64,                                       //process-unique; a MapView re-syncs everything when a different mode is bound
     background: Option<u32>,                       //which background pool id to draw, or None for no reference image
@@ -59,6 +59,8 @@ pub struct MapMode {
     graticule: Option<LineStyle>,                  //None hides the graticule
     border_styles: [Option<LineStyle>; 3],         //per BorderClass, indexed by its discriminant; None hides the class
     area_colors: Tracked<[f32; 4]>,                //per AreaId; transparent by default, so nothing is filled until the embedder colours an area
+    area_patterns: Tracked<Option<AreaPattern>>,   //per AreaId; none by default
+    pattern_period_px: f32,                        //the patterns' period on screen, logical pixels
     area_groups: Tracked<u32>,                     //per AreaId; all in group 0 by default, so every border between two areas is WithinGroup
     edge_styles: Tracked<Option<LineStyle>>,       //per EdgeId; None takes the style of the edge's class
     area_labels: Tracked<Option<AreaLabel>>,       //per AreaId; none by default
@@ -101,6 +103,7 @@ struct Synced {
     mode: u64,
     map: u64,
     area_colors: u64,
+    area_patterns: u64,
     area_groups: u64,
     edge_styles: u64,
     border_styles: [Option<LineStyle>; 3],
@@ -247,6 +250,8 @@ impl Default for MapMode {
             graticule: None,
             border_styles: [Some(EDGE_STYLE); 3],
             area_colors: Tracked::new(TRANSPARENT),
+            area_patterns: Tracked::new(None),
+            pattern_period_px: DEFAULT_PATTERN_PERIOD_PX,
             area_groups: Tracked::new(0),
             edge_styles: Tracked::new(None),
             area_labels: Tracked::new(None),
@@ -285,6 +290,21 @@ impl MapMode {
     //every area's fill, indexed by AreaId; areas past the end of colors turn transparent
     pub fn set_area_colors(&mut self, colors: &[[f32; 4]]) {
         self.area_colors.set_all(colors);
+    }
+
+    //a pattern drawn over an area's fill in its own colour (stripes for occupied territory, say), or None for a plain fill, the default. an area with a transparent fill and a pattern draws just the pattern. a view uploads 20 bytes per changed area
+    pub fn set_area_pattern(&mut self, id: AreaId, pattern: Option<AreaPattern>) {
+        self.area_patterns.set(id.index(), pattern);
+    }
+
+    //every area's pattern, indexed by AreaId; areas past the end of patterns return to a plain fill
+    pub fn set_area_patterns(&mut self, patterns: &[Option<AreaPattern>]) {
+        self.area_patterns.set_all(patterns);
+    }
+
+    //how far apart, in logical pixels, a pattern's stripes or dots sit on screen, measured across them; 10 by default. the spacing on the surface follows the zoom in steps of two, so the marks stay put on the map while panning and zooming, and each step fades into the next. pushed every frame, so a change rebuilds nothing
+    pub fn set_pattern_period(&mut self, period_px: f32) {
+        self.pattern_period_px = period_px;
     }
 
     //an area's group (e.g. its owner or country; one group can stand for water), which classifies the borders around it. a view reclassifies only the edges of areas whose group changed
@@ -420,7 +440,7 @@ impl MapView {
         pick(cursor, rect, &self.viewport, map, mode, markers, options)
     }
 
-    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels the placement shows or hides (see Label); a set not handed in is dropped with its GPU buffers. the mode's area and group labels are found again only where their labels or the groups' areas changed. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
+    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels the placement shows or hides (see Label); a set not handed in is dropped with its GPU buffers. the mode's area and group labels are found again only where their labels or the groups' areas changed. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -453,6 +473,7 @@ impl MapView {
         let seen = self.synced.filter(|s| s.mode == mode.id);
         let same_map = seen.filter(|s| s.map == map.id());
         self.sync_area_colors(map, mode, same_map.map(|s| s.area_colors), device, queue);
+        self.sync_area_patterns(map, mode, same_map.map(|s| s.area_patterns), device, queue);
         let edges_seen = same_map.filter(|s| !tessellate && s.border_styles == mode.border_styles);
         let regrouped = self.sync_edges(map, mode, edges_seen, device, queue);
         self.mode_labels.sync(map, mode, same_map.map(|s| s.labels), &self.area_groups, regrouped);
@@ -460,6 +481,7 @@ impl MapView {
             mode: mode.id,
             map: map.id(),
             area_colors: mode.area_colors.stamp(),
+            area_patterns: mode.area_patterns.stamp(),
             area_groups: mode.area_groups.stamp(),
             edge_styles: mode.edge_styles.stamp(),
             border_styles: mode.border_styles,
@@ -478,7 +500,7 @@ impl MapView {
             self.background.prepare(queue, &cam, bg);
             self.background_id = Some(id);
         }
-        self.faces.prepare(queue, &cam, core.reference_offset());
+        self.faces.prepare(queue, &cam, core.reference_offset(), mode.pattern_period_px);
         let graticule_key = mode.graticule.map(|style| (view, params, style));
         if self.graticule_built != graticule_key {
             let lines = graticule_key.map_or_else(Vec::new, |(view, params, style)| graticule_lines(view, params, &style));
@@ -578,6 +600,20 @@ impl MapView {
             Some(stamp) => {
                 for run in mode.area_colors.changed_since(stamp, count) {
                     self.faces.write_colors(queue, run.start, &colors(run));
+                }
+            }
+        }
+    }
+
+    //the per-area patterns, like the colours
+    fn sync_area_patterns(&mut self, map: &Map, mode: &MapMode, seen: Option<u64>, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let count = map.areas().len();
+        let patterns = |run: std::ops::Range<usize>| run.map(|a| PatternInstance::from(mode.area_patterns.get(a))).collect::<Vec<_>>();
+        match seen {
+            None => self.faces.upload_patterns(device, queue, &patterns(0..count)),
+            Some(stamp) => {
+                for run in mode.area_patterns.changed_since(stamp, count) {
+                    self.faces.write_patterns(queue, run.start, &patterns(run));
                 }
             }
         }

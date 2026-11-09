@@ -1,8 +1,8 @@
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
-    AreaLabel, AreaLabelStyle, Bruhl, Camera2D, Dash, DecodedImage, FontId, Label, LabelStyle, Labels, LineStyle, MapMode, MapView, Marker,
-    MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Projection, Rotation, View, Viewport,
+    AreaLabel, AreaLabelStyle, AreaPattern, Bruhl, Camera2D, Dash, DecodedImage, FontId, Label, LabelStyle, Labels, LineStyle, MapMode, MapView,
+    Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Pattern, Projection, Rotation, View, Viewport,
     map::{Area, AreaId, BorderClass, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
@@ -444,6 +444,208 @@ fn swapping_modes_redraws_each_in_full() {
         assert!(other.count(OTHER_FILL) > 400 && other.count(FILL) == 0, "round {round}");
         std::mem::swap(&mut rig.mode, &mut second);
         second.set_area_color(AreaId(0), [0.0; 4]); //a write to the mode not bound
+    }
+}
+
+const PATTERNS: [Pattern; 4] = [Pattern::Stripes, Pattern::BackStripes, Pattern::Crosshatch, Pattern::Dots];
+
+//a lat/lon square around (0, 0) with a vertex halfway along its south and north sides: one area, tag 1, or (split) two halves west and east of the prime meridian, tags 1 and 3. either way the rest of the sphere is area tag 2, and the outline is the same
+fn square_with_midpoints(half_deg: f64, split: bool) -> Map {
+    let h = half_deg;
+    let vertices = vec![
+        map_vertex(-h, -h, 0),
+        map_vertex(-h, 0.0, 1),
+        map_vertex(-h, h, 2),
+        map_vertex(h, h, 3),
+        map_vertex(h, 0.0, 4),
+        map_vertex(h, -h, 5),
+    ];
+    let mut edges: Vec<Edge> = (0..6).map(|k| map_edge(k, (k + 1) % 6, 100 + k as u64)).collect();
+    let cycle = |es: &[(u32, bool)]| vec![es.iter().map(|&(e, r)| (EdgeId(e), r)).collect::<Vec<_>>()];
+    let outer = Area {
+        cycles: cycle(&[(5, true), (4, true), (3, true), (2, true), (1, true), (0, true)]),
+        tag: 2,
+    };
+    let areas = if split {
+        edges.push(map_edge(1, 4, 106));
+        vec![
+            Area {
+                cycles: cycle(&[(0, false), (6, false), (4, false), (5, false)]),
+                tag: 1,
+            },
+            outer,
+            Area {
+                cycles: cycle(&[(1, false), (2, false), (3, false), (6, true)]),
+                tag: 3,
+            },
+        ]
+    } else {
+        vec![
+            Area {
+                cycles: cycle(&[(0, false), (1, false), (2, false), (3, false), (4, false), (5, false)]),
+                tag: 1,
+            },
+            outer,
+        ]
+    };
+    MapBuilder { vertices, edges, areas }.build()
+}
+
+//over the pixels that mix FILL and OTHER_FILL (each such pixel's red is its share of OTHER_FILL), how many there are and the mean share
+fn mark_share(frame: &Frame) -> (usize, f64) {
+    let mixed: Vec<f64> = frame
+        .pixels
+        .chunks_exact(4)
+        .filter(|p| (p[0] as i32 + p[1] as i32 - 255).abs() <= 3 && (p[0] as i32 - p[2] as i32).abs() <= 3)
+        .map(|p| p[0] as f64 / 255.0)
+        .collect();
+    (mixed.len(), mixed.iter().sum::<f64>() / mixed.len().max(1) as f64)
+}
+
+//the shortest lag, in pixels, at which the centre row's share of OTHER_FILL matches itself about as well as at any: the spacing of the marks along it
+fn row_period(frame: &Frame) -> usize {
+    let row: Vec<f64> = (SIZE / 8..SIZE * 7 / 8).map(|x| frame.at(x, SIZE / 2)[0] as f64).collect();
+    let mean = row.iter().sum::<f64>() / row.len() as f64;
+    let row: Vec<f64> = row.iter().map(|r| r - mean).collect();
+    let correlation = |lag: usize| row.iter().zip(&row[lag..]).map(|(a, b)| a * b).sum::<f64>() / (row.len() - lag) as f64;
+    let best = (3..64).map(correlation).fold(f64::MIN, f64::max);
+    (3..64).find(|&lag| correlation(lag) >= 0.8 * best).unwrap() //the first good match: a multiple of the spacing matches as well when the spacing is a fraction of a pixel off whole
+}
+
+//each pattern covers about its mean share of an opaque fill in every view: stripes a half, crosshatch 1 - 0.75², dots a quarter-period disc per period-square cell
+#[test]
+fn patterns_cover_their_mean_share_of_an_area_in_every_view() {
+    let Some(mut rig) = Rig::new("patterns_cover_their_mean_share_of_an_area_in_every_view", square_on_a_sphere(20.0)) else {
+        return;
+    };
+    style_all_edges(&mut rig.mode, None);
+    rig.mode.set_area_color(AreaId(0), FILL);
+    let means = [0.5, 0.5, 1.0 - 0.75 * 0.75, PI * 0.25 * 0.25];
+    for (pattern, mean) in PATTERNS.into_iter().zip(means) {
+        rig.mode.set_area_pattern(AreaId(0), Some(AreaPattern::new(pattern, OTHER_FILL)));
+        for (i, view) in VIEWS.into_iter().enumerate() {
+            let frame = rig.draw(&format!("pattern_share_{pattern:?}_{i}"), view, Overlays::default());
+            let (count, share) = mark_share(&frame);
+            assert!(count > 5000, "{pattern:?} {view:?}: the square fills {count} pixels");
+            assert!((share - mean).abs() < 0.05, "{pattern:?} {view:?}: covers {share}, its mean is {mean}");
+        }
+    }
+    rig.mode.set_area_pattern(AreaId(0), None);
+    let frame = rig.draw("pattern_share_none", View::Globe, Overlays::default());
+    assert_eq!(mark_share(&frame).1, 0.0, "a plain fill again");
+}
+
+//an area drawn only for its pattern shows just the marks, and leaves the drawn runs once the pattern goes; a transparent pattern leaves a plain fill
+#[test]
+fn a_pattern_over_a_transparent_fill_draws_alone() {
+    let Some(mut rig) = Rig::new("a_pattern_over_a_transparent_fill_draws_alone", square_on_a_sphere(20.0)) else {
+        return;
+    };
+    style_all_edges(&mut rig.mode, None);
+    let plain = rig.draw("pattern_alone_before", View::Globe, Overlays::default());
+    rig.mode.set_area_pattern(AreaId(0), Some(AreaPattern::new(Pattern::Stripes, OTHER_FILL)));
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        let frame = rig.draw(&format!("pattern_alone_{i}"), view, Overlays::default());
+        assert!(frame.count(OTHER_FILL) > 2000, "{view:?}: {} marked pixels", frame.count(OTHER_FILL));
+        assert_eq!(frame.count(FILL), 0, "{view:?}");
+    }
+    rig.mode
+        .set_area_pattern(AreaId(0), Some(AreaPattern::new(Pattern::Stripes, [1.0, 0.0, 1.0, 0.0])));
+    assert_eq!(
+        rig.draw("pattern_alone_transparent", View::Globe, Overlays::default()).pixels,
+        plain.pixels
+    );
+    rig.mode.set_area_color(AreaId(0), FILL);
+    assert_eq!(rig.draw("pattern_alone_filled", View::Globe, Overlays::default()).count(OTHER_FILL), 0);
+    rig.mode.set_area_color(AreaId(0), [0.0; 4]);
+    rig.mode.set_area_pattern(AreaId(0), None);
+    assert_eq!(rig.draw("pattern_alone_after", View::Globe, Overlays::default()).pixels, plain.pixels);
+}
+
+//the pattern is laid out on the surface, not per area, so two halves patterned alike draw what the whole square does
+#[test]
+fn patterns_run_on_across_borders() {
+    let Some(mut rig) = Rig::new("patterns_run_on_across_borders", square_with_midpoints(20.0, false)) else {
+        return;
+    };
+    style_all_edges(&mut rig.mode, None);
+    let striped = Some(AreaPattern::new(Pattern::Crosshatch, OTHER_FILL));
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        rig.core.set_map(Arc::new(square_with_midpoints(20.0, false)));
+        rig.mode.set_area_colors(&[FILL]);
+        rig.mode.set_area_patterns(&[striped]);
+        let whole = rig.draw(&format!("pattern_whole_{i}"), view, Overlays::default());
+        rig.core.set_map(Arc::new(square_with_midpoints(20.0, true)));
+        rig.mode.set_area_colors(&[FILL, [0.0; 4], FILL]);
+        rig.mode.set_area_patterns(&[striped, None, striped]);
+        let halves = rig.draw(&format!("pattern_halves_{i}"), view, Overlays::default());
+        assert!(mark_share(&whole).0 > 5000, "{view:?}");
+        //each half's proxy differs from the whole's, so the globe's ray, and with it the pattern, can differ in the last bit
+        let differ = whole
+            .pixels
+            .chunks_exact(4)
+            .zip(halves.pixels.chunks_exact(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(&p, &q)| (p as i32 - q as i32).abs() > 2))
+            .count();
+        assert_eq!(differ, 0, "{view:?}: {differ} pixels differ");
+    }
+}
+
+//panning the flat map by whole pixels moves the pattern with the map, pixel for pixel
+#[test]
+fn patterns_stay_put_on_the_surface_while_panning() {
+    let Some(mut rig) = Rig::new("patterns_stay_put_on_the_surface_while_panning", square_on_a_sphere(40.0)) else {
+        return;
+    };
+    style_all_edges(&mut rig.mode, None);
+    rig.mode.set_area_color(AreaId(0), FILL);
+    rig.mode.set_area_pattern(AreaId(0), Some(AreaPattern::new(Pattern::Dots, OTHER_FILL)));
+    const SHIFT: u32 = 7;
+    let at = |lon: f64| {
+        let mut viewport = Viewport {
+            view: View::Flat(Projection::Equirectangular),
+            ..Viewport::default()
+        };
+        viewport.set_anchor(0.0, lon, SPAN);
+        viewport
+    };
+    let before = rig.draw_at("pattern_pan_before", at(0.0), Overlays::default());
+    let after = rig.draw_at("pattern_pan_after", at(SHIFT as f64 * SPAN / SIZE as f64), Overlays::default());
+    let mut compared = 0;
+    let mut differ = 0;
+    for y in 0..SIZE {
+        for x in SHIFT..SIZE {
+            let (a, b) = (before.at(x, y), after.at(x - SHIFT, y));
+            if a[1] > 0 && a[2] < 255 {
+                compared += 1; //inside the square: some FILL or OTHER_FILL
+                differ += a.iter().zip(b).any(|(&p, q)| (p as i32 - q as i32).abs() > 8) as usize;
+            }
+        }
+    }
+    assert!(compared > 20000, "{compared} pixels in the square");
+    assert!(differ * 100 < compared, "{differ} of {compared} pixels moved off the pattern");
+}
+
+//the marks' spacing on screen follows the mode's period: a whole octave apart here, so each draws the same point of the octave's morph, at twice the scale
+#[test]
+fn the_pattern_period_sets_the_spacing_on_screen() {
+    let Some(mut rig) = Rig::new("the_pattern_period_sets_the_spacing_on_screen", square_on_a_sphere(40.0)) else {
+        return;
+    };
+    style_all_edges(&mut rig.mode, None);
+    rig.mode.set_area_color(AreaId(0), FILL);
+    rig.mode.set_area_pattern(AreaId(0), Some(AreaPattern::new(Pattern::Stripes, OTHER_FILL)));
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        rig.mode.set_pattern_period(6.0);
+        let fine = row_period(&rig.draw(&format!("pattern_period_fine_{i}"), view, Overlays::default()));
+        rig.mode.set_pattern_period(12.0);
+        let coarse = row_period(&rig.draw(&format!("pattern_period_coarse_{i}"), view, Overlays::default()));
+        //45 degree stripes 6 px apart are 8.5 px apart along a row, or half that while every other stripe has yet to shrink away
+        assert!((4..=18).contains(&fine), "{view:?}: stripes {fine} px apart at 6 px");
+        assert!(
+            coarse.abs_diff(2 * fine) <= 2,
+            "{view:?}: stripes {fine} px apart at 6 px, {coarse} px at 12 px"
+        );
     }
 }
 

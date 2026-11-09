@@ -1,18 +1,25 @@
-//per-fragment face fill: shade the real sphere surface, tinting fragments that lie inside a coloured polyarea
+//per-fragment face fill: shade the real sphere surface, tinting fragments that lie inside a coloured polyarea, and drawing its pattern, if any, over the colour
 //membership uses point-in-spherical-polygon on the raw boundary vertices as great-circle arcs, so edges are exact and no densification is needed
-//one instance per area, at instance index = its AreaId: its proxy (a sphere-cap fan on the globe, a lon/lat quad on the flat map) bounds where the membership test runs, and a transparent area collapses its proxy before any fragment runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
+//one instance per area, at instance index = its AreaId: its proxy (a sphere-cap fan on the globe, a lon/lat quad on the flat map) bounds where the membership test runs, and an area with neither a visible colour nor a visible pattern collapses its proxy before any fragment runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
 
 const EPS: f32 = 1e-10;   //degeneracy guard: an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
 const CAP_MARGIN: f32 = 0.02; //angular slack on a cap's proxy so the fan's straight chords still cover the cap rim
 const GLOBE_FULL: u32 = 1u; //instance flag: cap too large (or whole-sphere face) -> use the full silhouette disk on the globe
 const FLAT_FULL: u32 = 2u;  //instance flag: face wraps the antimeridian / a pole (or is whole-sphere) -> use the full map quad on the flat view
+//pattern ids, matching Pattern::shader_id in faces.rs; 0 is a plain fill
+const STRIPES: u32 = 1u;
+const BACK_STRIPES: u32 = 2u;
+const CROSSHATCH: u32 = 3u;
+const DOTS: u32 = 4u;
+const DOT_RADIUS: f32 = 0.25; //in periods
+const POLE_SIN: f32 = 0.99999; //|sin(lat)| the Mercator ordinate is clamped to, ~89.7 degrees: the marks have faded to their mean colour well before
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
     eye: vec3<f32>, //camera world position
     reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; same as graph.probe_offset() (epsilon/4), so the fill uses the same reference as the CPU picking test
     counts: vec4<u32>, //.x = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .y = bitcast f32 center longitude (flat mode)
-    params: vec4<f32>, //.x = flat-mode projection tunable (see projection.wgsl flat_half_height)
+    params: vec4<f32>, //.x = flat-mode projection tunable (see projection.wgsl flat_half_height); .y = pattern period in physical pixels
 };
 
 //the per-view camera uniform, owned by each view's FacesLayer
@@ -26,6 +33,8 @@ struct VsOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) rng: vec2<u32>, //.x = first cycle index, .y = cycle count for this instance
+    @location(3) @interpolate(flat) pattern_color: vec4<f32>,
+    @location(4) @interpolate(flat) pattern: u32,
 };
 
 const SEGMENTS: u32 = 64u; //fan resolution, must match LIMB_SEGMENTS in globe.rs
@@ -99,11 +108,15 @@ fn vs_main(
     @location(1) bbox: vec4<f32>, //lon_min, lon_max, lat_min, lat_max (flat)
     @location(2) info: vec4<u32>, //.x = first cycle index, .y = cycle count, .z = flags
     @location(3) color: vec4<f32>, //from the view's colour buffer
+    @location(4) pattern_color: vec4<f32>, //from the view's pattern buffer
+    @location(5) pattern: u32,
 ) -> VsOut {
     var out: VsOut;
     out.color = color;
     out.rng = info.xy;
-    if color.a <= 0.0 {
+    out.pattern_color = pattern_color;
+    out.pattern = pattern;
+    if color.a <= 0.0 && (pattern == 0u || pattern_color.a <= 0.0) {
         out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0); //transparent: collapse the proxy so it rasterizes nothing
         return out;
     }
@@ -187,6 +200,7 @@ fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var p: vec3<f32>;
+    var on_sphere = true;
     if u.counts.x != 0u {
         //flat map: the fragment's map-plane position is (lon, y); rebuild the unit-sphere point the membership test runs on
         p = lat_lon_to_unit(flat_y_to_lat(u.counts.x, in.world_pos.y, u.params.x), in.world_pos.x);
@@ -197,10 +211,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let b = dot(u.eye, rd);
         let c = dot(u.eye, u.eye) - 1.0;
         let disc = b * b - c;
-        if disc < 0.0 {
-            discard; //ray misses the sphere
-        }
-        p = u.eye - rd * (b + sqrt(disc)); //nearest intersection: the visible front-facing surface point, already unit length
+        on_sphere = disc >= 0.0;
+        p = u.eye - rd * (b + sqrt(max(disc, 0.0))); //nearest intersection: the visible front-facing surface point, already unit length
+    }
+    //the pattern coordinates and their change per pixel, taken before any fragment of the quad is discarded, which could leave the derivatives undefined, so whether or not the area has a pattern
+    var lon = 0.0;
+    if u.counts.x != 0u {
+        lon = in.world_pos.x; //unwrapped across the map's period, so continuous
+    } else if length(p.xz) > 0.0 {
+        lon = atan2(-p.z, p.x);
+    }
+    let t = pattern_coords(p, lon);
+    //on the globe longitude jumps by a turn at the antimeridian, so each derivative is also taken with longitude in [0, TAU), whose jump is on the prime meridian instead, and the smaller of the two kept
+    let t_alt = t + select(0.0, 1.0, lon < 0.0);
+    let dx = min(abs(dpdx(t)), abs(dpdx(t_alt)));
+    let dy = min(abs(dpdy(t)), abs(dpdy(t_alt)));
+    let g = sqrt(dx * dx + dy * dy); //turns per pixel, across each coordinate's lines
+    if !on_sphere {
+        discard; //ray misses the sphere
     }
     //a point is inside the face iff inside every cycle; a whole-sphere face is always inside. every stored cycle encloses an area
     var inside = true;
@@ -214,5 +242,77 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if !inside {
         discard;
     }
-    return in.color;
+    var cover = 0.0;
+    switch in.pattern {
+        case STRIPES: {
+            cover = stripes(t.y, g.y, 0.5);
+        }
+        case BACK_STRIPES: {
+            cover = stripes(t.x, g.x, 0.5);
+        }
+        case CROSSHATCH: {
+            cover = 1.0 - (1.0 - stripes(t.x, g.x, 0.25)) * (1.0 - stripes(t.y, g.y, 0.25));
+        }
+        case DOTS: {
+            cover = dots(t, max(g.x, g.y));
+        }
+        default: {}
+    }
+    //premultiplied, so where the fill is transparent a mark's antialiased edge fades in its own colour
+    let fill = vec4<f32>(in.color.rgb * in.color.a, in.color.a);
+    let mark = vec4<f32>(in.pattern_color.rgb * in.pattern_color.a, in.pattern_color.a);
+    return mix(fill, mark, cover);
+}
+
+//the patterns' two surface coordinates, in turns: (lon + psi, lon - psi) / TAU, psi the Mercator ordinate, so each is constant along rhumb lines (bearings 135 and 45 degrees), and as Mercator is conformal the two families cross at right angles and are equally spaced everywhere. a turn of longitude is a whole number of every period a pattern uses, so the coordinates' jump at the antimeridian never shows
+fn pattern_coords(p: vec3<f32>, lon: f32) -> vec2<f32> {
+    let s = clamp(p.y, -POLE_SIN, POLE_SIN);
+    let psi = 0.5 * log((1.0 + s) / (1.0 - s));
+    return vec2<f32>(lon + psi, lon - psi) / TAU;
+}
+
+//the octave a coordinate changing by g turns per pixel is drawn at: .x its period on the surface, in turns, a power of two up to a whole turn, the coarser of the two that bracket the period asked for on screen; .y how far that period has come from the finer one (0) to it (1). over an octave each pattern morphs from its layout at half the period to its layout at the period, which match at the octave's ends, so the marks stay put on the surface, keep about the asked period apart on screen and change smoothly as the zoom or the projection's scale crosses an octave
+fn octave(g: f32) -> vec2<f32> {
+    let level = log2(max(u.params.y * g, 1e-30));
+    let coarse = min(floor(level) + 1.0, 0.0);
+    return vec2<f32>(exp2(coarse), clamp(level - coarse + 1.0, 0.0, 1.0));
+}
+
+//integral from 0 to x of the square wave that is 1 over the first duty of every period
+fn square_integral(x: f32, duty: f32) -> f32 {
+    return floor(x) * duty + min(fract(x), duty);
+}
+
+//the share of a pixel w periods wide around x covered by the band [start, start + width) of every period: the box-filtered square wave, so a band's edge antialiases over one pixel and bands finer than a pixel fade to their mean
+fn band_cover(x: f32, w: f32, start: f32, width: f32) -> f32 {
+    let ww = max(w, 1e-4);
+    return (square_integral(x - start + 0.5 * ww, width) - square_integral(x - start - 0.5 * ww, width)) / ww;
+}
+
+//stripes a duty of the period wide along the lines of constant t. over an octave the stripe starting each period widens from half the duty to the duty, swallowing the one starting half a period on as it narrows to nothing, so their mean cover stays the duty
+fn stripes(t: f32, g: f32, duty: f32) -> f32 {
+    let o = octave(g);
+    let x = t / o.x;
+    let w = g / o.x;
+    let half = 0.5 * duty;
+    return band_cover(x, w, 0.0, half * (1.0 + o.y)) + band_cover(x, w, 0.5, half * (1.0 - o.y));
+}
+
+//the share of a pixel w periods wide covered by a disc of radius r (in periods) at every grid point offset by at from x's grid, antialiased over one pixel and thinning out as it shrinks under one
+fn disc_cover(x: vec2<f32>, at: vec2<f32>, r: f32, w: f32) -> f32 {
+    let d = length(fract(x - at + 0.5) - 0.5);
+    return clamp((r - d) / w + 0.5, 0.0, 1.0) * clamp(2.0 * r / w, 0.0, 1.0);
+}
+
+//dots on the square grid of the two coordinates, DOT_RADIUS of the period in radius. over an octave the dots on the grid's corners grow from a dot on the half-period grid to a dot on the whole one, while the three half-period dots between each four shrink to nothing, keeping the dots' area, and dots on a period of only a few pixels fade to their mean
+fn dots(t: vec2<f32>, g: f32) -> f32 {
+    let o = octave(g);
+    let x = t / o.x;
+    let w = max(g / o.x, 1e-4);
+    let small = 0.5 * DOT_RADIUS; //a dot of the half-period grid, in periods of this one
+    let grown = disc_cover(x, vec2<f32>(0.0), small * sqrt(1.0 + 3.0 * o.y), w);
+    let shrinking = small * sqrt(1.0 - o.y);
+    let between = disc_cover(x, vec2<f32>(0.5, 0.0), shrinking, w) + disc_cover(x, vec2<f32>(0.0, 0.5), shrinking, w)
+        + disc_cover(x, vec2<f32>(0.5, 0.5), shrinking, w);
+    return mix(grown + between, PI * DOT_RADIUS * DOT_RADIUS, clamp(4.0 * w - 0.5, 0.0, 1.0));
 }

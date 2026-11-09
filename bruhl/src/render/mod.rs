@@ -21,6 +21,7 @@ pub mod viewport;
 
 pub use background::{BackgroundFrame, DecodedImage};
 pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
+pub use faces::{AreaPattern, Pattern};
 pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
 pub use fonts::{FontId, InvalidFont};
 pub use icons::{AtlasFull, IconId};

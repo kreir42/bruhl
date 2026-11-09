@@ -1,7 +1,7 @@
 use bruhl::{
-    Area, AreaId, AreaLabel, AreaLabelStyle, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, FontId, HitTarget, IconId, Label,
-    LabelId, LabelStyle, Labels, LineStyle, Map, MapBuilder, MapMode, MapView, Marker, MarkerId, MarkerSize, MarkerStyle, Markers, OverlayArc,
-    Overlays, PathId, PickOptions, Projection, Rect, Rotation, Vertex, VertexId, View, Viewport,
+    Area, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, FontId, HitTarget,
+    IconId, Label, LabelId, LabelStyle, Labels, LineStyle, Map, MapBuilder, MapMode, MapView, Marker, MarkerId, MarkerSize, MarkerStyle, Markers,
+    OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect, Rotation, Vertex, VertexId, View, Viewport,
     geo::{lat_lon_to_unit, slerp, spherical_distance, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
@@ -15,7 +15,7 @@ use std::{
 };
 
 const PANEL_COUNT: usize = 3;
-const SHOWCASE_NAMES: [&str; 9] = [
+const SHOWCASE_NAMES: [&str; 10] = [
     "World map",
     "Regions",
     "Provinces",
@@ -25,6 +25,7 @@ const SHOWCASE_NAMES: [&str; 9] = [
     "Picking",
     "Icons",
     "Labels",
+    "Patterns",
 ];
 const TRANSPARENT: [f32; 4] = [0.0; 4];
 const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in showcase 2
@@ -115,6 +116,12 @@ const COUNTRY_PRIORITY: i32 = 200; //over every city name, which rank 100 + thei
 const CITY_PRIORITY: i32 = 100;
 const CAPITAL_POPULATION: f64 = 1_204_331.0;
 const GROWTH_PER_SECOND: f64 = 0.01;
+const WAR_TICK: f64 = 0.4; //seconds between showcase 10's moves
+const MARKS_PER_TICK: usize = 8; //frontier provinces occupied, contested or claimed each tick
+const MAX_MARKED: usize = 240; //past this many, the longest-held marks are lifted
+const CONTESTED: [f32; 4] = [0.8, 0.1, 0.1, 0.9];
+const BLOCKADE: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
+const PATTERN_ZOOM_PERIOD: f64 = 24.0;
 
 //the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), the marker and label sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
 struct Showcase {
@@ -500,6 +507,61 @@ impl Political {
                 mode.set_edge_style(EdgeId(e), Some(LineStyle::solid(TRANSPARENT, 0.0)));
             }
         }
+    }
+}
+
+//showcase 10: a war on a political map of its own. each tick a few frontier provinces are occupied by the nation across their border (stripes in the occupier's colour), contested (crosshatch) or claimed by it (dots in its colour), and once too many are marked the longest-held marks are lifted, each a single set_area_pattern. the sea has no fill, so the globe shows through it, and the waters along the coast are blockaded: hatched over that nothing
+struct War {
+    world: Political,
+    marks: Vec<Option<Pattern>>, //per AreaId, the land provinces' marks
+    held: VecDeque<AreaId>,      //the marked provinces, longest-held first
+    last_tick: Instant,
+}
+
+impl War {
+    fn new(map: &Map, mode: &mut MapMode, font: FontId, rng: &mut Rng) -> Self {
+        let world = Political::new(map, rng);
+        world.style(map, mode, font);
+        for a in (0..map.areas().len() as u32).map(AreaId) {
+            if world.owner[a.index()] != WATER {
+                continue;
+            }
+            mode.set_area_color(a, TRANSPARENT);
+            if map.neighbors(a).iter().any(|n| world.owner[n.index()] != WATER) {
+                mode.set_area_pattern(a, Some(AreaPattern::new(Pattern::BackStripes, BLOCKADE)));
+            }
+        }
+        Self {
+            marks: vec![None; map.areas().len()],
+            world,
+            held: VecDeque::new(),
+            last_tick: Instant::now(),
+        }
+    }
+
+    fn tick(&mut self, map: &Map, mode: &mut MapMode, rng: &mut Rng) {
+        let mut frontier = self.world.frontier(map);
+        frontier.retain(|(a, _)| self.marks[a.index()].is_none());
+        for _ in 0..MARKS_PER_TICK.min(frontier.len()) {
+            let (a, theirs) = frontier.swap_remove(rng.below(frontier.len()));
+            let mark = match rng.below(10) {
+                0..6 => AreaPattern::new(Pattern::Stripes, group_color(theirs)),
+                6..8 => AreaPattern::new(Pattern::Crosshatch, CONTESTED),
+                _ => AreaPattern::new(Pattern::Dots, group_color(theirs)),
+            };
+            mode.set_area_pattern(a, Some(mark));
+            self.marks[a.index()] = Some(mark.pattern);
+            self.held.push_back(a);
+        }
+        while self.held.len() > MAX_MARKED {
+            let a = self.held.pop_front().expect("over the limit, so not empty");
+            mode.set_area_pattern(a, None);
+            self.marks[a.index()] = None;
+        }
+    }
+
+    fn count(&self, pattern: Pattern) -> usize {
+        self.marks.iter().filter(|&&m| m == Some(pattern)).count()
     }
 }
 
@@ -1148,6 +1210,7 @@ struct ShowcaseApp {
     picking: Picking,            //showcase 7; its marker sets follow the armies' on the Showcase
     icons: IconsDemo,            //showcase 8; its marker set follows the picking showcase's
     labels: LabelsDemo,          //showcase 9; its marker set follows the icons showcase's
+    war: War,                    //showcase 10
 }
 
 impl ShowcaseApp {
@@ -1179,6 +1242,7 @@ impl ShowcaseApp {
         modes[6].set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
         modes[7].set_background(Some(BG_ID));
         style_labelled_countries(&mut modes[8], &province_map, &countries, font);
+        let war = War::new(&province_map, &mut modes[9], font, &mut rng);
         let icons = Icons::add(&mut core);
         let mut armies = Armies::new(icons, &mut rng);
         let mut markers = std::mem::take(&mut armies.sets);
@@ -1220,6 +1284,7 @@ impl ShowcaseApp {
             picking,
             icons,
             labels,
+            war,
         }
     }
 
@@ -1246,6 +1311,11 @@ impl ShowcaseApp {
                 (0.47, -0.1, 1.9 + 0.7 * phase.sin())
             }
             8 => labels_anchor(self.start.elapsed().as_secs_f64()),
+            9 => {
+                let seconds = self.start.elapsed().as_secs_f64();
+                let phase = seconds / PATTERN_ZOOM_PERIOD * std::f64::consts::TAU;
+                (0.3, 0.6 + seconds * PAN_RATE * 0.2, 1.5 - 1.1 * phase.cos())
+            }
             _ => (0.0, 0.0, 2.8),
         }
     }
@@ -1443,6 +1513,19 @@ impl eframe::App for ShowcaseApp {
                                 .to_owned(),
                         );
                     }
+                    9 => {
+                        core.set_map(self.province_map.clone());
+                        if self.war.last_tick.elapsed().as_secs_f64() >= WAR_TICK {
+                            self.war.tick(&self.province_map, mode, &mut self.rng);
+                            self.war.last_tick = Instant::now();
+                        }
+                        readout = Some(format!(
+                            "{} provinces occupied (stripes, the occupier's colour), {} contested (crosshatch), {} claimed (dots), the coast blockaded (hatching, no fill); a tick writes only what it marks or frees",
+                            self.war.count(Pattern::Stripes),
+                            self.war.count(Pattern::Crosshatch),
+                            self.war.count(Pattern::Dots),
+                        ));
+                    }
                     _ => {
                         core.set_map(self.province_map.clone());
                         //one pick through the panel's view finds a marker (honouring z and skipping the unpickable halos), a route, a border or a province, in that order
@@ -1480,7 +1563,7 @@ impl eframe::App for ShowcaseApp {
                     egui::Color32::from_white_alpha(200),
                 );
             }
-            if matches!(self.current, 2 | 4 | 5 | 6 | 7 | 8) {
+            if matches!(self.current, 2 | 4 | 5 | 6 | 7 | 8 | 9) {
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y - 8.0),
                     egui::Align2::CENTER_BOTTOM,
@@ -1713,6 +1796,33 @@ mod tests {
                 "a province goes to a neighbour"
             );
         }
+    }
+
+    //each tick marks frontier land with a pattern, never the sea, and past the limit lifts the longest-held marks
+    #[test]
+    fn the_war_marks_frontier_provinces_and_lifts_the_oldest() {
+        let map = build_province_map();
+        let mut rng = Rng(0x2545f4914f6cdd1d);
+        let mut mode = MapMode::new();
+        let mut war = War::new(&map, &mut mode, FontId::default(), &mut rng);
+        let frontier: std::collections::HashSet<AreaId> = war.world.frontier(&map).into_iter().map(|(a, _)| a).collect();
+        war.tick(&map, &mut mode, &mut rng);
+        assert_eq!(war.held.len(), MARKS_PER_TICK);
+        let first = war.held[0];
+        for &a in &war.held {
+            assert!(frontier.contains(&a), "only the frontier is marked");
+            assert!(war.marks[a.index()].is_some() && war.world.owner[a.index()] != WATER);
+        }
+        for _ in 0..MAX_MARKED / MARKS_PER_TICK + 1 {
+            war.tick(&map, &mut mode, &mut rng);
+        }
+        assert_eq!(war.held.len(), MAX_MARKED);
+        assert!(
+            war.marks[first.index()].is_none() && !war.held.contains(&first),
+            "the oldest mark is lifted"
+        );
+        let total: usize = [Pattern::Stripes, Pattern::Crosshatch, Pattern::Dots].map(|p| war.count(p)).iter().sum();
+        assert_eq!(total, MAX_MARKED);
     }
 
     //a name is the same for the same seed, starts with a capital in every script, and differs between seeds
