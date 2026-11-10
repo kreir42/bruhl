@@ -18,8 +18,9 @@ pub(crate) const SHADER_SOURCE: &str = concat!(
 //GlyphInstance::flags, mirrored in text.wgsl
 pub(crate) const SIZE_FIT: u32 = 1;
 pub(crate) const HIDDEN: u32 = 2;
+pub(crate) const TURNED: u32 = 4; //the glyph is centred on its anchor (shifted along and across itself by the offset) and turned to the screen direction of its tangent there, as the placement lays a curved or path label's glyphs along their line
 
-//one glyph of one label, expanded to a screen-aligned quad around the label's projected anchor in the vertex shader, so the instance is view-independent like a sprite's and a label culled or shown rewrites only its own glyphs' flags
+//one glyph of one label, expanded to a quad around the label's projected anchor in the vertex shader: screen-aligned, or under TURNED turned to its tangent's direction on screen. the instance is view-independent like a sprite's, so a label culled or shown rewrites only its own glyphs' flags
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct GlyphInstance {
@@ -34,6 +35,7 @@ pub(crate) struct GlyphInstance {
     pub atlas: [u16; 4], //the glyph's field in the atlas, texels (x, y, w, h)
     pub halo_px: f32,
     pub flags: u32,
+    pub tangent: [f32; 3], //under TURNED, the unit tangent the glyph faces along
 }
 
 impl GlyphInstance {
@@ -110,7 +112,8 @@ impl TextProgram {
                     array_stride: std::mem::size_of::<GlyphInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Uint16x4, 6 => Float32, 7 => Uint32
+                        0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Uint16x4, 6 => Float32, 7 => Uint32,
+                        8 => Float32x3
                     ],
                 }],
             },
@@ -220,8 +223,8 @@ mod tests {
     use crate::render::fonts::{SDF_EM, SDF_SPREAD};
 
     #[test]
-    fn a_glyph_instance_is_96_bytes() {
-        assert_eq!(std::mem::size_of::<GlyphInstance>(), 96);
+    fn a_glyph_instance_is_108_bytes() {
+        assert_eq!(std::mem::size_of::<GlyphInstance>(), 108);
     }
 
     //the shader's copies of the flags and the field's constants match the Rust ones
@@ -231,6 +234,7 @@ mod tests {
         for line in [
             format!("const SIZE_FIT: u32 = {SIZE_FIT}u;"),
             format!("const HIDDEN: u32 = {HIDDEN}u;"),
+            format!("const TURNED: u32 = {TURNED}u;"),
             format!("const SDF_EM: f32 = {SDF_EM:.1};"),
             format!("const SDF_SPREAD: f32 = {SDF_SPREAD:.1};"),
         ] {

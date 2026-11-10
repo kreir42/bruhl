@@ -1,26 +1,43 @@
 use crate::{
-    map::{AreaAnchor, AreaId, Map},
+    map::{
+        AreaAnchor, AreaId, CURVE_SAMPLES, LabelCurve, Map,
+        curve::{Stretch, fit_profile},
+    },
     pick::Screen,
     render::{
         buffer::GrowableBuffer,
-        fonts::{GlyphAtlas, SDF_EM, SDF_SPREAD},
-        labels::{AreaLabel, Halo, Label, LabelId, LabelStyle, Labels, Sizing},
+        fonts::{GlyphAtlas, SDF_EM, SDF_SPREAD, TextLayout},
+        labels::{AreaLabel, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, nearest_on_path},
         marker_layer::Upload,
         renderer::MapMode,
-        text::{GlyphInstance, HIDDEN, SIZE_FIT},
+        text::{GlyphInstance, HIDDEN, SIZE_FIT, TURNED},
     },
+    sphere::primitives::{slerp, spherical_distance},
 };
 use bytemuck::Zeroable;
-use glam::{DVec2, Vec2};
+use glam::{DVec2, DVec3, Vec2};
 use slotmap::SecondaryMap;
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     ops::Range,
+    sync::Arc,
 };
 
 const RUN_GAP: usize = 16; //two runs of rewritten glyphs closer than this upload as one write, re-sending the unchanged ones between
 const CELL_PX: f64 = 64.0; //the placement grid's cell, logical pixels
+const PATH_STEP_RAD: f64 = 0.0087; //a path label's path is walked on screen in pieces no longer than this (about half a degree), so its glyphs sit on the arcs it draws
+const MAX_PATH_PIECES: usize = 256; //per arc of the path
+const MAX_GLYPH_TURN: f64 = 0.4; //radians a path label's glyph may turn from the one before it: past about this, neighbours' corners meet on the inside of the bend
+const PATH_SHIFTS: usize = 12; //places a path label tries either side of its own, half an em apart, when its own bends too sharply
+
+//how a label's glyphs are placed: around its anchor on screen, or along its label curve or its path, laid on screen by the placement every frame
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Point,
+    Curved,
+    Path,
+}
 
 //one label's glyphs in a layer's buffer: capacity instances from start, the first len of them drawn, the rest zeroed, which draw nothing
 #[derive(Clone, Copy, Debug)]
@@ -30,7 +47,15 @@ struct Slot {
     capacity: u32,
     len: u32,
     box_em: Vec2, //the text box, em
+    gaps: u32,    //between the text's chars, which a curved label's letter spacing widens
     visible: bool,
+    kind: Kind,
+}
+
+//a path label's path cut into pieces of at most PATH_STEP_RAD, with the point nearest its anchor among them
+struct PathPoints {
+    points: Vec<DVec3>,
+    anchor: usize,
 }
 
 //a Labels set's glyphs for one view, every label's in order of addition, patched in place from what changed and from the view's placement each frame: the CPU side of one view's glyph buffer for one set
@@ -41,6 +66,9 @@ pub(crate) struct LabelGlyphs {
     slots: Vec<Slot>,
     index: SecondaryMap<LabelId, u32>,
     instances: Vec<GlyphInstance>,
+    middles: Vec<f32>, //per instance, the glyph's middle along its text, em from the text box's centre
+    chars: Vec<u32>,   //per instance, the index of the glyph's char in the text
+    paths: SecondaryMap<LabelId, PathPoints>,
     whole: bool,       //the next upload sends every instance
     dirty: Vec<usize>, //slots whose glyphs the next upload rewrites
 }
@@ -91,8 +119,16 @@ impl LabelLayer {
     }
 }
 
+//a label laid out: its glyph instances with each one's middle and char index, its text box, the gaps between its chars and how it is placed
+struct LaidOut {
+    glyphs: Vec<(GlyphInstance, f32, u32)>,
+    box_em: Vec2,
+    gaps: u32,
+    kind: Kind,
+}
+
 impl LabelGlyphs {
-    //catch up on the set from the stamp last seen: an add or a removal, or a glyph atlas whose glyphs moved, lays every label out again, otherwise only the labels stamped since are rewritten, laid out again if their text or font changed. laying out may repack the atlas, which leaves every layer's rects stale: the view syncs its layers until the atlas holds still
+    //catch up on the set from the stamp last seen: an add or a removal, or a glyph atlas whose glyphs moved, lays every label out again, otherwise only the labels stamped since are rewritten, laid out again if their text or font changed or they are curved or follow a path. laying out may repack the atlas, which leaves every layer's rects stale: the view syncs its layers until the atlas holds still
     pub(crate) fn sync(&mut self, labels: &Labels, glyphs: &mut GlyphAtlas) {
         let incremental = self.seen.filter(|&s| self.atlas_layout == Some(glyphs.layout()) && labels.layout() <= s);
         match incremental {
@@ -114,17 +150,21 @@ impl LabelGlyphs {
             let i = self.index[s.id] as usize;
             let slot = &mut self.slots[i];
             let range = slot.start as usize..(slot.start + slot.capacity) as usize;
-            if s.shape > seen {
-                let layout = glyphs.lay_out(s.label.style.font, &s.label.text);
-                if layout.glyphs.len() > slot.capacity as usize {
+            if s.shape > seen || slot.kind != Kind::Point || s.label.path.is_some() || matches!(s.sizing, Sizing::Curve { .. }) {
+                let laid = lay_out(&s, glyphs, slot.visible);
+                if laid.glyphs.len() > slot.capacity as usize {
                     return false;
                 }
-                let base = base_instance(s.label, s.sizing, layout.size, slot.visible);
-                let instances = &mut self.instances[range];
-                for (k, inst) in instances.iter_mut().enumerate() {
-                    *inst = layout.glyphs.get(k).map_or(GlyphInstance::zeroed(), |q| base.glyph(q));
+                for (k, inst) in self.instances[range.clone()].iter_mut().enumerate() {
+                    *inst = laid.glyphs.get(k).map_or(GlyphInstance::zeroed(), |g| g.0);
                 }
-                (slot.len, slot.box_em) = (layout.glyphs.len() as u32, layout.size);
+                for (k, middle) in self.middles[range.clone()].iter_mut().enumerate() {
+                    *middle = laid.glyphs.get(k).map_or(0.0, |g| g.1);
+                }
+                for (k, c) in self.chars[range].iter_mut().enumerate() {
+                    *c = laid.glyphs.get(k).map_or(0, |g| g.2);
+                }
+                (slot.len, slot.box_em, slot.gaps, slot.kind) = (laid.glyphs.len() as u32, laid.box_em, laid.gaps, laid.kind);
             } else {
                 let base = base_instance(s.label, s.sizing, slot.box_em, slot.visible);
                 for inst in &mut self.instances[range.start..range.start + slot.len as usize] {
@@ -136,6 +176,7 @@ impl LabelGlyphs {
                     };
                 }
             }
+            self.sync_path(&s);
             self.dirty.push(i);
         }
         true
@@ -149,25 +190,63 @@ impl LabelGlyphs {
         self.slots.clear();
         self.index.clear();
         self.instances.clear();
+        self.middles.clear();
+        self.chars.clear();
+        self.paths.clear();
         for s in order {
-            let layout = glyphs.lay_out(s.label.style.font, &s.label.text);
             let visible = shown.remove(&s.id);
-            let base = base_instance(s.label, s.sizing, layout.size, visible);
+            let laid = lay_out(&s, glyphs, visible);
             let start = self.instances.len() as u32;
-            self.instances.extend(layout.glyphs.iter().map(|q| base.glyph(q)));
-            let len = layout.glyphs.len() as u32;
+            let len = laid.glyphs.len() as u32;
+            for (inst, middle, c) in laid.glyphs {
+                self.instances.push(inst);
+                self.middles.push(middle);
+                self.chars.push(c);
+            }
             self.index.insert(s.id, self.slots.len() as u32);
             self.slots.push(Slot {
                 id: s.id,
                 start,
                 capacity: len,
                 len,
-                box_em: layout.size,
+                box_em: laid.box_em,
+                gaps: laid.gaps,
                 visible,
+                kind: laid.kind,
             });
+            self.sync_path(&s);
         }
         self.whole = true;
         self.dirty.clear();
+    }
+
+    //a path label's path cut up for the walk on screen, its point nearest the anchor among the pieces
+    fn sync_path(&mut self, s: &SlotView) {
+        let Some(path) = s.label.path.as_deref() else {
+            self.paths.remove(s.id);
+            return;
+        };
+        let (nearest, foot) = nearest_on_path(path, s.label.anchor);
+        let mut points = vec![path[0]];
+        let mut anchor = 0;
+        let cut = |points: &mut Vec<DVec3>, a: DVec3, b: DVec3| {
+            let pieces = ((spherical_distance(a, b) / PATH_STEP_RAD).ceil() as usize).clamp(1, MAX_PATH_PIECES);
+            points.extend((1..=pieces).map(|k| if k == pieces { b } else { slerp(a, b, k as f64 / pieces as f64) }));
+        };
+        for (i, w) in path.windows(2).enumerate() {
+            if i == nearest {
+                if spherical_distance(w[0], foot) > 1e-12 {
+                    cut(&mut points, w[0], foot);
+                }
+                anchor = points.len() - 1;
+                if spherical_distance(foot, w[1]) > 1e-12 {
+                    cut(&mut points, foot, w[1]);
+                }
+            } else {
+                cut(&mut points, w[0], w[1]);
+            }
+        }
+        self.paths.insert(s.id, PathPoints { points, anchor });
     }
 
     #[cfg(test)]
@@ -185,6 +264,25 @@ impl LabelGlyphs {
             inst.flags = if visible { inst.flags & !HIDDEN } else { inst.flags | HIDDEN };
         }
         self.dirty.push(i);
+    }
+
+    //move a curved or path label's glyphs to where the placement put them; rewrites them only if one moved
+    fn set_line_glyphs(&mut self, i: usize, placed: &[LineGlyph]) {
+        let slot = self.slots[i];
+        let mut moved = false;
+        for (inst, g) in self.instances[slot.start as usize..(slot.start + slot.len) as usize]
+            .iter_mut()
+            .zip(placed)
+        {
+            let (anchor, tangent) = (g.anchor.as_vec3().into(), g.tangent.as_vec3().into());
+            if inst.anchor != anchor || inst.tangent != tangent || inst.offset != g.offset || inst.size != g.size {
+                (inst.anchor, inst.tangent, inst.offset, inst.size) = (anchor, tangent, g.offset, g.size);
+                moved = true;
+            }
+        }
+        if moved {
+            self.dirty.push(i);
+        }
     }
 
     //what this frame's changes ask of the buffer: everything after a rebuild or when most of the set changed, else the rewritten labels' glyphs in merged runs
@@ -223,14 +321,77 @@ fn merge(sorted: &[Range<usize>]) -> Vec<Range<usize>> {
     out
 }
 
-//a label's glyph instance with everything but the glyph itself
-fn base_instance(label: &Label, sizing: Sizing, box_em: Vec2, visible: bool) -> GlyphInstance {
-    let style = &label.style;
-    let (size, flags, clamp_px) = match sizing {
-        Sizing::Px => (style.size_px, 0, [0.0; 2]),
+//lay a label's text out and build its glyph instances: a curved or path label's each centred on its own middle, to be put on its line by the placement; any other's around its anchor, and so a curved one that fits nowhere on its curve, at its clearance
+fn lay_out(s: &SlotView, atlas: &mut GlyphAtlas, visible: bool) -> LaidOut {
+    let label = s.label;
+    let layout = atlas.lay_out(label.style.font, &label.text);
+    let gaps = layout.char_count.saturating_sub(1);
+    let on_curve = match s.sizing {
+        Sizing::Curve { curve, .. } if label.path.is_none() => curve.fit(layout.size.as_dvec2(), gaps as usize).is_some(),
+        _ => false,
+    };
+    let kind = match (label.path.is_some(), on_curve) {
+        (true, _) => Kind::Path,
+        (false, true) => Kind::Curved,
+        (false, false) => Kind::Point,
+    };
+    let base = if kind == Kind::Point {
+        base_instance(label, s.sizing, layout.size, visible)
+    } else {
+        GlyphInstance {
+            offset: [0.0; 2],
+            flags: TURNED | if visible { 0 } else { HIDDEN },
+            ..base_instance(label, &Sizing::Px, layout.size, visible)
+        }
+    };
+    let TextLayout {
+        glyphs: quads, chars, size, ..
+    } = layout;
+    LaidOut {
+        glyphs: quads
+            .iter()
+            .zip(chars)
+            .map(|(q, c)| {
+                let middle = q.min.x + q.size.x * 0.5;
+                let mut inst = base.glyph(q);
+                if kind != Kind::Point {
+                    inst.min[0] = -q.size.x * 0.5;
+                }
+                (inst, middle, c)
+            })
+            .collect(),
+        box_em: size,
+        gaps,
+        kind,
+    }
+}
+
+//a fitted label's clearance and size bounds: a Fit's, or the clearance a Curve falls back to
+fn fitting(sizing: &Sizing) -> Option<(f64, f32, f32, bool)> {
+    match *sizing {
+        Sizing::Px => None,
         Sizing::Fit {
-            clearance, min_px, max_px, ..
-        } => (fit_em_rad(clearance, box_em) as f32, SIZE_FIT, [min_px, max_px]),
+            clearance,
+            min_px,
+            max_px,
+            hide_above,
+        }
+        | Sizing::Curve {
+            clearance,
+            min_px,
+            max_px,
+            hide_above,
+            ..
+        } => Some((clearance, min_px, max_px, hide_above)),
+    }
+}
+
+//a label's glyph instance with everything but the glyph itself
+fn base_instance(label: &Label, sizing: &Sizing, box_em: Vec2, visible: bool) -> GlyphInstance {
+    let style = &label.style;
+    let (size, flags, clamp_px) = match fitting(sizing) {
+        None => (style.size_px, 0, [0.0; 2]),
+        Some((clearance, min_px, max_px, _)) => (fit_em_rad(clearance, box_em) as f32, SIZE_FIT, [min_px, max_px]),
     };
     let halo = style.halo.unwrap_or(Halo {
         color: [0.0; 4],
@@ -248,6 +409,7 @@ fn base_instance(label: &Label, sizing: Sizing, box_em: Vec2, visible: bool) -> 
         atlas: [0; 4],
         halo_px: halo.width_px,
         flags: flags | if visible { 0 } else { HIDDEN },
+        tangent: [0.0; 3],
     }
 }
 
@@ -256,49 +418,449 @@ fn fit_em_rad(clearance: f64, box_em: Vec2) -> f64 {
     2.0 * clearance / (box_em.length() as f64).max(1e-6)
 }
 
-//where a label would draw in this view, as (left, top, right, bottom) logical pixels, or None where it is hidden: behind the globe or off the map, transparent, fitted outside its size bounds, or wholly off screen. max_fit_px_per_rad is the screen's, which hides a fitted label too small at any scale on it before it is projected
-fn label_rect(screen: &Screen, max_fit_px_per_rad: f64, label: &Label, sizing: Sizing, box_em: Vec2, size: DVec2) -> Option<[f64; 4]> {
-    let style = &label.style;
+//what a view needs to place a label this frame: its boxes on screen (left, top, right, bottom, logical pixels), and for a curved or path label where each glyph draws
+struct Footprint {
+    boxes: Vec<[f64; 4]>,
+    glyphs: Vec<LineGlyph>,
+}
+
+//where one of a curved or path label's glyphs draws: its anchor, a point of its line; a tangent there that steps the way the glyph faces on screen; its shift off the anchor along and across the glyph (logical pixels, y up) to its place on its chord; and its em size, logical pixels
+#[derive(Clone, Copy, Debug)]
+struct LineGlyph {
+    anchor: DVec3,
+    tangent: DVec3,
+    offset: [f32; 2],
+    size: f32,
+}
+
+//where a label would draw in this view, or None where it is hidden: behind the globe or off the map, transparent, fitted outside its size bounds, wholly off screen, or along a path too short on screen for it. a point label is one box, a curved or path label one per glyph. max_fit_px_per_rad is the screen's, which hides a fitted label too small at any scale on it before it is projected
+fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &LabelGlyphs, slot: &Slot, size: DVec2) -> Option<Footprint> {
+    let style = &s.label.style;
     if style.color[3] <= 0.0 && style.halo.is_none_or(|h| h.color[3] <= 0.0) {
         return None;
     }
-    if let Sizing::Fit { clearance, min_px, .. } = sizing
+    let range = slot.start as usize..(slot.start + slot.len) as usize;
+    let text = LineText {
+        instances: &glyphs.instances[range.clone()],
+        middles: &glyphs.middles[range.clone()],
+        chars: &glyphs.chars[range],
+        box_em: slot.box_em,
+        gaps: slot.gaps,
+    };
+    match slot.kind {
+        Kind::Point => label_rect(screen, max_fit_px_per_rad, s.label, s.sizing, slot.box_em, size).map(|r| Footprint {
+            boxes: vec![r],
+            glyphs: Vec::new(),
+        }),
+        Kind::Curved => match s.sizing {
+            Sizing::Curve {
+                curve,
+                min_px,
+                max_px,
+                hide_above,
+                ..
+            } => curved_boxes(screen, curve, (*min_px, *max_px, *hide_above), s.label, &text, size),
+            _ => None,
+        },
+        Kind::Path => {
+            let path = glyphs.paths.get(s.id)?;
+            path_boxes(screen, path, s.label, &text, size)
+        }
+    }
+}
+
+//a point label's rect, as footprint
+fn label_rect(screen: &Screen, max_fit_px_per_rad: f64, label: &Label, sizing: &Sizing, box_em: Vec2, size: DVec2) -> Option<[f64; 4]> {
+    let style = &label.style;
+    let fit = fitting(sizing);
+    if let Some((clearance, min_px, ..)) = fit
         && fit_em_rad(clearance, box_em) * max_fit_px_per_rad < min_px as f64
     {
         return None;
     }
     let c = screen.project_on_map(label.anchor)? + DVec2::from(label.offset_px.map(|v| v as f64));
-    let on_screen = |half: DVec2| c.x + half.x >= 0.0 && c.x - half.x <= size.x && c.y + half.y >= 0.0 && c.y - half.y <= size.y;
     //a label whose largest rect is off screen is hidden at any size, which spares finding its fitted size
-    let max_px = match sizing {
-        Sizing::Px => style.size_px,
-        Sizing::Fit { max_px, .. } => max_px,
-    };
-    if !on_screen(box_em.as_dvec2() * max_px as f64 * 0.5 + style.halo.map_or(0.0, |h| h.width_px as f64)) {
+    let max_px = fit.map_or(style.size_px, |f| f.2);
+    if !on_screen(c, box_em.as_dvec2() * max_px as f64 * 0.5 + halo_px(style, max_px as f64), size) {
         return None;
     }
-    let em = match sizing {
-        Sizing::Px => style.size_px as f64,
-        Sizing::Fit {
-            clearance,
-            min_px,
-            max_px,
-            hide_above,
-        } => {
-            let (north, east) = screen.local_scales(label.anchor);
-            let em = fit_em_rad(clearance, box_em) * north.min(east);
-            if em < min_px as f64 || hide_above && em > max_px as f64 {
-                return None;
-            }
-            em.min(max_px as f64)
-        }
+    let em = match fit {
+        None => style.size_px as f64,
+        Some((clearance, min_px, max_px, hide_above)) => fitted_em(screen, label.anchor, fit_em_rad(clearance, box_em), min_px, max_px, hide_above)?,
     };
     if em <= 0.0 {
         return None;
     }
-    let halo = style.halo.map_or(0.0, |h| (h.width_px as f64).min(em * (SDF_SPREAD / SDF_EM) as f64));
-    let half = box_em.as_dvec2() * em * 0.5 + halo;
-    on_screen(half).then_some([c.x - half.x, c.y - half.y, c.x + half.x, c.y + half.y])
+    let half = box_em.as_dvec2() * em * 0.5 + halo_px(style, em);
+    on_screen(c, half, size).then_some([c.x - half.x, c.y - half.y, c.x + half.x, c.y + half.y])
+}
+
+//whether the box of these half extents around c reaches the screen
+fn on_screen(c: DVec2, half: DVec2, size: DVec2) -> bool {
+    c.x + half.x >= 0.0 && c.x - half.x <= size.x && c.y + half.y >= 0.0 && c.y - half.y <= size.y
+}
+
+//the halo's reach at this em size, capped at the field's spread as the shader caps it
+fn halo_px(style: &LabelStyle, em: f64) -> f64 {
+    style.halo.map_or(0.0, |h| (h.width_px as f64).min(em * (SDF_SPREAD / SDF_EM) as f64))
+}
+
+//a fitted em size in logical pixels at p, as text.wgsl finds it: radians per em at the smaller local scale, clamped to max_px, or None below min_px or, with hide_above, past max_px
+fn fitted_em(screen: &Screen, p: DVec3, em_rad: f64, min_px: f32, max_px: f32, hide_above: bool) -> Option<f64> {
+    let (north, east) = screen.local_scales(p);
+    let em = em_rad * north.min(east);
+    if em < min_px as f64 || hide_above && em > max_px as f64 {
+        return None;
+    }
+    Some(em.min(max_px as f64))
+}
+
+//the box on screen of one glyph centred at c (logical pixels, y down) and turned to dir (y up): its ink's width (its quad less the field's padding) by the text's height, grown by the halo
+fn glyph_box(c: DVec2, dir: DVec2, extent_em: f32, height_em: f32, em: f64, halo: f64) -> [f64; 4] {
+    let w = ((extent_em - 2.0 * SDF_SPREAD / SDF_EM).max(0.0) as f64 * em * 0.5) + halo;
+    let h = height_em as f64 * em * 0.5 + halo;
+    let half = DVec2::new(dir.x.abs() * w + dir.y.abs() * h, dir.y.abs() * w + dir.x.abs() * h);
+    [c.x - half.x, c.y - half.y, c.x + half.x, c.y + half.y]
+}
+
+//a curved or path label's text as its instances hold it: each glyph's middle (em from the text box's centre, before any letter spacing) and the index of its char, the text box and the gaps between its chars
+struct LineText<'a> {
+    instances: &'a [GlyphInstance],
+    middles: &'a [f32],
+    chars: &'a [u32],
+    box_em: Vec2,
+    gaps: u32,
+}
+
+impl LineText<'_> {
+    //the text spaced out by tracking em per gap, em from its left end: each glyph's middle, the bounds of the glyphs' shares of it (each from halfway to the glyph before to halfway to the one after, the first and last out to the text box's ends), and its width
+    fn cells(&self, tracking: f64) -> (Vec<f64>, Vec<f64>, f64) {
+        let width = self.box_em.x as f64 + self.gaps as f64 * tracking;
+        let middles: Vec<f64> = self
+            .middles
+            .iter()
+            .zip(self.chars)
+            .map(|(&m, &c)| m as f64 + (c as f64 - self.gaps as f64 * 0.5) * tracking + width * 0.5)
+            .collect();
+        let mut bounds = Vec::with_capacity(middles.len() + 1);
+        bounds.push(0.0);
+        bounds.extend(middles.windows(2).map(|w| (w[0] + w[1]) * 0.5));
+        bounds.push(width);
+        (middles, bounds, width)
+    }
+}
+
+//a curved label's glyph boxes and places this frame, laid along its curve as drawn on screen, every glyph at one size: the curve is walked on screen at twice its profile's samples, and the room at each sample is its clearance across the curve on screen (the clearance times the screen's scale across it there), held to the distance to the view's edge, and nothing behind the globe or off the map. the text is fitted to that room as LabelCurve::fit fits it to the clearance, in logical pixels up to max_px (or, with hide_above, any size, hidden past max_px), hidden below min_px; it reads left to right, so it runs backwards along a curve heading left there, and is laid as a path label's is, hidden where a glyph would turn more than MAX_GLYPH_TURN
+fn curved_boxes(
+    screen: &Screen,
+    curve: &LabelCurve,
+    (min_px, max_px, hide_above): (f32, f32, bool),
+    label: &Label,
+    text: &LineText,
+    size: DVec2,
+) -> Option<Footprint> {
+    let n = 2 * (CURVE_SAMPLES - 1) + 1;
+    let along = |j: usize| -curve.half_length + 2.0 * curve.half_length * j as f64 / (n - 1) as f64;
+    let mut points: Vec<LinePoint> = Vec::with_capacity(n);
+    for j in 0..n {
+        let p = curve.point(along(j));
+        let at = screen.surface_near(p, points.last().map(|q| q.at));
+        points.push(LinePoint { at, p });
+    }
+    let mut lengths = Vec::with_capacity(n);
+    lengths.push(0.0);
+    for w in points.windows(2) {
+        lengths.push(lengths.last().unwrap() + (w[1].at - w[0].at).length());
+    }
+    let at: Vec<f64> = (0..CURVE_SAMPLES).map(|i| lengths[2 * i]).collect();
+    let room: Vec<f64> = (0..CURVE_SAMPLES)
+        .map(|i| {
+            let LinePoint { at, p } = points[2 * i];
+            if screen.project_on_map(p).is_none() {
+                return -1.0;
+            }
+            let across = p.cross(curve.tangent_at(along(2 * i))).normalize_or_zero();
+            let q = screen.surface_to_screen(at);
+            let edge = q.x.min(q.y).min(size.x - q.x).min(size.y - q.y);
+            (curve.clearance[i] * screen.step_px(p, across)).min(edge)
+        })
+        .collect();
+    let max_em = if hide_above { f64::INFINITY } else { max_px as f64 };
+    let mut stretch = fit_profile(&at, &room, text.box_em.as_dvec2(), text.gaps as usize, max_em)?;
+    if stretch.em < min_px as f64 || stretch.em > max_px as f64 {
+        return None;
+    }
+    let x_at = |d: f64| {
+        let k = lengths.partition_point(|&l| l <= d).clamp(1, n - 1);
+        let span = lengths[k] - lengths[k - 1];
+        let t = if span > 0.0 {
+            ((d - lengths[k - 1]) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        points[k - 1].at.x + t * (points[k].at.x - points[k - 1].at.x)
+    };
+    if x_at(stretch.to) < x_at(stretch.from) {
+        let total = lengths[n - 1];
+        points.reverse();
+        stretch = Stretch {
+            from: total - stretch.to,
+            to: total - stretch.from,
+            ..stretch
+        };
+    }
+    let line = ScreenLine::new(points, 0.0);
+    let em = stretch.em;
+    let (middles, bounds, width) = text.cells(stretch.tracking);
+    let placed = line.lay(stretch.middle() - width * em * 0.5, &middles, &bounds, em)?;
+    line.footprint(screen, placed, label, text, em).shown(size)
+}
+
+//one point of a path label's walk on screen: how far along it, in logical pixels from the anchor, where (surface_point coordinates, y up) and which of the path's points
+#[derive(Clone, Copy)]
+struct Step {
+    along: f64,
+    at: DVec2,
+    point: usize,
+}
+
+//a place on a ScreenLine: the segment from its kth point, and how far along that segment
+#[derive(Clone, Copy)]
+struct LinePos {
+    k: usize,
+    t: f64,
+}
+
+//one point of a line glyphs are laid along: where it draws (surface_point coordinates, y up), and the point of the sphere it is
+#[derive(Clone, Copy)]
+struct LinePoint {
+    at: DVec2,
+    p: DVec3,
+}
+
+//a line on screen, in reading order, that a curved or path label's glyphs are laid along: its points, the line the glyphs' middles sit on (the points moved down off it, to the right of the way it reads) and the length along that to each point
+struct ScreenLine {
+    points: Vec<LinePoint>,
+    line: Vec<DVec2>,
+    lengths: Vec<f64>,
+}
+
+impl ScreenLine {
+    //at least two points
+    fn new(points: Vec<LinePoint>, down: f64) -> Self {
+        let n = points.len();
+        let line: Vec<DVec2> = (0..n)
+            .map(|k| {
+                let d = (points[(k + 1).min(n - 1)].at - points[k.saturating_sub(1)].at).normalize_or_zero();
+                points[k].at + DVec2::new(d.y, -d.x) * down
+            })
+            .collect();
+        let mut lengths = Vec::with_capacity(n);
+        lengths.push(0.0);
+        for w in line.windows(2) {
+            lengths.push(lengths.last().unwrap() + (w[1] - w[0]).length());
+        }
+        Self { points, line, lengths }
+    }
+
+    fn total(&self) -> f64 {
+        self.lengths[self.lengths.len() - 1]
+    }
+
+    fn length_at(&self, p: LinePos) -> f64 {
+        self.lengths[p.k] + p.t * (self.lengths[p.k + 1] - self.lengths[p.k])
+    }
+
+    fn pos_at(&self, d: f64) -> LinePos {
+        let n = self.lengths.len();
+        let k = self.lengths.partition_point(|&l| l <= d).clamp(1, n - 1) - 1;
+        let span = self.lengths[k + 1] - self.lengths[k];
+        LinePos {
+            k,
+            t: if span > 0.0 {
+                ((d - self.lengths[k]) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    fn point_at(&self, p: LinePos) -> DVec2 {
+        self.line[p.k].lerp(self.line[p.k + 1], p.t)
+    }
+
+    //the first place on the line past from at a straight distance len from it, scanning on from from's segment
+    fn reach_from(&self, from: LinePos, len: f64) -> Option<LinePos> {
+        let origin = self.point_at(from);
+        for k in from.k..self.line.len() - 1 {
+            let (t0, b) = (if k == from.k { from.t } else { 0.0 }, self.line[k + 1]);
+            if (b - origin).length() < len {
+                continue;
+            }
+            let a = self.line[k].lerp(b, t0);
+            let (d, e) = (b - a, a - origin);
+            let dd = d.length_squared();
+            if dd <= 0.0 {
+                continue;
+            }
+            let ed = e.dot(d);
+            let u = ((-ed + (ed * ed - dd * (e.length_squared() - len * len)).max(0.0).sqrt()) / dd).clamp(0.0, 1.0);
+            return Some(LinePos { k, t: t0 + u * (1.0 - t0) });
+        }
+        None
+    }
+
+    //the glyphs laid from from along the line at em logical pixels per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells): each spans a chord of the line as long as its share, from where the glyph before it ends, so neighbours meet on the line however it bends, its middle on the chord as on its share. each glyph's centre on screen, the way it faces (y up) and its place on the line; None where the text runs off the line's end or a glyph turns more than MAX_GLYPH_TURN from the one before
+    fn lay(&self, from: f64, middles: &[f64], bounds: &[f64], em: f64) -> Option<Vec<(DVec2, DVec2, LinePos)>> {
+        let mut pos = self.pos_at(from.max(0.0));
+        let mut placed = Vec::with_capacity(middles.len());
+        let mut prev_dir: Option<DVec2> = None;
+        for (i, &m) in middles.iter().enumerate() {
+            let share = (bounds[i + 1] - bounds[i]).max(0.0);
+            let next = self.reach_from(pos, (share * em).max(1e-6))?;
+            let (a, b) = (self.point_at(pos), self.point_at(next));
+            let dir = (b - a).normalize_or(prev_dir.unwrap_or(DVec2::X));
+            if prev_dir.is_some_and(|p| p.perp_dot(dir).atan2(p.dot(dir)).abs() > MAX_GLYPH_TURN) {
+                return None;
+            }
+            let frac = ((m - bounds[i]) / share.max(1e-9)).clamp(0.0, 1.0);
+            let centre = a.lerp(b, frac);
+            let (la, lb) = (self.length_at(pos), self.length_at(next));
+            placed.push((centre, dir, self.pos_at(la + frac * (lb - la))));
+            prev_dir = Some(dir);
+            pos = next;
+        }
+        Some(placed)
+    }
+
+    //the boxes and places of glyphs laid by lay, at em logical pixels per em: each anchored at its place's point of the sphere, its tangent there turned to the way it faces, and shifted to its centre
+    fn footprint(&self, screen: &Screen, placed: Vec<(DVec2, DVec2, LinePos)>, label: &Label, text: &LineText, em: f64) -> Footprint {
+        let halo = halo_px(&label.style, em);
+        let mut footprint = Footprint {
+            boxes: Vec::with_capacity(placed.len()),
+            glyphs: Vec::with_capacity(placed.len()),
+        };
+        for (inst, (centre, dir, pos)) in text.instances.iter().zip(placed) {
+            let (a, b) = (self.points[pos.k], self.points[pos.k + 1]);
+            let anchor = slerp(a.p, b.p, pos.t);
+            let shift = centre - screen.surface_near(anchor, Some(a.at));
+            let tangent = screen.tangent_toward(anchor, dir).unwrap_or_else(|| {
+                let chord = b.p - a.p;
+                (chord - anchor * anchor.dot(chord)).normalize_or_zero()
+            });
+            footprint
+                .boxes
+                .push(glyph_box(screen.surface_to_screen(centre), dir, inst.extent[0], text.box_em.y, em, halo));
+            footprint.glyphs.push(LineGlyph {
+                anchor,
+                tangent,
+                offset: [shift.dot(dir) as f32, shift.dot(dir.perp()) as f32],
+                size: em as f32,
+            });
+        }
+        footprint
+    }
+}
+
+impl Footprint {
+    //the footprint while any of its boxes reaches the screen
+    fn shown(self, size: DVec2) -> Option<Self> {
+        self.boxes
+            .iter()
+            .any(|b| {
+                on_screen(
+                    DVec2::new(b[0] + b[2], b[1] + b[3]) * 0.5,
+                    DVec2::new(b[2] - b[0], b[3] - b[1]) * 0.5,
+                    size,
+                )
+            })
+            .then_some(self)
+    }
+}
+
+//a path label's glyph boxes and places this frame, laid along the path on screen at the style's size. the walk runs both ways from the anchor over the path's visible points, far enough to hold the text even shifted to one side, and reads left to right, so it runs backwards along a path heading left; offset_px[1] moves the line the glyphs' middles sit on down off it. the text centres on the anchor moved offset_px[0] along, shifted back within the line if that leaves it short, and is laid by ScreenLine::lay; where that fails on a glyph turning too far, the text tries places up to PATH_SHIFTS half ems either side along the line, nearest first, and hides if none is straight enough
+fn path_boxes(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText, size: DVec2) -> Option<Footprint> {
+    let em = label.style.size_px as f64;
+    let width = text.box_em.x as f64 * em;
+    let along = label.offset_px[0] as f64;
+    let shift = 0.5 * em;
+    let reach = width + 2.0 * along.abs() + PATH_SHIFTS as f64 * shift;
+    let points = &path.points;
+    screen.project_on_map(points[path.anchor])?;
+    let start = Step {
+        along: 0.0,
+        at: screen.surface_near(points[path.anchor], None),
+        point: path.anchor,
+    };
+    let mut walk = vec![start];
+    for forward in [true, false] {
+        let mut prev = start;
+        let mut next = path.anchor;
+        while prev.along.abs() < reach {
+            next = match (forward, next) {
+                (true, n) if n + 1 < points.len() => n + 1,
+                (false, n) if n > 0 => n - 1,
+                _ => break,
+            };
+            if screen.project_on_map(points[next]).is_none() {
+                break;
+            }
+            let at = screen.surface_near(points[next], Some(prev.at));
+            let step = (at - prev.at).length();
+            prev = Step {
+                along: prev.along + if forward { step } else { -step },
+                at,
+                point: next,
+            };
+            walk.push(prev);
+        }
+    }
+    walk.sort_unstable_by(|a, b| a.along.total_cmp(&b.along).then(a.point.cmp(&b.point)));
+    let (lo, hi) = (walk.first()?.along, walk.last()?.along);
+    if walk.len() < 2 || hi - lo < width {
+        return None;
+    }
+    //the walk at a distance along it on screen, and where along the walk that falls
+    let walk_at = |d: f64| {
+        let k = walk.partition_point(|s| s.along <= d).clamp(1, walk.len() - 1);
+        let (a, b) = (walk[k - 1], walk[k]);
+        let t = if b.along > a.along {
+            ((d - a.along) / (b.along - a.along)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (a.at.lerp(b.at, t), LinePos { k: k - 1, t })
+    };
+    let middle = along.clamp(lo + width * 0.5, hi - width * 0.5);
+    let backwards = walk_at(middle + width * 0.5).0.x < walk_at(middle - width * 0.5).0.x;
+    let (_, mid_pos) = walk_at(middle);
+    let n = walk.len();
+    let mid_pos = if backwards {
+        walk.reverse();
+        LinePos {
+            k: n - 2 - mid_pos.k,
+            t: 1.0 - mid_pos.t,
+        }
+    } else {
+        mid_pos
+    };
+    let line = ScreenLine::new(
+        walk.iter()
+            .map(|s| LinePoint {
+                at: s.at,
+                p: points[s.point],
+            })
+            .collect(),
+        label.offset_px[1] as f64,
+    );
+    let (middles, bounds, _) = text.cells(0.0);
+    let total = line.total();
+    let preferred = (line.length_at(mid_pos) - width * 0.5).clamp(0.0, (total - width).max(0.0));
+    let placed = (0..=2 * PATH_SHIFTS)
+        .map(|j| preferred + shift * j.div_ceil(2) as f64 * if j % 2 == 1 { -1.0 } else { 1.0 })
+        .filter(|&from| (0.0..=total - width).contains(&from))
+        .find_map(|from| line.lay(from, &middles, &bounds, em))?;
+    line.footprint(screen, placed, label, text, em).shown(size)
 }
 
 //a coarse grid over the view of the rects placed so far, so testing a label against them reads only the cells it covers
@@ -327,31 +889,39 @@ impl Grid {
         (col(r[0])..col(r[2]) + 1, row(r[1])..row(r[3]) + 1)
     }
 
-    //place r unless it overlaps a rect already placed
-    fn try_place(&mut self, r: [f64; 4]) -> bool {
+    fn overlaps(&self, r: [f64; 4]) -> bool {
         let (cols, rows) = self.span(r);
-        for y in rows.clone() {
-            for c in &self.cells[y * self.cols + cols.start..y * self.cols + cols.end] {
-                for &k in c {
+        rows.into_iter().any(|y| {
+            self.cells[y * self.cols + cols.start..y * self.cols + cols.end]
+                .iter()
+                .flatten()
+                .any(|&k| {
                     let o = &self.rects[k];
-                    if r[0] < o[2] && o[0] < r[2] && r[1] < o[3] && o[1] < r[3] {
-                        return false;
-                    }
-                }
-            }
+                    r[0] < o[2] && o[0] < r[2] && r[1] < o[3] && o[1] < r[3]
+                })
+        })
+    }
+
+    //place every one of rects unless one overlaps a rect already placed
+    fn try_place(&mut self, rects: &[[f64; 4]]) -> bool {
+        if rects.iter().any(|&r| self.overlaps(r)) {
+            return false;
         }
-        let k = self.rects.len();
-        self.rects.push(r);
-        for y in rows {
-            for c in &mut self.cells[y * self.cols + cols.start..y * self.cols + cols.end] {
-                c.push(k);
+        for &r in rects {
+            let k = self.rects.len();
+            self.rects.push(r);
+            let (cols, rows) = self.span(r);
+            for y in rows {
+                for c in &mut self.cells[y * self.cols + cols.start..y * self.cols + cols.end] {
+                    c.push(k);
+                }
             }
         }
         true
     }
 }
 
-//one view's label placement for a frame, over every layer it draws with the set each one realises, in the order they were handed in: the labels that can show (see label_rect), placed greedily by priority, higher first, ties to the later layer and then to the earlier label added, each hidden if it would overlap one placed before it. size is the view's size in logical pixels
+//one view's label placement for a frame, over every layer it draws with the set each one realises, in the order they were handed in: the labels that can show (see footprint), placed greedily by priority, higher first, ties to the later layer and then to the earlier label added, each hidden if any of its boxes would overlap one placed before it. a path label shown moves its glyphs to their places on the path. size is the view's size in logical pixels
 pub(crate) fn place(layers: &mut [(&mut LabelGlyphs, &Labels)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
     let mut candidates = Vec::new();
@@ -361,16 +931,21 @@ pub(crate) fn place(layers: &mut [(&mut LabelGlyphs, &Labels)], screen: &Screen,
                 continue;
             }
             let Some(s) = labels.slot(slot.id) else { continue };
-            if let Some(rect) = label_rect(screen, max_fit_px_per_rad, s.label, s.sizing, slot.box_em, size) {
-                candidates.push(((Reverse(s.label.priority), Reverse(l), s.seq), l, i, rect));
+            if let Some(footprint) = footprint(screen, max_fit_px_per_rad, &s, layer, slot, size) {
+                candidates.push(((Reverse(s.label.priority), Reverse(l), s.seq), l, i, footprint));
             }
         }
     }
     candidates.sort_unstable_by_key(|c| c.0);
     let mut shown: Vec<Vec<bool>> = layers.iter().map(|(layer, _)| vec![false; layer.slots.len()]).collect();
     let mut grid = Grid::new(size);
-    for (_, l, i, rect) in candidates {
-        shown[l][i] = grid.try_place(rect);
+    for (_, l, i, footprint) in candidates {
+        if grid.try_place(&footprint.boxes) {
+            shown[l][i] = true;
+            if !footprint.glyphs.is_empty() {
+                layers[l].0.set_line_glyphs(i, &footprint.glyphs);
+            }
+        }
     }
     for ((layer, _), shown) in layers.iter_mut().zip(shown) {
         for (i, visible) in shown.into_iter().enumerate() {
@@ -385,13 +960,19 @@ pub(crate) enum GroupChanges {
     Some(Vec<u32>),
 }
 
-//one view's realisation of a mode's area and group labels: a private Labels set the view keeps in step with the mode, every label fitted around its anchor (an area's pole of inaccessibility, or a group's region anchor over its areas under the view's groups), which the view draws through a layer of its own
+//where a group's label sits under the current groups: its anchor, and its curve when its label is curved
+struct GroupAnchor {
+    anchor: AreaAnchor,
+    curve: Option<Arc<LabelCurve>>,
+}
+
+//one view's realisation of a mode's area and group labels: a private Labels set the view keeps in step with the mode, every label fitted around its anchor (an area's pole of inaccessibility, or a group's region anchor over its areas under the view's groups) or along its curve, which the view draws through a layer of its own
 #[derive(Default)]
 pub(crate) struct ModeLabels {
     pub(crate) store: Labels,
-    areas: Vec<Option<LabelId>>,               //per AreaId, its label in the store
-    groups: HashMap<u32, LabelId>,             //per labelled group with members, its label in the store
-    anchors: HashMap<u32, Option<AreaAnchor>>, //per labelled group, its anchor under the current groups; None for a group with no areas
+    areas: Vec<Option<LabelId>>,                //per AreaId, its label in the store
+    groups: HashMap<u32, LabelId>,              //per labelled group with members, its label in the store
+    anchors: HashMap<u32, Option<GroupAnchor>>, //per labelled group, where its label sits under the current groups; None for a group with no areas
 }
 
 //what a view last took in of a mode's labels: each array's change stamp
@@ -447,7 +1028,17 @@ impl ModeLabels {
 
     fn sync_area(&mut self, map: &Map, a: usize, label: Option<&AreaLabel>) {
         match (label, self.areas[a]) {
-            (Some(label), id) => self.areas[a] = Some(upsert(&mut self.store, id, label, map.area_anchor(AreaId(a as u32)))),
+            (Some(label), id) => {
+                let area = AreaId(a as u32);
+                let curve = label.style.curved.then(|| map.area_curve(area)).flatten();
+                self.areas[a] = Some(upsert(
+                    &mut self.store,
+                    id,
+                    label,
+                    map.area_anchor(area),
+                    curve.map(|c| Arc::new(c.clone())),
+                ));
+            }
             (None, Some(id)) => {
                 self.store.remove(id);
                 self.areas[a] = None;
@@ -456,7 +1047,7 @@ impl ModeLabels {
         }
     }
 
-    //label these groups (each labelled on the mode) at their anchors, finding the anchors not cached in one pass over the groups
+    //label these groups (each labelled on the mode) at their anchors, or along their curves, finding those not cached in one pass over the groups
     fn sync_groups(&mut self, map: &Map, mode: &MapMode, labelled: &[u32], groups: &[u32]) {
         let missing: HashSet<u32> = labelled.iter().copied().filter(|g| !self.anchors.contains_key(g)).collect();
         if !missing.is_empty() {
@@ -467,14 +1058,19 @@ impl ModeLabels {
                 }
             }
             for (g, areas) in members {
-                self.anchors.insert(g, map.region_anchor(&areas));
+                let curved = mode.group_label(g).is_some_and(|l| l.style.curved);
+                let placed = map.region_anchor(&areas).map(|anchor| GroupAnchor {
+                    anchor,
+                    curve: curved.then(|| map.region_curve_at(&areas, anchor)).flatten().map(Arc::new),
+                });
+                self.anchors.insert(g, placed);
             }
         }
         for &g in labelled {
             let Some(label) = mode.group_label(g) else { continue };
-            match self.anchors[&g] {
-                Some(anchor) => {
-                    let id = upsert(&mut self.store, self.groups.get(&g).copied(), label, anchor);
+            match &self.anchors[&g] {
+                Some(placed) => {
+                    let id = upsert(&mut self.store, self.groups.get(&g).copied(), label, placed.anchor, placed.curve.clone());
                     self.groups.insert(g, id);
                 }
                 None => {
@@ -487,8 +1083,8 @@ impl ModeLabels {
     }
 }
 
-//write an area label into the store at its anchor: in place over the label it had, else as a new one
-fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, anchor: AreaAnchor) -> LabelId {
+//write an area label into the store at its anchor, or along its curve: in place over the label it had, else as a new one
+fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, anchor: AreaAnchor, curve: Option<Arc<LabelCurve>>) -> LabelId {
     let s = &label.style;
     let style = LabelStyle {
         font: s.font,
@@ -496,11 +1092,20 @@ fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, anchor: Ar
         color: s.color,
         halo: s.halo,
     };
-    let sizing = Sizing::Fit {
-        clearance: anchor.clearance,
-        min_px: s.min_px,
-        max_px: s.max_px,
-        hide_above: s.hide_above_max,
+    let sizing = match curve {
+        Some(curve) => Sizing::Curve {
+            curve,
+            clearance: anchor.clearance,
+            min_px: s.min_px,
+            max_px: s.max_px,
+            hide_above: s.hide_above_max,
+        },
+        None => Sizing::Fit {
+            clearance: anchor.clearance,
+            min_px: s.min_px,
+            max_px: s.max_px,
+            hide_above: s.hide_above_max,
+        },
     };
     let Some(id) = id else {
         return store.add_sized(
@@ -531,6 +1136,7 @@ mod tests {
             labels::AreaLabelStyle,
         },
         sphere::primitives::lat_lon_to_unit,
+        sphere::primitives::nearest_point_on_arc,
     };
     use glam::DVec3;
 
@@ -676,7 +1282,7 @@ mod tests {
         let (north, east) = s.local_scales(deg(0.0, 0.0));
         let em = fit_em_rad(0.1, layout.size) * north.min(east);
         let label = Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, 0.0, [1.0; 4]));
-        let width = |sizing| label_rect(&s, s.max_fit_px_per_rad(), &label, sizing, layout.size, SIZE).map(|r| r[2] - r[0]);
+        let width = |sizing: Sizing| label_rect(&s, s.max_fit_px_per_rad(), &label, &sizing, layout.size, SIZE).map(|r| r[2] - r[0]);
         assert!((width(fit(1.0, 1e3, false)).unwrap() - em * layout.size.x as f64).abs() < 1e-6);
         assert!((width(fit(1.0, em as f32 / 2.0, false)).unwrap() - em * layout.size.x as f64 / 2.0).abs() < 1e-3);
         assert_eq!(width(fit(1.0, em as f32 / 2.0, true)), None);
@@ -756,5 +1362,305 @@ mod tests {
         mode.set_group_label(8, Some(AreaLabel::new("Nowhere", style)));
         mirror.sync(&map, &mode, Some(s), &[7, 7], GroupChanges::Some(vec![]));
         assert!(mirror.groups.is_empty(), "a group without areas draws no label");
+    }
+
+    //a long, thin box
+    fn strip() -> Map {
+        let mut b = MapBuilder::default();
+        for (lat, lon) in [(-3.0, -25.0), (-3.0, 25.0), (3.0, 25.0), (3.0, -25.0)] {
+            b.vertices.push(Vertex {
+                pos: deg(lat, lon),
+                tag: b.vertices.len() as u64,
+            });
+        }
+        for k in 0..4 {
+            b.edges.push(Edge {
+                v0: VertexId(k),
+                v1: VertexId((k + 1) % 4),
+                tag: k as u64,
+            });
+        }
+        b.areas.push(Area {
+            cycles: vec![(0..4).map(|i| (EdgeId(i), false)).collect()],
+            tag: 0,
+        });
+        b.build()
+    }
+
+    //the centres of a label's boxes, left to right as placed
+    fn box_centres(f: &Footprint) -> Vec<DVec2> {
+        f.boxes.iter().map(|b| DVec2::new(b[0] + b[2], b[1] + b[3]) * 0.5).collect()
+    }
+
+    //where a placed path label's glyphs draw (logical pixels, y down) and the way each faces (y up), as text.wgsl puts them: the anchor projected, then the offset along and across the way its tangent steps on screen
+    fn drawn(glyphs: &LabelGlyphs, slot: &Slot, s: &Screen) -> Vec<(DVec2, DVec2)> {
+        glyphs.instances[slot.start as usize..(slot.start + slot.len) as usize]
+            .iter()
+            .map(|g| {
+                let anchor = DVec3::from(g.anchor.map(|v| v as f64)).normalize();
+                let dir = s.step_dir(anchor, DVec3::from(g.tangent.map(|v| v as f64))).unwrap();
+                let shift = dir * g.offset[0] as f64 + dir.perp() * g.offset[1] as f64;
+                (s.project(anchor).unwrap() + DVec2::new(shift.x, -shift.y), dir)
+            })
+            .collect()
+    }
+
+    //the largest turn from one glyph's way to the next's, radians
+    fn max_turn(drawn: &[(DVec2, DVec2)]) -> f64 {
+        drawn
+            .windows(2)
+            .map(|w| w[0].1.perp_dot(w[1].1).atan2(w[0].1.dot(w[1].1)).abs())
+            .fold(0.0, f64::max)
+    }
+
+    //a curved area label is laid along its area's curve: spaced out along the strip, level, in reading order, and sized by the strip's height rather than squeezed into its clearance circle
+    #[test]
+    fn a_curved_area_label_spreads_along_its_area() {
+        let (mut atlas, font) = atlas_with_font();
+        let map = strip();
+        let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0);
+        let mut mode = MapMode::new();
+        mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style.curved())));
+        let mut mirror = ModeLabels::default();
+        mirror.sync(&map, &mode, None, &[0], GroupChanges::All);
+        let mut glyphs = LabelGlyphs::default();
+        glyphs.sync(&mirror.store, &mut atlas);
+        let slot = glyphs.slots[0];
+        assert_eq!(slot.kind, Kind::Curved);
+        assert!(
+            glyphs.instances[..slot.len as usize]
+                .iter()
+                .all(|g| g.flags & (TURNED | SIZE_FIT) == TURNED)
+        );
+        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.4);
+        let s = screen(&viewport);
+        let view = mirror.store.slot(slot.id).unwrap();
+        let curved = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs, &slot, SIZE).expect("the label shows");
+        let centres = box_centres(&curved);
+        assert!(centres.windows(2).all(|w| w[1].x > w[0].x), "reads left to right: {centres:?}");
+        assert!(centres.iter().all(|c| (c.y - centres[0].y).abs() < 1.0), "level along the level strip");
+        let spread = centres.last().unwrap().x - centres[0].x;
+        let strip_px = 50f64.to_radians() * s.local_scales(deg(0.0, 0.0)).1;
+        assert!(spread > strip_px * 0.5, "spread over the strip: {spread} of {strip_px}");
+        let straight = {
+            let mut mode = MapMode::new();
+            mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
+            let mut mirror = ModeLabels::default();
+            mirror.sync(&map, &mode, None, &[0], GroupChanges::All);
+            let mut glyphs = LabelGlyphs::default();
+            glyphs.sync(&mirror.store, &mut atlas);
+            let view = mirror.store.slot(glyphs.slots[0].id).unwrap();
+            footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs, &glyphs.slots[0], SIZE)
+                .unwrap()
+                .boxes[0]
+        };
+        let height = curved.boxes[0][3] - curved.boxes[0][1];
+        assert!(
+            height > (straight[3] - straight[1]) * 1.5,
+            "larger than the circle allows: {height} vs {:?}",
+            straight
+        );
+    }
+
+    //a curved label is flat in every view, one size along its curve, fitted to the room its area has on screen: smaller where the globe turns the strip away towards the limb, and within the view where the strip runs off it
+    #[test]
+    fn a_curved_area_label_fits_its_room_on_screen() {
+        let (mut atlas, font) = atlas_with_font();
+        let map = strip();
+        let mut mode = MapMode::new();
+        mode.set_area_label(
+            AreaId(0),
+            Some(AreaLabel::new("Strip", AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0).curved())),
+        );
+        let mut mirror = ModeLabels::default();
+        mirror.sync(&map, &mode, None, &[0], GroupChanges::All);
+        let mut glyphs = LabelGlyphs::default();
+        glyphs.sync(&mirror.store, &mut atlas);
+        let slot = glyphs.slots[0];
+        let view = mirror.store.slot(slot.id).unwrap();
+        let fit = |view_kind: crate::View, lon: f64, span: f64| {
+            let mut viewport = Viewport {
+                view: view_kind,
+                ..Viewport::default()
+            };
+            viewport.set_anchor(0.0, lon.to_radians(), span);
+            viewport.clamp(SIZE.x / SIZE.y);
+            let s = screen(&viewport);
+            let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs, &slot, SIZE)?;
+            let em = f.glyphs[0].size;
+            assert!(f.glyphs.iter().all(|g| g.size == em), "one size along the curve");
+            let centres = box_centres(&f);
+            assert!(centres.windows(2).all(|w| w[1].x > w[0].x), "reads left to right: {centres:?}");
+            Some((em, centres))
+        };
+        let (front, _) = fit(crate::View::Globe, 0.0, 1.6).expect("the label shows facing the eye");
+        let (aside, _) = fit(crate::View::Globe, -50.0, 1.6).expect("the label shows turned away");
+        assert!(aside < front * 0.9, "smaller turned towards the limb: {aside} vs {front}");
+        assert!(fit(crate::View::Globe, -150.0, 1.6).is_none(), "hidden behind the globe");
+        let (whole, _) = fit(crate::View::Flat(Projection::Equirectangular), 0.0, 1.4).unwrap();
+        let (cut, centres) = fit(crate::View::Flat(Projection::Equirectangular), 20.0, 0.6).expect("the visible part holds it");
+        assert!(centres.iter().all(|c| c.x > 0.0 && c.x < SIZE.x), "within the view: {centres:?}");
+        assert!(cut > 0.0 && whole > 0.0);
+    }
+
+    //letter spacing widens every gap between chars, spaces included, around the text's centre
+    #[test]
+    fn letter_spacing_widens_the_gaps_between_chars() {
+        let instances = [GlyphInstance::zeroed(); 3];
+        let text = LineText {
+            instances: &instances,
+            middles: &[-1.0, -0.5, 1.0],
+            chars: &[0, 1, 3],
+            box_em: Vec2::new(3.0, 1.2),
+            gaps: 3,
+        };
+        let (plain, bounds, width) = text.cells(0.0);
+        assert_eq!((plain, bounds, width), (vec![0.5, 1.0, 2.5], vec![0.0, 0.75, 1.75, 3.0], 3.0));
+        let (spaced, _, width) = text.cells(0.5);
+        assert_eq!((spaced, width), (vec![0.5, 1.5, 4.0], 4.5));
+    }
+
+    //a path label's glyphs land on the path in reading order whichever way the path runs, centred on its anchor, and hide where the path on screen is shorter than the text
+    #[test]
+    fn a_path_label_follows_its_path_left_to_right() {
+        let (mut atlas, font) = atlas_with_font();
+        let eastward: Vec<DVec3> = (0..=8).map(|k| deg(5.0 * (k as f64 * 0.8).sin(), -20.0 + 5.0 * k as f64)).collect();
+        let westward: Vec<DVec3> = eastward.iter().rev().copied().collect();
+        let viewport = centred(crate::View::Flat(Projection::Mercator), 1.0);
+        let s = screen(&viewport);
+        for path in [eastward, westward] {
+            let mut set = Labels::new();
+            let id = set.add(Label::along(path.clone(), "Riverrun", LabelStyle::new(font, 14.0, [1.0; 4])));
+            let mut glyphs = [LabelGlyphs::default()];
+            place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
+            assert!(glyphs[0].visible(id));
+            let slot = glyphs[0].slots[0];
+            assert_eq!(slot.kind, Kind::Path);
+            let placed: Vec<DVec3> = glyphs[0].instances[..slot.len as usize]
+                .iter()
+                .map(|g| DVec3::from(g.anchor.map(|v| v as f64)).normalize())
+                .collect();
+            for p in &placed {
+                let off = path
+                    .windows(2)
+                    .map(|w| spherical_distance(*p, nearest_point_on_arc(*p, w[0], w[1])))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off < 1e-5, "on the path: {off}");
+            }
+            let at = drawn(&glyphs[0], &slot, &s);
+            let xs: Vec<f64> = at.iter().map(|(c, _)| c.x).collect();
+            assert!(xs.windows(2).all(|w| w[1] > w[0]), "reads left to right: {xs:?}");
+            let mid = (xs[0] + xs[xs.len() - 1]) * 0.5;
+            let anchor = s.project(set.get(id).unwrap().anchor).unwrap().x;
+            assert!((mid - anchor).abs() < 15.0, "centred on the anchor: {mid} vs {anchor}");
+            let view = set.slot(id).unwrap();
+            let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs[0], &slot, SIZE).unwrap();
+            assert_eq!(f.boxes.len(), slot.len as usize, "a box per glyph");
+            for ((c, _), b) in at.iter().zip(box_centres(&f)) {
+                assert!((*c - b).length() < 0.5, "drawn where placed: {c} vs {b}");
+            }
+        }
+        let mut set = Labels::new();
+        let short = set.add(Label::along(
+            vec![deg(0.0, 0.0), deg(0.0, 0.5)],
+            "Much too long a name",
+            LabelStyle::new(font, 14.0, [1.0; 4]),
+        ));
+        let mut glyphs = [LabelGlyphs::default()];
+        place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
+        assert!(!glyphs[0].visible(short), "the path is too short on screen");
+    }
+
+    //near the path's end the text shifts back along it to fit, and a label offset along the path moves by that many pixels
+    #[test]
+    fn a_path_label_shifts_to_fit_and_by_its_offset() {
+        let (mut atlas, font) = atlas_with_font();
+        let path: Vec<DVec3> = (0..=10).map(|k| deg(0.0, 2.0 * k as f64)).collect();
+        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 0.6);
+        let s = screen(&viewport);
+        let mut centre_x = |label: Label| {
+            let mut set = Labels::new();
+            let id = set.add(label);
+            let mut glyphs = [LabelGlyphs::default()];
+            place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
+            assert!(glyphs[0].visible(id));
+            let at = drawn(&glyphs[0], &glyphs[0].slots[0], &s);
+            (at[0].0.x + at[at.len() - 1].0.x) * 0.5
+        };
+        let style = LabelStyle::new(font, 14.0, [1.0; 4]);
+        let at_start = centre_x(Label {
+            anchor: deg(0.0, 0.0),
+            ..Label::along(path.clone(), "Shore", style)
+        });
+        let start = s.project(deg(0.0, 0.0)).unwrap().x;
+        assert!(at_start > start + 10.0, "shifted onto the path: {at_start} vs {start}");
+        let plain = centre_x(Label::along(path.clone(), "Shore", style));
+        let moved = centre_x(Label {
+            offset_px: [30.0, 0.0],
+            ..Label::along(path, "Shore", style)
+        });
+        assert!((moved - plain - 30.0).abs() < 2.0, "{moved} vs {plain}");
+    }
+
+    //a path label laid round a bend: each glyph a chord of the line, so neighbours keep their spacing on screen, turning gently, and down by offset_px[1] on the bend's outside
+    #[test]
+    fn a_path_label_keeps_its_spacing_round_a_bend() {
+        let (mut atlas, font) = atlas_with_font();
+        let bend = 30f64.to_radians();
+        let mut path: Vec<DVec3> = (0..=8).map(|k| deg(0.0, -16.0 + 2.0 * k as f64)).collect();
+        path.extend((1..=8).map(|k| deg(2.0 * k as f64 * bend.sin(), 2.0 * k as f64 * bend.cos())));
+        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 0.6);
+        let s = screen(&viewport);
+        let style = LabelStyle::new(font, 14.0, [1.0; 4]);
+        for down in [0.0, 6.0] {
+            let mut set = Labels::new();
+            let id = set.add(Label {
+                anchor: deg(0.0, 0.0),
+                offset_px: [0.0, down],
+                ..Label::along(path.clone(), "Riverrun", style)
+            });
+            let mut glyphs = [LabelGlyphs::default()];
+            place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
+            assert!(glyphs[0].visible(id));
+            let slot = glyphs[0].slots[0];
+            let at = drawn(&glyphs[0], &slot, &s);
+            let middles = &glyphs[0].middles[..slot.len as usize];
+            for (w, m) in at.windows(2).zip(middles.windows(2)) {
+                let (gap, want) = ((w[1].0 - w[0].0).length(), (m[1] - m[0]) as f64 * 14.0);
+                assert!((gap - want).abs() < want * 0.1, "spaced as the text: {gap} vs {want}");
+            }
+            assert!(max_turn(&at) <= MAX_GLYPH_TURN + 1e-6);
+            let corner = s.project(deg(0.0, 0.0)).unwrap();
+            assert!(at[0].0.x < corner.x && at[at.len() - 1].0.x > corner.x, "across the bend");
+            let first = at[0].0.y - corner.y;
+            assert!((first - down as f64).abs() < 1.0, "down off the line by its offset: {first} vs {down}");
+        }
+    }
+
+    //a path label whose place on its path bends too sharply moves along the path to a straight stretch, and hides on a path that bends sharply everywhere
+    #[test]
+    fn a_path_label_moves_off_a_sharp_bend() {
+        let (mut atlas, font) = atlas_with_font();
+        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 0.6);
+        let s = screen(&viewport);
+        let style = LabelStyle::new(font, 14.0, [1.0; 4]);
+        let mut corner: Vec<DVec3> = (0..=10).map(|k| deg(0.0, -20.0 + 2.0 * k as f64)).collect();
+        corner.extend((1..=10).map(|k| deg(2.0 * k as f64, 0.0)));
+        let zigzag: Vec<DVec3> = (0..=40).map(|k| deg(if k % 2 == 0 { 0.0 } else { 1.5 }, -20.0 + k as f64)).collect();
+        let mut set = Labels::new();
+        let bent = set.add(Label {
+            anchor: deg(0.0, 0.0),
+            ..Label::along(corner, "Riverrun", style)
+        });
+        let jagged = set.add(Label::along(zigzag, "Riverrun", style));
+        let mut glyphs = [LabelGlyphs::default()];
+        place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
+        assert!(glyphs[0].visible(bent));
+        let at = drawn(&glyphs[0], &glyphs[0].slots[0], &s);
+        assert!(max_turn(&at) <= MAX_GLYPH_TURN + 1e-6);
+        let level = at.iter().all(|(c, _)| (c.y - at[0].0.y).abs() < 1.0);
+        let upright = at.iter().all(|(c, _)| (c.x - at[0].0.x).abs() < 1.0);
+        assert!(level || upright, "on one leg: {at:?}");
+        assert!(!glyphs[0].visible(jagged), "no stretch of the zigzag is straight enough");
     }
 }

@@ -1197,3 +1197,88 @@ fn area_and_group_labels_fit_their_areas() {
     let (x0, _, x1, _) = extent(&frame, TEXT).expect("the group's label draws");
     assert!((x0 + x1) / 2 > SIZE / 2 - 4 && (x0 + x1) / 2 < SIZE / 2 + 4, "at its one area's pole");
 }
+
+//a box from (lat0, lon0) to (lat1, lon1) around the view's centre, its edges hidden
+fn box_area(lat0: f64, lat1: f64, lon0: f64, lon1: f64) -> Map {
+    let corners = [(lat0, lon0), (lat0, lon1), (lat1, lon1), (lat1, lon0)];
+    MapBuilder {
+        vertices: corners
+            .iter()
+            .enumerate()
+            .map(|(i, &(lat, lon))| map_vertex(lat, lon, i as u64))
+            .collect(),
+        edges: (0..4).map(|k| map_edge(k, (k + 1) % 4, k as u64)).collect(),
+        areas: vec![Area {
+            cycles: vec![(0..4).map(|i| (EdgeId(i), false)).collect()],
+            tag: 0,
+        }],
+    }
+    .build()
+}
+
+//a curved area label writes along a long strip in every view, as tall as the strip holds and spread across most of its length, where the straight label squeezes into its clearance circle
+#[test]
+fn a_curved_area_label_draws_along_its_area() {
+    let Some(mut rig) = Rig::new("a_curved_area_label_draws_along_its_area", box_area(-6.0, 6.0, -28.0, 28.0)) else {
+        return;
+    };
+    let font = test_font(&mut rig);
+    style_all_edges(&mut rig.mode, None);
+    let style = AreaLabelStyle::new(font, TEXT, 6.0, 200.0);
+    let px = |deg: f64| deg.to_radians() * SIZE as f64 / SPAN;
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        rig.mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
+        let frame = rig.draw(&format!("straight_label_{i}"), view, Overlays::default());
+        let (s0, _, s1, _) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the straight label draws"));
+        rig.mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style.curved())));
+        let frame = rig.draw(&format!("curved_label_{i}"), view, Overlays::default());
+        let (x0, y0, x1, y1) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the curved label draws"));
+        let (half_w, half_h) = (px(28.0), px(6.0));
+        let mid = SIZE as f64 / 2.0;
+        assert!(
+            (y0 as f64) > mid - half_h && (y1 as f64) < mid + half_h,
+            "{view:?}: within the strip's height, {:?}",
+            (y0, y1)
+        );
+        assert!((x1 - x0) as f64 > half_w, "{view:?}: spread along the strip, {:?}", (x0, x1));
+        assert!(
+            x1 - x0 > 2 * (s1 - s0),
+            "{view:?}: wider than the straight label, {:?} vs {:?}",
+            (x0, x1),
+            (s0, s1)
+        );
+        assert!((y1 - y0) as f64 > half_h, "{view:?}: and about as tall as the strip, {:?}", (y0, y1));
+    }
+}
+
+//a path label draws turned along its path, diagonal here, and the same whichever way the path runs
+#[test]
+fn a_path_label_draws_along_its_path_either_way() {
+    let Some(mut rig) = Rig::new("a_path_label_draws_along_its_path_either_way", Map::default()) else {
+        return;
+    };
+    let font = test_font(&mut rig);
+    let path: Vec<DVec3> = (0..=6)
+        .map(|k| lat_lon_to_unit((-15.0 + 5.0 * k as f64).to_radians(), (-15.0 + 5.0 * k as f64).to_radians()))
+        .collect();
+    let style = LabelStyle::new(font, 14.0, TEXT);
+    let mut extents = Vec::new();
+    for (i, path) in [path.clone(), path.into_iter().rev().collect::<Vec<_>>()].into_iter().enumerate() {
+        rig.labels = vec![Labels::new()];
+        rig.labels[0].add(Label::along(path, "Diagonal", style));
+        let frame = rig.draw(&format!("path_label_{i}"), View::Flat(Projection::Equirectangular), Overlays::default());
+        let (x0, y0, x1, y1) = extent(&frame, TEXT).expect("the path label draws");
+        assert!(x1 - x0 > 30 && y1 - y0 > 30, "turned to the diagonal: {:?}", (x0, y0, x1, y1));
+        let centre = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+        assert!(
+            (centre.0 - SIZE as f32 / 2.0).abs() < 7.0 && (centre.1 - SIZE as f32 / 2.0).abs() < 7.0,
+            "centred on the path's middle, give or take the descender's pull on the ink: {centre:?}"
+        );
+        extents.push((x0, y0, x1, y1, frame.count(TEXT)));
+    }
+    let (a, b) = (extents[0], extents[1]);
+    assert!(
+        a.0.abs_diff(b.0) <= 1 && a.1.abs_diff(b.1) <= 1 && a.4.abs_diff(b.4) * 20 < a.4,
+        "the same text either way: {a:?} vs {b:?}"
+    );
+}

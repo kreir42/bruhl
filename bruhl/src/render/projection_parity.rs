@@ -214,6 +214,17 @@ fn screen_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s = local_scales(f, p.xyz);
     outputs[i] = vec4<f32>(local_px_per_rad(f, p.xyz), bearing_dir(f, p.xyz, p.w), min(s.x, s.y));
 }
+
+//inputs: rows 0-4 as screen_main, then two rows per glyph: its anchor, and the tangent it faces along. outputs: one row per glyph, the screen direction it is turned to
+@compute @workgroup_size(64)
+fn turn_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if 2u * i + 6u >= arrayLength(&inputs) {
+        return;
+    }
+    let f = ScreenFrame(mat4x4<f32>(inputs[0], inputs[1], inputs[2], inputs[3]), inputs[4].xy, u32(inputs[4].z), inputs[4].w);
+    outputs[i] = vec4<f32>(step_dir(f, inputs[2u * i + 5u].xyz, inputs[2u * i + 6u].xyz), 0.0, 0.0);
+}
 "#;
 
 fn harness_source() -> String {
@@ -450,5 +461,65 @@ fn gpu_sprite_screen_math_matches_pick() {
         let (north, east) = (&results[0], &results[1]);
         assert!(north[2] > 0.95, "{:?}: north points up: {north:?}", viewport.view);
         assert!(east[1] > 0.95, "{:?}: east points right: {east:?}", viewport.view);
+    }
+}
+
+//a turned glyph faces the way label placement's mirror (pick.rs's step_dir) lays it, through the real shader in every view, along tangents every way round
+#[test]
+fn gpu_turned_glyphs_match_placement() {
+    use crate::{
+        Camera, Camera2D, Viewport,
+        pick::{Rect, Screen},
+        render::renderer::CameraFrame,
+    };
+    use glam::{DVec3, Vec2};
+    let _gpu_lock = super::shader_tests::lock_gpu();
+    let rect = Rect {
+        min: Vec2::ZERO,
+        size: Vec2::new(400.0, 300.0),
+    };
+    let flat = |proj| {
+        let mut viewport = Viewport::flat(Camera2D::default(), proj);
+        viewport.set_anchor(0.4, 0.3, 0.8);
+        viewport
+    };
+    let globe = Viewport::globe(Camera {
+        yaw: -0.3,
+        pitch: 0.4,
+        ..Camera::default()
+    });
+    for viewport in [globe, flat(Projection::Equirectangular), flat(Projection::Mercator)] {
+        let frame = CameraFrame::build(&viewport, 400.0 / 300.0, rect.size, 1.0);
+        let screen = Screen::new(Vec2::ZERO, rect, &viewport).unwrap();
+        let mut inputs: Vec<[f32; 4]> = frame.view_proj.to_cols_array_2d().to_vec();
+        inputs.push([rect.size.x, rect.size.y, frame.view.shader_mode() as f32, frame.proj_param]);
+        let (lat, lon) = viewport.center_lat_lon();
+        let mut glyphs = Vec::new();
+        for (dlat, dlon) in [(0.0, 0.0), (0.15, -0.2), (-0.1, 0.25)] {
+            let p = lat_lon_to_unit(lat + dlat, lon + dlon);
+            let east = DVec3::Y.cross(p).normalize();
+            let north = p.cross(east);
+            for a in (0..8).map(|k| k as f64 * std::f64::consts::FRAC_PI_4) {
+                glyphs.push((p, east * a.cos() + north * a.sin()));
+            }
+        }
+        for &(p, t) in &glyphs {
+            let (p32, t32) = (p.as_vec3(), t.as_vec3());
+            inputs.push([p32.x, p32.y, p32.z, 0.0]);
+            inputs.push([t32.x, t32.y, t32.z, 0.0]);
+        }
+        let Some(results) = dispatch("gpu_turned_glyphs_match_placement", "turn_main", &inputs, glyphs.len()) else {
+            return;
+        };
+        for (g, &(p, t)) in glyphs.iter().enumerate() {
+            let dir = screen.step_dir(p, t).unwrap();
+            let got = &results[g];
+            assert!(
+                (got[0] as f64 - dir.x).abs() < 1e-2 && (got[1] as f64 - dir.y).abs() < 1e-2,
+                "{:?} glyph {g}: GPU dir {:?} vs CPU {dir:?}",
+                viewport.view,
+                &got[..2]
+            );
+        }
     }
 }

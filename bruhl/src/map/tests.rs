@@ -938,3 +938,46 @@ fn a_region_anchors_deep_in_its_areas() {
     assert_eq!(m.region_anchor(&all).unwrap().clearance, PI);
     assert!(m.region_anchor(&[]).is_none());
 }
+
+//a star of three spokes and a separate ring: each spoke runs from the hub to its tip, given in any order, and the ring closes on its first point
+#[test]
+fn edge_chains_run_between_ends_and_junctions_and_close_rings() {
+    let positions = [
+        deg(0.0, 0.0),   //0: the hub
+        deg(0.0, 5.0),   //1
+        deg(0.0, 10.0),  //2: a tip
+        deg(5.0, 0.0),   //3: a tip
+        deg(-5.0, 0.0),  //4: a tip
+        deg(30.0, 0.0),  //5..8: the ring
+        deg(30.0, 10.0), //6
+        deg(40.0, 5.0),  //7
+    ];
+    let edges = vec![
+        edge(2, 1, 0),
+        edge(0, 1, 1),
+        edge(0, 3, 2),
+        edge(4, 0, 3),
+        edge(5, 6, 4),
+        edge(6, 7, 5),
+        edge(7, 5, 6),
+    ];
+    let m = build(&positions, edges, vec![area(Vec::new(), 0)]);
+    let ids: Vec<EdgeId> = [1, 0, 2, 3, 4, 5, 6, 1].map(EdgeId).to_vec();
+    let chains = m.edge_chains(&ids);
+    assert_eq!(chains.len(), 4, "three spokes and the ring");
+    let p = |i: usize| positions[i];
+    assert!(
+        chains.contains(&vec![p(0), p(1), p(2)]) || chains.contains(&vec![p(2), p(1), p(0)]),
+        "the long spoke passes through 1"
+    );
+    for tip in [3, 4] {
+        assert!(chains.iter().any(|c| c.len() == 2 && c.contains(&p(0)) && c.contains(&p(tip))));
+    }
+    let ring = chains.iter().find(|c| c.contains(&p(5))).unwrap();
+    assert_eq!(
+        (ring.len(), ring.first(), ring.last()),
+        (4, ring.last(), ring.first()),
+        "closed: {ring:?}"
+    );
+    assert!(m.edge_chains(&[]).is_empty());
+}

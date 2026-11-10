@@ -12,6 +12,7 @@ struct Uniforms {
 //GlyphInstance::flags, mirrored in text.rs
 const SIZE_FIT: u32 = 1u;
 const HIDDEN: u32 = 2u;
+const TURNED: u32 = 4u;
 //the glyph atlas's distance fields, mirrored in fonts.rs
 const SDF_EM: f32 = 32.0;
 const SDF_SPREAD: f32 = 8.0;
@@ -38,21 +39,38 @@ fn corner(i: u32) -> vec2<f32> {
     return corners[i];
 }
 
-//one instance per glyph: a rigid, screen-aligned quad placed around its label's anchor, which is projected here like a sprite's position. the flat view draws each instance twice (vertex_index 6..12 is the copy one period away), as the sprite pass does
+//one instance per glyph: a rigid quad placed around its label's anchor, which is projected here like a sprite's position: screen-aligned, or under TURNED centred on its anchor and turned to the screen direction of its tangent there. the flat view draws each instance twice (vertex_index 6..12 is the copy one period away), as the sprite pass does
 @vertex
 fn vs_main(
     @builtin(vertex_index) vi: u32,
     @location(0) anchor_size: vec4<f32>,  //xyz the anchor's unit point; w the em size, logical pixels or (SIZE_FIT) radians of surface
     @location(1) min_extent: vec4<f32>,   //the glyph quad's lower-left corner and size, em, from the text box's centre, y up
-    @location(2) offset_clamp: vec4<f32>, //xy the label's shift off its anchor, logical pixels, y up; zw (SIZE_FIT) the em size's bounds
+    @location(2) offset_clamp: vec4<f32>, //xy the label's shift off its anchor, logical pixels, y up (under TURNED along and across the glyph); zw (SIZE_FIT) the em size's bounds
     @location(3) color: vec4<f32>,
     @location(4) halo: vec4<f32>,
     @location(5) atlas: vec4<u32>,        //the glyph's field in the atlas, texels (x, y, w, h)
     @location(6) halo_px: f32,
     @location(7) flags: u32,
+    @location(8) tangent: vec3<f32>,      //under TURNED, the unit tangent the glyph faces along
 ) -> VsOut {
     var out: VsOut;
+    let f = ScreenFrame(u.view_proj, u.viewport, u.mode, u.proj_param);
     let unit = anchor_size.xyz;
+    //a fitted label's em size follows the surface at the smaller of the two local scales, so it shrinks where the projection foreshortens the area
+    var em = anchor_size.w;
+    if ((flags & SIZE_FIT) != 0u) {
+        let s = local_scales(f, unit);
+        em = clamp(anchor_size.w * min(s.x, s.y) / u.px_scale, offset_clamp.z, offset_clamp.w);
+    }
+    let c = corner(vi % 6u);
+    var glyph = (min_extent.xy + c * min_extent.zw) * em; //logical pixels from the text box's centre, y up
+    var offset = offset_clamp.xy;
+    if ((flags & TURNED) != 0u) {
+        let dir = step_dir(f, unit, tangent);
+        let up = vec2<f32>(-dir.y, dir.x);
+        glyph = dir * glyph.x + up * glyph.y;
+        offset = dir * offset.x + up * offset.y;
+    }
     var pos = unit;
     if (u.mode != 0u) {
         let m = unit_to_flat(u.mode, unit, u.proj_param);
@@ -63,14 +81,7 @@ fn vs_main(
         pos = vec3<f32>(m.x - shift, m.y, 0.0);
     }
     let clip = u.view_proj * vec4<f32>(pos, 1.0);
-    //a fitted label's em size follows the surface at the smaller of the two local scales, so it shrinks where the projection foreshortens the area
-    var em = anchor_size.w;
-    if ((flags & SIZE_FIT) != 0u) {
-        let s = local_scales(ScreenFrame(u.view_proj, u.viewport, u.mode, u.proj_param), unit);
-        em = clamp(anchor_size.w * min(s.x, s.y) / u.px_scale, offset_clamp.z, offset_clamp.w);
-    }
-    let c = corner(vi % 6u);
-    let offset_px = ((min_extent.xy + c * min_extent.zw) * em + offset_clamp.xy) * u.px_scale;
+    let offset_px = (glyph + offset) * u.px_scale;
     out.clip_pos = vec4<f32>(clip.xy + offset_px / (0.5 * u.viewport) * clip.w, clip.z, clip.w);
     //the quad's +y is up on screen, the atlas's +y is down
     out.tex = (vec2<f32>(atlas.xy) + vec2<f32>(c.x, 1.0 - c.y) * vec2<f32>(atlas.zw)) / vec2<f32>(textureDimensions(glyphs));

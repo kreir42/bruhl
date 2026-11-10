@@ -318,6 +318,65 @@ impl Screen {
         }
     }
 
+    //where the unit point p draws, as surface_point, continuing a walk along a line from the previous point's: in the flat view unwrapped to the period nearest it, or for the walk's first point to the copy nearest the cursor
+    pub(crate) fn surface_near(&self, p: DVec3, prev: Option<DVec2>) -> DVec2 {
+        let near_lon = match self.proj {
+            ScreenProjection::Globe { .. } => 0.0,
+            ScreenProjection::Flat { cursor_map, px_per_unit, .. } => prev.map_or(cursor_map.x, |q| q.x / px_per_unit),
+        };
+        self.surface_point(p, near_lon)
+    }
+
+    //a surface_point position in the cursor's logical points, y down, as project gives
+    pub(crate) fn surface_to_screen(&self, q: DVec2) -> DVec2 {
+        match self.proj {
+            ScreenProjection::Globe { min, size, .. } => min + size * 0.5 + DVec2::new(q.x, -q.y),
+            ScreenProjection::Flat { cursor_map, px_per_unit, .. } => {
+                self.cursor + DVec2::new(q.x - cursor_map.x * px_per_unit, cursor_map.y * px_per_unit - q.y)
+            }
+        }
+    }
+
+    //the unit screen direction (y up) of the surface step from p along the unit tangent t, or None where it foreshortens to nothing. mirrors step_dir in sprite_screen.wgsl, which turns a glyph; tangent_toward inverts it
+    #[cfg(test)]
+    pub(crate) fn step_dir(&self, p: DVec3, t: DVec3) -> Option<DVec2> {
+        let d = self.surface_step(p, t);
+        (d.length() >= 1e-9).then(|| d.normalize())
+    }
+
+    //logical pixels on screen per radian of surface stepped from p along the unit tangent t
+    pub(crate) fn step_px(&self, p: DVec3, t: DVec3) -> f64 {
+        self.surface_step(p, t).length() / SURFACE_STEP_RAD
+    }
+
+    //the on-screen displacement (y up) of a SURFACE_STEP_RAD step from p along the unit tangent t
+    fn surface_step(&self, p: DVec3, t: DVec3) -> DVec2 {
+        let lon = match self.proj {
+            ScreenProjection::Globe { .. } => 0.0,
+            ScreenProjection::Flat { proj, params, .. } => proj.unit_to_map(p, params).x,
+        };
+        self.surface_point((p + t * SURFACE_STEP_RAD).normalize(), lon) - self.surface_point(p, lon)
+    }
+
+    //the unit tangent at p whose step_dir is the unit screen direction dir (y up), solving the local map from surface steps to screen steps, or None where it foreshortens to a line
+    pub(crate) fn tangent_toward(&self, p: DVec3, dir: DVec2) -> Option<DVec3> {
+        let e = DVec3::Y.cross(p);
+        let east = if e.length() < 1e-6 { DVec3::NEG_Z } else { e.normalize() };
+        let north = p.cross(east);
+        let lon = match self.proj {
+            ScreenProjection::Globe { .. } => 0.0,
+            ScreenProjection::Flat { proj, params, .. } => proj.unit_to_map(p, params).x,
+        };
+        let at = self.surface_point(p, lon);
+        let step = |t: DVec3| self.surface_point((p + t * SURFACE_STEP_RAD).normalize(), lon) - at;
+        let (se, sn) = (step(east), step(north));
+        let det = se.perp_dot(sn);
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        (east * dir.perp_dot(sn) / det + north * se.perp_dot(dir) / det).try_normalize()
+    }
+
     //the screen distance from the cursor to the arc a->b, given q, the arc's nearest point to the surface point under the cursor. the arc is taken as straight on screen around q, which holds within a pick tolerance
     fn arc_distance(&self, q: DVec3, a: DVec3, b: DVec3) -> Option<f64> {
         let at = self.project(q)?;
@@ -960,6 +1019,34 @@ mod tests {
                         "{:?} at ({lat}, {lon}): {north}, {east} over {bound}",
                         viewport.view
                     );
+                }
+            }
+        }
+    }
+
+    //the tangent found for a screen direction steps that way on screen, on the globe and both flat maps
+    #[test]
+    fn tangent_toward_inverts_step_dir() {
+        let rect = rect_400();
+        let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
+        let viewports = [
+            Viewport::globe(Camera {
+                pitch: 0.5,
+                ..Camera::default()
+            }),
+            flat(20.0, 30.0, 2.0, Projection::Equirectangular),
+            flat(20.0, 30.0, 2.0, Projection::Mercator),
+        ];
+        for viewport in &viewports {
+            let s = screen(viewport);
+            for (lat, lon) in [(10.0, 15.0), (45.0, 30.0), (-20.0, 40.0)] {
+                let p = deg(lat, lon);
+                for a in (0..12).map(|k| k as f64 * PI / 6.0) {
+                    let dir = DVec2::new(a.cos(), a.sin());
+                    let t = s.tangent_toward(p, dir).unwrap();
+                    assert!(t.dot(p).abs() < 1e-9, "a tangent");
+                    let got = s.step_dir(p, t).unwrap();
+                    assert!((got - dir).length() < 5e-3, "{:?} at ({lat}, {lon}): {got} for {dir}", viewport.view);
                 }
             }
         }

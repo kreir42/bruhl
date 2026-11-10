@@ -15,7 +15,7 @@ use std::{
 };
 
 const PANEL_COUNT: usize = 3;
-const SHOWCASE_NAMES: [&str; 10] = [
+const SHOWCASE_NAMES: [&str; 11] = [
     "World map",
     "Regions",
     "Provinces",
@@ -26,6 +26,7 @@ const SHOWCASE_NAMES: [&str; 10] = [
     "Icons",
     "Labels",
     "Patterns",
+    "Curved names",
 ];
 const TRANSPARENT: [f32; 4] = [0.0; 4];
 const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in showcase 2
@@ -122,6 +123,17 @@ const MAX_MARKED: usize = 240; //past this many, the longest-held marks are lift
 const CONTESTED: [f32; 4] = [0.8, 0.1, 0.1, 0.9];
 const BLOCKADE: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
 const PATTERN_ZOOM_PERIOD: f64 = 24.0;
+const CURVED_TICK: f64 = 2.0; //seconds between showcase 11's border shifts
+const CURVED_ZOOM_PERIOD: f64 = 20.0;
+const RIVERS: usize = 7;
+const RIVER_STEPS: usize = 16;
+const RIVER_STEP_RAD: f64 = 0.035;
+const RIVER_COLOR: [f32; 4] = [0.25, 0.5, 0.9, 1.0];
+const RIVER_NAME: [f32; 4] = [0.1, 0.22, 0.55, 1.0];
+const PALE_HALO: [f32; 4] = [0.95, 0.97, 1.0, 0.75];
+const ROAD: LineStyle = LineStyle::dashed([0.45, 0.25, 0.08, 1.0], 2.5, Dash { on_px: 9.0, off_px: 4.0 });
+const ROAD_NAME: [f32; 4] = [0.35, 0.18, 0.04, 1.0];
+const EQUATOR: LineStyle = LineStyle::dashed([1.0, 1.0, 1.0, 0.7], 1.0, Dash { on_px: 6.0, off_px: 4.0 });
 
 //the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), the marker and label sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
 struct Showcase {
@@ -482,9 +494,8 @@ impl Political {
         }
     }
 
-    //the mode's whole state for this world, written once: groups, colours, the border styles, the sea's own province lines hidden per edge, and each nation's name as its group's label, which every view moves to follow the nation's borders as provinces change hands
-    fn style(&self, map: &Map, mode: &mut MapMode, font: FontId) {
-        let name = AreaLabelStyle::new(font, NATION_NAME, 10.0, 34.0).with_halo(NAME_HALO, 2.0);
+    //the mode's whole state for this world, written once: groups, colours, the border styles, the sea's own province lines hidden per edge, and each nation's name as its group's label in the given style, which every view moves to follow the nation's borders as provinces change hands
+    fn style(&self, map: &Map, mode: &mut MapMode, name: AreaLabelStyle) {
         for nation in 0..self.nations {
             mode.set_group_label(nation, Some(AreaLabel::new(place_name(nation as u64, Script::Latin, 3), name)));
         }
@@ -521,7 +532,7 @@ struct War {
 impl War {
     fn new(map: &Map, mode: &mut MapMode, font: FontId, rng: &mut Rng) -> Self {
         let world = Political::new(map, rng);
-        world.style(map, mode, font);
+        world.style(map, mode, nation_names(font));
         for a in (0..map.areas().len() as u32).map(AreaId) {
             if world.owner[a.index()] != WATER {
                 continue;
@@ -1136,6 +1147,110 @@ impl LabelsDemo {
     }
 }
 
+//showcase 5's and 10's nation names
+fn nation_names(font: FontId) -> AreaLabelStyle {
+    AreaLabelStyle::new(font, NATION_NAME, 10.0, 34.0).with_halo(NAME_HALO, 2.0)
+}
+
+//showcase 11: a political world of its own, each nation named Paradox-style, its name spaced out along a curve through it (a curved group label), traced again whenever the nation's borders shift; rivers and a road, drawn as marker paths, named along them by path labels; and the equator, a run of the map's own edges strung together by Map::edge_chains, named along it at the view's longitude
+struct CurvedNames {
+    world: Political,
+    set: usize,   //the rivers' and the road's marker set among the showcase's
+    names: usize, //their names' and the equator's label set among its label sets
+    equator: LabelId,
+    last_tick: Instant,
+}
+
+impl CurvedNames {
+    fn new(map: &Map, mode: &mut MapMode, sets: &mut Vec<Markers>, labels: &mut Vec<Labels>, font: FontId, rng: &mut Rng) -> Self {
+        let world = Political::new(map, rng);
+        world.style(
+            map,
+            mode,
+            AreaLabelStyle::new(font, NATION_NAME, 9.0, 72.0).with_halo(NAME_HALO, 2.0).curved(),
+        );
+        let mut set = Markers::new();
+        let mut names = Labels::new();
+        let river = LabelStyle::new(font, 12.0, RIVER_NAME).with_halo(PALE_HALO, 2.0);
+        let mut made = 0;
+        for seed in 0..RIVERS * 50 {
+            if made == RIVERS {
+                break;
+            }
+            let Some(points) = world.wander(map, rng, RIVER_STEPS, true) else {
+                continue;
+            };
+            set.add_path(points.clone(), LineStyle::solid(RIVER_COLOR, 2.0));
+            names.add(Label {
+                offset_px: [0.0, -8.0],
+                priority: 50,
+                ..Label::along(points, place_name(500 + seed as u64, Script::Latin, 2), river)
+            });
+            made += 1;
+        }
+        if let Some(road) = (0..50).find_map(|_| world.wander(map, rng, 3 * RIVER_STEPS, false)) {
+            set.add_path(road.clone(), ROAD);
+            names.add(Label {
+                offset_px: [0.0, 9.0],
+                priority: 60,
+                ..Label::along(road, "Amber Road", LabelStyle::new(font, 13.0, ROAD_NAME).with_halo(PALE_HALO, 2.0))
+            });
+        }
+        let on_equator = |v: VertexId| map.vertices()[v.index()].pos.y.abs() < 1e-9;
+        let equator_edges: Vec<EdgeId> = (0..map.edges().len() as u32)
+            .map(EdgeId)
+            .filter(|&e| on_equator(map.edges()[e.index()].v0) && on_equator(map.edges()[e.index()].v1))
+            .collect();
+        for &e in &equator_edges {
+            mode.set_edge_style(e, Some(EQUATOR));
+        }
+        let ring = map
+            .edge_chains(&equator_edges)
+            .into_iter()
+            .next()
+            .expect("the province grid has an equator");
+        let equator = names.add(Label {
+            offset_px: [0.0, 9.0],
+            priority: 40,
+            ..Label::along(ring, "Equator", LabelStyle::new(font, 12.0, WHITE).with_halo(NAME_HALO, 2.0))
+        });
+        sets.push(set);
+        labels.push(names);
+        Self {
+            world,
+            set: sets.len() - 1,
+            names: labels.len() - 1,
+            equator,
+            last_tick: Instant::now(),
+        }
+    }
+}
+
+impl Political {
+    //a meandering line over land from a random land province's anchor, steps of RIVER_STEP_RAD with the heading drifting: a river runs until it reaches the sea, taking the step into it, a road until it would; None when it ends within half its steps
+    fn wander(&self, map: &Map, rng: &mut Rng, steps: usize, to_sea: bool) -> Option<Vec<DVec3>> {
+        let land = |p: DVec3| map.area_at(p, PROBE_OFFSET).is_some_and(|a| self.owner[a.index()] != WATER);
+        let start = AreaId(rng.below(map.areas().len()) as u32);
+        if self.owner[start.index()] == WATER {
+            return None;
+        }
+        let mut points = vec![map.area_anchor(start).pos];
+        let mut bearing = std::f64::consts::TAU * rng.unit() as f64;
+        for _ in 0..steps {
+            bearing += (rng.unit() as f64 - 0.5) * 0.7;
+            let next = travel(*points.last().expect("starts with a point"), bearing, RIVER_STEP_RAD);
+            if !land(next) {
+                if to_sea {
+                    points.push(next);
+                }
+                break;
+            }
+            points.push(next);
+        }
+        (points.len() > steps / 2).then_some(points)
+    }
+}
+
 //showcase 9's mode: the countries map, every country named by its group's label and every province by its own, the country names hiding once they would grow past their maximum, so the provinces' show when zoomed in
 fn style_labelled_countries(mode: &mut MapMode, map: &Map, countries: &CountryStyles, font: FontId) {
     mode.set_area_groups(&countries.groups);
@@ -1211,6 +1326,7 @@ struct ShowcaseApp {
     icons: IconsDemo,            //showcase 8; its marker set follows the picking showcase's
     labels: LabelsDemo,          //showcase 9; its marker set follows the icons showcase's
     war: War,                    //showcase 10
+    curved: CurvedNames,         //showcase 11; its marker and label sets follow the labels showcase's
 }
 
 impl ShowcaseApp {
@@ -1234,7 +1350,7 @@ impl ShowcaseApp {
             .add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
             .expect("the embedded font parses");
         let political = Political::new(&province_map, &mut rng);
-        political.style(&province_map, &mut modes[4], font);
+        political.style(&province_map, &mut modes[4], nation_names(font));
         modes[5].set_background(Some(BG_ID));
         modes[6].set_area_groups(&countries.groups);
         modes[6].set_area_colors(&countries.colors);
@@ -1251,6 +1367,7 @@ impl ShowcaseApp {
         let mut label_sets = Vec::new();
         let (lat, lon, _) = labels_anchor(0.0);
         let labels = LabelsDemo::new(&mut markers, &mut label_sets, font, lat_lon_to_unit(lat, lon), &mut rng);
+        let curved = CurvedNames::new(&province_map, &mut modes[10], &mut markers, &mut label_sets, font, &mut rng);
         {
             let mut renderer = wgpu.renderer.write();
             let views = (0..PANEL_COUNT).map(|_| MapView::new(&wgpu.device, &core)).collect();
@@ -1285,6 +1402,7 @@ impl ShowcaseApp {
             icons,
             labels,
             war,
+            curved,
         }
     }
 
@@ -1315,6 +1433,11 @@ impl ShowcaseApp {
                 let seconds = self.start.elapsed().as_secs_f64();
                 let phase = seconds / PATTERN_ZOOM_PERIOD * std::f64::consts::TAU;
                 (0.3, 0.6 + seconds * PAN_RATE * 0.2, 1.5 - 1.1 * phase.cos())
+            }
+            10 => {
+                let seconds = self.start.elapsed().as_secs_f64();
+                let phase = seconds / CURVED_ZOOM_PERIOD * std::f64::consts::TAU;
+                (0.25, 0.3 + seconds * PAN_RATE * 0.2, 1.6 - 0.7 * phase.cos())
             }
             _ => (0.0, 0.0, 2.8),
         }
@@ -1526,6 +1649,23 @@ impl eframe::App for ShowcaseApp {
                             self.war.count(Pattern::Dots),
                         ));
                     }
+                    10 => {
+                        core.set_map(self.province_map.clone());
+                        if self.curved.last_tick.elapsed().as_secs_f64() >= CURVED_TICK {
+                            self.curved.world.tick(&self.province_map, mode, &mut self.rng);
+                            self.curved.last_tick = Instant::now();
+                        }
+                        //the equator's name slides along it to stay under the view
+                        labels[self.curved.names].set_anchor(self.curved.equator, lat_lon_to_unit(0.0, lon + 0.2));
+                        for (panel, label_panel) in shown.iter_mut().zip(shown_labels.iter_mut()) {
+                            *panel = vec![self.curved.set];
+                            *label_panel = vec![self.curved.names];
+                        }
+                        readout = Some(format!(
+                            "nation names curve through their nations, traced again as {} provinces change hands each tick; river, road and equator names follow their paths",
+                            self.curved.world.flips
+                        ));
+                    }
                     _ => {
                         core.set_map(self.province_map.clone());
                         //one pick through the panel's view finds a marker (honouring z and skipping the unpickable halos), a route, a border or a province, in that order
@@ -1563,7 +1703,7 @@ impl eframe::App for ShowcaseApp {
                     egui::Color32::from_white_alpha(200),
                 );
             }
-            if matches!(self.current, 2 | 4 | 5 | 6 | 7 | 8 | 9) {
+            if matches!(self.current, 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10) {
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y - 8.0),
                     egui::Align2::CENTER_BOTTOM,

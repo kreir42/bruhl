@@ -1,4 +1,4 @@
-//screen-space math the sprite and text passes place markers and labels with: a marker's on-screen bearing direction and the view's local scales around a point. prepended after projection.wgsl to sprites.wgsl and text.wgsl, and to the parity harness in projection_parity.rs; pick.rs mirrors local_scales on the CPU
+//screen-space math the sprite and text passes place markers and labels with: a marker's on-screen bearing direction, the view's local scales around a point, and the way a turned glyph faces. prepended after projection.wgsl to sprites.wgsl and text.wgsl, and to the parity harness in projection_parity.rs; pick.rs mirrors local_scales on the CPU
 
 const TANGENT_STEP: f32 = 1e-3; //radians stepped along the surface to read a direction or scale off the screen
 const MIN_SCREEN_STEP: f32 = 1e-6; //physical pixels; a step foreshortened below this names no direction
@@ -61,6 +61,15 @@ fn bearing_dir(f: ScreenFrame, p: vec3<f32>, bearing: f32) -> vec2<f32> {
     let d = screen_step(f, p, cross(p, east) * cos(bearing) + east * sin(bearing));
     if (length(d) < MIN_SCREEN_STEP) {
         return vec2<f32>(0.0, 1.0);
+    }
+    return normalize(d);
+}
+
+//the unit screen direction (y up) a step from p along the unit tangent t runs, screen right where the step foreshortens to nothing. a turned glyph faces this way; pick.rs mirrors it as Screen::step_dir
+fn step_dir(f: ScreenFrame, p: vec3<f32>, t: vec3<f32>) -> vec2<f32> {
+    let d = screen_step(f, p, t);
+    if (length(d) < MIN_SCREEN_STEP) {
+        return vec2<f32>(1.0, 0.0);
     }
     return normalize(d);
 }

@@ -1,6 +1,7 @@
 mod anchor;
 mod area_index;
 mod bounds;
+pub(crate) mod curve;
 mod spatial;
 #[cfg(test)]
 mod tests;
@@ -9,6 +10,7 @@ use crate::sphere::primitives::{arc_is_well_defined, is_unit, point_in_ring, sph
 pub use anchor::AreaAnchor;
 use area_index::AreaIndex;
 pub use bounds::AreaBounds;
+pub use curve::{CURVE_SAMPLES, LabelCurve};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use spatial::SpatialIndex;
@@ -16,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -209,9 +211,11 @@ impl MapBuilder {
             neighbor_spans,
             rings,
             anchors: (0..areas_len).map(|_| OnceLock::new()).collect(),
+            curves: (0..areas_len).map(|_| OnceLock::new()).collect(),
             bounds,
             spatial: OnceLock::new(),
             area_index: OnceLock::new(),
+            regions: Mutex::default(),
         }
     }
 }
@@ -317,9 +321,73 @@ pub struct Map {
     neighbor_spans: Vec<Range<u32>>, //per area, its range in neighbors
     rings: Rings,
     bounds: Vec<AreaBounds>,
-    anchors: Vec<OnceLock<AreaAnchor>>, //per area, computed on its first area_anchor query
-    spatial: OnceLock<SpatialIndex>,    //built on the first nearest_* query
-    area_index: OnceLock<AreaIndex>,    //built on the first area_at query
+    anchors: Vec<OnceLock<AreaAnchor>>,                //per area, computed on its first area_anchor query
+    curves: Vec<OnceLock<Option<LabelCurve>>>,         //per area, computed on its first area_curve query
+    spatial: OnceLock<SpatialIndex>,                   //built on the first nearest_* query
+    area_index: OnceLock<AreaIndex>,                   //built on the first area_at query
+    regions: Mutex<HashMap<Vec<AreaId>, RegionLabel>>, //per group of areas (sorted, without repeats) asked for its region anchor, see RegionLabel
+}
+
+const REGION_CACHE: usize = 256; //groups a Map remembers the anchors and curves of; past this it forgets them all, so the groups of a map whose borders keep shifting don't pile up
+
+//what a Map remembers of a group of areas it was asked to label: its region anchor and, once traced, the curve around it. every view drawing a map labels the same groups, so each is found once for all of them
+#[derive(Debug)]
+struct RegionLabel {
+    anchor: Option<AreaAnchor>,
+    curve: Option<Option<LabelCurve>>,
+}
+
+impl Map {
+    //a group's areas as its key among the remembered regions
+    fn region_key(areas: &[AreaId]) -> Vec<AreaId> {
+        let mut key = areas.to_vec();
+        key.sort_unstable();
+        key.dedup();
+        key
+    }
+
+    //the remembered regions; a panic elsewhere while holding them leaves them consistent, as each write is one insert
+    fn regions(&self) -> std::sync::MutexGuard<'_, HashMap<Vec<AreaId>, RegionLabel>> {
+        self.regions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    //a group's region anchor, found the first time and remembered after; found without holding the lock, so views on other threads don't wait on it
+    fn region_label_anchor(&self, key: Vec<AreaId>, find: impl FnOnce(&[AreaId]) -> Option<AreaAnchor>) -> Option<AreaAnchor> {
+        if let Some(r) = self.regions().get(&key) {
+            return r.anchor;
+        }
+        let anchor = find(&key);
+        let mut regions = self.regions();
+        if regions.len() >= REGION_CACHE {
+            regions.clear();
+        }
+        regions.entry(key).or_insert(RegionLabel { anchor, curve: None }).anchor
+    }
+
+    //a group's curve around anchor, traced the first time and remembered after with the anchor it was traced around
+    fn region_label_curve(&self, key: Vec<AreaId>, anchor: AreaAnchor, trace: impl FnOnce(&[AreaId]) -> Option<LabelCurve>) -> Option<LabelCurve> {
+        if let Some(RegionLabel {
+            anchor: Some(a),
+            curve: Some(c),
+        }) = self.regions().get(&key)
+            && *a == anchor
+        {
+            return c.clone();
+        }
+        let curve = trace(&key);
+        let mut regions = self.regions();
+        if regions.len() >= REGION_CACHE {
+            regions.clear();
+        }
+        let r = regions.entry(key).or_insert(RegionLabel {
+            anchor: Some(anchor),
+            curve: None,
+        });
+        if r.anchor == Some(anchor) {
+            r.curve = Some(curve.clone());
+        }
+        curve
+    }
 }
 
 impl Default for Map {
@@ -437,6 +505,50 @@ impl Map {
         debug_assert!(is_unit(p), "Map::edges_within: {p:?} is not a unit vector");
         let edges = self.spatial().edges_within(&self.vertices, &self.edges, p, radius);
         edges.into_iter().map(|(id, on_arc, _)| (id, on_arc)).collect()
+    }
+
+    //the given edges as polylines through their vertices: each maximal chain of edges meeting two at a vertex, from end to end (or, closed, back to where it started, its first point repeated last), so a run of edges (a river, a border) can carry a label along it. chains start at the given edges' ends and junctions in the order the edges are given, and a repeated edge counts once
+    pub fn edge_chains(&self, edges: &[EdgeId]) -> Vec<Vec<DVec3>> {
+        let mut seen = HashSet::new();
+        let order: Vec<EdgeId> = edges.iter().copied().filter(|&e| seen.insert(e)).collect();
+        let mut incident: HashMap<VertexId, Vec<usize>> = HashMap::new();
+        for (i, &e) in order.iter().enumerate() {
+            let edge = &self.edges[e.index()];
+            incident.entry(edge.v0).or_default().push(i);
+            incident.entry(edge.v1).or_default().push(i);
+        }
+        let mut used = vec![false; order.len()];
+        let mut chains = Vec::new();
+        let walk = |start: VertexId, used: &mut Vec<bool>| {
+            let mut points = vec![self.vertices[start.index()].pos];
+            let mut at = start;
+            while let Some(&i) = incident[&at].iter().find(|&&i| !used[i]) {
+                used[i] = true;
+                let edge = &self.edges[order[i].index()];
+                at = if edge.v0 == at { edge.v1 } else { edge.v0 };
+                points.push(self.vertices[at.index()].pos);
+                if incident[&at].len() != 2 {
+                    break;
+                }
+            }
+            points
+        };
+        let ends: Vec<VertexId> = order
+            .iter()
+            .flat_map(|&e| [self.edges[e.index()].v0, self.edges[e.index()].v1])
+            .filter(|v| incident[v].len() != 2)
+            .collect();
+        for v in ends {
+            while incident[&v].iter().any(|&i| !used[i]) {
+                chains.push(walk(v, &mut used));
+            }
+        }
+        for i in 0..order.len() {
+            if !used[i] {
+                chains.push(walk(self.edges[order[i].index()].v0, &mut used));
+            }
+        }
+        chains
     }
 
     fn spatial(&self) -> &SpatialIndex {

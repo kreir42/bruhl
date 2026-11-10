@@ -1,6 +1,6 @@
-use super::{AreaBounds, AreaId, Map, Rings, bounds::OUTER_PROBE_OFFSET};
+use super::{AreaBounds, AreaId, Map, Rings, bounds::OUTER_PROBE_OFFSET, curve::Plane};
 use crate::sphere::primitives::{nearest_point_on_arc, spherical_distance};
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
@@ -63,15 +63,8 @@ pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
     }
     let centre = if bounds.outer { -bounds.cap_center } else { bounds.cap_center };
     let reach = if bounds.outer { PI } else { bounds.cap_radius.min(PI) };
-    let east = DVec3::Y.cross(centre).try_normalize().unwrap_or(DVec3::NEG_Z);
-    let north = centre.cross(east);
-    let at = |x: f64, y: f64| {
-        let rho = x.hypot(y);
-        if rho < 1e-15 {
-            return centre;
-        }
-        (centre * rho.cos() + (east * x + north * y) * (rho.sin() / rho)).normalize()
-    };
+    let plane = Plane::new(centre);
+    let at = |x: f64, y: f64| plane.to_sphere(DVec2::new(x, y));
     let sides: Vec<Side> = area_rings
         .clone()
         .flat_map(|ring| {
@@ -173,8 +166,12 @@ impl Map {
         *self.anchors[a.index()].get_or_init(|| pole(&self.rings, a.index(), &self.bounds[a.index()]))
     }
 
-    //the label anchor of a group of areas (a country of provinces): of its areas' own anchors, the one farthest from the group's boundary, i.e. from every edge of a member without a member on its other side, with that distance as its clearance. a group covering the sphere has clearance π. candidates are tried deepest in the group first (by steps across member borders from that boundary), and each stops measuring once it is no farther than the best so far. None for no areas
+    //the label anchor of a group of areas (a country of provinces): of its areas' own anchors, the one farthest from the group's boundary, i.e. from every edge of a member without a member on its other side, with that distance as its clearance. a group covering the sphere has clearance π. candidates are tried deepest in the group first (by steps across member borders from that boundary), and each stops measuring once it is no farther than the best so far. found once per group and remembered by the map (see RegionLabel). None for no areas
     pub fn region_anchor(&self, areas: &[AreaId]) -> Option<AreaAnchor> {
+        self.region_label_anchor(Self::region_key(areas), |areas| self.find_region_anchor(areas))
+    }
+
+    pub(super) fn find_region_anchor(&self, areas: &[AreaId]) -> Option<AreaAnchor> {
         let member: HashSet<AreaId> = areas.iter().copied().collect();
         let mut boundary = Vec::new();
         let mut depth: Vec<Option<u32>> = vec![None; areas.len()];

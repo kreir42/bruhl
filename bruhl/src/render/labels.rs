@@ -1,7 +1,14 @@
-use crate::{render::fonts::FontId, sphere::primitives::is_unit};
+use crate::{
+    map::LabelCurve,
+    render::fonts::FontId,
+    sphere::primitives::{arc_is_well_defined, is_unit, nearest_point_on_arc, slerp, spherical_distance},
+};
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 static NEXT_LABELS_ID: AtomicU64 = AtomicU64::new(0); //hands each Labels set a process-unique id
 
@@ -44,7 +51,7 @@ impl LabelStyle {
     }
 }
 
-//one retained point label (a city's name, a counter): one line of text, left to right, screen-aligned and centred on its anchor shifted by offset_px (logical pixels, x right, y down), so a label can sit beside its marker. each view draws the labels it is handed that fit: it hides those whose anchor is behind the globe or off the map and those off screen, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed
+//one retained label: one line of text, left to right. a point label (a city's name, a counter) is screen-aligned and centred on its anchor shifted by offset_px (logical pixels, x right, y down), so a label can sit beside its marker. a path label (a river's, a route's or a border's name; Label::along) follows its path on screen instead: a polyline of great-circle arcs between its points, as a Markers path draws, its text centred on the path's point nearest anchor, each glyph turned to the path's direction under it, reading left to right whichever way the path runs; offset_px then moves the text along the path and down from it (up for a negative y), at the style's pixel size. each view draws the labels it is handed that fit: it hides those whose anchor is behind the globe or off the map and those off screen, a path label also where the path's run on screen around its anchor is shorter than its text, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed (a path label's text tested glyph by glyph)
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub anchor: DVec3,
@@ -52,10 +59,11 @@ pub struct Label {
     pub style: LabelStyle,
     pub offset_px: [f32; 2],
     pub priority: i32,
+    pub path: Option<Arc<[DVec3]>>,
 }
 
 impl Label {
-    //a label centred on its anchor at priority 0; set the rest with struct update syntax
+    //a point label centred on its anchor at priority 0; set the rest with struct update syntax
     pub fn new(anchor: DVec3, text: impl Into<String>, style: LabelStyle) -> Self {
         Self {
             anchor,
@@ -63,11 +71,52 @@ impl Label {
             style,
             offset_px: [0.0; 2],
             priority: 0,
+            path: None,
+        }
+    }
+
+    //a path label along at least two points, its anchor halfway along it, at priority 0
+    pub fn along(path: impl Into<Arc<[DVec3]>>, text: impl Into<String>, style: LabelStyle) -> Self {
+        let path = path.into();
+        debug_assert!(
+            path_is_valid(&path),
+            "Label::along: the path needs two or more unit points joined by well-defined arcs"
+        );
+        Self {
+            path: Some(path.clone()),
+            ..Self::new(path_midpoint(&path), text, style)
         }
     }
 }
 
-//how an area or group label (MapMode::set_area_label / set_group_label) draws: sized to fill the largest circle around its anchor that stays inside the area (the text box's diagonal across the circle, measured on screen at the smaller of the view's two local scales, so it shrinks where the projection foreshortens), hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a label of this priority then takes part in the view's placement with the point labels
+//the point halfway along a polyline of great-circle arcs, by arc length
+pub(crate) fn path_midpoint(path: &[DVec3]) -> DVec3 {
+    let total: f64 = path.windows(2).map(|w| spherical_distance(w[0], w[1])).sum();
+    let mut left = total * 0.5;
+    for w in path.windows(2) {
+        let d = spherical_distance(w[0], w[1]);
+        if left <= d && d > 0.0 {
+            return slerp(w[0], w[1], left / d);
+        }
+        left -= d;
+    }
+    path.last().copied().unwrap_or(DVec3::X)
+}
+
+//where along a path its nearest point to p lies: the arc's index and the nearest point on it
+pub(crate) fn nearest_on_path(path: &[DVec3], p: DVec3) -> (usize, DVec3) {
+    path.windows(2)
+        .enumerate()
+        .map(|(i, w)| (i, nearest_point_on_arc(p, w[0], w[1])))
+        .min_by(|a, b| spherical_distance(p, a.1).total_cmp(&spherical_distance(p, b.1)))
+        .unwrap_or((0, path.first().copied().unwrap_or(p)))
+}
+
+fn path_is_valid(path: &[DVec3]) -> bool {
+    path.len() >= 2 && path.iter().all(|&p| is_unit(p)) && path.windows(2).all(|w| arc_is_well_defined(w[0], w[1]))
+}
+
+//how an area or group label (MapMode::set_area_label / set_group_label) draws: sized to fill the largest circle around its anchor that stays inside the area (the text box's diagonal across the circle, measured on screen at the smaller of the view's two local scales, so it shrinks where the projection foreshortens), hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a curved label is written along the area's label curve instead (Map::area_curve, or Map::region_curve for a group), Paradox-style and flat in every view: each frame as large as the room around the curve on screen holds it (within the view, nothing behind the globe; hidden below min_px, clamped to or hidden past max_px as above), its letters spaced out along the curve's length (see LabelCurve) and each turned to the curve, the text read left to right; an area without a curve takes the circle. a label of this priority then takes part in the view's placement with the point labels
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaLabelStyle {
     pub font: FontId,
@@ -77,6 +126,7 @@ pub struct AreaLabelStyle {
     pub max_px: f32,
     pub hide_above_max: bool,
     pub priority: i32,
+    pub curved: bool,
 }
 
 impl AreaLabelStyle {
@@ -89,6 +139,7 @@ impl AreaLabelStyle {
             max_px,
             hide_above_max: false,
             priority: 0,
+            curved: false,
         }
     }
 
@@ -109,6 +160,10 @@ impl AreaLabelStyle {
             ..self
         }
     }
+
+    pub const fn curved(self) -> Self {
+        Self { curved: true, ..self }
+    }
 }
 
 //the text and style of an area's or a group's label
@@ -124,12 +179,19 @@ impl AreaLabel {
     }
 }
 
-//how a label's em size is found: the style's pixels, or fitted to a clearance around its anchor (an area label)
-#[derive(Clone, Copy, Debug, PartialEq)]
+//how a label's em size is found: the style's pixels, or fitted to a clearance around its anchor (an area label), or along a label curve (a curved area label), which falls back to the clearance when the text fits nowhere on it
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Sizing {
     Px,
     Fit {
         clearance: f64, //radians
+        min_px: f32,
+        max_px: f32,
+        hide_above: bool,
+    },
+    Curve {
+        curve: Arc<LabelCurve>,
+        clearance: f64,
         min_px: f32,
         max_px: f32,
         hide_above: bool,
@@ -148,7 +210,7 @@ struct LabelSlot {
 pub(crate) struct SlotView<'a> {
     pub id: LabelId,
     pub label: &'a Label,
-    pub sizing: Sizing,
+    pub sizing: &'a Sizing,
     pub seq: u64,
     pub stamp: u64,
     pub shape: u64,
@@ -225,6 +287,15 @@ impl Labels {
         self.update(id, |l| l.offset_px = offset_px);
     }
 
+    //a label's path, making it a path label, or None to make it a point label at its anchor. a new path keeps the anchor, so the text sits at the new path's point nearest it
+    pub fn set_path(&mut self, id: LabelId, path: Option<Arc<[DVec3]>>) {
+        debug_assert!(
+            path.as_deref().is_none_or(path_is_valid),
+            "Labels::set_path: the path needs two or more unit points joined by well-defined arcs"
+        );
+        self.update(id, |l| l.path = path);
+    }
+
     pub fn set_priority(&mut self, id: LabelId, priority: i32) {
         if let Some(slot) = self.labels.get_mut(id) {
             slot.label.priority = priority; //placement reads the set itself every frame, so it stamps nothing
@@ -253,6 +324,10 @@ impl Labels {
 
     pub(crate) fn add_sized(&mut self, label: Label, sizing: Sizing) -> LabelId {
         debug_assert!(is_unit(label.anchor), "Labels::add: the anchor is not a unit vector");
+        debug_assert!(
+            label.path.as_deref().is_none_or(path_is_valid),
+            "Labels::add: the path needs two or more unit points joined by well-defined arcs"
+        );
         let stamp = self.bump();
         self.layout = stamp;
         let seq = self.next_seq;
@@ -315,7 +390,7 @@ fn view(id: LabelId, s: &LabelSlot) -> SlotView<'_> {
     SlotView {
         id,
         label: &s.label,
-        sizing: s.sizing,
+        sizing: &s.sizing,
         seq: s.seq,
         stamp: s.stamp,
         shape: s.shape,
@@ -385,7 +460,7 @@ mod tests {
             max_px: 30.0,
             hide_above: false,
         };
-        let id = set.add_sized(Label::new(DVec3::X, "a", style()), fit);
+        let id = set.add_sized(Label::new(DVec3::X, "a", style()), fit.clone());
         let stamp = set.stamp();
         set.set_sizing(id, fit);
         assert_eq!(set.stamp(), stamp);

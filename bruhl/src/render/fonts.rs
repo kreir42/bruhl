@@ -54,7 +54,9 @@ struct CachedGlyph {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TextLayout {
     pub glyphs: Vec<GlyphQuad>,
-    pub size: Vec2, //the text box, em
+    pub chars: Vec<u32>, //per drawn glyph, the index of its char in the text
+    pub size: Vec2,      //the text box, em
+    pub char_count: u32,
 }
 
 //the CPU side of a Bruhl's fonts and glyph atlas: every font added, and one single-channel signed distance field per (font, glyph) laid out so far, at SDF_EM texels per em, so one entry serves every size a glyph is drawn at and a changed text only lays out cached glyphs. glyphs are placed by the shared shelf packer; one that does not fit repacks every glyph into a larger atlas, which moves glyphs, so layout() stamps it and the views rebuild their text. the GPU texture (render::text) uploads the glyphs placed since it last looked, or everything after a repack
@@ -141,6 +143,7 @@ impl GlyphAtlas {
             .collect();
         let mut pen = 0.0;
         let mut placed = Vec::new();
+        let mut chars = Vec::new();
         for (i, &id) in ids.iter().enumerate() {
             if i > 0 {
                 pen += kerns[i - 1];
@@ -148,6 +151,7 @@ impl GlyphAtlas {
             let (advance, quad) = self.glyph(font, id);
             if let Some(quad) = quad {
                 placed.push((pen, quad));
+                chars.push(i as u32);
             }
             pen += advance;
         }
@@ -160,7 +164,9 @@ impl GlyphAtlas {
                     ..quad
                 })
                 .collect(),
+            chars,
             size: Vec2::new(pen, ascent - descent),
+            char_count: ids.len() as u32,
         }
     }
 
@@ -519,6 +525,14 @@ pub(crate) mod tests {
         crate::render::atlas::tests::assert_disjoint_and_inside(&rects, atlas.side());
         assert_eq!(atlas.lay_out(font, text), atlas.lay_out(font, text), "a repack is final");
         assert_eq!(atlas.lay_out(font, "z").glyphs[0].rect, atlas.lay_out(font, text).glyphs[25].rect);
+    }
+
+    //each drawn glyph knows its char's place in the text, which letter spacing counts gaps by; a space draws nothing but is counted
+    #[test]
+    fn glyphs_know_their_chars() {
+        let (mut atlas, font) = atlas_with_font();
+        let layout = atlas.lay_out(font, "ab c");
+        assert_eq!((layout.chars, layout.char_count), (vec![0, 1, 3], 4));
     }
 
     #[test]
