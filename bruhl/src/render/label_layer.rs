@@ -256,13 +256,27 @@ fn fit_em_rad(clearance: f64, box_em: Vec2) -> f64 {
     2.0 * clearance / (box_em.length() as f64).max(1e-6)
 }
 
-//where a label would draw in this view, as (left, top, right, bottom) logical pixels, or None where it is hidden: behind the globe or off the map, transparent, fitted outside its size bounds, or wholly off screen
-fn label_rect(screen: &Screen, label: &Label, sizing: Sizing, box_em: Vec2, size: DVec2) -> Option<[f64; 4]> {
+//where a label would draw in this view, as (left, top, right, bottom) logical pixels, or None where it is hidden: behind the globe or off the map, transparent, fitted outside its size bounds, or wholly off screen. max_fit_px_per_rad is the screen's, which hides a fitted label too small at any scale on it before it is projected
+fn label_rect(screen: &Screen, max_fit_px_per_rad: f64, label: &Label, sizing: Sizing, box_em: Vec2, size: DVec2) -> Option<[f64; 4]> {
     let style = &label.style;
-    if style.color[3] <= 0.0 && style.halo.is_none_or(|h| h.color[3] <= 0.0) || !screen.on_map(label.anchor) {
+    if style.color[3] <= 0.0 && style.halo.is_none_or(|h| h.color[3] <= 0.0) {
         return None;
     }
-    let at = screen.project(label.anchor)?;
+    if let Sizing::Fit { clearance, min_px, .. } = sizing
+        && fit_em_rad(clearance, box_em) * max_fit_px_per_rad < min_px as f64
+    {
+        return None;
+    }
+    let c = screen.project_on_map(label.anchor)? + DVec2::from(label.offset_px.map(|v| v as f64));
+    let on_screen = |half: DVec2| c.x + half.x >= 0.0 && c.x - half.x <= size.x && c.y + half.y >= 0.0 && c.y - half.y <= size.y;
+    //a label whose largest rect is off screen is hidden at any size, which spares finding its fitted size
+    let max_px = match sizing {
+        Sizing::Px => style.size_px,
+        Sizing::Fit { max_px, .. } => max_px,
+    };
+    if !on_screen(box_em.as_dvec2() * max_px as f64 * 0.5 + style.halo.map_or(0.0, |h| h.width_px as f64)) {
+        return None;
+    }
     let em = match sizing {
         Sizing::Px => style.size_px as f64,
         Sizing::Fit {
@@ -284,10 +298,7 @@ fn label_rect(screen: &Screen, label: &Label, sizing: Sizing, box_em: Vec2, size
     }
     let halo = style.halo.map_or(0.0, |h| (h.width_px as f64).min(em * (SDF_SPREAD / SDF_EM) as f64));
     let half = box_em.as_dvec2() * em * 0.5 + halo;
-    let c = at + DVec2::from(label.offset_px.map(|v| v as f64));
-    let rect = [c.x - half.x, c.y - half.y, c.x + half.x, c.y + half.y];
-    let on_screen = rect[2] >= 0.0 && rect[0] <= size.x && rect[3] >= 0.0 && rect[1] <= size.y;
-    on_screen.then_some(rect)
+    on_screen(half).then_some([c.x - half.x, c.y - half.y, c.x + half.x, c.y + half.y])
 }
 
 //a coarse grid over the view of the rects placed so far, so testing a label against them reads only the cells it covers
@@ -309,23 +320,32 @@ impl Grid {
         }
     }
 
-    fn cells(&self, r: [f64; 4]) -> impl Iterator<Item = usize> + use<> {
+    //the columns and rows of the cells r covers
+    fn span(&self, r: [f64; 4]) -> (Range<usize>, Range<usize>) {
         let col = |x: f64| ((x / CELL_PX).floor().max(0.0) as usize).min(self.cols - 1);
         let row = |y: f64| ((y / CELL_PX).floor().max(0.0) as usize).min(self.rows - 1);
-        let (c0, c1, r0, r1, cols) = (col(r[0]), col(r[2]), row(r[1]), row(r[3]), self.cols);
-        (r0..=r1).flat_map(move |y| (c0..=c1).map(move |x| y * cols + x))
+        (col(r[0])..col(r[2]) + 1, row(r[1])..row(r[3]) + 1)
     }
 
     //place r unless it overlaps a rect already placed
     fn try_place(&mut self, r: [f64; 4]) -> bool {
-        let overlaps = |o: &[f64; 4]| r[0] < o[2] && o[0] < r[2] && r[1] < o[3] && o[1] < r[3];
-        if self.cells(r).any(|c| self.cells[c].iter().any(|&k| overlaps(&self.rects[k]))) {
-            return false;
+        let (cols, rows) = self.span(r);
+        for y in rows.clone() {
+            for c in &self.cells[y * self.cols + cols.start..y * self.cols + cols.end] {
+                for &k in c {
+                    let o = &self.rects[k];
+                    if r[0] < o[2] && o[0] < r[2] && r[1] < o[3] && o[1] < r[3] {
+                        return false;
+                    }
+                }
+            }
         }
         let k = self.rects.len();
         self.rects.push(r);
-        for c in self.cells(r).collect::<Vec<_>>() {
-            self.cells[c].push(k);
+        for y in rows {
+            for c in &mut self.cells[y * self.cols + cols.start..y * self.cols + cols.end] {
+                c.push(k);
+            }
         }
         true
     }
@@ -333,6 +353,7 @@ impl Grid {
 
 //one view's label placement for a frame, over every layer it draws with the set each one realises, in the order they were handed in: the labels that can show (see label_rect), placed greedily by priority, higher first, ties to the later layer and then to the earlier label added, each hidden if it would overlap one placed before it. size is the view's size in logical pixels
 pub(crate) fn place(layers: &mut [(&mut LabelGlyphs, &Labels)], screen: &Screen, size: DVec2) {
+    let max_fit_px_per_rad = screen.max_fit_px_per_rad();
     let mut candidates = Vec::new();
     for (l, (layer, labels)) in layers.iter().enumerate() {
         for (i, slot) in layer.slots.iter().enumerate() {
@@ -340,7 +361,7 @@ pub(crate) fn place(layers: &mut [(&mut LabelGlyphs, &Labels)], screen: &Screen,
                 continue;
             }
             let Some(s) = labels.slot(slot.id) else { continue };
-            if let Some(rect) = label_rect(screen, s.label, s.sizing, slot.box_em, size) {
+            if let Some(rect) = label_rect(screen, max_fit_px_per_rad, s.label, s.sizing, slot.box_em, size) {
                 candidates.push(((Reverse(s.label.priority), Reverse(l), s.seq), l, i, rect));
             }
         }
@@ -655,7 +676,7 @@ mod tests {
         let (north, east) = s.local_scales(deg(0.0, 0.0));
         let em = fit_em_rad(0.1, layout.size) * north.min(east);
         let label = Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, 0.0, [1.0; 4]));
-        let width = |sizing| label_rect(&s, &label, sizing, layout.size, SIZE).map(|r| r[2] - r[0]);
+        let width = |sizing| label_rect(&s, s.max_fit_px_per_rad(), &label, sizing, layout.size, SIZE).map(|r| r[2] - r[0]);
         assert!((width(fit(1.0, 1e3, false)).unwrap() - em * layout.size.x as f64).abs() < 1e-6);
         assert!((width(fit(1.0, em as f32 / 2.0, false)).unwrap() - em * layout.size.x as f64 / 2.0).abs() < 1e-3);
         assert_eq!(width(fit(1.0, em as f32 / 2.0, true)), None);

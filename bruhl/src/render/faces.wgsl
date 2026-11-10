@@ -5,7 +5,7 @@
 const EPS: f32 = 1e-10;   //degeneracy guard: an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
 const CAP_MARGIN: f32 = 0.02; //angular slack on a cap's proxy so the fan's straight chords still cover the cap rim
 const GLOBE_FULL: u32 = 1u; //instance flag: cap too large (or whole-sphere face) -> use the full silhouette disk on the globe
-const FLAT_FULL: u32 = 2u;  //instance flag: face wraps the antimeridian / a pole (or is whole-sphere) -> use the full map quad on the flat view
+const FLAT_WIDE: u32 = 2u;  //instance flag: face spans over half the globe in longitude (around a pole, or whole-sphere) -> the flat proxy spans the map's width, between the face's latitudes
 //pattern ids, matching Pattern::shader_id in faces.rs; 0 is a plain fill
 const STRIPES: u32 = 1u;
 const BACK_STRIPES: u32 = 2u;
@@ -80,17 +80,17 @@ fn cap_vertex(vi: u32, cc: vec3<f32>, cr: f32) -> vec3<f32> {
     return cc * cos(r) + rim * sin(r);
 }
 
-//flat-view quad over a face's [lon_min, lon_max] x [lat_min, lat_max] bbox, shifted to the map period nearest the camera. the first 6 vertices form the quad, the rest of the fan degenerates to a point
-fn flat_face_vertex(vi: u32, bbox: vec4<f32>, mode: u32, p: f32, center_lon: f32) -> vec3<f32> {
+//flat-view quad over a face's [lon_min, lon_max] x [lat_min, lat_max] bbox, shifted to the map period nearest the camera, or for a wide face over the period centred on the camera. the first 6 vertices form the quad, the rest of the fan degenerates to a point
+fn flat_face_vertex(vi: u32, bbox: vec4<f32>, wide: bool, mode: u32, p: f32, center_lon: f32) -> vec3<f32> {
     if vi >= 6u {
         return vec3<f32>(center_lon, 0.0, 0.0);
     }
     let mid = 0.5 * (bbox.x + bbox.y);
     let shift = round((center_lon - mid) / TAU) * TAU;
-    let lon_min = bbox.x + shift;
-    let lon_max = bbox.y + shift;
-    let y_min = flat_lat_to_y(mode, bbox.z, p);
-    let y_max = flat_lat_to_y(mode, bbox.w, p);
+    let lon_min = select(bbox.x + shift, center_lon - PI, wide);
+    let lon_max = select(bbox.y + shift, center_lon + PI, wide);
+    let y_min = proxy_y(mode, bbox.z, p);
+    let y_max = proxy_y(mode, bbox.w, p);
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
@@ -99,6 +99,14 @@ fn flat_face_vertex(vi: u32, bbox: vec4<f32>, mode: u32, p: f32, center_lon: f32
     let lon = select(lon_min, lon_max, c.x > 0.0);
     let y = select(y_min, y_max, c.y > 0.0);
     return vec3<f32>(lon, y, 0.0);
+}
+
+//a bound's map y; a face reaching a pole has a bound of ±PI/2, which the map's edge stands in for, as Mercator's y is unbounded there
+fn proxy_y(mode: u32, lat: f32, p: f32) -> f32 {
+    if abs(lat) >= PI / 2.0 {
+        return sign(lat) * flat_half_height(mode, p);
+    }
+    return flat_lat_to_y(mode, lat, p);
 }
 
 @vertex
@@ -123,11 +131,7 @@ fn vs_main(
     let flags = info.z;
     var pos: vec3<f32>;
     if u.counts.x != 0u {
-        if (flags & FLAT_FULL) != 0u {
-            pos = flat_map_vertex(vi, bitcast<f32>(u.counts.y), flat_half_height(u.counts.x, u.params.x));
-        } else {
-            pos = flat_face_vertex(vi, bbox, u.counts.x, u.params.x, bitcast<f32>(u.counts.y));
-        }
+        pos = flat_face_vertex(vi, bbox, (flags & FLAT_WIDE) != 0u, u.counts.x, u.params.x, bitcast<f32>(u.counts.y));
     } else if (flags & GLOBE_FULL) != 0u {
         pos = silhouette_vertex(vi);
     } else {

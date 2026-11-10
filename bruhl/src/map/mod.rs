@@ -142,6 +142,11 @@ impl Rings {
         &self.points[span.start as usize..span.end as usize]
     }
 
+    fn ring_filament(&self, ring: usize) -> &[bool] {
+        let span = &self.spans[ring];
+        &self.filament[span.start as usize..span.end as usize]
+    }
+
     fn ring_contains(&self, ring: usize, p: DVec3, offset: f64) -> bool {
         let span = &self.spans[ring];
         let filament = &self.filament[span.start as usize..span.end as usize];

@@ -7,7 +7,7 @@ use crate::{
     sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, spherical_distance},
 };
 use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, Vec2};
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 const CANDIDATE_SLACK: f64 = 2.0; //widens the angular search radius around the cursor past pixel_radius_to_rad's, whose four axis samples undershoot a foreshortened circle tilted off the axes; candidates are then measured on screen
 const TANGENT_STEP_RAD: f64 = 1e-6; //the step along an arc whose projection gives the arc's screen direction at a point
@@ -212,11 +212,14 @@ impl Screen {
         })
     }
 
-    //whether the unit point p is on the drawn map: in front of the globe's horizon, or within the flat map's top and bottom edges
-    pub(crate) fn on_map(&self, p: DVec3) -> bool {
+    //where the unit point p draws, as project, or None where it is off the drawn map: behind the globe's horizon, or past the flat map's top or bottom edge
+    pub(crate) fn project_on_map(&self, p: DVec3) -> Option<DVec2> {
         match self.proj {
-            ScreenProjection::Globe { eye_dir, horizon, .. } => p.dot(eye_dir) >= horizon,
-            ScreenProjection::Flat { proj, params, .. } => proj.unit_to_map(p, params).y.abs() <= proj.y_limit(params),
+            ScreenProjection::Globe { .. } => self.project(p),
+            ScreenProjection::Flat { proj, params, .. } => {
+                let m = proj.unit_to_map(p, params);
+                (m.y.abs() <= proj.y_limit(params)).then(|| self.flat_point(m))
+            }
         }
     }
 
@@ -240,18 +243,18 @@ impl Screen {
                 let ndc = DVec2::new(clip.x, clip.y) / clip.w;
                 Some(min + DVec2::new(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * size)
             }
-            ScreenProjection::Flat {
-                proj,
-                params,
-                cursor_map,
-                px_per_unit,
-            } => {
-                let m = proj.unit_to_map(p, params);
-                let dx = m.x - cursor_map.x;
-                let dx = dx - TAU * (dx / TAU).round(); //the copy nearest the cursor
-                Some(self.cursor + DVec2::new(dx, cursor_map.y - m.y) * px_per_unit)
-            }
+            ScreenProjection::Flat { proj, params, .. } => Some(self.flat_point(proj.unit_to_map(p, params))),
         }
+    }
+
+    //where the flat map's point m draws, in the cursor's logical points: the copy of it nearest the cursor
+    fn flat_point(&self, m: DVec2) -> DVec2 {
+        let ScreenProjection::Flat { cursor_map, px_per_unit, .. } = self.proj else {
+            unreachable!("flat_point on the globe")
+        };
+        let dx = m.x - cursor_map.x;
+        let dx = dx - TAU * (dx / TAU).round();
+        self.cursor + DVec2::new(dx, cursor_map.y - m.y) * px_per_unit
     }
 
     //a marker's drawn radius in logical pixels, as sprites.wgsl sizes it
@@ -270,16 +273,32 @@ impl Screen {
         north.max(east)
     }
 
+    //logical pixels per radian of surface that the smaller of local_scales' two, which a fitted label sizes by, exceeds at no point of the drawn map, with a percent to spare for their finite differences: the globe's scales peak at the point facing the eye, the equirectangular map's north-south scale is the same everywhere, and the Mercator map's scales peak at its top and bottom edges
+    pub(crate) fn max_fit_px_per_rad(&self) -> f64 {
+        let bound = match self.proj {
+            ScreenProjection::Globe { eye_dir, .. } => self.local_px_per_rad(eye_dir),
+            ScreenProjection::Flat {
+                proj, params, px_per_unit, ..
+            } => px_per_unit * proj.map_y_per_lat((params.mercator_max_lat + SURFACE_STEP_RAD).min(FRAC_PI_2), params),
+        };
+        bound * 1.01
+    }
+
     //logical pixels per radian of surface around the unit point p, north-south and east-west. mirrors local_scales in sprite_screen.wgsl
     pub(crate) fn local_scales(&self, p: DVec3) -> (f64, f64) {
         let e = DVec3::Y.cross(p);
         let east = if e.length() < 1e-6 { DVec3::NEG_Z } else { e.normalize() };
         let north = p.cross(east);
-        let lon = match self.proj {
-            ScreenProjection::Globe { .. } => 0.0,
-            ScreenProjection::Flat { proj, params, .. } => proj.unit_to_map(p, params).x,
+        let (lon, at) = match self.proj {
+            ScreenProjection::Globe { .. } => (0.0, self.surface_point(p, 0.0)),
+            ScreenProjection::Flat {
+                proj, params, px_per_unit, ..
+            } => {
+                let m = proj.unit_to_map(p, params);
+                (m.x, m * px_per_unit)
+            }
         };
-        let step = |t: DVec3| (self.surface_point((p + t * SURFACE_STEP_RAD).normalize(), lon) - self.surface_point(p, lon)).length();
+        let step = |t: DVec3| (self.surface_point((p + t * SURFACE_STEP_RAD).normalize(), lon) - at).length();
         (step(north) / SURFACE_STEP_RAD, step(east) / SURFACE_STEP_RAD)
     }
 
@@ -908,17 +927,59 @@ mod tests {
         assert_eq!(pick_at(on_edge + Vec2::new(tolerance + 0.5, 0.0), &view, &map, &mode, &[]), None);
     }
 
-    //a point is on the drawn map in front of the globe's horizon, and on a flat map within its top and bottom edges: past the Mercator edge it is off the map, wherever it projects
+    //no point of the drawn map, on the globe or either flat map zoomed in or out, has a smaller local scale above the bound
+    #[test]
+    fn local_scales_stay_under_the_screen_bound() {
+        let rect = rect_400();
+        let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
+        let mut viewports = vec![Viewport::globe(Camera::default())];
+        for distance in [crate::MIN_DISTANCE, 1.6, crate::MAX_DISTANCE] {
+            viewports.push(Viewport::globe(Camera {
+                distance,
+                pitch: 0.7,
+                ..Camera::default()
+            }));
+        }
+        for proj in [Projection::Equirectangular, Projection::Mercator] {
+            for height in [0.05, 1.0, 6.0] {
+                viewports.push(flat(40.0, 10.0, height, proj));
+            }
+        }
+        for viewport in &viewports {
+            let s = screen(viewport);
+            let bound = s.max_fit_px_per_rad();
+            for lat in (-89..=89).step_by(2) {
+                for lon in (-180..180).step_by(5) {
+                    let p = deg(lat as f64, lon as f64);
+                    if s.project_on_map(p).is_none() {
+                        continue;
+                    }
+                    let (north, east) = s.local_scales(p);
+                    assert!(
+                        north.min(east) <= bound,
+                        "{:?} at ({lat}, {lon}): {north}, {east} over {bound}",
+                        viewport.view
+                    );
+                }
+            }
+        }
+    }
+
+    //a point is on the drawn map in front of the globe's horizon, and on a flat map within its top and bottom edges: past the Mercator edge it is off the map, wherever it projects. on the map, it draws where project puts it
     #[test]
     fn on_map_follows_the_horizon_and_the_map_edges() {
         let rect = rect_400();
         let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
         let globe = screen(&Viewport::globe(Camera::default()));
         let front = Camera::default().eye().normalize();
-        assert!(globe.on_map(front) && !globe.on_map(-front));
+        assert!(globe.project_on_map(front).is_some() && globe.project_on_map(-front).is_none());
         let mercator = screen(&flat(0.0, 0.0, 2.0, Projection::Mercator));
-        assert!(mercator.on_map(deg(80.0, 0.0)) && !mercator.on_map(deg(87.0, 0.0)));
+        assert_eq!(mercator.project_on_map(deg(80.0, 10.0)), mercator.project(deg(80.0, 10.0)));
+        assert!(mercator.project_on_map(deg(87.0, 0.0)).is_none());
         let equirectangular = screen(&flat(0.0, 0.0, 2.0, Projection::Equirectangular));
-        assert!(equirectangular.on_map(deg(89.9, 0.0)), "the whole sphere is on an equirectangular map");
+        assert!(
+            equirectangular.project_on_map(deg(89.9, 0.0)).is_some(),
+            "the whole sphere is on an equirectangular map"
+        );
     }
 }

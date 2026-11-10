@@ -29,9 +29,11 @@ impl std::error::Error for InvalidFont {}
 struct Font {
     font: FontVec,
     units_per_em: f32,
-    ascent: f32,            //em, above the baseline
-    descent: f32,           //em, negative below the baseline
-    kern_lookups: Vec<u16>, //the GPOS lookups of the font's kern features
+    ascent: f32,                             //em, above the baseline
+    descent: f32,                            //em, negative below the baseline
+    kern_lookups: Vec<u16>,                  //the GPOS lookups of the font's kern features
+    ids: HashMap<char, GlyphId>,             //every char laid out so far
+    kerns: HashMap<(GlyphId, GlyphId), f32>, //every adjacent pair laid out so far, em; a lookup walks the GPOS subtables, far dearer than the cache
 }
 
 //one cached glyph: its distance field's place in the atlas and its quad in em around the pen position on the baseline, y up. a glyph without an outline (a space) has no quad
@@ -43,6 +45,7 @@ pub(crate) struct GlyphQuad {
 }
 
 struct CachedGlyph {
+    advance: f32, //em
     quad: Option<GlyphQuad>,
     field: Vec<u8>, //rect.w × rect.h distance texels, kept to re-upload on a repack
 }
@@ -96,6 +99,8 @@ impl GlyphAtlas {
             descent: font.descent_unscaled() / units_per_em,
             font,
             units_per_em,
+            ids: HashMap::new(),
+            kerns: HashMap::new(),
         }))
     }
 
@@ -119,23 +124,29 @@ impl GlyphAtlas {
 
     //lay text out on one line, left to right, one glyph per char with the font's pair kerning, generating the fields of glyphs not cached yet. empty for a font this atlas does not hold, and missing the glyphs that fit no atlas up to the device's largest texture
     pub(crate) fn lay_out(&mut self, font: FontId, text: &str) -> TextLayout {
-        let Some(f) = self.fonts.get(font) else {
+        let Some(f) = self.fonts.get_mut(font) else {
             return TextLayout::default();
         };
         let (upem, ascent, descent) = (f.units_per_em, f.ascent, f.descent);
-        let ids: Vec<GlyphId> = text.chars().map(|c| f.font.glyph_id(c)).collect();
-        let kerns: Vec<f32> = {
-            let face = ttf_parser::Face::parse(f.font.as_slice(), 0).ok();
-            ids.windows(2).map(|w| kerning(f, face.as_ref(), w[0], w[1]) / upem).collect()
-        };
+        let ids: Vec<GlyphId> = text.chars().map(|c| *f.ids.entry(c).or_insert_with(|| f.font.glyph_id(c))).collect();
+        let mut face = None; //parsed only for a pair not cached yet
+        let kerns: Vec<f32> = ids
+            .windows(2)
+            .map(|w| {
+                *f.kerns.entry((w[0], w[1])).or_insert_with(|| {
+                    let face = face.get_or_insert_with(|| ttf_parser::Face::parse(f.font.as_slice(), 0).ok());
+                    kerning(&f.font, &f.kern_lookups, face.as_ref(), w[0], w[1]) / upem
+                })
+            })
+            .collect();
         let mut pen = 0.0;
         let mut placed = Vec::new();
         for (i, &id) in ids.iter().enumerate() {
             if i > 0 {
                 pen += kerns[i - 1];
             }
-            let advance = self.fonts[font].font.h_advance_unscaled(id) / upem;
-            if let Some(quad) = self.glyph(font, id) {
+            let (advance, quad) = self.glyph(font, id);
+            if let Some(quad) = quad {
                 placed.push((pen, quad));
             }
             pen += advance;
@@ -153,36 +164,48 @@ impl GlyphAtlas {
         }
     }
 
-    //a glyph's quad, generating and placing its field on first use
-    fn glyph(&mut self, font: FontId, id: GlyphId) -> Option<GlyphQuad> {
+    //a glyph's advance, em, and its quad, generating and placing its field on first use
+    fn glyph(&mut self, font: FontId, id: GlyphId) -> (f32, Option<GlyphQuad>) {
         if let Some(g) = self.glyphs.get(&(font, id)) {
-            return g.quad;
+            return (g.advance, g.quad);
         }
         let f = &self.fonts[font];
+        let advance = f.font.h_advance_unscaled(id) / f.units_per_em;
         let Some((min, w, h, field)) = distance_field(f, id) else {
             self.glyphs.insert(
                 (font, id),
                 CachedGlyph {
+                    advance,
                     quad: None,
                     field: Vec::new(),
                 },
             );
-            return None;
+            return (advance, None);
         };
         let rect = match self.packer.place(w, h) {
             Some(rect) => {
                 self.pending.push((font, id));
                 rect
             }
-            None => self.repack_with(w, h)?,
+            None => match self.repack_with(w, h) {
+                Some(rect) => rect,
+                None => return (advance, None),
+            },
         };
         let quad = GlyphQuad {
             rect,
             min,
             size: Vec2::new(w as f32, h as f32) / SDF_EM,
         };
-        self.glyphs.insert((font, id), CachedGlyph { quad: Some(quad), field });
-        Some(quad)
+        self.glyphs.insert(
+            (font, id),
+            CachedGlyph {
+                advance,
+                quad: Some(quad),
+                field,
+            },
+        );
+        (advance, Some(quad))
     }
 
     //repack every placed glyph and a new w × h one into the smallest atlas that holds them all, returning the new one's rect; None, changing nothing, when they fit no atlas up to the device's largest
@@ -208,13 +231,13 @@ impl GlyphAtlas {
 }
 
 //the advance adjustment between two glyphs in font units: from the font's GPOS kern feature (the first pair-positioning subtable of each kern lookup that holds the pair), else from its legacy kern table
-fn kerning(font: &Font, face: Option<&ttf_parser::Face>, a: GlyphId, b: GlyphId) -> f32 {
+fn kerning(font: &FontVec, kern_lookups: &[u16], face: Option<&ttf_parser::Face>, a: GlyphId, b: GlyphId) -> f32 {
     use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
     let gpos = face.and_then(|face| face.tables().gpos);
     let (first, second) = (ttf_parser::GlyphId(a.0), ttf_parser::GlyphId(b.0));
     let mut total = 0;
     let mut found = false;
-    for lookup in gpos.iter().flat_map(|gpos| font.kern_lookups.iter().filter_map(|&i| gpos.lookups.get(i))) {
+    for lookup in gpos.iter().flat_map(|gpos| kern_lookups.iter().filter_map(|&i| gpos.lookups.get(i))) {
         for subtable in lookup.subtables.into_iter::<PositioningSubtable>() {
             let PositioningSubtable::Pair(pair) = subtable else { continue };
             let value = match pair {
@@ -230,7 +253,7 @@ fn kerning(font: &Font, face: Option<&ttf_parser::Face>, a: GlyphId, b: GlyphId)
             }
         }
     }
-    if found { total as f32 } else { font.font.kern_unscaled(a, b) }
+    if found { total as f32 } else { font.kern_unscaled(a, b) }
 }
 
 //a glyph's signed distance field: the em position of its bottom-left corner, its texel size and its texels (row 0 at the top), each 0.5 + the distance to the outline in texels / (2 × SDF_SPREAD), positive inside, clamped to [0, 1]. None for a glyph without an outline
@@ -252,12 +275,39 @@ fn distance_field(font: &Font, id: GlyphId) -> Option<(Vec2, u32, u32, Vec<u8>)>
     let y0 = (b0.y.min(b1.y) * scale - SDF_SPREAD).floor();
     let y1 = (b0.y.max(b1.y) * scale + SDF_SPREAD).ceil();
     let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    //each texel's distance to the nearest segment within SDF_SPREAD of it: a texel farther from every segment clamps to 0 or 1 whatever its distance, so each segment measures only the texels in its bounding box grown by the spread
+    let mut distance = vec![f32::INFINITY; (w * h) as usize];
+    let texel = |v: Vec2| (v.x - x0 - 0.5, y1 - 0.5 - v.y); //(col, row) of the texel centred on v
+    for &(a, b) in &segments {
+        let (lo, hi) = (a.min(b) - SDF_SPREAD, a.max(b) + SDF_SPREAD);
+        let ((c0, r1), (c1, r0)) = (texel(lo), texel(hi));
+        let cols = (c0.ceil().max(0.0) as u32)..((c1.floor() + 1.0).clamp(0.0, w as f32) as u32);
+        let rows = (r0.ceil().max(0.0) as u32)..((r1.floor() + 1.0).clamp(0.0, h as f32) as u32);
+        for row in rows {
+            for col in cols.clone() {
+                let q = Vec2::new(x0 + col as f32 + 0.5, y1 - row as f32 - 0.5);
+                let d = &mut distance[(row * w + col) as usize];
+                *d = d.min(segment_distance(q, a, b));
+            }
+        }
+    }
     let mut field = Vec::with_capacity((w * h) as usize);
+    let mut crossings = Vec::new();
     for row in 0..h {
+        let y = y1 - row as f32 - 0.5;
+        row_crossings(y, &segments, &mut crossings);
+        let mut crossed = crossings.iter().peekable();
+        let mut winding: i32 = crossings.iter().map(|&(_, w)| w).sum();
         for col in 0..w {
-            let q = Vec2::new(x0 + col as f32 + 0.5, y1 - row as f32 - 0.5);
-            let distance = segments.iter().map(|&(a, b)| segment_distance(q, a, b)).fold(f32::INFINITY, f32::min);
-            let signed = if winding(q, &segments) != 0 { distance } else { -distance };
+            let x = x0 + col as f32 + 0.5;
+            while let Some(&&(cx, cw)) = crossed.peek()
+                && cx <= x
+            {
+                winding -= cw;
+                crossed.next();
+            }
+            let d = distance[(row * w + col) as usize];
+            let signed = if winding != 0 { d } else { -d };
             field.push(((0.5 + signed / (2.0 * SDF_SPREAD)).clamp(0.0, 1.0) * 255.0).round() as u8);
         }
     }
@@ -299,18 +349,20 @@ fn segment_distance(q: Vec2, a: Vec2, b: Vec2) -> f32 {
     (q - (a + ab * t)).length()
 }
 
-//the outline's winding number around q, for TrueType's nonzero fill rule
-fn winding(q: Vec2, segments: &[(Vec2, Vec2)]) -> i32 {
-    let mut w = 0;
+//where the outline crosses the line at height y, sorted by x, each with its winding: +1 going up, -1 going down. a point's winding number, for TrueType's nonzero fill rule, is the sum over the crossings to its right
+fn row_crossings(y: f32, segments: &[(Vec2, Vec2)], out: &mut Vec<(f32, i32)>) {
+    out.clear();
     for &(a, b) in segments {
-        let side = (b - a).perp_dot(q - a);
-        if a.y <= q.y && b.y > q.y && side > 0.0 {
-            w += 1;
-        } else if b.y <= q.y && a.y > q.y && side < 0.0 {
-            w -= 1;
-        }
+        let w = if a.y <= y && b.y > y {
+            1
+        } else if b.y <= y && a.y > y {
+            -1
+        } else {
+            continue;
+        };
+        out.push((a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y), w));
     }
-    w
+    out.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
 }
 
 #[cfg(test)]
@@ -344,6 +396,52 @@ pub(crate) mod tests {
         assert!(peak > 132, "the stem's middle is inside: {peak}");
         let crossings = (1..w).filter(|&c| (at(c - 1, row) < 128) != (at(c, row) < 128)).count();
         assert_eq!(crossings, 2, "a row through the stem enters and leaves the outline once");
+    }
+
+    //the field matches its definition measured the slow way, every texel against every segment, for glyphs with curves, holes and several contours
+    #[test]
+    fn a_glyph_field_matches_the_brute_force_field() {
+        let (atlas, font) = atlas_with_font();
+        let f = &atlas.fonts[font];
+        for c in ['a', 'B', '8', '%', 'ж', 'Ω', '@'] {
+            let id = f.font.glyph_id(c);
+            let (min, w, h, field) = distance_field(f, id).unwrap();
+            let outline = f.font.outline(id).unwrap();
+            let scale = SDF_EM / f.units_per_em;
+            let to_texels = |p: ab_glyph::Point| Vec2::new(p.x, p.y) * scale;
+            let mut segments = Vec::new();
+            for curve in &outline.curves {
+                match *curve {
+                    OutlineCurve::Line(a, b) => segments.push((to_texels(a), to_texels(b))),
+                    OutlineCurve::Quad(a, b, c) => flatten(&mut segments, [to_texels(a), to_texels(b), to_texels(b), to_texels(c)], true),
+                    OutlineCurve::Cubic(a, b, c, d) => flatten(&mut segments, [to_texels(a), to_texels(b), to_texels(c), to_texels(d)], false),
+                }
+            }
+            let (x0, y1) = (min.x * SDF_EM, min.y * SDF_EM + h as f32);
+            for row in 0..h {
+                for col in 0..w {
+                    let q = Vec2::new(x0 + col as f32 + 0.5, y1 - row as f32 - 0.5);
+                    let d = segments.iter().map(|&(a, b)| segment_distance(q, a, b)).fold(f32::INFINITY, f32::min);
+                    let winding: i32 = segments
+                        .iter()
+                        .map(|&(a, b)| {
+                            let side = (b - a).perp_dot(q - a);
+                            if a.y <= q.y && b.y > q.y && side > 0.0 {
+                                1
+                            } else if b.y <= q.y && a.y > q.y && side < 0.0 {
+                                -1
+                            } else {
+                                0
+                            }
+                        })
+                        .sum();
+                    let signed = if winding != 0 { d } else { -d };
+                    let expected = ((0.5 + signed / (2.0 * SDF_SPREAD)).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let got = field[(row * w + col) as usize];
+                    assert!(got.abs_diff(expected) <= 1, "{c} at ({col}, {row}): {got} vs {expected}");
+                }
+            }
+        }
     }
 
     //a glyph is generated once per font however often and at whatever size it is laid out, and a space adds advance but no quad

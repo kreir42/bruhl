@@ -72,16 +72,23 @@ pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
         }
         (centre * rho.cos() + (east * x + north * y) * (rho.sin() / rho)).normalize()
     };
+    let sides: Vec<Side> = area_rings
+        .clone()
+        .flat_map(|ring| {
+            let (points, filament) = (rings.ring_points(ring), rings.ring_filament(ring));
+            (0..points.len()).map(move |i| Side::new(points[i], points[(i + 1) % points.len()], filament[i]))
+        })
+        .collect();
+    //the distance to the nearest side, negative outside the area. when that side's nearest point lies inside its arc, the point is on the area's side of the side's great circle exactly when it is inside, as the shortest path to the boundary meets it square on; when it is an endpoint, on a filament or on a degenerate side, the rings' own test decides
     let signed_clearance = |p: DVec3| {
-        let d = area_rings
-            .clone()
-            .flat_map(|ring| {
-                let points = rings.ring_points(ring);
-                (0..points.len()).map(move |i| (points[i], points[(i + 1) % points.len()]))
-            })
-            .map(|(u, v)| spherical_distance(p, nearest_point_on_arc(p, u, v)))
-            .fold(f64::INFINITY, f64::min);
-        let inside = area_rings.clone().all(|ring| rings.ring_contains(ring, p, OUTER_PROBE_OFFSET));
+        let (mut d, mut across) = (f64::INFINITY, None);
+        for side in &sides {
+            let (ds, a) = side.distance(p);
+            if ds < d {
+                (d, across) = (ds, a);
+            }
+        }
+        let inside = across.unwrap_or_else(|| area_rings.clone().all(|ring| rings.ring_contains(ring, p, OUTER_PROBE_OFFSET)));
         if inside { d } else { -d }
     };
     let cell = |x: f64, y: f64, half: f64| Cell {
@@ -116,6 +123,47 @@ pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
     AreaAnchor {
         pos: at(best.x, best.y),
         clearance: best.d.max(0.0),
+    }
+}
+
+//one directed side of an area's ring, its great circle's normal pointing into the area, and whether it is a filament, with the area on both sides
+struct Side {
+    u: DVec3,
+    v: DVec3,
+    normal: DVec3,
+    n_hat: Option<DVec3>, //None for a side too short or too long to have a great circle
+    filament: bool,
+}
+
+impl Side {
+    fn new(u: DVec3, v: DVec3, filament: bool) -> Self {
+        let normal = u.cross(v);
+        let n_hat = (normal.length_squared() > f64::EPSILON * f64::EPSILON).then(|| normal.normalize());
+        Self {
+            u,
+            v,
+            normal,
+            n_hat,
+            filament,
+        }
+    }
+
+    //the distance from p to the side's arc, as spherical_distance(p, nearest_point_on_arc(p, u, v)), and, when the nearest point lies inside the arc of a side with one area side, whether p is on the area's side
+    fn distance(&self, p: DVec3) -> (f64, Option<bool>) {
+        let eps_sq = f64::EPSILON * f64::EPSILON;
+        if let Some(n_hat) = self.n_hat {
+            let height = p.dot(n_hat);
+            let in_plane = p - n_hat * height;
+            if in_plane.length_squared() > eps_sq {
+                let foot = in_plane.normalize();
+                if self.normal.dot(self.u.cross(foot)) >= 0.0 && self.normal.dot(foot.cross(self.v)) >= 0.0 {
+                    let across = (!self.filament && height != 0.0).then_some(height > 0.0);
+                    return (spherical_distance(p, foot), across);
+                }
+                return (spherical_distance(p, self.u).min(spherical_distance(p, self.v)), None);
+            }
+        }
+        (spherical_distance(p, self.u), None)
     }
 }
 

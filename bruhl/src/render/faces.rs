@@ -3,13 +3,16 @@ use crate::{
     render::{buffer::GrowableBuffer, globe::LIMB_VERTEX_COUNT, renderer::CameraFrame},
 };
 use bytemuck::{Pod, Zeroable};
-use std::{f64::consts::PI, ops::Range};
+use std::{
+    f64::consts::{FRAC_PI_2, PI},
+    ops::Range,
+};
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("faces.wgsl")); //shared projection math prepended to this pass's own source
 
-//instance flags consumed by faces.wgsl; must match the GLOBE_FULL/FLAT_FULL constants there
+//instance flags consumed by faces.wgsl; must match the GLOBE_FULL/FLAT_WIDE constants there
 const GLOBE_FULL: u32 = 1; //cap too large (or whole-sphere face): use the full silhouette disk on the globe
-const FLAT_FULL: u32 = 2; //face wraps the antimeridian / a pole (or is whole-sphere): use the full map quad on the flat view
+const FLAT_WIDE: u32 = 2; //face spans over half the globe in longitude (around a pole, or whole-sphere): the flat proxy spans the map's width, between the face's latitudes
 const CAP_FULL_RADIUS: f64 = 1.4; //cap angular radius beyond which the globe proxy falls back to the full silhouette disk
 const RUN_GAP: u32 = 32; //transparent areas one draw may span to join two runs of visible ones: each spanned area costs a proxy collapsed in the vertex shader, each separate run a draw call
 pub(crate) const DEFAULT_PATTERN_PERIOD_PX: f32 = 10.0;
@@ -87,21 +90,22 @@ pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceIn
     let instances = (0..map.areas().len())
         .map(|a| {
             let b = map.area_bounds(crate::map::AreaId(a as u32));
-            let mut flags = 0;
+            let (mut flags, mut lat) = (0, [b.lat_min, b.lat_max]);
             if b.outer {
-                flags |= GLOBE_FULL | FLAT_FULL; //its interior is not bounded by the proxies of its boundary
+                flags |= GLOBE_FULL | FLAT_WIDE; //its interior is not bounded by the proxies of its boundary
+                lat = [-FRAC_PI_2, FRAC_PI_2];
             }
             if b.cap_radius > CAP_FULL_RADIUS {
                 flags |= GLOBE_FULL;
             }
             if b.lon_max - b.lon_min > PI {
-                flags |= FLAT_FULL; //spans over half the globe in longitude (antimeridian/pole face): fill the whole map width/height
+                flags |= FLAT_WIDE;
             }
             let span = map.area_ring_span(a);
             let c = b.cap_center.as_vec3();
             FaceInstance {
                 cap: [c.x, c.y, c.z, b.cap_radius as f32],
-                bbox: [b.lon_min, b.lon_max, b.lat_min, b.lat_max].map(|v| v as f32),
+                bbox: [b.lon_min, b.lon_max, lat[0], lat[1]].map(|v| v as f32),
                 cycle_start: span.start,
                 cycle_count: span.end - span.start,
                 flags,
@@ -601,7 +605,7 @@ mod tests {
         );
         let (_pts, _cyc, meta) = bake_faces(&m);
         //exactly the outer face (whichever orientation it is) reaches its own antipode, so only it falls back to the full-screen proxies
-        let full = meta.iter().filter(|m| m.flags & (GLOBE_FULL | FLAT_FULL) != 0).count();
+        let full = meta.iter().filter(|m| m.flags & (GLOBE_FULL | FLAT_WIDE) != 0).count();
         assert_eq!(full, 1, "exactly one face is the outer one");
     }
 
@@ -611,7 +615,12 @@ mod tests {
         let m = build(&[], vec![], vec![Area { cycles: vec![], tag: 7 }]);
         let (points, cycles, meta) = bake_faces(&m);
         assert!(points.is_empty() && cycles.is_empty());
-        assert_eq!(meta[0].flags, GLOBE_FULL | FLAT_FULL);
+        assert_eq!(meta[0].flags, GLOBE_FULL | FLAT_WIDE);
+        assert_eq!(
+            meta[0].bbox[2..],
+            [-FRAC_PI_2 as f32, FRAC_PI_2 as f32],
+            "its flat proxy spans the map's height"
+        );
         assert_eq!(meta[0].cycle_count, 0);
     }
 

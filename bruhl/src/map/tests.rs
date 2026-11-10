@@ -402,6 +402,27 @@ fn bounds_box_wraps_through_the_antimeridian() {
     assert!((b.lon_max - 185.0_f64.to_radians()).abs() < 1e-9);
 }
 
+//the latitude range covers the interior, whose extremes lie on the boundary except at a pole the area holds
+#[test]
+fn bounds_latitude_reaches_a_held_pole() {
+    let positions: Vec<DVec3> = (0..8).map(|k| deg(60.0, 45.0 * k as f64)).collect();
+    let edges = (0..8).map(|k| edge(k, (k + 1) % 8, 600 + k as u64)).collect();
+    let north = area(vec![(0..8).map(|k| (EdgeId(k), false)).collect()], 1); //eastward, the pole on the left
+    let south = area(vec![(0..8).rev().map(|k| (EdgeId(k), true)).collect()], 2);
+    let m = build(&positions, edges, vec![north, south]);
+    let (n, s) = (m.area_bounds(AreaId(0)), m.area_bounds(AreaId(1)));
+    assert_eq!(n.lat_max, std::f64::consts::FRAC_PI_2);
+    assert!(
+        n.lat_min > 59.9_f64.to_radians() && n.lat_min < 60.1_f64.to_radians(),
+        "the cap's southern bound is its boundary"
+    );
+    assert_eq!(s.lat_min, -std::f64::consts::FRAC_PI_2);
+    assert!(
+        s.lat_max > 61.0_f64.to_radians() && s.lat_max < 62.5_f64.to_radians(),
+        "the rest's northern bound is the boundary's poleward bow"
+    );
+}
+
 #[test]
 fn area_at_picks_the_containing_triangle() {
     let (m, ..) = two_triangles();

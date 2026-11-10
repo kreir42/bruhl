@@ -1,11 +1,11 @@
 use super::Rings;
 use crate::sphere::primitives::{arc_lat_extremes, spherical_distance};
 use glam::DVec3;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 pub(super) const OUTER_PROBE_OFFSET: f64 = 1e-7; //reference nudge for the outer-face test: far above f64 noise, and thinner than any feature a map can sensibly hold (0.6 m on Earth)
 
-//an area's bounds, computed once at build. the cap and the lon/lat box cover its boundary; the interior stays inside them only when outer is false
+//an area's bounds, computed once at build. the cap and the lon range cover its boundary, and the interior stays inside them only when outer is false; the lat range covers the interior too
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaBounds {
     pub cap_center: DVec3, //unit vector
@@ -49,6 +49,14 @@ pub(super) fn area_bounds(rings: &Rings, area: usize) -> AreaBounds {
             lat_min = lat_min.min(lo);
             lat_max = lat_max.max(hi);
         }
+    }
+    //latitude has no extreme inside an area but at a pole, so past the boundary's range the interior reaches only a pole it holds
+    let holds = |pole: DVec3| area_rings.clone().all(|ring| rings.ring_contains(ring, pole, OUTER_PROBE_OFFSET));
+    if holds(DVec3::Y) {
+        lat_max = FRAC_PI_2;
+    }
+    if holds(DVec3::NEG_Y) {
+        lat_min = -FRAC_PI_2;
     }
     //lon range: the minimal covering arc is the complement of the largest gap between sorted longitudes
     let mut lons: Vec<f64> = verts.iter().map(|d| (-d.z).atan2(d.x)).collect();
