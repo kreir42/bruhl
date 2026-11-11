@@ -339,14 +339,17 @@ impl Labels {
         })
     }
 
+    //a new sizing stamps the label, but one curved line for another does not: a curved label's glyphs hold nothing of its line, which placement reads from the set every frame to lay them
     pub(crate) fn set_sizing(&mut self, id: LabelId, sizing: Sizing) {
-        if let Some(slot) = self.labels.get(id)
-            && slot.sizing != sizing
-        {
+        let Some(slot) = self.labels.get_mut(id) else { return };
+        if slot.sizing == sizing {
+            return;
+        }
+        let restamp = !matches!((&slot.sizing, &sizing), (Sizing::Curve { .. }, Sizing::Curve { .. }));
+        slot.sizing = sizing;
+        if restamp {
             let stamp = self.bump();
-            let slot = &mut self.labels[id];
-            slot.sizing = sizing;
-            slot.stamp = stamp;
+            self.labels[id].stamp = stamp;
         }
     }
 
@@ -398,7 +401,10 @@ fn view(id: LabelId, s: &LabelSlot) -> SlotView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sphere::primitives::lat_lon_to_unit;
+    use crate::{
+        render::label_trace::{CURVE_SAMPLES, LINE_POINTS},
+        sphere::primitives::lat_lon_to_unit,
+    };
 
     fn style() -> LabelStyle {
         LabelStyle::new(FontId::default(), 12.0, [1.0; 4])
@@ -430,6 +436,41 @@ mod tests {
             "a new size keeps the layout, which is in em"
         );
         assert_eq!(set.layout(), layout, "nothing was added or removed");
+    }
+
+    //a new fitted size stamps the label, which its glyphs hold, but one curved line for another does not, as placement lays a curved label's glyphs from its line every frame; a line in place of a fit stamps it, as it lays out anew
+    #[test]
+    fn a_new_line_for_a_curved_label_stamps_nothing() {
+        let mut set = Labels::new();
+        let fit = |clearance| Sizing::Fit {
+            clearance,
+            min_px: 6.0,
+            max_px: 20.0,
+            hide_above: false,
+        };
+        let curve = |room: f64| Sizing::Curve {
+            line: Arc::new(LabelLine {
+                points: [DVec3::X; LINE_POINTS],
+                across: [DVec3::Y; CURVE_SAMPLES],
+                clearance: [room; CURVE_SAMPLES],
+            }),
+            min_px: 6.0,
+            max_px: 20.0,
+            hide_above: false,
+        };
+        let id = set.add_sized(Label::new(DVec3::X, "Lowland", style()), fit(0.1));
+        let stamp = set.stamp();
+        set.set_sizing(id, fit(0.2));
+        assert!(set.stamp() > stamp && set.slot(id).unwrap().stamp == set.stamp(), "a new fit");
+        set.set_sizing(id, curve(0.1));
+        let stamp = set.stamp();
+        assert_eq!(set.slot(id).unwrap().stamp, stamp, "a line in place of a fit");
+        set.set_sizing(id, curve(0.2));
+        assert_eq!(set.stamp(), stamp, "a new line stamps nothing");
+        assert!(
+            matches!(set.slot(id).unwrap().sizing, Sizing::Curve { line, .. } if line.clearance[0] == 0.2),
+            "yet takes its place"
+        );
     }
 
     #[test]

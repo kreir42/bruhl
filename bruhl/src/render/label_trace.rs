@@ -37,6 +37,8 @@ const MAX_HIDDEN_TURN: f64 = FRAC_PI_4; //radians that route turns per piece
 const KEEP: f64 = 1.25; //a name keeps its place until a fresh one would fit a nominal name this many times larger
 const CLIMB_PX: f64 = 0.25; //a kept point climbs the room's clearance in steps down to this
 const CLIMB_TRIES: usize = 256; //and tries at most this many steps
+const CLIMB_GAIN: f64 = 0.25; //a step is taken only where it gains this share of its length, so a point near its peak stays put rather than creeping round it by slivers
+const SAME_CLEARANCE: f64 = 0.01; //a kept point's clearance measured again within this share of what it was stays as it was
 
 //where an area's or a group's name goes in a view, found on screen and pinned to the sphere so it stays on the map as the view moves: at a point, sized by a clearance (radians, as Sizing::Fit takes it), or along a line
 #[derive(Clone, Debug, PartialEq)]
@@ -367,17 +369,24 @@ impl Room {
     fn remeasure(&self, screen: &Screen, placement: Placement, min_px: f32) -> Option<(Placement, f64)> {
         let least = (min_px as f64).max(1.0);
         let placement = match placement {
-            Placement::Point { anchor, .. } => {
+            Placement::Point { anchor, clearance: before } => {
                 screen.project_on_map(anchor)?;
-                let (q, clearance) = self.climb(screen.surface_near(anchor, None));
+                let start = screen.surface_near(anchor, None);
+                let (q, clearance) = self.climb(start);
                 if 2.0 * clearance < least {
                     return None;
                 }
-                let anchor = screen.surface_to_sphere(q)?;
+                //an anchor that does not climb stays exactly where it was, and a clearance about as before stays as it was, so a still name leaves its label untouched rather than rewritten each frame by rounding
+                let anchor = if q == start { anchor } else { screen.surface_to_sphere(q)? };
                 let (north, east) = screen.local_scales(anchor);
+                let clearance = clearance / north.min(east).max(1e-9);
                 Placement::Point {
                     anchor,
-                    clearance: clearance / north.min(east).max(1e-9),
+                    clearance: if (clearance - before).abs() <= SAME_CLEARANCE * before {
+                        before
+                    } else {
+                        clearance
+                    },
                 }
             }
             Placement::Line(mut line) => {
@@ -408,13 +417,13 @@ impl Room {
         Some((placement, em))
     }
 
-    //from p uphill in the room's clearance by compass search: a step tried in 8 directions, the best taken while it gains, halved while none does, from a quarter of the clearance at p down to CLIMB_PX, within CLIMB_TRIES tries
+    //from p uphill in the room's clearance by compass search: a step tried in 8 directions, the best taken while it gains CLIMB_GAIN of the step, halved while none does, from a quarter of the clearance at p down to CLIMB_PX, within CLIMB_TRIES tries
     fn climb(&self, mut p: DVec2) -> (DVec2, f64) {
         let mut d = self.signed_clearance(p);
         let mut step = (d.abs() * 0.25).max(2.0 * CLIMB_PX);
         let mut tries = 0;
         while step >= CLIMB_PX && tries < CLIMB_TRIES {
-            let mut best = (p, d + 1e-3);
+            let mut best = (p, d + CLIMB_GAIN * step);
             for k in 0..8 {
                 let q = p + DVec2::from_angle(FRAC_PI_4 * k as f64) * step;
                 let dq = self.signed_clearance(q);
@@ -1490,6 +1499,29 @@ mod tests {
         };
         let view = |lon: f64| screen(View::Flat(Projection::Equirectangular), 0.0, lon, 0.6);
         let first = place(&view(0.0), None, true);
+        //a small box wholly in view keeps its name's placement as it was, to the bit, as the view pans: nothing to rewrite
+        let small = map_of(&[boxed(-4.0, 4.0, -6.0, 6.0)]);
+        let small_boundary = small.region_boundary(&members);
+        let small_place = |s: &Screen, previous: Option<Placement>| {
+            place_name(
+                s,
+                SIZE,
+                &small_boundary,
+                contains(&small, &members),
+                false,
+                1.0,
+                previous.map(|p| (p, false)),
+            )
+            .expect("the box shows")
+        };
+        let still = small_place(&view(0.0), None);
+        for step in 1..=10 {
+            assert_eq!(
+                small_place(&view(step as f64 * 0.3), Some(still.clone())),
+                still,
+                "untouched at step {step}"
+            );
+        }
         let mut kept = first.clone();
         for step in 1..=10 {
             let s = view(step as f64 * 0.5);
