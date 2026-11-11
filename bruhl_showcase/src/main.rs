@@ -1732,14 +1732,14 @@ impl ShowcaseApp {
 
 impl eframe::App for ShowcaseApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        //keep animating / ticking the timers: as fast as possible under --bench, else at the cap, each deadline a period after the last so wake-up latency doesn't drift the rate
-        let now = Instant::now();
-        if self.bench.is_some() {
-            ui.ctx().request_repaint();
-        } else {
-            self.next_frame = (self.next_frame + FRAME_PERIOD).max(now);
-            ui.ctx().request_repaint_after(self.next_frame - now);
+        //keep animating / ticking the timers: as fast as possible under --bench, else at the cap, every frame (those eframe paints at input events too) waiting for its deadline, each a period after the last so wake-up latency doesn't drift the rate
+        if self.bench.is_none() {
+            if let Some(wait) = self.next_frame.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            self.next_frame = (self.next_frame + FRAME_PERIOD).max(Instant::now());
         }
+        ui.ctx().request_repaint();
         let dt = self.fps.tick();
         if let Some(bench) = &mut self.bench
             && bench.tick(self.current, dt, frame.info().cpu_usage)
