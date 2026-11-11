@@ -884,8 +884,10 @@ fn clamp_to((min, max): (DVec2, DVec2), segments: &[(DVec2, DVec2)]) -> Vec<(DVe
         cuts[n] = 1.0;
         n += 1;
         cuts[..n].sort_unstable_by(f64::total_cmp);
+        //the segment's own ends where the cuts start and stop, as a + (b - a) need not round back to b, which would open a gap the next segment's start does not close
+        let at = |t: f64| if t >= 1.0 { b } else { a + d * t };
         for w in cuts[..n].windows(2) {
-            let (p, q) = ((a + d * w[0]).clamp(min, max), (a + d * w[1]).clamp(min, max));
+            let (p, q) = (at(w[0]).clamp(min, max), at(w[1]).clamp(min, max));
             if p != q {
                 out.push((p, q));
             }
@@ -1503,6 +1505,50 @@ mod tests {
             }
         }
         assert!(inside > 100 && outside > 100, "{inside} inside, {outside} outside");
+    }
+
+    //a point on the level line through a vertex of the room's outline, as the pole search's first cells are when the view is centred on a latitude the boundary has vertices at, is in the room just where the shape shows: the outline closes exactly there, also where the screen's edge cuts it, so no crossing goes uncancelled
+    #[test]
+    fn the_room_holds_the_shape_on_its_vertices_level_lines() {
+        let mut rings = Vec::new();
+        for i in 0..7 {
+            for j in 0..10 {
+                let (lat, lon) = (-35.0 + 10.0 * i as f64, -50.0 + 10.0 * j as f64);
+                rings.push(boxed(lat, lat + 10.0, lon, lon + 10.0));
+            }
+        }
+        let map = map_of(&rings);
+        let mut checked = 0;
+        for view in [View::Globe, View::Flat(Projection::Equirectangular), View::Flat(Projection::Mercator)] {
+            for span in [0.8, 1.6, 3.2] {
+                let s = screen(view, 25.0, -10.0, span);
+                for a in 0..rings.len() as u32 {
+                    let members = [AreaId(a)];
+                    let room = room(&s, &map, &members);
+                    let mut levels: Vec<f64> = room.shape.segments.iter().flat_map(|&(p, q)| [p.y, q.y]).collect();
+                    levels.sort_unstable_by(f64::total_cmp);
+                    levels.dedup();
+                    for &y in &levels {
+                        for i in 0..40 {
+                            let x = room.view.rect.0.x + (room.view.rect.1.x - room.view.rect.0.x) * (i as f64 + 0.5) / 40.0;
+                            let q = DVec2::new(x, y);
+                            let d = room.shape.signed_clearance(q);
+                            let Some(p) = s.surface_to_sphere(q) else { continue };
+                            if d.abs() < 1.0 || s.project_on_map(p).is_none() {
+                                continue;
+                            }
+                            assert_eq!(
+                                d > 0.0,
+                                map.region_contains(&members, p),
+                                "{view:?} span {span}, area {a}, at {q}: clearance {d}"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked} points checked");
     }
 
     //the view's clearance read off its shape is its outline's inside it, and outside no farther, with the same sign: on the globe's disc cut by the screen's edges and on the flat map's band
