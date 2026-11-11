@@ -4,6 +4,7 @@ use crate::{
 };
 use glam::{DVec2, DVec3};
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::BinaryHeap,
     f64::consts::{FRAC_PI_4, FRAC_PI_8, PI, SQRT_2, TAU},
@@ -63,9 +64,9 @@ impl LabelLine {
     }
 }
 
-//whether a shape within the cap of this centre and angular radius might hold a name of min_px in the view: not where the cap lies wholly behind the globe or off the view's rect (Screen::cap_may_reach_rect), nor where even its diameter at the largest scale the view draws at is less (no circle on screen inside the shape is wider than that: it spans a stretch of the shape along the direction the view scales least, which no projection here scales more than max_fit_px_per_rad)
-pub(crate) fn may_show(screen: &Screen, (centre, radius): (DVec3, f64), min_px: f32) -> bool {
-    if 2.0 * radius * screen.max_fit_px_per_rad() < min_px as f64 || !screen.cap_may_reach_rect(centre, radius) {
+//whether a shape within the cap of this centre and angular radius might hold a room least_px across in the view: not where the cap lies wholly behind the globe or off the view's rect (Screen::cap_may_reach_rect), nor where even its diameter at the largest scale the view draws at is less (no circle on screen inside the shape is wider than that: it spans a stretch of the shape along the direction the view scales least, which no projection here scales more than max_fit_px_per_rad)
+pub(crate) fn may_show(screen: &Screen, (centre, radius): (DVec3, f64), least_px: f32) -> bool {
+    if 2.0 * radius * screen.max_fit_px_per_rad() < least_px as f64 || !screen.cap_may_reach_rect(centre, radius) {
         return false;
     }
     match screen.surface_kind() {
@@ -74,26 +75,28 @@ pub(crate) fn may_show(screen: &Screen, (centre, radius): (DVec3, f64), min_px: 
     }
 }
 
-//where a name goes on screen in this view, given where it went before (see fresh_place): the previous placement is measured in the room as it is now, a point first moved uphill in it (Room::climb) so it keeps clear of a view edge closing in, and kept unless it no longer fits a name of min_px or the fresh placement fits a nominal name KEEP times larger, so a name stays put while the camera moves instead of jumping between near-equal places. previous holds the name's placement before and whether to search as well: without, a previous placement that still fits is kept without the fresh one being looked for. contains says whether a point of the sphere is in the shape
+//where a name goes on screen in this view, given where it went before (see fresh_place): the previous placement is measured in the room as it is now, a point first moved uphill in it (Room::climb) so it keeps clear of a view edge closing in, and kept unless its room is no longer least_px across (logical pixels: the least the name shows in) or the fresh placement fits a nominal name KEEP times larger, so a name stays put while the camera moves instead of jumping between near-equal places. previous holds the name's placement before and whether to search as well: without, a previous placement that still fits is kept without the fresh one being looked for. contains says whether a point of the sphere is in the shape
 pub(crate) fn place_name(
     screen: &Screen,
-    size: DVec2,
+    view: &ViewRoom,
     boundary: &[(DVec3, DVec3)],
     contains: impl Fn(DVec3) -> bool,
     curved: bool,
-    min_px: f32,
+    least_px: f32,
     previous: Option<(Placement, bool)>,
 ) -> Option<Placement> {
-    let room = Room::new(screen, size, boundary, contains)?;
-    if room.is_empty() {
+    let room = Room::new(screen, view, boundary, contains);
+    //a bounded shape holds no circle wider than its bounds
+    let narrow = room.shape.base <= 0 && (room.shape.max - room.shape.min).min_element() < (least_px as f64).max(1.0);
+    if narrow || room.is_empty() {
         return None;
     }
     let search = previous.as_ref().is_none_or(|&(_, search)| search);
-    let kept = previous.and_then(|(p, _)| room.remeasure(screen, p, min_px));
+    let kept = previous.and_then(|(p, _)| room.remeasure(screen, p, least_px));
     if !search && let Some((kept, _)) = kept {
         return Some(kept);
     }
-    let fresh = fresh_place(&room, screen, curved, min_px);
+    let fresh = fresh_place(&room, screen, curved, least_px);
     match (kept, fresh) {
         (Some((kept, em)), Some(fresh)) if em * KEEP >= nominal_em(screen, &fresh).unwrap_or(0.0) => Some(kept),
         (Some((kept, _)), None) => Some(kept),
@@ -101,10 +104,11 @@ pub(crate) fn place_name(
     }
 }
 
-//where a name goes on screen in this view, found afresh: the shape (the boundary's left side, its arcs directed so) as it draws within the view, size logical pixels. its room is found where both the shape and the view hold: the pole of that room (the point farthest inside it, by polylabel's search), and, for a curved name, a circular arc through it along the room's long axis: for each of DIRECTIONS axes through the pole, the room's middle is marched out along cross-sections both ways (each following the stretch that overlaps the last, until the room ends, narrows to a neck or turns away from the axis), a parabola is fitted through the middles weighted by width, and the arc through three of its points is bent to it, held to MAX_BEND; the axis whose arc fits a nominal name largest wins, a steep one only by HORIZONTAL_BIAS, ties to the first axis. the arcs are profiled for clearance longest first, and only while one could still win. None where the room is too small for min_px
-fn fresh_place(room: &Room, screen: &Screen, curved: bool, min_px: f32) -> Option<Placement> {
-    let (pole, clearance) = room.pole();
-    if 2.0 * clearance < (min_px as f64).max(1.0) {
+//where a name goes on screen in this view, found afresh: the shape (the boundary's left side, its arcs directed so) as it draws within the view (ViewRoom). its room is found where both the shape and the view hold: the pole of that room (the point farthest inside it, by polylabel's search), and, for a curved name, a circular arc through it along the room's long axis: for each of DIRECTIONS axes through the pole, the room's middle is marched out along cross-sections both ways (each following the stretch that overlaps the last, until the room ends, narrows to a neck or turns away from the axis), a parabola is fitted through the middles weighted by width, and the arc through three of its points is bent to it, held to MAX_BEND; the axis whose arc fits a nominal name largest wins, a steep one only by HORIZONTAL_BIAS, ties to the first axis. the arcs are profiled for clearance longest first, and only while one could still win. None where the room is less than least_px across
+fn fresh_place(room: &Room, screen: &Screen, curved: bool, least_px: f32) -> Option<Placement> {
+    let least = (least_px as f64).max(1.0);
+    let (pole, clearance) = room.pole(0.5 * least);
+    if 2.0 * clearance < least {
         return None;
     }
     if curved && let Some(line) = room.best_bow(pole, clearance).and_then(|(bow, middle)| room.pin(screen, bow, middle)) {
@@ -148,11 +152,13 @@ fn nominal_em(screen: &Screen, placement: &Placement) -> Option<f64> {
     }
 }
 
-//a shape's boundary traced in a plane: directed segments with the shape on their left, so the shape is where base plus the winding number is positive (base 1 for a shape holding the plane's far reaches). they are bucketed in a grid of square cells, each listing the segments whose bounds overlap it, about one segment per cell, so a point's winding and clearance read only the cells near it
+//a shape's boundary traced in a plane: directed segments with the shape on their left, so the shape is where base plus the winding number is positive (base 1 for a shape holding the plane's far reaches), and their bounds (min, max). they are bucketed in a grid of square cells, each listing the segments whose bounds overlap it, about one segment per cell, so a point's winding and clearance read only the cells near it
+#[derive(Clone)]
 struct Outline {
     segments: Vec<(DVec2, DVec2)>,
     base: i32,
     min: DVec2,
+    max: DVec2,
     cell: f64,
     cols: usize,
     rows: usize,
@@ -178,6 +184,7 @@ impl Outline {
             segments,
             base,
             min,
+            max: min + size,
             cell,
             cols,
             rows,
@@ -194,9 +201,9 @@ impl Outline {
         outline
     }
 
-    //the cell holding p, clamped into the grid
+    //the cell holding p, clamped into the grid (the clamp to non-negatives first, so the conversion's truncation floors)
     fn cell_of(&self, p: DVec2) -> (usize, usize) {
-        let q = ((p - self.min) / self.cell).floor();
+        let q = (p - self.min) / self.cell;
         (
             q.x.clamp(0.0, (self.cols - 1) as f64) as usize,
             q.y.clamp(0.0, (self.rows - 1) as f64) as usize,
@@ -238,20 +245,26 @@ impl Outline {
         self.base + self.winding(p) > 0
     }
 
-    //the distance to the nearest segment, negative outside the shape: the grid is searched in rings of cells out from p's until no farther ring can hold a nearer segment; a point off the grid reads every segment
+    //the distance to the nearest segment, negative outside the shape: the grid is searched in rings of cells out from p's until no farther ring can hold a nearer segment, the next ring lying as far beyond the last as p lies from its own cell's edge; a point off the grid reads every segment
     fn signed_clearance(&self, p: DVec2) -> f64 {
-        let distance = |&(a, b): &(DVec2, DVec2)| {
+        let distance_squared = |&(a, b): &(DVec2, DVec2)| {
             let ab = b - a;
             let t = if ab.length_squared() > 0.0 {
                 ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            (p - (a + ab * t)).length()
+            (p - (a + ab * t)).length_squared()
         };
         let (pc, pr) = self.cell_of(p);
+        let within = (p - self.min) / self.cell - DVec2::new(pc as f64, pr as f64);
+        let margin = if within.cmpge(DVec2::ZERO).all() && within.cmple(DVec2::ONE).all() {
+            within.min(DVec2::ONE - within).min_element() * self.cell
+        } else {
+            0.0
+        };
         let (pc, pr) = (pc as i64, pr as i64);
-        let mut d = f64::INFINITY;
+        let mut d2 = f64::INFINITY;
         for ring in 0..=self.cols.max(self.rows) as i64 {
             for r in (pr - ring).max(0)..=(pr + ring).min(self.rows as i64 - 1) {
                 let step = if (r - pr).abs() == ring { 1 } else { 2 * ring.max(1) };
@@ -259,16 +272,18 @@ impl Outline {
                 while c <= pc + ring {
                     if (0..self.cols as i64).contains(&c) {
                         for &i in &self.cells[r as usize * self.cols + c as usize] {
-                            d = d.min(distance(&self.segments[i as usize]));
+                            d2 = d2.min(distance_squared(&self.segments[i as usize]));
                         }
                     }
                     c += step;
                 }
             }
-            if d <= ring as f64 * self.cell {
+            let reached = ring as f64 * self.cell + margin;
+            if d2 <= reached * reached {
                 break;
             }
         }
+        let d = d2.sqrt();
         if self.inside(p) { d } else { -d }
     }
 
@@ -321,29 +336,26 @@ fn intersect(a: &[(f64, f64)], b: &[(f64, f64)], out: &mut Vec<(f64, f64)>) {
     }
 }
 
-//the room a shape has in a view, in the screen's surface plane (Screen::surface_near: logical pixels, y up): where both its outline and the view's hold. the view's outline is the screen rect, cut to the globe's disc or the flat map's band. the shape's boundary is projected and clamped onto the rect (every point outside moved to the rect's nearest point, which leaves its winding round every point inside the rect as it was); on the globe its stretches behind the horizon are routed round the disc instead, turning as far round as they do behind it, and on the flat map it is laid in every copy along the rect, the copies' loose ends at either side joined over the top. a point inside is then in the shape when the reference point (on the globe the one facing away from the eye, on the flat map the south pole, both off all the routes) is or the winding says so
-struct Room {
-    shape: Outline,
-    view: Outline,
+//a view's outline in the screen's surface plane (Screen::surface_near: logical pixels, y up), the same for every shape's room in it: the screen rect, of size logical pixels, cut to the globe's disc (DISC_PIECES sides of this circumradius) or the flat map's band, which leaves the box. None where the flat map's band misses the rect
+#[derive(Clone)]
+pub(crate) struct ViewRoom {
+    rect: (DVec2, DVec2),
+    shape: ((DVec2, DVec2), Option<f64>), //the box and the disc's radius
+    outline: Outline,
 }
 
-impl Room {
-    fn new(screen: &Screen, size: DVec2, boundary: &[(DVec3, DVec3)], contains: impl Fn(DVec3) -> bool) -> Option<Self> {
+impl ViewRoom {
+    pub(crate) fn new(screen: &Screen, size: DVec2) -> Option<Self> {
         let (a, b) = (screen.screen_to_surface(DVec2::ZERO), screen.screen_to_surface(size));
         let rect = (a.min(b), a.max(b));
-        let (view, chain, reference) = match screen.surface_kind() {
-            SurfaceKind::Globe {
-                eye_dir,
-                horizon,
-                disc_radius,
-            } => {
+        let (view, shape) = match screen.surface_kind() {
+            SurfaceKind::Globe { disc_radius, .. } => {
                 let disc: Vec<DVec2> = (0..DISC_PIECES)
                     .map(|i| DVec2::from_angle(TAU * i as f64 / DISC_PIECES as f64) * disc_radius)
                     .collect();
-                let chain = globe_chain(screen, boundary, eye_dir, horizon, disc_radius * HIDDEN_RADIUS, rect);
-                (closed(&disc), chain, -eye_dir)
+                (closed(&disc), (rect, Some(disc_radius)))
             }
-            SurfaceKind::Flat { period, y_limit } => {
+            SurfaceKind::Flat { y_limit, .. } => {
                 let (y0, y1) = (rect.0.y.max(-y_limit), rect.1.y.min(y_limit));
                 if y0 >= y1 {
                     return None;
@@ -354,22 +366,72 @@ impl Room {
                     DVec2::new(rect.1.x, y1),
                     DVec2::new(rect.0.x, y1),
                 ];
-                (closed(&band), flat_chain(screen, boundary, period, y_limit, rect), DVec3::NEG_Y)
+                (closed(&band), ((band[0], band[2]), None))
             }
         };
         Some(Self {
-            shape: Outline::new(clamp_to(rect, &chain), contains(reference) as i32),
-            view: Outline::new(clamp_to(rect, &view), 0),
+            rect,
+            shape,
+            outline: Outline::new(clamp_to(rect, &view), 0),
         })
+    }
+
+    //a box with no disc, its own rect
+    fn boxed(min: DVec2, max: DVec2) -> Self {
+        let square = [min, DVec2::new(max.x, min.y), max, DVec2::new(min.x, max.y)];
+        Self {
+            rect: (min, max),
+            shape: ((min, max), None),
+            outline: Outline::new(closed(&square), 0),
+        }
+    }
+
+    //the outline's signed clearance, read off the convex shape it traces rather than its segments: inside, the nearer of the box's sides and the line of the disc's nearest side, as it is; outside, never farther than the outline, and like it 1-Lipschitz, as the pole search needs
+    fn signed_clearance(&self, p: DVec2) -> f64 {
+        let ((min, max), disc) = self.shape;
+        let half = (max - min) * 0.5;
+        let q = (p - (min + max) * 0.5).abs() - half;
+        let in_box = -(q.max(DVec2::ZERO).length() + q.max_element().min(0.0));
+        let Some(radius) = disc else { return in_box };
+        let piece = TAU / DISC_PIECES as f64;
+        let side = ((p.y.atan2(p.x).rem_euclid(TAU) / piece).floor() + 0.5) * piece;
+        in_box.min(radius * (0.5 * piece).cos() - p.dot(DVec2::from_angle(side)))
+    }
+}
+
+//the room a shape has in a view, in the screen's surface plane: where both its outline and the view's (ViewRoom) hold. the shape's boundary is projected and clamped onto the rect (every point outside moved to the rect's nearest point, which leaves its winding round every point inside the rect as it was); on the globe its stretches behind the horizon are routed round the disc instead, turning as far round as they do behind it, and on the flat map it is laid in every copy along the rect, the copies' loose ends at either side joined over the top. a point inside is then in the shape when the reference point (on the globe the one facing away from the eye, on the flat map the south pole, both off all the routes) is or the winding says so
+struct Room<'a> {
+    shape: Outline,
+    view: Cow<'a, ViewRoom>,
+}
+
+impl<'a> Room<'a> {
+    fn new(screen: &Screen, view: &'a ViewRoom, boundary: &[(DVec3, DVec3)], contains: impl Fn(DVec3) -> bool) -> Self {
+        let rect = view.rect;
+        let (chain, reference) = match screen.surface_kind() {
+            SurfaceKind::Globe {
+                eye_dir,
+                horizon,
+                disc_radius,
+            } => (
+                globe_chain(screen, boundary, eye_dir, horizon, disc_radius * HIDDEN_RADIUS, rect),
+                -eye_dir,
+            ),
+            SurfaceKind::Flat { period, y_limit } => (flat_chain(screen, boundary, period, y_limit, rect), DVec3::NEG_Y),
+        };
+        Self {
+            shape: Outline::new(clamp_to(rect, &chain), contains(reference) as i32),
+            view: Cow::Borrowed(view),
+        }
     }
 
     fn signed_clearance(&self, p: DVec2) -> f64 {
         self.shape.signed_clearance(p).min(self.view.signed_clearance(p))
     }
 
-    //a placement made for an earlier view, measured in this room, with the em size of the nominal name it fits (nominal_em): a point moved uphill first (climb), a line's clearance profiled again along it; None where it is off the drawn map or too small for min_px
-    fn remeasure(&self, screen: &Screen, placement: Placement, min_px: f32) -> Option<(Placement, f64)> {
-        let least = (min_px as f64).max(1.0);
+    //a placement made for an earlier view, measured in this room, with the em size of the nominal name it fits (nominal_em): a point moved uphill first (climb), a line's clearance profiled again along it; None where it is off the drawn map or its room is less than least_px across
+    fn remeasure(&self, screen: &Screen, placement: Placement, least_px: f32) -> Option<(Placement, f64)> {
+        let least = (least_px as f64).max(1.0);
         let placement = match placement {
             Placement::Point { anchor, clearance: before } => {
                 screen.project_on_map(anchor)?;
@@ -449,25 +511,12 @@ impl Room {
         if self.shape.segments.iter().any(|&(a, b)| inside(a) || inside(b)) {
             return false;
         }
-        let (min, max) = self
-            .view
-            .segments
-            .iter()
-            .fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), &(a, b)| {
-                (lo.min(a).min(b), hi.max(a).max(b))
-            });
-        !self.shape.inside((min + max) * 0.5)
+        !self.shape.inside((self.view.outline.min + self.view.outline.max) * 0.5)
     }
 
-    //the point farthest inside the room and that distance, by polylabel's search over the view: square cells, refined best potential first (the room's signed clearance is 1-Lipschitz, so no point of a cell is farther inside than its centre's clearance plus half its diagonal) until none can beat the best by POLE_PRECISION_PX or MAX_CELLS are spent
-    fn pole(&self) -> (DVec2, f64) {
-        let (min, max) = self
-            .view
-            .segments
-            .iter()
-            .fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), &(a, b)| {
-                (lo.min(a).min(b), hi.max(a).max(b))
-            });
+    //the point farthest inside the room and that distance, by polylabel's search over the view: square cells, refined best potential first (the room's signed clearance is 1-Lipschitz, so no point of a cell is farther inside than its centre's clearance plus half its diagonal) until none can beat the best by POLE_PRECISION_PX, none can reach enough (the best found is then returned, short of it), or MAX_CELLS are spent
+    fn pole(&self, enough: f64) -> (DVec2, f64) {
+        let (min, max) = (self.view.outline.min, self.view.outline.max);
         let side = (max - min).min_element().max(1e-9);
         let cell = |c: DVec2, half: f64| Cell {
             c,
@@ -487,7 +536,7 @@ impl Room {
             if c.d > best.d {
                 best = Cell { half: 0.0, ..c };
             }
-            if c.potential() - best.d <= POLE_PRECISION_PX || evaluated >= MAX_CELLS {
+            if c.potential() - best.d <= POLE_PRECISION_PX || c.potential() < enough || evaluated >= MAX_CELLS {
                 break;
             }
             let half = c.half / 2.0;
@@ -501,13 +550,7 @@ impl Room {
 
     //how far the room can reach from the pole, to the view's farthest corner, and the march's step: half the clearance, or longer to cover that reach in MAX_STATIONS
     fn reach(&self, pole: DVec2, clearance: f64) -> (f64, f64) {
-        let (min, max) = self
-            .view
-            .segments
-            .iter()
-            .fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), &(a, b)| {
-                (lo.min(a).min(b), hi.max(a).max(b))
-            });
+        let (min, max) = (self.view.outline.min, self.view.outline.max);
         let reach = [min, max, DVec2::new(min.x, max.y), DVec2::new(max.x, min.y)]
             .iter()
             .map(|&c| (c - pole).length())
@@ -610,12 +653,12 @@ impl Room {
             }
             sections
         };
-        let (shape, view) = (buckets(&self.shape), buckets(&self.view));
+        let (shape, view) = (buckets(&self.shape), buckets(&self.view.outline));
         let (mut a, mut b) = (Vec::new(), Vec::new());
         let mut section = |k: i64, out: &mut Vec<(f64, f64)>| {
             let o = origin + axis * (k as f64 * delta);
             self.shape.intervals(&shape[(k + n) as usize], o, across, &mut a);
-            self.view.intervals(&view[(k + n) as usize], o, across, &mut b);
+            self.view.outline.intervals(&view[(k + n) as usize], o, across, &mut b);
             intersect(&a, &b, out);
         };
         let mut stretches = Vec::new();
@@ -734,7 +777,7 @@ impl Plane for SpherePlane {
     }
 }
 
-impl Room {
+impl Room<'static> {
     //the shape's room traced in a SpherePlane: its boundary laid on the plane (each arc halved until within FLATNESS_PX of its chord there) and bounded by a square half as wide again as the shape all round, so only the shape bounds it; the shape holds the plane's far reaches when it holds the anchor's antipode
     fn on_sphere(plane: &SpherePlane, boundary: &[(DVec3, DVec3)], contains: impl Fn(DVec3) -> bool) -> Option<Self> {
         let project = |p: DVec3, _: DVec2| plane.to_plane(p);
@@ -754,11 +797,9 @@ impl Room {
             return None;
         }
         let pad = (max - min) * 0.5;
-        let (lo, hi) = (min - pad, max + pad);
-        let square = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)];
         Some(Self {
             shape: Outline::new(segments, contains(-plane.centre) as i32),
-            view: Outline::new(closed(&square), 0),
+            view: Cow::Owned(ViewRoom::boxed(min - pad, max + pad)),
         })
     }
 }
@@ -778,7 +819,7 @@ pub(crate) fn place_on_sphere(
     let Some(room) = Room::on_sphere(&plane, boundary, contains) else {
         return point;
     };
-    let (pole, d) = room.pole();
+    let (pole, d) = room.pole(f64::NEG_INFINITY);
     room.best_bow(pole, d)
         .and_then(|(bow, middle)| room.pin(&plane, bow, middle))
         .map_or(point, |line| Placement::Line(Box::new(line)))
@@ -1344,12 +1385,25 @@ mod tests {
         move |p| map.region_contains(members, p)
     }
 
-    fn room(s: &Screen, map: &Map, members: &[AreaId]) -> Room {
-        Room::new(s, SIZE, &map.region_boundary(members), contains(map, members)).unwrap()
+    fn room(s: &Screen, map: &Map, members: &[AreaId]) -> Room<'static> {
+        let view = ViewRoom::new(s, SIZE).unwrap();
+        let shape = Room::new(s, &view, &map.region_boundary(members), contains(map, members)).shape;
+        Room {
+            shape,
+            view: Cow::Owned(view),
+        }
     }
 
     fn line(s: &Screen, map: &Map, members: &[AreaId]) -> LabelLine {
-        match place_name(s, SIZE, &map.region_boundary(members), contains(map, members), true, 1.0, None) {
+        match place_name(
+            s,
+            &ViewRoom::new(s, SIZE).unwrap(),
+            &map.region_boundary(members),
+            contains(map, members),
+            true,
+            1.0,
+            None,
+        ) {
             Some(Placement::Line(line)) => *line,
             other => panic!("no line: {other:?}"),
         }
@@ -1449,6 +1503,35 @@ mod tests {
             }
         }
         assert!(inside > 100 && outside > 100, "{inside} inside, {outside} outside");
+    }
+
+    //the view's clearance read off its shape is its outline's inside it, and outside no farther, with the same sign: on the globe's disc cut by the screen's edges and on the flat map's band
+    #[test]
+    fn the_view_clearance_matches_its_outline() {
+        let screens = [
+            screen(View::Globe, 0.0, 0.0, 2.0),
+            screen(View::Globe, 30.0, 40.0, 0.7),
+            screen(View::Flat(Projection::Equirectangular), 80.0, 0.0, 1.0),
+            screen(View::Flat(Projection::Mercator), 10.0, 0.0, 1.0),
+        ];
+        for (n, s) in screens.iter().enumerate() {
+            let view = ViewRoom::new(s, SIZE).unwrap();
+            let (mut inside, mut outside) = (0, 0);
+            for i in -10..70 {
+                for j in -10..55 {
+                    let p = s.screen_to_surface(DVec2::new(i as f64 * 6.7 + 0.13, j as f64 * 6.7 + 0.07));
+                    let (shaped, traced) = (view.signed_clearance(p), view.outline.signed_clearance(p));
+                    if traced > 0.0 {
+                        assert!((shaped - traced).abs() < 1e-9, "screen {n} at {p}: {shaped} vs {traced}");
+                        inside += 1;
+                    } else {
+                        assert!(shaped <= 1e-9 && shaped >= traced - 1e-9, "screen {n} at {p}: {shaped} vs {traced}");
+                        outside += 1;
+                    }
+                }
+            }
+            assert!(inside > 100 && outside > 100, "screen {n}: {inside} inside, {outside} outside");
+        }
     }
 
     //a long, thin box takes a level line along its length, inside it and centred, its room about the box's half height where it is widest and gone past its ends
@@ -1566,7 +1649,7 @@ mod tests {
         for (n, shape) in shapes.into_iter().enumerate() {
             let map = map_of(&[shape]);
             let room = room(&s, &map, &[AreaId(0)]);
-            let (pole, clearance) = room.pole();
+            let (pole, clearance) = room.pole(f64::NEG_INFINITY);
             let pruned = room.best_bow(pole, clearance).map(|(bow, _)| bow);
             let (reach, delta) = room.reach(pole, clearance);
             let mut best: Option<(f64, Bow)> = None;
@@ -1647,7 +1730,16 @@ mod tests {
         let members = [AreaId(0)];
         let boundary = map.region_boundary(&members);
         let place = |s: &Screen, previous: Option<Placement>, search: bool| {
-            place_name(s, SIZE, &boundary, contains(&map, &members), false, 1.0, previous.map(|p| (p, search))).expect("the box shows")
+            place_name(
+                s,
+                &ViewRoom::new(s, SIZE).unwrap(),
+                &boundary,
+                contains(&map, &members),
+                false,
+                1.0,
+                previous.map(|p| (p, search)),
+            )
+            .expect("the box shows")
         };
         let anchor = |p: &Placement| match p {
             Placement::Point { anchor, .. } => *anchor,
@@ -1661,7 +1753,7 @@ mod tests {
         let small_place = |s: &Screen, previous: Option<Placement>| {
             place_name(
                 s,
-                SIZE,
+                &ViewRoom::new(s, SIZE).unwrap(),
                 &small_boundary,
                 contains(&small, &members),
                 false,
@@ -1693,7 +1785,16 @@ mod tests {
         let boundary = map.region_boundary(&members);
         let s = screen(View::Flat(Projection::Equirectangular), 0.0, -2.0, 0.6);
         let place = |previous: Option<Placement>, search: bool| {
-            place_name(&s, SIZE, &boundary, contains(&map, &members), false, 1.0, previous.map(|p| (p, search))).expect("the boxes show")
+            place_name(
+                &s,
+                &ViewRoom::new(&s, SIZE).unwrap(),
+                &boundary,
+                contains(&map, &members),
+                false,
+                1.0,
+                previous.map(|p| (p, search)),
+            )
+            .expect("the boxes show")
         };
         let small = Placement::Point {
             anchor: deg(0.0, -18.0),
@@ -1734,7 +1835,7 @@ mod tests {
         let map = map_of(&[boxed(-10.0, 10.0, 40.0, 140.0), boxed(-40.0, 40.0, -80.0, 80.0)]);
         let point = |s: &Screen, a: u32| match place_name(
             s,
-            SIZE,
+            &ViewRoom::new(s, SIZE).unwrap(),
             &map.region_boundary(&[AreaId(a)]),
             contains(&map, &[AreaId(a)]),
             false,

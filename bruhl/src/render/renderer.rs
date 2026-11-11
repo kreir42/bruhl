@@ -518,7 +518,7 @@ impl MapView {
                 self.names_view = Some((self.viewport, size));
             }
             let deadline = self.name_budget.map(|b| Instant::now() + b);
-            self.mode_labels.place_names(&core.map, screen, size, deadline);
+            self.mode_labels.place_names(&core.map, &mut core.glyphs, screen, size, deadline);
         }
         self.sync_labels(core, labels, screen.as_ref(), size, device, queue);
         self.globe.prepare(queue, &cam, mode.background_color);

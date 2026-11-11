@@ -13,6 +13,7 @@ The workspace holds 3 crates:
 ```
 cargo build --release
 cargo run --release -p bruhl_showcase   # the engine demo
+cargo run --release -p bruhl_showcase -- --bench 8   # every showcase uncapped for 8 s, then frame-time statistics
 cargo run --release -p globe_tiler      # the editor
 cargo test
 ```

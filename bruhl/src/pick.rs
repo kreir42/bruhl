@@ -383,6 +383,23 @@ impl Screen {
         bound * 1.01
     }
 
+    //logical pixels per radian of surface that neither of local_scales' two exceeds anywhere in the cap of this centre and angular radius, with a percent to spare: the globe's peak at the point facing the eye; the flat maps' east-west scale grows with the secant of the latitude, so it peaks at the cap's point farthest from the equator (on the Mercator map, which scales north-south alike, no farther than its cut-off), over the equirectangular map's north-south scale
+    pub(crate) fn max_px_per_rad_in_cap(&self, centre: DVec3, radius: f64) -> f64 {
+        let bound = match self.proj {
+            ScreenProjection::Globe { eye_dir, .. } => self.local_px_per_rad(eye_dir),
+            ScreenProjection::Flat {
+                proj, params, px_per_unit, ..
+            } => {
+                let mut lat = (centre.y.clamp(-1.0, 1.0).asin().abs() + radius).min(FRAC_PI_2);
+                if proj == Projection::Mercator {
+                    lat = lat.min((params.mercator_max_lat + SURFACE_STEP_RAD).min(FRAC_PI_2));
+                }
+                px_per_unit * (1.0 / lat.cos()).max(proj.map_y_per_lat(lat, params))
+            }
+        };
+        bound * 1.01
+    }
+
     //logical pixels per radian of surface around the unit point p, north-south and east-west. mirrors local_scales in sprite_screen.wgsl
     pub(crate) fn local_scales(&self, p: DVec3) -> (f64, f64) {
         let e = DVec3::Y.cross(p);
@@ -1179,6 +1196,50 @@ mod tests {
                         "{:?} at ({lat}, {lon}): {north}, {east} over {bound}",
                         viewport.view
                     );
+                }
+            }
+        }
+    }
+
+    //no point of the drawn map in a cap, on the globe or either flat map zoomed in or out, has a larger local scale than the cap's bound
+    #[test]
+    fn local_scales_stay_under_the_cap_bound() {
+        let rect = rect_400();
+        let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
+        let mut viewports = vec![Viewport::globe(Camera::default())];
+        for distance in [crate::MIN_DISTANCE, 1.6, crate::MAX_DISTANCE] {
+            viewports.push(Viewport::globe(Camera {
+                distance,
+                pitch: 0.7,
+                ..Camera::default()
+            }));
+        }
+        for proj in [Projection::Equirectangular, Projection::Mercator] {
+            for height in [0.05, 1.0, 6.0] {
+                viewports.push(flat(40.0, 10.0, height, proj));
+            }
+        }
+        let radius = 0.2;
+        for viewport in &viewports {
+            let s = screen(viewport);
+            for clat in (-80..=80).step_by(20) {
+                for clon in (-180..180).step_by(30) {
+                    let centre = deg(clat as f64, clon as f64);
+                    let bound = s.max_px_per_rad_in_cap(centre, radius);
+                    for lat in (-89..=89).step_by(2) {
+                        for lon in (-180..180).step_by(3) {
+                            let p = deg(lat as f64, lon as f64);
+                            if spherical_distance(p, centre) > radius || s.project_on_map(p).is_none() {
+                                continue;
+                            }
+                            let (north, east) = s.local_scales(p);
+                            assert!(
+                                north.max(east) <= bound,
+                                "{:?} at ({lat}, {lon}) in the cap at ({clat}, {clon}): {north}, {east} over {bound}",
+                                viewport.view
+                            );
+                        }
+                    }
                 }
             }
         }

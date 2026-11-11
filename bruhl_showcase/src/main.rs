@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     f64::consts::FRAC_PI_2,
     sync::Arc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const PANEL_COUNT: usize = 3;
@@ -138,6 +138,8 @@ const WARPED_ZOOM_PERIOD: f64 = 20.0;
 const WARPED_TURN_RATE: f64 = 0.1; //radians of longitude per second: a turn a minute, so the antimeridian and every limb pass by
 const WARPED_CITIES: usize = 30; //in each hemisphere, the south's mirroring the north's
 const WARPED_UNITS: usize = 12; //likewise
+const FRAME_PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 120); //the frame-rate cap: the surface presents without vsync, so a 60 Hz display doesn't hold the showcases to 60
+const BENCH_WARMUP: f64 = 1.0; //seconds each showcase runs under --bench before its frames count
 const PAINTED_NAME: [f32; 4] = [0.14, 0.09, 0.06, 0.85]; //ink on the map
 const PAINTED_HALO: [f32; 4] = [1.0, 0.97, 0.88, 0.55];
 const CITY_EM_RAD: f64 = 0.02;
@@ -1436,6 +1438,69 @@ struct ShowcaseApp {
     curved: CurvedNames,         //showcase 11; its marker and label sets follow the labels showcase's
     warped: WarpedDemo,          //showcase 12; its marker and label sets follow the curved names showcase's
     fps: Fps,
+    next_frame: Instant, //when the capped frame loop paints next
+    bench: Option<Bench>,
+}
+
+//`--bench [seconds] [showcase]`: runs every showcase (or just the one numbered, from 1) uncapped for that long each (5 s by default), prints its frame-time statistics, then quits
+struct Bench {
+    seconds: f64,
+    only: Option<usize>, //0-based
+    started: Instant,    //when the current showcase came up
+    frames: Vec<f32>,    //seconds between frames, past the warm-up
+    cpu: Vec<f32>,       //eframe's CPU time per frame: the app's ui and the paint, without the wait for the surface
+}
+
+impl Bench {
+    fn from_args() -> Option<Self> {
+        let mut args = std::env::args().skip(1);
+        (args.next()? == "--bench").then(|| Bench {
+            seconds: args.next().and_then(|s| s.parse().ok()).unwrap_or(5.0),
+            only: args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|n| n.clamp(1, SHOWCASE_NAMES.len()) - 1),
+            started: Instant::now(),
+            frames: Vec::new(),
+            cpu: Vec::new(),
+        })
+    }
+
+    //records one frame of the showcase on screen; true once its time is up, after printing its row
+    fn tick(&mut self, showcase: usize, dt: f32, cpu: Option<f32>) -> bool {
+        let elapsed = self.started.elapsed().as_secs_f64();
+        if elapsed >= BENCH_WARMUP {
+            self.frames.push(dt);
+            self.cpu.extend(cpu);
+        }
+        if elapsed < BENCH_WARMUP + self.seconds {
+            return false;
+        }
+        if showcase == self.only.unwrap_or(0) {
+            println!(
+                "{:<18} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8}",
+                "showcase", "fps", "mean ms", "p50 ms", "p99 ms", "max ms", "cpu ms"
+            );
+        }
+        self.frames.sort_by(f32::total_cmp);
+        let ms = |q: f64| self.frames.get(((self.frames.len() - 1) as f64 * q) as usize).map_or(0.0, |t| t * 1e3);
+        let mean = self.frames.iter().sum::<f32>() / self.frames.len().max(1) as f32;
+        let cpu = self.cpu.iter().sum::<f32>() / self.cpu.len().max(1) as f32;
+        println!(
+            "{:<18} {:>7.0} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}",
+            SHOWCASE_NAMES[showcase],
+            1.0 / mean,
+            mean * 1e3,
+            ms(0.5),
+            ms(0.99),
+            ms(1.0),
+            cpu * 1e3
+        );
+        self.frames.clear();
+        self.cpu.clear();
+        self.started = Instant::now();
+        true
+    }
 }
 
 //the top-left frame-rate readout: the mean over the recent frames, over a graph of each one's time
@@ -1459,7 +1524,8 @@ impl Fps {
         }
     }
 
-    fn tick(&mut self) {
+    //records a frame, returning the seconds since the last
+    fn tick(&mut self) -> f32 {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
@@ -1468,6 +1534,7 @@ impl Fps {
         while self.frame_times.len() > Self::FRAMES && self.window - self.frame_times[0] as f64 >= Self::AVERAGE_SECS {
             self.window -= self.frame_times.pop_front().unwrap() as f64;
         }
+        dt
     }
 
     fn draw(&self, painter: &egui::Painter, corner: egui::Pos2) {
@@ -1491,9 +1558,10 @@ impl Fps {
             egui::Color32::from_white_alpha(220),
         );
         let graph = egui::Rect::from_min_max(rect.min + egui::vec2(4.0, 18.0), rect.max - egui::vec2(4.0, 4.0));
-        //guides at 60 and 30 FPS
+        //guides at 120, 60 and 30 FPS
         for (ms, color) in [
-            (1e3 / 60.0, egui::Color32::from_rgb(60, 140, 60)),
+            (1e3 / 120.0, egui::Color32::from_rgb(60, 140, 60)),
+            (1e3 / 60.0, egui::Color32::from_rgb(110, 140, 50)),
             (1e3 / 30.0, egui::Color32::from_rgb(150, 120, 40)),
         ] {
             let y = graph.max.y - graph.height() * ms / Self::GRAPH_MAX_MS;
@@ -1521,6 +1589,7 @@ impl Fps {
 impl ShowcaseApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let wgpu = cc.wgpu_render_state.clone().expect("eframe was started without the wgpu backend");
+        let bench = Bench::from_args();
         let poly_map = build_polyarea_map();
         let province_map = build_province_map();
         let mut rng = Rng::from_time();
@@ -1575,7 +1644,7 @@ impl ShowcaseApp {
         }
         Self {
             render_state: wgpu,
-            current: 0,
+            current: bench.as_ref().and_then(|b| b.only).unwrap_or(0),
             start: Instant::now(),
             last_recolor: Instant::now(),
             rng,
@@ -1595,6 +1664,8 @@ impl ShowcaseApp {
             curved,
             warped,
             fps: Fps::new(),
+            next_frame: Instant::now(),
+            bench,
         }
     }
 
@@ -1660,9 +1731,26 @@ impl ShowcaseApp {
 }
 
 impl eframe::App for ShowcaseApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui.ctx().request_repaint(); //keep animating / ticking the timers
-        self.fps.tick();
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        //keep animating / ticking the timers: as fast as possible under --bench, else at the cap, each deadline a period after the last so wake-up latency doesn't drift the rate
+        let now = Instant::now();
+        if self.bench.is_some() {
+            ui.ctx().request_repaint();
+        } else {
+            self.next_frame = (self.next_frame + FRAME_PERIOD).max(now);
+            ui.ctx().request_repaint_after(self.next_frame - now);
+        }
+        let dt = self.fps.tick();
+        if let Some(bench) = &mut self.bench
+            && bench.tick(self.current, dt, frame.info().cpu_usage)
+        {
+            if bench.only.is_none() && self.current + 1 < SHOWCASE_NAMES.len() {
+                self.current += 1;
+                self.start = Instant::now(); //each showcase's animation runs from its start, so runs compare
+            } else {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
 
         //bottom control panel
         self.show_controls(ui);
@@ -1932,6 +2020,10 @@ fn main() -> Result<(), eframe::Error> {
             .with_inner_size([1600.0, 700.0])
             .with_title("Bruhl Showcase"),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: egui_wgpu::WgpuConfiguration {
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native("Bruhl Showcase", native_options, Box::new(|cc| Ok(Box::new(ShowcaseApp::new(cc)))))
