@@ -31,6 +31,9 @@ const MAX_GLYPH_TURN: f64 = 0.4; //radians a path label's glyph may turn from th
 const PATH_SHIFTS: usize = 12; //places a path label tries either side of its own, half an em apart, when its own bends too sharply
 const LAY_TRIES: usize = 4; //times a curved or path label's text is moved back (or a curved one's shrunk) to end within its line, each by what it last ran short
 const LAY_MARGIN_PX: f64 = 0.01; //added to each such move, as the chords' cut across the bends changes a little with where the text lies
+const REVEAL_MARGIN_PX: f64 = 3.0; //a label hidden last frame shows again only once its boxes clear the ones placed before it by this much
+const REVEAL_SIZE: f32 = 1.1; //and only once a fitted or curved label is this many times its least size
+const SEARCH_EVERY: u64 = 4; //a placed name looks for a better place afresh once every this many moves of the view, the names taking turns, and otherwise only keeps its own place fitted to the view
 
 //how a label's glyphs are placed: around its anchor on screen, or along its label line or its path, laid on screen by the placement every frame
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -426,6 +429,7 @@ struct LineGlyph {
 //where a label would draw in this view, or None where it is hidden: behind the globe or off the map, transparent, fitted outside its size bounds, wholly off screen, or along a path too short on screen for it. a point label is one box, a curved or path label one per glyph. max_fit_px_per_rad is the screen's, which hides a fitted label too small at any scale on it before it is projected
 fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &LabelGlyphs, slot: &Slot, size: DVec2) -> Option<Footprint> {
     let style = &s.label.style;
+    let reveal = if slot.visible { 1.0 } else { REVEAL_SIZE };
     if style.color[3] <= 0.0 && style.halo.is_none_or(|h| h.color[3] <= 0.0) {
         return None;
     }
@@ -438,7 +442,7 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
         gaps: slot.gaps,
     };
     match slot.kind {
-        Kind::Point => label_rect(screen, max_fit_px_per_rad, s.label, s.sizing, slot.box_em, size).map(|r| Footprint {
+        Kind::Point => label_rect(screen, max_fit_px_per_rad, s.label, s.sizing, slot.box_em, size, reveal).map(|r| Footprint {
             boxes: vec![r],
             glyphs: Vec::new(),
         }),
@@ -448,7 +452,7 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
                 min_px,
                 max_px,
                 hide_above,
-            } => curved_boxes(screen, line, (*min_px, *max_px, *hide_above), s.label, &text, size),
+            } => curved_boxes(screen, line, (*min_px * reveal, *max_px, *hide_above), s.label, &text, size),
             _ => None,
         },
         Kind::Path => {
@@ -458,10 +462,10 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
     }
 }
 
-//a point label's rect, as footprint
-fn label_rect(screen: &Screen, max_fit_px_per_rad: f64, label: &Label, sizing: &Sizing, box_em: Vec2, size: DVec2) -> Option<[f64; 4]> {
+//a point label's rect, as footprint, a fitted one hidden below reveal times its least size
+fn label_rect(screen: &Screen, max_fit_px_per_rad: f64, label: &Label, sizing: &Sizing, box_em: Vec2, size: DVec2, reveal: f32) -> Option<[f64; 4]> {
     let style = &label.style;
-    let fit = fitting(sizing);
+    let fit = fitting(sizing).map(|(clearance, min_px, max_px, hide_above)| (clearance, (min_px * reveal).min(max_px), max_px, hide_above));
     if let Some((clearance, min_px, ..)) = fit
         && fit_em_rad(clearance, box_em) * max_fit_px_per_rad < min_px as f64
     {
@@ -936,9 +940,12 @@ impl Grid {
         })
     }
 
-    //place every one of rects unless one overlaps a rect already placed
-    fn try_place(&mut self, rects: &[[f64; 4]]) -> bool {
-        if rects.iter().any(|&r| self.overlaps(r)) {
+    //place every one of rects unless one, grown by margin, overlaps a rect already placed
+    fn try_place(&mut self, rects: &[[f64; 4]], margin: f64) -> bool {
+        if rects
+            .iter()
+            .any(|&r| self.overlaps([r[0] - margin, r[1] - margin, r[2] + margin, r[3] + margin]))
+        {
             return false;
         }
         for &r in rects {
@@ -966,15 +973,16 @@ pub(crate) fn place(layers: &mut [(&mut LabelGlyphs, &Labels)], screen: &Screen,
             }
             let Some(s) = labels.slot(slot.id) else { continue };
             if let Some(footprint) = footprint(screen, max_fit_px_per_rad, &s, layer, slot, size) {
-                candidates.push(((Reverse(s.label.priority), Reverse(l), s.seq), l, i, footprint));
+                let margin = if slot.visible { 0.0 } else { REVEAL_MARGIN_PX };
+                candidates.push(((Reverse(s.label.priority), Reverse(l), s.seq), l, i, footprint, margin));
             }
         }
     }
     candidates.sort_unstable_by_key(|c| c.0);
     let mut shown: Vec<Vec<bool>> = layers.iter().map(|(layer, _)| vec![false; layer.slots.len()]).collect();
     let mut grid = Grid::new(size);
-    for (_, l, i, footprint) in candidates {
-        if grid.try_place(&footprint.boxes) {
+    for (_, l, i, footprint, margin) in candidates {
+        if grid.try_place(&footprint.boxes, margin) {
             shown[l][i] = true;
             if !footprint.glyphs.is_empty() {
                 layers[l].0.set_line_glyphs(i, &footprint.glyphs);
@@ -999,6 +1007,16 @@ pub(crate) enum GroupChanges {
 pub(crate) enum Named {
     Area(u32),
     Group(u32),
+}
+
+impl Named {
+    //which of the view's moves this name looks for a better place at, out of SEARCH_EVERY: spread over the names so each move searches about as many
+    fn turn(self) -> u64 {
+        match self {
+            Named::Area(a) => a as u64,
+            Named::Group(g) => g as u64 * 7 + 3,
+        }
+    }
 }
 
 //one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary and a cap (centre, angular radius) holding them, its label in the store while it shows somewhere, and the view generation it was last placed at
@@ -1148,6 +1166,14 @@ impl ModeLabels {
             let Some(name) = self.names.get_mut(&key) else { continue };
             let members = &name.members;
             let style = &name.label.style;
+            let previous = name.id.and_then(|id| self.store.slot(id)).and_then(|s| match s.sizing {
+                Sizing::Fit { clearance, .. } if !style.curved => Some(Placement::Point {
+                    anchor: s.label.anchor,
+                    clearance: *clearance,
+                }),
+                Sizing::Curve { line, .. } if style.curved => Some(Placement::Line(Box::new(LabelLine::clone(line)))),
+                _ => None,
+            });
             let placement = may_show(screen, name.cap, style.min_px)
                 .then(|| {
                     place_name(
@@ -1157,6 +1183,7 @@ impl ModeLabels {
                         |p| map.region_contains(members, p),
                         style.curved,
                         style.min_px,
+                        previous.map(|p| (p, (generation + key.turn()).is_multiple_of(SEARCH_EVERY))),
                     )
                 })
                 .flatten();
@@ -1395,7 +1422,7 @@ mod tests {
         let (north, east) = s.local_scales(deg(0.0, 0.0));
         let em = fit_em_rad(0.1, layout.size) * north.min(east);
         let label = Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, 0.0, [1.0; 4]));
-        let width = |sizing: Sizing| label_rect(&s, s.max_fit_px_per_rad(), &label, &sizing, layout.size, SIZE).map(|r| r[2] - r[0]);
+        let width = |sizing: Sizing| label_rect(&s, s.max_fit_px_per_rad(), &label, &sizing, layout.size, SIZE, 1.0).map(|r| r[2] - r[0]);
         assert!((width(fit(1.0, 1e3, false)).unwrap() - em * layout.size.x as f64).abs() < 1e-6);
         assert!((width(fit(1.0, em as f32 / 2.0, false)).unwrap() - em * layout.size.x as f64 / 2.0).abs() < 1e-3);
         assert_eq!(width(fit(1.0, em as f32 / 2.0, true)), None);
@@ -1417,10 +1444,21 @@ mod tests {
             max_px: 20.0,
             hide_above: false,
         };
-        let rect = |x: f64, sizing: &Sizing| label_rect(&s, s.max_fit_px_per_rad(), &label(x), sizing, layout.size, SIZE);
+        let rect = |x: f64, sizing: &Sizing| label_rect(&s, s.max_fit_px_per_rad(), &label(x), sizing, layout.size, SIZE, 1.0);
         assert!(rect(100.0, &fit).is_some());
         assert!(rect(20.0, &fit).is_none(), "cut by the edge");
         assert!(rect(20.0, &Sizing::Px).is_some());
+    }
+
+    //a label hidden the frame before must clear the rects placed before it by its margin to show, one shown only not overlap them
+    #[test]
+    fn a_hidden_label_shows_again_only_clear_of_its_neighbours() {
+        let mut grid = Grid::new(SIZE);
+        assert!(grid.try_place(&[[10.0, 10.0, 50.0, 20.0]], 0.0));
+        let near = [[52.0, 10.0, 90.0, 20.0]];
+        assert!(!grid.try_place(&near, REVEAL_MARGIN_PX), "2 px off, hidden before");
+        assert!(grid.try_place(&near, 0.0), "2 px off, shown before");
+        assert!(grid.try_place(&[[10.0, 24.0, 50.0, 34.0]], REVEAL_MARGIN_PX), "4 px off, hidden before");
     }
 
     //two disjoint quads, the second larger, with no area around them
@@ -1904,5 +1942,268 @@ mod tests {
         let upright = at.iter().all(|(c, _)| (c.x - at[0].0.x).abs() < 1.0);
         assert!(level || upright, "on one leg: {at:?}");
         assert!(!glyphs[0].visible(jagged), "no stretch of the zigzag is straight enough");
+    }
+
+    //a deterministic hash of i into [0, 1)
+    fn probe_hash(i: u64) -> f64 {
+        let mut x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+        x ^= x >> 31;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 29;
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn probe_text(seed: u64, syllables: usize) -> String {
+        const SYLLABLES: [&str; 16] = [
+            "ka", "lor", "mi", "dan", "ve", "tor", "sa", "ril", "bo", "nen", "qu", "ash", "el", "gra", "phi", "ust",
+        ];
+        let mut s: String = (0..syllables)
+            .map(|k| SYLLABLES[(probe_hash(seed * 7 + k as u64) * 16.0) as usize])
+            .collect();
+        s[..1].make_ascii_uppercase();
+        s
+    }
+
+    //a grid of rows × cols provinces of step degrees from (lat0, lon0), their inner corners jittered, and each province's country: blocks of 3 × 3
+    fn probe_provinces(rows: u32, cols: u32, step: f64, lat0: f64, lon0: f64) -> (Map, Vec<u32>) {
+        let vertex_at = |r: u32, c: u32| VertexId(r * (cols + 1) + c);
+        let eastward = |r: u32, c: u32| EdgeId(r * cols + c);
+        let northward = |r: u32, c: u32| EdgeId((rows + 1) * cols + r * (cols + 1) + c);
+        let mut b = MapBuilder::default();
+        for r in 0..=rows {
+            for c in 0..=cols {
+                let inner = r > 0 && r < rows && c > 0 && c < cols;
+                let i = (r * (cols + 1) + c) as u64;
+                let j = |k: u64| if inner { (probe_hash(i * 2 + k) - 0.5) * step * 0.6 } else { 0.0 };
+                b.vertices.push(Vertex {
+                    pos: deg(lat0 + r as f64 * step + j(0), lon0 + c as f64 * step + j(1)),
+                    tag: i,
+                });
+            }
+        }
+        for r in 0..=rows {
+            for c in 0..cols {
+                b.edges.push(Edge {
+                    v0: vertex_at(r, c),
+                    v1: vertex_at(r, c + 1),
+                    tag: b.edges.len() as u64,
+                });
+            }
+        }
+        for r in 0..rows {
+            for c in 0..=cols {
+                b.edges.push(Edge {
+                    v0: vertex_at(r, c),
+                    v1: vertex_at(r + 1, c),
+                    tag: b.edges.len() as u64,
+                });
+            }
+        }
+        let mut groups = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                b.areas.push(Area {
+                    cycles: vec![vec![
+                        (eastward(r, c), false),
+                        (northward(r, c + 1), false),
+                        (eastward(r + 1, c), true),
+                        (northward(r, c), true),
+                    ]],
+                    tag: b.areas.len() as u64,
+                });
+                groups.push((r / 3) * cols.div_ceil(3) + c / 3);
+            }
+        }
+        (b.build(), groups)
+    }
+
+    //one name as a frame of the probe saw it: its glyphs' anchors and its em size, logical pixels
+    #[derive(Clone)]
+    struct ProbeSeen {
+        anchors: Vec<DVec3>,
+        em: f64,
+    }
+
+    //where a seen name draws in this view: the middle of its glyphs' anchors and, when it has several glyphs on a line, the direction from its first to its last (folded to point right)
+    fn probe_pose(s: &Screen, seen: &ProbeSeen, curved: bool) -> Option<(DVec2, Option<DVec2>)> {
+        let at: Vec<DVec2> = seen.anchors.iter().map(|&p| s.project_on_map(p)).collect::<Option<_>>()?;
+        let centre = at.iter().sum::<DVec2>() / at.len() as f64;
+        let dir = (curved && at.len() > 1).then(|| {
+            let d = (at[at.len() - 1] - at[0]).normalize_or_zero();
+            if d.x < 0.0 { -d } else { d }
+        });
+        Some((centre, dir))
+    }
+
+    #[derive(Default)]
+    struct ProbeStats {
+        shown: usize,
+        jumps: usize,
+        turns: usize,
+        resizes: usize,
+        blinks: usize,
+        curved_jumps: usize,
+        curved_resizes: usize,
+        time: Vec<f64>,
+    }
+
+    //run the view's whole name pipeline (place_names, then the glyphs' placement) through a sequence of viewports, as a view does when its camera moves every frame, and count how names jump between frames: a move over 4 px on screen against the map (more toward the view's edges under a zoom), a turn over 5°, a size change over 5% beyond the zoom's own, and a blink (shown, hidden and shown again, or the reverse, within 8 frames, a label under a quarter opaque counting as hidden)
+    fn probe_run(map: &Map, mode: &MapMode, groups: &[u32], size: DVec2, frames: &[Viewport]) -> ProbeStats {
+        let (mut atlas, _) = atlas_with_font();
+        let mut mirror = ModeLabels::default();
+        mirror.sync(map, mode, None, groups, GroupChanges::All);
+        let mut glyphs = LabelGlyphs::default();
+        let mut stats = ProbeStats::default();
+        let mut previous: HashMap<Named, ProbeSeen> = HashMap::new();
+        let mut history: HashMap<Named, Vec<bool>> = HashMap::new();
+        let rect = Rect {
+            min: glam::Vec2::ZERO,
+            size: size.as_vec2(),
+        };
+        let mut last_scale: Option<f64> = None;
+        for viewport in frames {
+            let s = Screen::new(rect.size * 0.5, rect, viewport).unwrap();
+            let started = Instant::now();
+            mirror.view_moved();
+            mirror.place_names(map, &s, size, None);
+            glyphs.sync(&mirror.store, &mut atlas);
+            place(&mut [(&mut glyphs, &mirror.store)], &s, size);
+            stats.time.push(started.elapsed().as_secs_f64() * 1e3);
+            let scale = s.max_fit_px_per_rad();
+            let zoom = last_scale.map_or(1.0, |l| scale / l);
+            last_scale = Some(scale);
+            let mut now: HashMap<Named, ProbeSeen> = HashMap::new();
+            for (&key, name) in &mirror.names {
+                //shown, and at least a quarter as opaque as its style, so a label fading in or out where it shows or hides counts as hidden there
+                let seen = name
+                    .id
+                    .and_then(|id| glyphs.index.get(id))
+                    .map(|&i| glyphs.slots[i as usize])
+                    .filter(|slot| {
+                        let opacity = glyphs.instances[slot.start as usize].color[3] / name.label.style.color[3];
+                        slot.visible && slot.len > 0 && opacity >= 0.25
+                    });
+                history.entry(key).or_default().push(seen.is_some());
+                let Some(slot) = seen else { continue };
+                let insts = &glyphs.instances[slot.start as usize..(slot.start + slot.len) as usize];
+                let anchors: Vec<DVec3> = insts.iter().map(|g| glam::Vec3::from(g.anchor).as_dvec3()).collect();
+                let em = match slot.kind {
+                    Kind::Point => {
+                        let (n, e) = s.local_scales(anchors[0]);
+                        (insts[0].size as f64 * n.min(e)).clamp(insts[0].clamp_px[0] as f64, insts[0].clamp_px[1] as f64)
+                    }
+                    _ => insts.iter().map(|g| g.size as f64).sum::<f64>() / insts.len() as f64,
+                };
+                now.insert(key, ProbeSeen { anchors, em });
+            }
+            for (key, seen) in &now {
+                stats.shown += 1;
+                let curved = matches!(key, Named::Group(_));
+                let Some(before) = previous.get(key) else { continue };
+                let (Some((c1, d1)), Some((c0, d0))) = (probe_pose(&s, seen, curved), probe_pose(&s, before, curved)) else {
+                    continue;
+                };
+                //a name kept clear of the view's edges moves with them, which a zoom sweeps over the map at its distance from the middle times the zoom's rate
+                if (c1 - c0).length() > 4.0 + 2.0 * (c0 - size * 0.5).length() * (zoom - 1.0).abs() {
+                    stats.jumps += 1;
+                    stats.curved_jumps += curved as usize;
+                }
+                if let (Some(d0), Some(d1)) = (d0, d1)
+                    && d0.angle_to(d1).abs().to_degrees() > 5.0
+                {
+                    stats.turns += 1;
+                }
+                if ((seen.em / before.em) / zoom).ln().abs() > 0.05f64.ln_1p() && (seen.em - before.em).abs() > 0.5 {
+                    stats.resizes += 1;
+                    stats.curved_resizes += curved as usize;
+                }
+            }
+            previous = now;
+        }
+        for h in history.values() {
+            let changes: Vec<usize> = (1..h.len()).filter(|&i| h[i] != h[i - 1]).collect();
+            stats.blinks += changes.windows(2).filter(|w| w[1] - w[0] <= 8).count();
+        }
+        stats
+    }
+
+    //how much the mode's names jump about as the camera pans, zooms and wobbles by under a pixel, on the globe and the flat map, and how long their placement takes a frame. run with --release --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn probe_placement_jitter() {
+        let (_, font) = atlas_with_font();
+        let (map, groups) = probe_provinces(7, 10, 10.0, -35.0, -50.0);
+        let mut mode = MapMode::new();
+        let province = AreaLabelStyle::new(font, [1.0; 4], 9.0, 13.0).with_halo([0.0, 0.0, 0.0, 0.5], 1.5);
+        let country = AreaLabelStyle::new(font, [1.0; 4], 12.0, 44.0)
+            .with_halo([0.0, 0.0, 0.0, 0.7], 2.0)
+            .with_priority(200)
+            .curved();
+        for a in 0..map.areas().len() as u32 {
+            mode.set_area_label(AreaId(a), Some(AreaLabel::new(probe_text(a as u64, 2 + a as usize % 2), province)));
+        }
+        for g in 0..=*groups.iter().max().unwrap() {
+            mode.set_group_label(g, Some(AreaLabel::new(probe_text(1000 + g as u64, 3), country)));
+        }
+        let size = DVec2::new(800.0, 600.0);
+        let at = |view: crate::View, lat: f64, lon: f64, span: f64| {
+            let mut v = Viewport { view, ..Viewport::default() };
+            v.set_anchor(lat.to_radians(), lon.to_radians(), span);
+            v.clamp(size.x / size.y);
+            v
+        };
+        let frames = 300;
+        let mut total = ProbeStats::default();
+        println!(
+            "{:<14} {:>6} {:>12} {:>6} {:>12} {:>6} {:>8} {:>8}",
+            "sweep", "shown", "jumps (crv)", "turns", "resizes (crv)", "blinks", "ms/frame", "max ms"
+        );
+        for (view, view_name) in [(crate::View::Globe, "globe"), (crate::View::Flat(Projection::Equirectangular), "flat")] {
+            let sweeps: [(&str, Vec<Viewport>); 3] = [
+                ("pan", (0..frames).map(|i| at(view, 5.0, -12.0 + 0.08 * i as f64, 1.0)).collect()),
+                ("zoom", (0..frames).map(|i| at(view, 5.0, 8.0, 2.2 * 0.99f64.powi(i))).collect()),
+                (
+                    "wobble",
+                    (0..frames)
+                        .map(|i| at(view, 5.0, -4.0 + 0.01 * i as f64 + if i % 2 == 0 { 0.0 } else { 0.08 }, 0.8))
+                        .collect(),
+                ),
+            ];
+            for (sweep, viewports) in sweeps {
+                let st = probe_run(&map, &mode, &groups, size, &viewports);
+                let mean = st.time.iter().sum::<f64>() / st.time.len() as f64;
+                let max = st.time.iter().copied().fold(0.0, f64::max);
+                println!(
+                    "{:<14} {:>6} {:>12} {:>6} {:>12} {:>6} {:>8.2} {:>8.2}",
+                    format!("{view_name} {sweep}"),
+                    st.shown,
+                    format!("{} ({})", st.jumps, st.curved_jumps),
+                    st.turns,
+                    format!("{} ({})", st.resizes, st.curved_resizes),
+                    st.blinks,
+                    mean,
+                    max
+                );
+                total.shown += st.shown;
+                total.jumps += st.jumps;
+                total.turns += st.turns;
+                total.resizes += st.resizes;
+                total.blinks += st.blinks;
+                total.curved_jumps += st.curved_jumps;
+                total.curved_resizes += st.curved_resizes;
+                total.time.extend(st.time);
+            }
+        }
+        let mean = total.time.iter().sum::<f64>() / total.time.len() as f64;
+        println!(
+            "{:<14} {:>6} {:>12} {:>6} {:>12} {:>6} {:>8.2}",
+            "total",
+            total.shown,
+            format!("{} ({})", total.jumps, total.curved_jumps),
+            total.turns,
+            format!("{} ({})", total.resizes, total.curved_resizes),
+            total.blinks,
+            mean
+        );
     }
 }

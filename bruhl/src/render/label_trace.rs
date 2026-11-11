@@ -23,6 +23,7 @@ const HORIZONTAL_BIAS: f64 = 0.2; //a steep curve must fit text this much larger
 const NOMINAL_BOX: DVec2 = DVec2::new(5.0, 1.2); //the text box, em, candidate axes are compared by
 const NOMINAL_GAPS: usize = 7;
 const BAND: f64 = 0.9; //the share of the clearance on each side of the curve the text may fill
+const FIT_BLEND: f64 = 0.93; //a text's size and place along its line blend every stretch holding text at least this share of the largest, weighted by how far past it they are
 pub(crate) const BASE_TRACKING: f64 = 0.1; //em of extra letter spacing every curved label gets
 pub(crate) const MAX_TRACKING: f64 = 1.5; //em; a short name in a long shape spreads its letters no farther apart than this, and centres instead
 const POLE_PRECISION_PX: f64 = 0.5; //the pole search stops once no cell can beat the best clearance found by more than this
@@ -33,6 +34,9 @@ const DISC_PIECES: usize = 128; //sides of the polygon the globe's disc is trace
 const HIDDEN_RADIUS: f64 = 1.25; //the boundary behind the globe is routed round the disc at this many times its radius
 const MAX_HIDDEN_STEP: f64 = FRAC_PI_8; //radians of boundary behind the globe per piece of its route round the disc
 const MAX_HIDDEN_TURN: f64 = FRAC_PI_4; //radians that route turns per piece
+const KEEP: f64 = 1.25; //a name keeps its place until a fresh one would fit a nominal name this many times larger
+const CLIMB_PX: f64 = 0.25; //a kept point climbs the room's clearance in steps down to this
+const CLIMB_TRIES: usize = 256; //and tries at most this many steps
 
 //where an area's or a group's name goes in a view, found on screen and pinned to the sphere so it stays on the map as the view moves: at a point, sized by a clearance (radians, as Sizing::Fit takes it), or along a line
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +70,7 @@ pub(crate) fn may_show(screen: &Screen, (centre, radius): (DVec3, f64), min_px: 
     }
 }
 
-//where a name goes on screen in this view: the shape (the boundary's left side, its arcs directed so) as it draws within the view, size logical pixels. its room is found where both the shape and the view hold: the pole of that room (the point farthest inside it, by polylabel's search), and, for a curved name, a circular arc through it along the room's long axis: for each of DIRECTIONS axes through the pole, the room's middle is marched out along cross-sections both ways (each following the stretch that overlaps the last, until the room ends, narrows to a neck or turns away from the axis), a parabola is fitted through the middles weighted by width, and the arc through three of its points is bent to it, held to MAX_BEND; the axis whose arc fits a nominal name largest wins, a steep one only by HORIZONTAL_BIAS, ties to the first axis. the arcs are profiled for clearance longest first, and only while one could still win. contains says whether a point of the sphere is in the shape. None where the room is too small for min_px
+//where a name goes on screen in this view, given where it went before (see fresh_place): the previous placement is measured in the room as it is now, a point first moved uphill in it (Room::climb) so it keeps clear of a view edge closing in, and kept unless it no longer fits a name of min_px or the fresh placement fits a nominal name KEEP times larger, so a name stays put while the camera moves instead of jumping between near-equal places. previous holds the name's placement before and whether to search as well: without, a previous placement that still fits is kept without the fresh one being looked for. contains says whether a point of the sphere is in the shape
 pub(crate) fn place_name(
     screen: &Screen,
     size: DVec2,
@@ -74,11 +78,27 @@ pub(crate) fn place_name(
     contains: impl Fn(DVec3) -> bool,
     curved: bool,
     min_px: f32,
+    previous: Option<(Placement, bool)>,
 ) -> Option<Placement> {
     let room = Room::new(screen, size, boundary, contains)?;
     if room.is_empty() {
         return None;
     }
+    let search = previous.as_ref().is_none_or(|&(_, search)| search);
+    let kept = previous.and_then(|(p, _)| room.remeasure(screen, p, min_px));
+    if !search && let Some((kept, _)) = kept {
+        return Some(kept);
+    }
+    let fresh = fresh_place(&room, screen, curved, min_px);
+    match (kept, fresh) {
+        (Some((kept, em)), Some(fresh)) if em * KEEP >= nominal_em(screen, &fresh).unwrap_or(0.0) => Some(kept),
+        (Some((kept, _)), None) => Some(kept),
+        (_, fresh) => fresh,
+    }
+}
+
+//where a name goes on screen in this view, found afresh: the shape (the boundary's left side, its arcs directed so) as it draws within the view, size logical pixels. its room is found where both the shape and the view hold: the pole of that room (the point farthest inside it, by polylabel's search), and, for a curved name, a circular arc through it along the room's long axis: for each of DIRECTIONS axes through the pole, the room's middle is marched out along cross-sections both ways (each following the stretch that overlaps the last, until the room ends, narrows to a neck or turns away from the axis), a parabola is fitted through the middles weighted by width, and the arc through three of its points is bent to it, held to MAX_BEND; the axis whose arc fits a nominal name largest wins, a steep one only by HORIZONTAL_BIAS, ties to the first axis. the arcs are profiled for clearance longest first, and only while one could still win. None where the room is too small for min_px
+fn fresh_place(room: &Room, screen: &Screen, curved: bool, min_px: f32) -> Option<Placement> {
     let (pole, clearance) = room.pole();
     if 2.0 * clearance < (min_px as f64).max(1.0) {
         return None;
@@ -92,6 +112,36 @@ pub(crate) fn place_name(
         anchor,
         clearance: clearance / north.min(east).max(1e-9),
     })
+}
+
+//the em size, logical pixels, of a nominal name (NOMINAL_BOX, NOMINAL_GAPS) the placement fits on screen: a point's in the circle of its clearance, a line's fitted to its room along it (fit_profile); None where it fits none
+fn nominal_em(screen: &Screen, placement: &Placement) -> Option<f64> {
+    match placement {
+        Placement::Point { anchor, clearance } => {
+            let (north, east) = screen.local_scales(*anchor);
+            Some(2.0 * clearance * north.min(east) / NOMINAL_BOX.length())
+        }
+        Placement::Line(line) => {
+            let (mut at, mut room) = ([0.0; CURVE_SAMPLES], [0.0; CURVE_SAMPLES]);
+            let mut last = screen.surface_near(line.points[0], None);
+            let mut length = 0.0;
+            for (j, &p) in line.points.iter().enumerate() {
+                let q = screen.surface_near(p, Some(last));
+                length += (q - last).length();
+                last = q;
+                if j % 2 == 0 {
+                    let i = j / 2;
+                    at[i] = length;
+                    room[i] = if screen.project_on_map(p).is_some() {
+                        line.clearance[i] * screen.step_px(p, line.across[i])
+                    } else {
+                        -1.0
+                    };
+                }
+            }
+            fit_profile(&at, &room, NOMINAL_BOX, NOMINAL_GAPS, f64::INFINITY).map(|s| s.em)
+        }
+    }
 }
 
 //a shape's boundary traced in a plane: directed segments with the shape on their left, so the shape is where base plus the winding number is positive (base 1 for a shape holding the plane's far reaches). they are bucketed in a grid of square cells, each listing the segments whose bounds overlap it, about one segment per cell, so a point's winding and clearance read only the cells near it
@@ -311,6 +361,75 @@ impl Room {
 
     fn signed_clearance(&self, p: DVec2) -> f64 {
         self.shape.signed_clearance(p).min(self.view.signed_clearance(p))
+    }
+
+    //a placement made for an earlier view, measured in this room, with the em size of the nominal name it fits (nominal_em): a point moved uphill first (climb), a line's clearance profiled again along it; None where it is off the drawn map or too small for min_px
+    fn remeasure(&self, screen: &Screen, placement: Placement, min_px: f32) -> Option<(Placement, f64)> {
+        let least = (min_px as f64).max(1.0);
+        let placement = match placement {
+            Placement::Point { anchor, .. } => {
+                screen.project_on_map(anchor)?;
+                let (q, clearance) = self.climb(screen.surface_near(anchor, None));
+                if 2.0 * clearance < least {
+                    return None;
+                }
+                let anchor = screen.surface_to_sphere(q)?;
+                let (north, east) = screen.local_scales(anchor);
+                Placement::Point {
+                    anchor,
+                    clearance: clearance / north.min(east).max(1e-9),
+                }
+            }
+            Placement::Line(mut line) => {
+                let mut last = None;
+                let mut widest = f64::NEG_INFINITY;
+                for j in 0..LINE_POINTS {
+                    let p = line.points[j];
+                    let q = screen.surface_near(p, last);
+                    last = Some(q);
+                    if j % 2 == 0 {
+                        let i = j / 2;
+                        let px = if screen.project_on_map(p).is_some() {
+                            self.signed_clearance(q)
+                        } else {
+                            -1.0
+                        };
+                        widest = widest.max(px);
+                        line.clearance[i] = px / screen.step_px(p, line.across[i]).max(1e-9);
+                    }
+                }
+                if 2.0 * widest < least {
+                    return None;
+                }
+                Placement::Line(line)
+            }
+        };
+        let em = nominal_em(screen, &placement)?;
+        Some((placement, em))
+    }
+
+    //from p uphill in the room's clearance by compass search: a step tried in 8 directions, the best taken while it gains, halved while none does, from a quarter of the clearance at p down to CLIMB_PX, within CLIMB_TRIES tries
+    fn climb(&self, mut p: DVec2) -> (DVec2, f64) {
+        let mut d = self.signed_clearance(p);
+        let mut step = (d.abs() * 0.25).max(2.0 * CLIMB_PX);
+        let mut tries = 0;
+        while step >= CLIMB_PX && tries < CLIMB_TRIES {
+            let mut best = (p, d + 1e-3);
+            for k in 0..8 {
+                let q = p + DVec2::from_angle(FRAC_PI_4 * k as f64) * step;
+                let dq = self.signed_clearance(q);
+                if dq > best.1 {
+                    best = (q, dq);
+                }
+            }
+            tries += 8;
+            if best.0 != p {
+                (p, d) = best;
+            } else {
+                step *= 0.5;
+            }
+        }
+        (p, d)
     }
 
     //whether no part of the shape shows: none of its boundary lies inside the view, so the view is all in it or all out of it, and its middle is out
@@ -904,6 +1023,20 @@ fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> Option<[f64; 3]> {
     Some(out)
 }
 
+//the profile's value at x, straight between its samples and level past its ends
+fn interpolate(at: &[f64], values: &[f64], x: f64) -> f64 {
+    let k = at.partition_point(|&a| a <= x);
+    if k == 0 {
+        return values[0];
+    }
+    if k >= at.len() {
+        return values[at.len() - 1];
+    }
+    let span = at[k] - at[k - 1];
+    let t = if span > 0.0 { (x - at[k - 1]) / span } else { 0.0 };
+    values[k - 1] + (values[k] - values[k - 1]) * t
+}
+
 //where along a profiled line a text sits: the stretch it fills (from and to, in the profile's distances), its em size (in the same units) and its extra letter spacing, em per gap between characters
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Stretch {
@@ -919,7 +1052,7 @@ impl Stretch {
     }
 }
 
-//the largest text of this box (em: its advance width and line height) with gaps gaps between characters that a line holds, given its room (the clearance on each side, negative off the shape) at ascending distances at along it: over the stretch where the text's height fits BAND of the room on each side and its width (each gap BASE_TRACKING em wide) fits the length, the largest size up to max_em, then the longest stretch near it, then the most central. the text is spaced out to fill that stretch, up to MAX_TRACKING per gap. None when the room is nowhere positive
+//the largest text of this box (em: its advance width and line height) with gaps gaps between characters that a line holds, given its room (the clearance on each side, negative off the shape) at ascending distances at along it: each stretch between two samples holds the text where its height fits BAND of the room on each side and its width (each gap BASE_TRACKING em wide) fits the length, up to max_em. the text's size and place blend those of every stretch holding at least FIT_BLEND of the largest, each weighted by its length and by how far past that share it is, so they shift smoothly as the room changes rather than jumping between near-equal stretches; it is spaced out over the room around that place where its height fits (the profile taken as straight between samples), up to MAX_TRACKING per gap. None when the room is nowhere positive
 pub(crate) fn fit_profile(at: &[f64], room: &[f64], size: DVec2, gaps: usize, max_em: f64) -> Option<Stretch> {
     let n = at.len().min(room.len());
     if n == 0 {
@@ -941,22 +1074,51 @@ pub(crate) fn fit_profile(at: &[f64], room: &[f64], size: DVec2, gaps: usize, ma
         }
     }
     let largest = stretches.iter().map(|s| s.2).fold(0.0, f64::max);
-    let usable = |&(i, j, em): &(usize, usize, f64)| (at[j] - at[i]).min(em * (size.x + gaps as f64 * MAX_TRACKING));
-    let centre = (at[0] + at[n - 1]) * 0.5;
-    let off_centre = |&(i, j, _): &(usize, usize, f64)| ((at[i] + at[j]) * 0.5 - centre).abs();
-    let (i, j, em) = stretches
-        .iter()
-        .filter(|s| s.2 >= largest * 0.97)
-        .max_by(|a, b| usable(a).total_cmp(&usable(b)).then(off_centre(b).total_cmp(&off_centre(a))))
-        .copied()?;
+    if largest <= 0.0 {
+        return None;
+    }
+    let floor = largest * FIT_BLEND;
+    let (mut total, mut middle, mut em) = (0.0, 0.0, 0.0);
+    for &(i, j, e) in stretches.iter().filter(|s| s.2 > floor) {
+        let w = (e - floor) / (largest - floor) * (at[j] - at[i]);
+        total += w;
+        middle += w * (at[i] + at[j]) * 0.5;
+        em += w * e;
+    }
+    if total <= 0.0 {
+        return None;
+    }
+    //the blend of sizes each held to max_em can round past it
+    let (middle, em) = (middle / total, (em / total).min(max_em));
+    let need = em * size.y / (2.0 * BAND);
+    //how far the room around the middle holds the text's height one way (step 1 ahead, -1 back)
+    let reach = |step: isize| {
+        let mut k = at[..n].partition_point(|&a| a <= middle) as isize - if step > 0 { 0 } else { 1 };
+        let (mut from, mut room_from) = (middle, interpolate(&at[..n], &room[..n], middle));
+        while k >= 0 && (k as usize) < n {
+            let (a, r) = (at[k as usize], room[k as usize]);
+            if r < need {
+                let t = if room_from > r {
+                    ((room_from - need) / (room_from - r)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                return (from + (a - from) * t - middle).abs();
+            }
+            (from, room_from) = (a, r);
+            k += step;
+        }
+        (from - middle).abs()
+    };
+    let usable = (2.0 * reach(-1).min(reach(1))).clamp(em * width, em * (size.x + gaps as f64 * MAX_TRACKING));
     let tracking = if gaps == 0 {
         0.0
     } else {
-        ((usable(&(i, j, em)) / em - size.x) / gaps as f64).clamp(BASE_TRACKING, MAX_TRACKING)
+        ((usable / em - size.x) / gaps as f64).clamp(BASE_TRACKING, MAX_TRACKING)
     };
     Some(Stretch {
-        from: at[i],
-        to: at[j],
+        from: middle - usable * 0.5,
+        to: middle + usable * 0.5,
         em,
         tracking,
     })
@@ -1054,7 +1216,7 @@ mod tests {
     }
 
     fn line(s: &Screen, map: &Map, members: &[AreaId]) -> LabelLine {
-        match place_name(s, SIZE, &map.region_boundary(members), contains(map, members), true, 1.0) {
+        match place_name(s, SIZE, &map.region_boundary(members), contains(map, members), true, 1.0, None) {
             Some(Placement::Line(line)) => *line,
             other => panic!("no line: {other:?}"),
         }
@@ -1265,7 +1427,7 @@ mod tests {
         }
     }
 
-    //a text fills the stretch of the profile where its height fits: a short name spreads out to MAX_TRACKING and centres, a long one tracks less; one longer than the room fits smaller
+    //a text fills the stretch of the profile where its height fits: a short name spreads out to MAX_TRACKING and centres, a long one tracks less; one longer than the room fits smaller; a cap holds the size to it
     #[test]
     fn a_fit_fills_the_profile_up_to_its_tracking() {
         let at: Vec<f64> = (0..CURVE_SAMPLES).map(|i| i as f64 * 10.0).collect();
@@ -1277,10 +1439,82 @@ mod tests {
         assert!((short.middle() - 160.0).abs() < 1e-9, "centred");
         let long = fit_profile(&at, &room, DVec2::new(8.0, 1.2), 12, f64::INFINITY).unwrap();
         assert!(long.tracking < short.tracking && long.tracking >= BASE_TRACKING);
-        assert!((8.0 + 12.0 * long.tracking) * long.em <= 280.0 + 1e-9, "fits the room's length");
+        assert!(
+            (8.0 + 12.0 * long.tracking) * long.em <= 280.0 + 2.0 * 10.0,
+            "fits the room's length, to within the sample past each end it reaches toward"
+        );
         let huge = fit_profile(&at, &room, DVec2::new(60.0, 1.2), 0, f64::INFINITY).unwrap();
         assert!(huge.em < short.em / 2.0, "length-bound");
-        assert_eq!(fit_profile(&at, &room, DVec2::new(1.5, 1.2), 2, 10.0).unwrap().em, 10.0, "capped");
+        let capped = fit_profile(&at, &room, DVec2::new(1.5, 1.2), 2, 10.0).unwrap().em;
+        assert!(capped <= 10.0 && capped > 9.9, "capped: {capped}");
+    }
+
+    //a small change in the room moves the fitted text a little: two near-equal plateaus trading places shift its middle by a fraction of a sample, where picking the best stretch would jump it to the other plateau
+    #[test]
+    fn a_fit_moves_a_little_as_its_room_changes_a_little() {
+        let at: Vec<f64> = (0..CURVE_SAMPLES).map(|i| i as f64 * 10.0).collect();
+        let room = |right: f64| -> Vec<f64> {
+            (0..CURVE_SAMPLES)
+                .map(|i| match i {
+                    2..=14 => 20.0,
+                    18..=30 => right,
+                    15..=17 => 4.0,
+                    _ => -5.0,
+                })
+                .collect()
+        };
+        let size = DVec2::new(3.0, 1.2);
+        //the right plateau about 3% lower: where a pick among the stretches within 3% of the largest would leave it in or out
+        let fits: Vec<Stretch> = [0.968, 0.97, 0.972]
+            .iter()
+            .map(|&r| fit_profile(&at, &room(20.0 * r), size, 3, f64::INFINITY).unwrap())
+            .collect();
+        for w in fits.windows(2) {
+            assert!((w[1].middle() - w[0].middle()).abs() < 5.0, "{} to {}", w[0].middle(), w[1].middle());
+            assert!((w[1].em - w[0].em).abs() < 0.05 * w[0].em, "{} to {}", w[0].em, w[1].em);
+        }
+    }
+
+    //a name placed in one view keeps its place on the map as the view pans along a long box, whose middle is about as roomy all along; a previous place far poorer than a fresh one gives way to it, and without a search is kept while it still fits
+    #[test]
+    fn a_name_keeps_its_place_until_a_much_better_one_shows() {
+        let map = map_of(&[boxed(-3.0, 3.0, -30.0, 30.0)]);
+        let members = [AreaId(0)];
+        let boundary = map.region_boundary(&members);
+        let place = |s: &Screen, previous: Option<Placement>, search: bool| {
+            place_name(s, SIZE, &boundary, contains(&map, &members), false, 1.0, previous.map(|p| (p, search))).expect("the box shows")
+        };
+        let anchor = |p: &Placement| match p {
+            Placement::Point { anchor, .. } => *anchor,
+            Placement::Line(_) => panic!("a straight name takes a point"),
+        };
+        let view = |lon: f64| screen(View::Flat(Projection::Equirectangular), 0.0, lon, 0.6);
+        let first = place(&view(0.0), None, true);
+        let mut kept = first.clone();
+        for step in 1..=10 {
+            let s = view(step as f64 * 0.5);
+            kept = place(&s, Some(kept), true);
+            assert!(
+                spherical_distance(anchor(&kept), anchor(&first)) < 0.05f64.to_radians(),
+                "kept at step {step}"
+            );
+        }
+        //a group of a small box and a far roomier one: a name in the small one gives way to the large one, unless it does not search
+        let map = map_of(&[boxed(-2.0, 2.0, -20.0, -16.0), boxed(-8.0, 8.0, 0.0, 16.0)]);
+        let members = [AreaId(0), AreaId(1)];
+        let boundary = map.region_boundary(&members);
+        let s = screen(View::Flat(Projection::Equirectangular), 0.0, -2.0, 0.6);
+        let place = |previous: Option<Placement>, search: bool| {
+            place_name(&s, SIZE, &boundary, contains(&map, &members), false, 1.0, previous.map(|p| (p, search))).expect("the boxes show")
+        };
+        let small = Placement::Point {
+            anchor: deg(0.0, -18.0),
+            clearance: 2f64.to_radians(),
+        };
+        let searched = anchor(&place(Some(small.clone()), true));
+        assert_eq!(map.area_at(searched, 1e-7), Some(AreaId(1)), "into the roomier box");
+        let unsearched = anchor(&place(Some(small), false));
+        assert!(spherical_distance(unsearched, deg(0.0, -18.0)) < 0.2f64.to_radians(), "kept where it was");
     }
 
     //a cap wholly behind the globe, off the view's rect, or too small on screen for the name's least size, is passed over before it is traced
@@ -1310,7 +1544,15 @@ mod tests {
     #[test]
     fn a_name_goes_where_its_shape_shows() {
         let map = map_of(&[boxed(-10.0, 10.0, 40.0, 140.0), boxed(-40.0, 40.0, -80.0, 80.0)]);
-        let point = |s: &Screen, a: u32| match place_name(s, SIZE, &map.region_boundary(&[AreaId(a)]), contains(&map, &[AreaId(a)]), false, 1.0) {
+        let point = |s: &Screen, a: u32| match place_name(
+            s,
+            SIZE,
+            &map.region_boundary(&[AreaId(a)]),
+            contains(&map, &[AreaId(a)]),
+            false,
+            1.0,
+            None,
+        ) {
             Some(Placement::Point { anchor, clearance }) => Some((anchor, clearance)),
             None => None,
             other => panic!("{other:?}"),
