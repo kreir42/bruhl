@@ -374,6 +374,41 @@ fn scattered_edge_restyles_each_land_on_their_own_edge() {
     }
 }
 
+//the view draws only the runs of shown edges, so an edge a per-edge style hides must vanish and one shown again must come back, in every view. each view starts with every edge hidden, so its first draw has no runs and only the edges shown since can add them
+#[test]
+fn edges_hidden_and_shown_again_by_their_own_style() {
+    let Some(mut rig) = Rig::new("edges_hidden_and_shown_again_by_their_own_style", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    style_all_edges(&mut rig.mode, Some(LineStyle::solid(FILL, 3.0)));
+    let transparent = Some(LineStyle::solid([0.0; 4], 3.0));
+    let hairless = Some(LineStyle::solid(FILL, 0.0));
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        rig.mode.set_edge_styles(&[transparent; 4]);
+        let none = rig.draw(&format!("shown_none_{i}"), view, Overlays::default());
+        assert!((0..4).all(|e| !side_shows(&none, e, FILL)), "{view:?}: every edge hidden");
+        for (step, styles) in [
+            vec![None, transparent, hairless, None],
+            vec![None, None, hairless, transparent],
+            vec![transparent, transparent, transparent, transparent],
+            vec![None, None, None, None],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rig.mode.set_edge_styles(&styles);
+            let frame = rig.draw(&format!("shown_{i}_{step}"), view, Overlays::default());
+            for (e, style) in styles.iter().enumerate() {
+                assert_eq!(
+                    side_shows(&frame, e as u32, FILL),
+                    style.is_none(),
+                    "{view:?} step {step}: edge {e} under {style:?}"
+                );
+            }
+        }
+    }
+}
+
 //the default groups make every border between two areas a WithinGroup one; regrouping an area turns its borders into BetweenGroups, and back
 #[test]
 fn borders_reclassify_when_an_area_changes_group() {

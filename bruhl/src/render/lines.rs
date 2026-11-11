@@ -9,11 +9,13 @@ use crate::{
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec2, DVec3};
+use std::ops::Range;
 
 const RENDER_MAX_DEV: f64 = 5e-4; //max sagitta deviation when tessellating an arc for display
 
 pub(crate) const EDGE_STYLE: LineStyle = LineStyle::solid([0.78, 0.84, 0.92, 1.0], 1.0); //MapMode's default style for every border class
 pub(crate) const HIDDEN: LineStyle = LineStyle::solid([0.0, 0.0, 0.0, 0.0], 0.0); //an edge whose class is hidden: zero alpha, so the vertex shader collapses it
+pub(crate) const RUN_GAP: u32 = 256; //hidden edge instances one draw may span to join two runs of shown ones: each spanned instance costs 6 vertex shader runs (12 on the flat map) collapsing it, each separate run a draw call
 
 //how a line draws: colour, width in logical pixels (see MapView::set_pixels_per_point), and an optional dash pattern. the width stays constant on screen at any zoom; joins and caps are round
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,6 +28,11 @@ pub struct LineStyle {
 impl LineStyle {
     pub const fn solid(color: [f32; 4], width_px: f32) -> Self {
         Self { color, width_px, dash: None }
+    }
+
+    //whether a line with this style covers any pixel: zero alpha collapses its quad in the vertex shader, zero width scales its coverage to nothing
+    pub(crate) fn shows(&self) -> bool {
+        self.color[3] > 0.0 && self.width_px > 0.0
     }
 
     pub const fn dashed(color: [f32; 4], width_px: f32, dash: Dash) -> Self {
@@ -240,19 +247,39 @@ impl LineLayer {
         self.dynamic_buffer.upload(device, queue, ephemeral)
     }
 
-    //the graticule, then the map's edges, from the instance counts last uploaded
-    pub(crate) fn paint_map(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &LineProgram, view: View, graticule: u32, edges: u32) {
+    //the graticule from the instance count last uploaded, then the map's edges over the instance ranges given, which skip the runs of hidden ones
+    pub(crate) fn paint_map(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        program: &LineProgram,
+        view: View,
+        graticule: u32,
+        edges: &[Range<u32>],
+    ) {
         self.draw(render_pass, program, view, &self.graticule_buffer, graticule);
-        self.draw(render_pass, program, view, &self.static_buffer, edges);
+        self.draw_runs(render_pass, program, view, &self.static_buffer, edges.iter().cloned());
     }
 
     pub(crate) fn paint_overlay(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &LineProgram, view: View, count: u32) {
         self.draw(render_pass, program, view, &self.dynamic_buffer, count);
     }
 
-    //draw count line instances from buffer under this view's camera. the flat view draws every instance twice, the copy one period over (see lines.wgsl)
+    //draw count line instances from buffer under this view's camera
     pub(crate) fn draw(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &LineProgram, view: View, buffer: &GrowableBuffer, count: u32) {
-        if count == 0 {
+        self.draw_runs(render_pass, program, view, buffer, std::iter::once(0..count));
+    }
+
+    //one draw per instance range of buffer. the flat view draws every instance twice, the copy one period over (see lines.wgsl)
+    fn draw_runs(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        program: &LineProgram,
+        view: View,
+        buffer: &GrowableBuffer,
+        runs: impl IntoIterator<Item = Range<u32>>,
+    ) {
+        let mut runs = runs.into_iter().filter(|r| !r.is_empty()).peekable();
+        if runs.peek().is_none() {
             return;
         }
         let vertices = match view {
@@ -262,7 +289,9 @@ impl LineLayer {
         render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
         render_pass.set_vertex_buffer(0, buffer.buffer().slice(..));
-        render_pass.draw(vertices, 0..count);
+        for run in runs {
+            render_pass.draw(vertices.clone(), run);
+        }
     }
 }
 

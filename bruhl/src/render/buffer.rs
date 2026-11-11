@@ -1,4 +1,5 @@
 use bytemuck::Pod;
+use std::ops::Range;
 
 const MIN_BYTES: u64 = 256; //a floor so a buffer is never zero-sized and tiny maps don't churn the allocator
 pub(crate) const DYNAMIC_BUFFER_GROWTH_FACTOR: f64 = 1.5; //headroom for per-frame data whose size jitters
@@ -54,6 +55,18 @@ impl GrowableBuffer {
     }
 }
 
+//the instance ranges to draw over the visible ones given in ascending order, joining two across at most gap invisible instances: each instance spanned costs a vertex shader run that collapses it, each separate range a draw call
+pub(crate) fn join_runs(visible: impl IntoIterator<Item = Range<u32>>, gap: u32) -> Vec<Range<u32>> {
+    let mut runs: Vec<Range<u32>> = Vec::new();
+    for next in visible.into_iter().filter(|r| !r.is_empty()) {
+        match runs.last_mut() {
+            Some(run) if next.start - run.end <= gap => run.end = next.end,
+            _ => runs.push(next),
+        }
+    }
+    runs
+}
+
 fn create(device: &wgpu::Device, usage: wgpu::BufferUsages, label: &'static str, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -75,6 +88,22 @@ fn aligned(bytes: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_runs_bridges_gaps_up_to_the_limit() {
+        assert!(join_runs([], 4).is_empty());
+        assert_eq!(join_runs([0..2, 2..5], 0), vec![0..5], "adjacent ranges merge at any gap");
+        assert_eq!(
+            join_runs([0..2, 6..7, 12..13], 4),
+            vec![0..7, 12..13],
+            "a gap of exactly 4 is bridged, one of 5 is not"
+        );
+        assert_eq!(
+            join_runs([0..2, 3..3, 9..10], 4),
+            vec![0..2, 9..10],
+            "an empty range draws nothing and bridges nothing"
+        );
+    }
 
     #[test]
     fn grows_only_when_needed_and_never_shrinks() {

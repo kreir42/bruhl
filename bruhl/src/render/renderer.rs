@@ -3,14 +3,16 @@ use crate::{
     pick::{Hit, PickOptions, Rect, Screen, pick},
     render::{
         BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer,
-        LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport, default_light_dir,
+        LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport,
+        buffer::join_runs,
+        default_light_dir,
         faces::{AreaPattern, DEFAULT_PATTERN_PERIOD_PX, PatternInstance, bake_faces},
         fonts::{FontId, GlyphAtlas, InvalidFont},
         graticule::graticule_lines,
         icons::{AtlasFull, IconAtlas, IconId},
         label_layer::{GroupChanges, LabelGlyphs, LabelLayer, LabelsSeen, ModeLabels, place},
         labels::{AreaLabel, Labels},
-        lines::{EDGE_STYLE, HIDDEN, LineInstance, push_arc, tessellate_arcs},
+        lines::{self, EDGE_STYLE, HIDDEN, LineInstance, push_arc, tessellate_arcs},
         marker_layer::MarkerLayer,
         sprites::SpriteInstance,
         text::TextProgram,
@@ -89,11 +91,12 @@ pub struct MapView {
     graticule_built: Option<(View, ProjectionParams, LineStyle)>, //what the graticule lines were last built for; None when the mode hides it
     //cached tessellated geometry, restyled in place from the mode. rebuilt only when tessellated changes
     arc_lines: Vec<LineInstance>,
-    edge_starts: Vec<u32>,          //edge e's instances are arc_lines[edge_starts[e]..edge_starts[e + 1]]
-    edge_classes: Vec<BorderClass>, //per EdgeId, under area_groups
-    area_groups: Vec<u32>,          //per AreaId, the groups edge_classes were derived from
+    edge_starts: Vec<u32>,                //edge e's instances are arc_lines[edge_starts[e]..edge_starts[e + 1]]
+    edge_classes: Vec<BorderClass>,       //per EdgeId, under area_groups
+    area_groups: Vec<u32>,                //per AreaId, the groups edge_classes were derived from
+    edge_shown: Vec<bool>,                //per EdgeId, whether its style shows (LineStyle::shows)
+    edge_runs: Vec<std::ops::Range<u32>>, //the instance ranges painted: the shown edges' joined across at most lines::RUN_GAP hidden instances, rebuilt only when an edge turns shown or hidden
     graticule_count: u32,
-    edge_count: u32,
     //per-frame transient counts carried from prepare to paint
     overlay_line_count: u32,
     overlay_sprite_count: u32,
@@ -393,8 +396,7 @@ impl MapMode {
     //whether an edge of map draws under this mode, so a pick skips the hidden ones
     pub(crate) fn edge_shown(&self, map: &Map, e: EdgeId) -> bool {
         let class = map.edge_sides(e).class(|a| self.area_groups.get(a.index()));
-        let style = self.edge_style(e.index(), class);
-        style.color[3] > 0.0 && style.width_px > 0.0
+        self.edge_style(e.index(), class).shows()
     }
 }
 
@@ -422,8 +424,9 @@ impl MapView {
             edge_starts: Vec::new(),
             edge_classes: Vec::new(),
             area_groups: Vec::new(),
+            edge_shown: Vec::new(),
+            edge_runs: Vec::new(),
             graticule_count: 0,
-            edge_count: 0,
             overlay_line_count: 0,
             overlay_sprite_count: 0,
             background_id: None,
@@ -476,7 +479,6 @@ impl MapView {
         let tessellate = self.tessellated != Some(key);
         if tessellate {
             (self.arc_lines, self.edge_starts) = tessellate_arcs(map, view, params);
-            self.edge_count = self.arc_lines.len() as u32;
             self.tessellated = Some(key);
         }
         //what this view already holds of the mode, per array; None re-syncs that array whole
@@ -670,9 +672,14 @@ impl MapView {
             self.edge_classes = (0..edge_count)
                 .map(|e| map.edge_sides(EdgeId(e as u32)).class(|a| groups[a.index()]))
                 .collect();
-            for e in 0..edge_count {
-                restyle_edge(&mut self.arc_lines, &self.edge_starts, e, &mode.edge_style(e, self.edge_classes[e]));
-            }
+            self.edge_shown = (0..edge_count)
+                .map(|e| {
+                    let style = mode.edge_style(e, self.edge_classes[e]);
+                    restyle_edge(&mut self.arc_lines, &self.edge_starts, e, &style);
+                    style.shows()
+                })
+                .collect();
+            self.rebuild_edge_runs();
             self.lines.upload_static(device, queue, &self.arc_lines);
             return regrouped;
         };
@@ -702,8 +709,11 @@ impl MapView {
         dirty.dedup();
         //upload each run of adjacent restyled edges in one write
         let mut run: Option<(usize, usize)> = None; //instance range
+        let mut flipped = false;
         for e in dirty {
-            restyle_edge(&mut self.arc_lines, &self.edge_starts, e, &mode.edge_style(e, self.edge_classes[e]));
+            let style = mode.edge_style(e, self.edge_classes[e]);
+            restyle_edge(&mut self.arc_lines, &self.edge_starts, e, &style);
+            flipped |= std::mem::replace(&mut self.edge_shown[e], style.shows()) != style.shows();
             let (start, end) = (self.edge_starts[e] as usize, self.edge_starts[e + 1] as usize);
             run = match run {
                 Some((s, end_so_far)) if end_so_far == start => Some((s, end)),
@@ -717,7 +727,18 @@ impl MapView {
         if let Some((s, e)) = run {
             self.lines.write_static(queue, s, &self.arc_lines[s..e]);
         }
+        if flipped {
+            self.rebuild_edge_runs();
+        }
         GroupChanges::Some(regrouped)
+    }
+
+    fn rebuild_edge_runs(&mut self) {
+        let starts = &self.edge_starts;
+        let shown = (0..self.edge_shown.len())
+            .filter(|&e| self.edge_shown[e])
+            .map(|e| starts[e]..starts[e + 1]);
+        self.edge_runs = join_runs(shown, lines::RUN_GAP);
     }
 
     //draw order: shaded globe, background image, face fills, graticule, edges, the mode's area and group labels, then each marker set's paths and sprites in the order prepare was handed them, then each label set's labels in that order, then the overlay arcs and points. draws with the shared core's pipelines + face geometry and this view's own camera/buffers, as staged by the last prepare. a label layer laid out before another view's labels repacked the glyph atlas this frame names moved glyphs, so it sits this frame out
@@ -732,7 +753,7 @@ impl MapView {
             self.faces.paint(render_pass, &core.faces);
         }
         self.lines
-            .paint_map(render_pass, &core.lines, view, self.graticule_count, self.edge_count);
+            .paint_map(render_pass, &core.lines, view, self.graticule_count, &self.edge_runs);
         let text = |render_pass: &mut wgpu::RenderPass<'static>, layer: &LabelLayer| {
             if layer.current(&core.glyphs) {
                 core.text.draw(render_pass, self.sprites.camera(), view, &layer.buffer, layer.count());

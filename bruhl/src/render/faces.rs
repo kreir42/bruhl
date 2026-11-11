@@ -1,6 +1,10 @@
 use crate::{
     map::Map,
-    render::{buffer::GrowableBuffer, globe::LIMB_VERTEX_COUNT, renderer::CameraFrame},
+    render::{
+        buffer::{GrowableBuffer, join_runs},
+        globe::LIMB_VERTEX_COUNT,
+        renderer::CameraFrame,
+    },
 };
 use bytemuck::{Pod, Zeroable};
 use std::{
@@ -432,14 +436,7 @@ fn update_flags(flags: &mut [bool], new: impl Iterator<Item = bool>) -> bool {
 
 //the instance ranges covering every visible area, joining two runs across at most RUN_GAP transparent ones
 fn visible_runs(visible: &[bool]) -> Vec<Range<u32>> {
-    let mut runs: Vec<Range<u32>> = Vec::new();
-    for a in (0..visible.len() as u32).filter(|&a| visible[a as usize]) {
-        match runs.last_mut() {
-            Some(run) if a - run.end <= RUN_GAP => run.end = a + 1,
-            _ => runs.push(a..a + 1),
-        }
-    }
-    runs
+    join_runs((0..visible.len() as u32).filter(|&a| visible[a as usize]).map(|a| a..a + 1), RUN_GAP)
 }
 
 #[cfg(test)]
