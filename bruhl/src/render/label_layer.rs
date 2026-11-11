@@ -4,7 +4,7 @@ use crate::{
     render::{
         buffer::GrowableBuffer,
         fonts::{GlyphAtlas, SDF_EM, SDF_SPREAD, TextLayout},
-        label_trace::{CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, fit_profile, may_show, place_name, place_on_sphere},
+        label_trace::{CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, ViewRoom, fit_profile, may_show, place_name, place_on_sphere},
         labels::{AreaLabel, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, TextSize, nearest_on_path},
         marker_layer::Upload,
         renderer::MapMode,
@@ -33,6 +33,8 @@ const LAY_TRIES: usize = 4; //times a curved or path label's text is moved back 
 const LAY_MARGIN_PX: f64 = 0.01; //added to each such move, as the chords' cut across the bends changes a little with where the text lies
 const REVEAL_MARGIN_PX: f64 = 3.0; //a label hidden last frame shows again only once its boxes clear the ones placed before it by this much
 const REVEAL_SIZE: f32 = 1.1; //and only once a fitted or curved label is this many times its least size
+const ANCHOR_SLACK: f64 = 1.1; //an area's anchor clearance is searched for to within a small share of its reach, so the true one is taken to be at most this much more
+const KEEP_BELOW: f64 = 1.25; //a placed straight name keeps its place, hidden, until its room is this many times smaller than its text needs at its least size, so one dipping under that size comes back where it was
 const SEARCH_EVERY: u64 = 4; //a placed name looks for a better place afresh once every this many moves of the view, the names taking turns, and otherwise only keeps its own place fitted to the view
 
 //how a label's glyphs are placed: around its anchor on screen, or along its label line or its path, laid on screen by the placement every frame
@@ -1272,7 +1274,7 @@ impl Named {
     }
 }
 
-//one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary and a cap (centre, angular radius) holding them, its label in the store while it shows somewhere, and the view generation it was last placed at
+//one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary and a cap (centre, angular radius) holding them, its label in the store while it shows somewhere, the view generation it was last placed at, and its text box's diagonal (em) once measured
 struct Name {
     label: AreaLabel,
     members: Vec<AreaId>,
@@ -1280,6 +1282,7 @@ struct Name {
     cap: (DVec3, f64),
     id: Option<LabelId>,
     placed: Option<u64>,
+    box_diagonal: Option<f64>,
 }
 
 //one view's realisation of a mode's area and group labels: a private Labels set the view keeps in step with the mode, each name placed where its area (or its group's areas, under the view's groups) lies on screen, which the view draws through a layer of its own. the view's generation counts its camera's moves; a name placed under an older one is placed again, a few each frame (see place_names), keeping its last place on the map until then
@@ -1366,6 +1369,7 @@ impl ModeLabels {
                 if name.label != *label {
                     name.label = label.clone();
                     name.placed = None;
+                    name.box_diagonal = None;
                 }
             }
             Some(name) => {
@@ -1374,6 +1378,7 @@ impl ModeLabels {
                 name.members = members;
                 name.label = label.clone();
                 name.placed = None;
+                name.box_diagonal = None;
             }
             None => {
                 self.names.insert(
@@ -1385,6 +1390,7 @@ impl ModeLabels {
                         members,
                         id: None,
                         placed: None,
+                        box_diagonal: None,
                     },
                 );
             }
@@ -1402,9 +1408,10 @@ impl ModeLabels {
         self.generation += 1;
     }
 
-    //place the names not placed since the view last moved (see label_trace::place_name): those never placed first, then by priority, then the longest unplaced, until deadline passes (at least one per call; None places them all). a name with no room on screen leaves the store. a warped name is fitted to its whole shape on the surface (label_trace::place_on_sphere), the same in every view, so it is placed once, when it is new or its text, style or areas change, and never again for a move of the view
-    pub(crate) fn place_names(&mut self, map: &Map, screen: &Screen, size: DVec2, deadline: Option<Instant>) {
+    //place the names not placed since the view last moved (see label_trace::place_name): those never placed first, then by priority, then the longest unplaced, until deadline passes (at least one per call; None places them all). a name with no room on screen leaves the store, as does a straight name whose room is too small for its text box at its least size (fit_em_rad), which the view would hide anyway (one already placed only well below that, KEEP_BELOW); the box is measured in the atlas once per text. a warped name is fitted to its whole shape on the surface (label_trace::place_on_sphere), the same in every view, so it is placed once, when it is new or its text, style or areas change, and never again for a move of the view
+    pub(crate) fn place_names(&mut self, map: &Map, atlas: &mut GlyphAtlas, screen: &Screen, size: DVec2, deadline: Option<Instant>) {
         let generation = self.generation;
+        let view = ViewRoom::new(screen, size);
         let mut due: Vec<(bool, Reverse<i32>, u64, Named)> = self
             .names
             .iter()
@@ -1445,19 +1452,35 @@ impl ModeLabels {
                 Sizing::Curve { line, .. } if style.curved => Some(Placement::Line(Box::new(LabelLine::clone(line)))),
                 _ => None,
             });
-            let placement = may_show(screen, name.cap, style.min_px)
-                .then(|| {
+            //a curved name is fitted along its line, so only its least size bounds its room
+            let least_px = if style.curved {
+                style.min_px
+            } else {
+                let diagonal = *name
+                    .box_diagonal
+                    .get_or_insert_with(|| atlas.lay_out(style.font, &name.label.text).size.length() as f64);
+                let least = style.min_px.min(style.max_px) as f64 * diagonal;
+                (if name.id.is_some() { least / KEEP_BELOW } else { least }) as f32
+            };
+            //a circle on screen least_px across inside an area holds a circle of the surface that many pixels across at the largest scale the area draws at, which the area's anchor clearance bounds
+            let room_may_fit = || match members.as_slice() {
+                &[a] => 2.0 * map.area_anchor(a).clearance * ANCHOR_SLACK * screen.max_px_per_rad_in_cap(name.cap.0, name.cap.1) >= least_px as f64,
+                _ => true,
+            };
+            let placement = view
+                .as_ref()
+                .filter(|_| may_show(screen, name.cap, least_px) && room_may_fit())
+                .and_then(|view| {
                     place_name(
                         screen,
-                        size,
+                        view,
                         &name.boundary,
                         |p| map.region_contains(members, p),
                         style.curved,
-                        style.min_px,
+                        least_px,
                         previous.map(|p| (p, (generation + key.turn()).is_multiple_of(SEARCH_EVERY))),
                     )
-                })
-                .flatten();
+                });
             name.placed = Some(generation);
             match placement {
                 Some(placement) => name.id = Some(upsert(&mut self.store, name.id, &name.label, placement)),
@@ -1772,7 +1795,7 @@ mod tests {
     fn mirrored(map: &Map, mode: &MapMode, groups: &[u32], viewport: &Viewport) -> ModeLabels {
         let mut mirror = ModeLabels::default();
         mirror.sync(map, mode, None, groups, GroupChanges::All);
-        mirror.place_names(map, &screen(viewport), SIZE, None);
+        mirror.place_names(map, &mut atlas_with_font().0, &screen(viewport), SIZE, None);
         mirror
     }
 
@@ -1794,7 +1817,7 @@ mod tests {
         let mut mirror = ModeLabels::default();
         mirror.sync(&map, &mode, None, &[7, 0], GroupChanges::All);
         assert_eq!(mirror.store.len(), 0, "placed only once the view has looked");
-        mirror.place_names(&map, &s, SIZE, None);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None);
         let realm = mirror.label_of(Named::Group(7)).unwrap();
         let west = mirror.label_of(Named::Area(0)).unwrap();
         let in_area = |m: &ModeLabels, id: LabelId| map.area_at(m.store.get(id).unwrap().anchor, 1e-7);
@@ -1803,13 +1826,13 @@ mod tests {
         assert_eq!(mirror.store.get(realm).unwrap().priority, 3);
         let s0 = seen(&mode);
         mirror.sync(&map, &mode, Some(s0), &[7, 7], GroupChanges::Some(vec![0, 7]));
-        mirror.place_names(&map, &s, SIZE, None);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None);
         assert_eq!(in_area(&mirror, realm), Some(a1), "the larger quad joined, roomier");
         mode.set_group_label(7, Some(AreaLabel::new("Empire", style)));
         mode.set_area_label(a0, None);
         mode.set_area_label(a1, Some(AreaLabel::new("East", style)));
         mirror.sync(&map, &mode, Some(s0), &[7, 7], GroupChanges::Some(vec![]));
-        mirror.place_names(&map, &s, SIZE, None);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None);
         assert_eq!(mirror.label_of(Named::Group(7)), Some(realm));
         assert_eq!(mirror.store.get(realm).unwrap().text, "Empire", "rewritten in place");
         assert!(mirror.label_of(Named::Area(0)).is_none() && mirror.label_of(Named::Area(1)).is_some());
@@ -1820,7 +1843,7 @@ mod tests {
         let s2 = seen(&mode);
         mode.set_group_label(8, Some(AreaLabel::new("Nowhere", style)));
         mirror.sync(&map, &mode, Some(s2), &[7, 7], GroupChanges::Some(vec![]));
-        mirror.place_names(&map, &s, SIZE, None);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None);
         assert!(mirror.label_of(Named::Group(8)).is_none(), "a group without areas draws no label");
     }
 
@@ -1837,23 +1860,23 @@ mod tests {
         let mut mirror = ModeLabels::default();
         mirror.sync(&map, &mode, None, &[0, 1], GroupChanges::All);
         let past = Some(Instant::now());
-        mirror.place_names(&map, &s, SIZE, past);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, past);
         assert!(
             mirror.label_of(Named::Area(1)).is_some() && mirror.label_of(Named::Area(0)).is_none(),
             "the higher priority first"
         );
-        mirror.place_names(&map, &s, SIZE, past);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, past);
         let (west, east) = (mirror.label_of(Named::Area(0)).unwrap(), mirror.label_of(Named::Area(1)).unwrap());
         mirror.view_moved();
         let moved = screen(&centred(crate::View::Globe, 1.4));
-        mirror.place_names(&map, &moved, SIZE, past);
+        mirror.place_names(&map, &mut atlas_with_font().0, &moved, SIZE, past);
         assert_eq!(mirror.names.values().filter(|n| n.placed == Some(mirror.generation)).count(), 1);
         assert_eq!(
             (mirror.label_of(Named::Area(0)), mirror.label_of(Named::Area(1))),
             (Some(west), Some(east)),
             "both still shown"
         );
-        mirror.place_names(&map, &moved, SIZE, past);
+        mirror.place_names(&map, &mut atlas_with_font().0, &moved, SIZE, past);
         assert!(mirror.names.values().all(|n| n.placed == Some(mirror.generation)));
     }
 
@@ -2073,7 +2096,7 @@ mod tests {
             assert!(mirror.store.get(id).unwrap().style.is_warped());
             mirror.view_moved();
             let globe = centred(crate::View::Globe, 2.0);
-            mirror.place_names(&map, &screen(&globe), SIZE, None);
+            mirror.place_names(&map, &mut atlas_with_font().0, &screen(&globe), SIZE, None);
             assert_eq!(
                 (mirror.store.slot(id).unwrap().sizing.clone(), mirror.store.stamp()),
                 before,
@@ -2549,7 +2572,7 @@ mod tests {
             let s = Screen::new(rect.size * 0.5, rect, viewport).unwrap();
             let started = Instant::now();
             mirror.view_moved();
-            mirror.place_names(map, &s, size, None);
+            mirror.place_names(map, &mut atlas_with_font().0, &s, size, None);
             glyphs.sync(&mirror.store, &mut atlas);
             place(&mut [(&mut glyphs, &mirror.store)], &s, size);
             stats.time.push(started.elapsed().as_secs_f64() * 1e3);
