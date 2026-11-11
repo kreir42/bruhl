@@ -1,13 +1,20 @@
-# Globe Tiler
+# bruhl
 
-A graphical, OSS, Rust editor for partitioning a sphere into non-overlapping labeled polyareas (e.g. countries, with holes and islands).
+An OSS Rust map engine for interactable globes and flat world maps.
 
-Place vertices, connect them with great-circle edges, label the resulting closed regions, and export GeoJSON.
+The workspace holds 3 crates:
+
+- **`bruhl`**: the engine. Its GPU-free model (`Map`: areas, shared edges, adjacency, bounds, spatial queries, label anchors; spherical primitives as `bruhl::geo`) works headless. The default `render` feature adds raw `wgpu` rendering: globe and flat projections (equirectangular, Mercator), filled and patterned areas, styled borders, a graticule, background images, markers and paths, labels along curves and paths, and unified cursor picking.
+- **`bruhl_showcase`**: a demo of the `bruhl` API, showing globe, equirectangular and Mercator views side by side.
+- **`globe_tiler`**: a graphical editor for partitioning a sphere into non-overlapping labeled polyareas (e.g. countries, with holes and islands). Place vertices, connect them with great-circle edges, label the resulting closed regions, and export as GeoJSON or TopoJSON.
 
 ## Build and run
 
 ```
 cargo build
+cargo run -p bruhl_showcase   # the engine demo
 cargo run -p globe_tiler      # the editor
-cargo run -p bruhl_showcase   # the bruhl engine demo
+cargo test
 ```
+
+`cargo build -p bruhl --no-default-features` builds the GPU-free model alone.
