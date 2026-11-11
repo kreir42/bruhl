@@ -179,7 +179,7 @@ impl Projection {
 }
 
 //2D map camera: a pan center plus the visible vertical span, all in flat map space (x = lon, y = lat_to_y(lat)). the active projection is supplied per call by the owning Viewport (from its View), so the camera holds only the geometry, not which projection it is expressed in
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera2D {
     pub center_lon: f64,          //radians
     pub center_y: f64,            //map y (== latitude in equirectangular); see lat_to_y

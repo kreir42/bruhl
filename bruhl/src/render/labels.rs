@@ -1,6 +1,5 @@
 use crate::{
-    map::LabelCurve,
-    render::fonts::FontId,
+    render::{fonts::FontId, label_trace::LabelLine},
     sphere::primitives::{arc_is_well_defined, is_unit, nearest_point_on_arc, slerp, spherical_distance},
 };
 use glam::DVec3;
@@ -116,7 +115,7 @@ fn path_is_valid(path: &[DVec3]) -> bool {
     path.len() >= 2 && path.iter().all(|&p| is_unit(p)) && path.windows(2).all(|w| arc_is_well_defined(w[0], w[1]))
 }
 
-//how an area or group label (MapMode::set_area_label / set_group_label) draws: sized to fill the largest circle around its anchor that stays inside the area (the text box's diagonal across the circle, measured on screen at the smaller of the view's two local scales, so it shrinks where the projection foreshortens), hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a curved label is written along the area's label curve instead (Map::area_curve, or Map::region_curve for a group), Paradox-style and flat in every view: each frame as large as the room around the curve on screen holds it (within the view, nothing behind the globe; hidden below min_px, clamped to or hidden past max_px as above), its letters spaced out along the curve's length (see LabelCurve) and each turned to the curve, the text read left to right; an area without a curve takes the circle. a label of this priority then takes part in the view's placement with the point labels
+//how an area or group label (MapMode::set_area_label / set_group_label) draws, flat in every view and fitted to the room its area has on screen: each view finds where the area (or the group's areas) lies within it, nothing behind the globe or off the map, and writes the name in the largest circle that fits there (the text box's diagonal across it), hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a curved label is written along a line bent to the room's long axis instead, as large as the room around the line holds it (hidden or clamped as above), its letters spaced out along the line's length and each turned to it, the text read left to right; where no line fits, it takes the circle. a view finds these again as its camera moves or the areas change, all in that frame or, under a name budget (MapView::set_name_budget), a few each frame, the rest keeping their last place on the map meanwhile. a label of this priority then takes part in the view's placement with the point labels
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaLabelStyle {
     pub font: FontId,
@@ -179,7 +178,7 @@ impl AreaLabel {
     }
 }
 
-//how a label's em size is found: the style's pixels, or fitted to a clearance around its anchor (an area label), or along a label curve (a curved area label), which falls back to the clearance when the text fits nowhere on it
+//how a label's em size is found: the style's pixels, or fitted to a clearance around its anchor (an area label), or along a label line (a curved area label)
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Sizing {
     Px,
@@ -190,8 +189,7 @@ pub(crate) enum Sizing {
         hide_above: bool,
     },
     Curve {
-        curve: Arc<LabelCurve>,
-        clearance: f64,
+        line: Arc<LabelLine>,
         min_px: f32,
         max_px: f32,
         hide_above: bool,

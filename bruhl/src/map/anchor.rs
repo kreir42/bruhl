@@ -1,4 +1,4 @@
-use super::{AreaBounds, AreaId, Map, Rings, bounds::OUTER_PROBE_OFFSET, curve::Plane};
+use super::{AreaBounds, AreaId, Map, Rings, bounds::OUTER_PROBE_OFFSET};
 use crate::sphere::primitives::{nearest_point_on_arc, spherical_distance};
 use glam::{DVec2, DVec3};
 use std::{
@@ -119,6 +119,32 @@ pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
     }
 }
 
+//the azimuthal-equidistant plane around a point of the sphere: x east, y north, distances from the centre true
+struct Plane {
+    centre: DVec3,
+    east: DVec3,
+    north: DVec3,
+}
+
+impl Plane {
+    fn new(centre: DVec3) -> Self {
+        let east = DVec3::Y.cross(centre).try_normalize().unwrap_or(DVec3::NEG_Z);
+        Self {
+            centre,
+            east,
+            north: centre.cross(east),
+        }
+    }
+
+    fn to_sphere(&self, q: DVec2) -> DVec3 {
+        let rho = q.length();
+        if rho < 1e-15 {
+            return self.centre;
+        }
+        (self.centre * rho.cos() + (self.east * q.x + self.north * q.y) * (rho.sin() / rho)).normalize()
+    }
+}
+
 //one directed side of an area's ring, its great circle's normal pointing into the area, and whether it is a filament, with the area on both sides
 struct Side {
     u: DVec3,
@@ -166,12 +192,8 @@ impl Map {
         *self.anchors[a.index()].get_or_init(|| pole(&self.rings, a.index(), &self.bounds[a.index()]))
     }
 
-    //the label anchor of a group of areas (a country of provinces): of its areas' own anchors, the one farthest from the group's boundary, i.e. from every edge of a member without a member on its other side, with that distance as its clearance. a group covering the sphere has clearance π. candidates are tried deepest in the group first (by steps across member borders from that boundary), and each stops measuring once it is no farther than the best so far. found once per group and remembered by the map (see RegionLabel). None for no areas
+    //the label anchor of a group of areas (a country of provinces): of its areas' own anchors, the one farthest from the group's boundary, i.e. from every edge of a member without a member on its other side, with that distance as its clearance. a group covering the sphere has clearance π. candidates are tried deepest in the group first (by steps across member borders from that boundary), and each stops measuring once it is no farther than the best so far. None for no areas
     pub fn region_anchor(&self, areas: &[AreaId]) -> Option<AreaAnchor> {
-        self.region_label_anchor(Self::region_key(areas), |areas| self.find_region_anchor(areas))
-    }
-
-    pub(super) fn find_region_anchor(&self, areas: &[AreaId]) -> Option<AreaAnchor> {
         let member: HashSet<AreaId> = areas.iter().copied().collect();
         let mut boundary = Vec::new();
         let mut depth: Vec<Option<u32>> = vec![None; areas.len()];
@@ -230,5 +252,30 @@ impl Map {
             }
         }
         best
+    }
+
+    //whether p lies in one of these areas (sorted)
+    #[cfg(feature = "render")]
+    pub(crate) fn region_contains(&self, members: &[AreaId], p: DVec3) -> bool {
+        self.area_at(p, OUTER_PROBE_OFFSET).is_some_and(|a| members.binary_search(&a).is_ok())
+    }
+
+    //the boundary of a group of areas (sorted, without repeats): each edge of a member's cycle without a member on its other side, as an arc in the cycle's direction, the member on its left
+    #[cfg(feature = "render")]
+    pub(crate) fn region_boundary(&self, members: &[AreaId]) -> Vec<(DVec3, DVec3)> {
+        let member = |a: Option<AreaId>| a.is_some_and(|a| members.binary_search(&a).is_ok());
+        let mut arcs = Vec::new();
+        for &a in members {
+            for &(e, reversed) in self.areas[a.index()].cycles.iter().flatten() {
+                let sides = self.sides[e.index()];
+                if member(sides.left) && member(sides.right) {
+                    continue;
+                }
+                let edge = &self.edges[e.index()];
+                let (v0, v1) = (self.vertices[edge.v0.index()].pos, self.vertices[edge.v1.index()].pos);
+                arcs.push(if reversed { (v1, v0) } else { (v0, v1) });
+            }
+        }
+        arcs
     }
 }

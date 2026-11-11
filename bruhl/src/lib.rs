@@ -5,9 +5,7 @@ mod pick;
 mod render;
 mod sphere;
 
-pub use map::{
-    Area, AreaAnchor, AreaBounds, AreaId, BorderClass, CURVE_SAMPLES, Edge, EdgeId, EdgeSides, LabelCurve, Map, MapBuilder, Vertex, VertexId,
-};
+pub use map::{Area, AreaAnchor, AreaBounds, AreaId, BorderClass, Edge, EdgeId, EdgeSides, Map, MapBuilder, Vertex, VertexId};
 #[cfg(feature = "render")]
 pub use pick::{Hit, HitTarget, PickOptions, Rect, SphereHit, cursor_to_surface, pixel_radius_to_rad};
 #[cfg(feature = "render")]

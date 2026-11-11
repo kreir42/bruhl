@@ -1,0 +1,1337 @@
+use crate::{
+    pick::{Screen, SurfaceKind},
+    sphere::primitives::{slerp, spherical_distance},
+};
+use glam::{DVec2, DVec3};
+use std::{
+    cmp::Ordering,
+    collections::BinaryHeap,
+    f64::consts::{FRAC_PI_4, FRAC_PI_8, PI, SQRT_2, TAU},
+};
+
+pub(crate) const CURVE_SAMPLES: usize = 33; //the clearance profile's samples along a label line, evenly spaced from end to end
+pub(crate) const LINE_POINTS: usize = 2 * (CURVE_SAMPLES - 1) + 1; //the line's points, two to each sample's one, so it bends smoothly between them on screen
+const DIRECTIONS: usize = 12; //candidate axes tried through the pole, evenly spread over a half turn
+const MAX_STATIONS: usize = 64; //cross-sections marched each way along an axis
+const MAX_GRID: usize = 64; //cells along each side of the grid an outline's segments are bucketed in
+const NECK: f64 = 0.2; //the march stops where the shape narrows below this fraction of the pole's clearance, so a curve does not wander through a thin neck into another lobe
+const WIDE: f64 = 2.0; //and where a cross-section is wider than this many times the pole's clearance, which no section across the shape can be: it runs along the shape, which has turned away from the axis
+const MAX_SLOPE: f64 = 1.0; //and where the shape's middle runs steeper than this to the axis
+const MAX_BEND: f64 = 1.2; //radians the curve may turn over its whole length
+const OVERSHOOT: f64 = 1.15; //the profile runs this much past the marched span, so the fit sees where the shape ends
+const HORIZONTAL_BIAS: f64 = 0.2; //a steep curve must fit text this much larger than a level one to be chosen, as level text reads easier
+const NOMINAL_BOX: DVec2 = DVec2::new(5.0, 1.2); //the text box, em, candidate axes are compared by
+const NOMINAL_GAPS: usize = 7;
+const BAND: f64 = 0.9; //the share of the clearance on each side of the curve the text may fill
+pub(crate) const BASE_TRACKING: f64 = 0.1; //em of extra letter spacing every curved label gets
+pub(crate) const MAX_TRACKING: f64 = 1.5; //em; a short name in a long shape spreads its letters no farther apart than this, and centres instead
+const POLE_PRECISION_PX: f64 = 0.5; //the pole search stops once no cell can beat the best clearance found by more than this
+const MAX_CELLS: usize = 2048; //and in any case after evaluating this many cells
+const FLATNESS_PX: f64 = 0.25; //a boundary arc is halved until each piece strays from its chord on screen by no more than this
+const MAX_HALVINGS: u32 = 10; //of one arc
+const DISC_PIECES: usize = 128; //sides of the polygon the globe's disc is traced as
+const HIDDEN_RADIUS: f64 = 1.25; //the boundary behind the globe is routed round the disc at this many times its radius
+const MAX_HIDDEN_STEP: f64 = FRAC_PI_8; //radians of boundary behind the globe per piece of its route round the disc
+const MAX_HIDDEN_TURN: f64 = FRAC_PI_4; //radians that route turns per piece
+
+//where an area's or a group's name goes in a view, found on screen and pinned to the sphere so it stays on the map as the view moves: at a point, sized by a clearance (radians, as Sizing::Fit takes it), or along a line
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Placement {
+    Point { anchor: DVec3, clearance: f64 },
+    Line(Box<LabelLine>),
+}
+
+//a line to write a name along, traced as a circular arc on screen and pinned to the sphere: LINE_POINTS points of the sphere from end to end, evenly spaced on screen when traced, and at every other one (CURVE_SAMPLES samples) the tangent across the line there and the room either side of it, as radians of surface along that tangent, so the room on screen is that times the screen's scale across the line (Screen::step_px), as it was when traced; negative off the shape
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LabelLine {
+    pub(crate) points: [DVec3; LINE_POINTS],
+    pub(crate) across: [DVec3; CURVE_SAMPLES],
+    pub(crate) clearance: [f64; CURVE_SAMPLES],
+}
+
+impl LabelLine {
+    pub(crate) fn middle(&self) -> DVec3 {
+        self.points[LINE_POINTS / 2]
+    }
+}
+
+//whether a shape within the cap of this centre and angular radius might hold a name of min_px in the view: not where the cap lies wholly behind the globe or off the view's rect (Screen::cap_may_reach_rect), nor where even its diameter at the largest scale the view draws at is less (no circle on screen inside the shape is wider than that: it spans a stretch of the shape along the direction the view scales least, which no projection here scales more than max_fit_px_per_rad)
+pub(crate) fn may_show(screen: &Screen, (centre, radius): (DVec3, f64), min_px: f32) -> bool {
+    if 2.0 * radius * screen.max_fit_px_per_rad() < min_px as f64 || !screen.cap_may_reach_rect(centre, radius) {
+        return false;
+    }
+    match screen.surface_kind() {
+        SurfaceKind::Globe { eye_dir, horizon, .. } => spherical_distance(centre, eye_dir) - radius < horizon.clamp(-1.0, 1.0).acos(),
+        SurfaceKind::Flat { .. } => true,
+    }
+}
+
+//where a name goes on screen in this view: the shape (the boundary's left side, its arcs directed so) as it draws within the view, size logical pixels. its room is found where both the shape and the view hold: the pole of that room (the point farthest inside it, by polylabel's search), and, for a curved name, a circular arc through it along the room's long axis: for each of DIRECTIONS axes through the pole, the room's middle is marched out along cross-sections both ways (each following the stretch that overlaps the last, until the room ends, narrows to a neck or turns away from the axis), a parabola is fitted through the middles weighted by width, and the arc through three of its points is bent to it, held to MAX_BEND; the axis whose arc fits a nominal name largest wins, a steep one only by HORIZONTAL_BIAS, ties to the first axis. the arcs are profiled for clearance longest first, and only while one could still win. contains says whether a point of the sphere is in the shape. None where the room is too small for min_px
+pub(crate) fn place_name(
+    screen: &Screen,
+    size: DVec2,
+    boundary: &[(DVec3, DVec3)],
+    contains: impl Fn(DVec3) -> bool,
+    curved: bool,
+    min_px: f32,
+) -> Option<Placement> {
+    let room = Room::new(screen, size, boundary, contains)?;
+    if room.is_empty() {
+        return None;
+    }
+    let (pole, clearance) = room.pole();
+    if 2.0 * clearance < (min_px as f64).max(1.0) {
+        return None;
+    }
+    if curved && let Some(line) = room.best_bow(pole, clearance).and_then(|(bow, middle)| room.pin(screen, bow, middle)) {
+        return Some(Placement::Line(Box::new(line)));
+    }
+    let anchor = screen.surface_to_sphere(pole)?;
+    let (north, east) = screen.local_scales(anchor);
+    Some(Placement::Point {
+        anchor,
+        clearance: clearance / north.min(east).max(1e-9),
+    })
+}
+
+//a shape's boundary traced in a plane: directed segments with the shape on their left, so the shape is where base plus the winding number is positive (base 1 for a shape holding the plane's far reaches). they are bucketed in a grid of square cells, each listing the segments whose bounds overlap it, about one segment per cell, so a point's winding and clearance read only the cells near it
+struct Outline {
+    segments: Vec<(DVec2, DVec2)>,
+    base: i32,
+    min: DVec2,
+    cell: f64,
+    cols: usize,
+    rows: usize,
+    cells: Vec<Vec<u32>>, //row by row
+}
+
+impl Outline {
+    fn new(segments: Vec<(DVec2, DVec2)>, base: i32) -> Self {
+        let (min, max) = segments.iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), &(a, b)| {
+            (lo.min(a).min(b), hi.max(a).max(b))
+        });
+        let (min, size) = if segments.is_empty() {
+            (DVec2::ZERO, DVec2::ONE)
+        } else {
+            (min, (max - min).max(DVec2::splat(1e-12)))
+        };
+        let cell = (size.x * size.y / segments.len().max(1) as f64)
+            .sqrt()
+            .max(size.max_element() / MAX_GRID as f64);
+        let cols = ((size.x / cell).ceil() as usize).clamp(1, MAX_GRID);
+        let rows = ((size.y / cell).ceil() as usize).clamp(1, MAX_GRID);
+        let mut outline = Self {
+            segments,
+            base,
+            min,
+            cell,
+            cols,
+            rows,
+            cells: vec![Vec::new(); cols * rows],
+        };
+        for (i, &(a, b)) in outline.segments.iter().enumerate() {
+            let ((c0, r0), (c1, r1)) = (outline.cell_of(a.min(b)), outline.cell_of(a.max(b)));
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    outline.cells[r * cols + c].push(i as u32);
+                }
+            }
+        }
+        outline
+    }
+
+    //the cell holding p, clamped into the grid
+    fn cell_of(&self, p: DVec2) -> (usize, usize) {
+        let q = ((p - self.min) / self.cell).floor();
+        (
+            q.x.clamp(0.0, (self.cols - 1) as f64) as usize,
+            q.y.clamp(0.0, (self.rows - 1) as f64) as usize,
+        )
+    }
+
+    //the winding number round p, from the segments crossing the level line through p to its right: each counted in the cell where it crosses, so once
+    fn winding(&self, p: DVec2) -> i32 {
+        let row = (p.y - self.min.y) / self.cell;
+        if !(0.0..=self.rows as f64).contains(&row) {
+            return 0;
+        }
+        let r = (row as usize).min(self.rows - 1);
+        let (c0, _) = self.cell_of(p);
+        let mut w = 0;
+        for c in c0..self.cols {
+            for &i in &self.cells[r * self.cols + c] {
+                let (a, b) = self.segments[i as usize];
+                let (up, down) = (a.y <= p.y && b.y > p.y, a.y > p.y && b.y <= p.y);
+                if !(up || down) {
+                    continue;
+                }
+                let x = (a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x)).clamp(a.x.min(b.x), a.x.max(b.x));
+                if self.cell_of(DVec2::new(x, p.y)).0 != c {
+                    continue;
+                }
+                let left = (b - a).perp_dot(p - a);
+                if up && left > 0.0 {
+                    w += 1;
+                } else if down && left < 0.0 {
+                    w -= 1;
+                }
+            }
+        }
+        w
+    }
+
+    fn inside(&self, p: DVec2) -> bool {
+        self.base + self.winding(p) > 0
+    }
+
+    //the distance to the nearest segment, negative outside the shape: the grid is searched in rings of cells out from p's until no farther ring can hold a nearer segment; a point off the grid reads every segment
+    fn signed_clearance(&self, p: DVec2) -> f64 {
+        let distance = |&(a, b): &(DVec2, DVec2)| {
+            let ab = b - a;
+            let t = if ab.length_squared() > 0.0 {
+                ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (p - (a + ab * t)).length()
+        };
+        let (pc, pr) = self.cell_of(p);
+        let (pc, pr) = (pc as i64, pr as i64);
+        let mut d = f64::INFINITY;
+        for ring in 0..=self.cols.max(self.rows) as i64 {
+            for r in (pr - ring).max(0)..=(pr + ring).min(self.rows as i64 - 1) {
+                let step = if (r - pr).abs() == ring { 1 } else { 2 * ring.max(1) };
+                let mut c = pc - ring;
+                while c <= pc + ring {
+                    if (0..self.cols as i64).contains(&c) {
+                        for &i in &self.cells[r as usize * self.cols + c as usize] {
+                            d = d.min(distance(&self.segments[i as usize]));
+                        }
+                    }
+                    c += step;
+                }
+            }
+            if d <= ring as f64 * self.cell {
+                break;
+            }
+        }
+        if self.inside(p) { d } else { -d }
+    }
+
+    //the stretches, as (from, to) along dir, where the line o + y × dir runs inside the shape, ascending, from the given segments, which hold every one crossing the line; a stretch reaching past every segment is open to infinity
+    fn intervals(&self, segments: &[u32], o: DVec2, dir: DVec2, out: &mut Vec<(f64, f64)>) {
+        let left = dir.perp();
+        let mut crossings: Vec<(f64, i32)> = Vec::new();
+        for &i in segments {
+            let (a, b) = self.segments[i as usize];
+            let (sa, sb) = ((a - o).dot(left), (b - o).dot(left));
+            if (sa >= 0.0) == (sb >= 0.0) {
+                continue;
+            }
+            let at = a + (b - a) * (sa / (sa - sb));
+            crossings.push(((at - o).dot(dir), if sa >= 0.0 { 1 } else { -1 }));
+        }
+        crossings.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+        out.clear();
+        let mut winding = self.base;
+        let mut start = f64::NEG_INFINITY;
+        for (y, delta) in crossings {
+            let was = winding > 0;
+            winding += delta;
+            match (was, winding > 0) {
+                (false, true) => start = y,
+                (true, false) => out.push((start, y)),
+                _ => {}
+            }
+        }
+        if winding > 0 {
+            out.push((start, f64::INFINITY));
+        }
+    }
+}
+
+//the overlaps of two ascending lists of disjoint stretches
+fn intersect(a: &[(f64, f64)], b: &[(f64, f64)], out: &mut Vec<(f64, f64)>) {
+    out.clear();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (lo, hi) = (a[i].0.max(b[j].0), a[i].1.min(b[j].1));
+        if lo < hi {
+            out.push((lo, hi));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+}
+
+//the room a shape has in a view, in the screen's surface plane (Screen::surface_near: logical pixels, y up): where both its outline and the view's hold. the view's outline is the screen rect, cut to the globe's disc or the flat map's band. the shape's boundary is projected and clamped onto the rect (every point outside moved to the rect's nearest point, which leaves its winding round every point inside the rect as it was); on the globe its stretches behind the horizon are routed round the disc instead, turning as far round as they do behind it, and on the flat map it is laid in every copy along the rect, the copies' loose ends at either side joined over the top. a point inside is then in the shape when the reference point (on the globe the one facing away from the eye, on the flat map the south pole, both off all the routes) is or the winding says so
+struct Room {
+    shape: Outline,
+    view: Outline,
+}
+
+impl Room {
+    fn new(screen: &Screen, size: DVec2, boundary: &[(DVec3, DVec3)], contains: impl Fn(DVec3) -> bool) -> Option<Self> {
+        let (a, b) = (screen.screen_to_surface(DVec2::ZERO), screen.screen_to_surface(size));
+        let rect = (a.min(b), a.max(b));
+        let (view, chain, reference) = match screen.surface_kind() {
+            SurfaceKind::Globe {
+                eye_dir,
+                horizon,
+                disc_radius,
+            } => {
+                let disc: Vec<DVec2> = (0..DISC_PIECES)
+                    .map(|i| DVec2::from_angle(TAU * i as f64 / DISC_PIECES as f64) * disc_radius)
+                    .collect();
+                let chain = globe_chain(screen, boundary, eye_dir, horizon, disc_radius * HIDDEN_RADIUS, rect);
+                (closed(&disc), chain, -eye_dir)
+            }
+            SurfaceKind::Flat { period, y_limit } => {
+                let (y0, y1) = (rect.0.y.max(-y_limit), rect.1.y.min(y_limit));
+                if y0 >= y1 {
+                    return None;
+                }
+                let band = [
+                    DVec2::new(rect.0.x, y0),
+                    DVec2::new(rect.1.x, y0),
+                    DVec2::new(rect.1.x, y1),
+                    DVec2::new(rect.0.x, y1),
+                ];
+                (closed(&band), flat_chain(screen, boundary, period, y_limit, rect), DVec3::NEG_Y)
+            }
+        };
+        Some(Self {
+            shape: Outline::new(clamp_to(rect, &chain), contains(reference) as i32),
+            view: Outline::new(clamp_to(rect, &view), 0),
+        })
+    }
+
+    fn signed_clearance(&self, p: DVec2) -> f64 {
+        self.shape.signed_clearance(p).min(self.view.signed_clearance(p))
+    }
+
+    //whether no part of the shape shows: none of its boundary lies inside the view, so the view is all in it or all out of it, and its middle is out
+    fn is_empty(&self) -> bool {
+        let inside = |p: DVec2| self.view.signed_clearance(p) > 0.0;
+        if self.shape.segments.iter().any(|&(a, b)| inside(a) || inside(b)) {
+            return false;
+        }
+        let (min, max) = self
+            .view
+            .segments
+            .iter()
+            .fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), &(a, b)| {
+                (lo.min(a).min(b), hi.max(a).max(b))
+            });
+        !self.shape.inside((min + max) * 0.5)
+    }
+
+    //the point farthest inside the room and that distance, by polylabel's search over the view: square cells, refined best potential first (the room's signed clearance is 1-Lipschitz, so no point of a cell is farther inside than its centre's clearance plus half its diagonal) until none can beat the best by POLE_PRECISION_PX or MAX_CELLS are spent
+    fn pole(&self) -> (DVec2, f64) {
+        let (min, max) = self
+            .view
+            .segments
+            .iter()
+            .fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), &(a, b)| {
+                (lo.min(a).min(b), hi.max(a).max(b))
+            });
+        let side = (max - min).min_element().max(1e-9);
+        let cell = |c: DVec2, half: f64| Cell {
+            c,
+            half,
+            d: self.signed_clearance(c),
+        };
+        let mut best = cell((min + max) * 0.5, 0.0);
+        let mut queue = BinaryHeap::new();
+        let (cols, rows) = (((max.x - min.x) / side).ceil() as usize, ((max.y - min.y) / side).ceil() as usize);
+        for i in 0..cols.max(1) {
+            for j in 0..rows.max(1) {
+                queue.push(cell(min + DVec2::new(i as f64 + 0.5, j as f64 + 0.5) * side, side * 0.5));
+            }
+        }
+        let mut evaluated = queue.len() + 1;
+        while let Some(c) = queue.pop() {
+            if c.d > best.d {
+                best = Cell { half: 0.0, ..c };
+            }
+            if c.potential() - best.d <= POLE_PRECISION_PX || evaluated >= MAX_CELLS {
+                break;
+            }
+            let half = c.half / 2.0;
+            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                queue.push(cell(c.c + DVec2::new(dx, dy) * half, half));
+            }
+            evaluated += 4;
+        }
+        (best.c, best.d)
+    }
+
+    //how far the room can reach from the pole, to the view's farthest corner, and the march's step: half the clearance, or longer to cover that reach in MAX_STATIONS
+    fn reach(&self, pole: DVec2, clearance: f64) -> (f64, f64) {
+        let (min, max) = self
+            .view
+            .segments
+            .iter()
+            .fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), &(a, b)| {
+                (lo.min(a).min(b), hi.max(a).max(b))
+            });
+        let reach = [min, max, DVec2::new(min.x, max.y), DVec2::new(max.x, min.y)]
+            .iter()
+            .map(|&c| (c - pole).length())
+            .fold(clearance, f64::max);
+        (reach, (clearance * 0.5).max(reach / MAX_STATIONS as f64))
+    }
+
+    //the curved name's bow through the pole (see place_name), profiled, and where along it a nominal name centres; None when no axis gives one
+    fn best_bow(&self, pole: DVec2, clearance: f64) -> Option<(Bow, f64)> {
+        let (reach, delta) = self.reach(pole, clearance);
+        let mut candidates: Vec<(usize, Bow)> = (0..DIRECTIONS)
+            .filter_map(|k| {
+                let axis = DVec2::from_angle(PI * k as f64 / DIRECTIONS as f64);
+                let stations = self.march(pole, axis, delta, clearance, reach);
+                arc_along(&stations, pole, axis, delta).map(|arc| (k, arc))
+            })
+            .collect();
+        //no text on an arc is wider than its length, so once the longest left could not beat the best even level, none can
+        candidates.sort_by(|a, b| b.1.half_length.total_cmp(&a.1.half_length));
+        let width = NOMINAL_BOX.x + NOMINAL_GAPS as f64 * BASE_TRACKING;
+        let mut best: Option<(f64, usize, Bow, f64)> = None;
+        for (k, mut arc) in candidates {
+            if best.as_ref().is_some_and(|(s, ..)| 2.0 * arc.half_length / width < *s) {
+                break;
+            }
+            self.profile(&mut arc);
+            let at: [f64; CURVE_SAMPLES] = std::array::from_fn(|i| arc.sample_at(i));
+            let Some(fit) = fit_profile(&at, &arc.clearance, NOMINAL_BOX, NOMINAL_GAPS, f64::INFINITY) else {
+                continue;
+            };
+            let steep = arc.tangent_at(fit.middle()).y.abs();
+            let score = fit.em * (1.0 - HORIZONTAL_BIAS * steep);
+            if best.as_ref().is_none_or(|&(s, j, ..)| score > s || score == s && k < j) {
+                best = Some((score, k, arc, fit.middle()));
+            }
+        }
+        best.map(|(.., arc, middle)| (arc, middle))
+    }
+
+    //the arc pinned to the sphere, cut first to the run of it around middle that lies on the drawn map
+    fn pin(&self, screen: &Screen, mut arc: Bow, mut middle: f64) -> Option<LabelLine> {
+        for _ in 0..2 {
+            let along = |j: usize| -arc.half_length + 2.0 * arc.half_length * j as f64 / (LINE_POINTS - 1) as f64;
+            let points: Vec<Option<DVec3>> = (0..LINE_POINTS).map(|j| screen.surface_to_sphere(arc.point(along(j)))).collect();
+            if points.iter().all(Option::is_some) {
+                let points: [DVec3; LINE_POINTS] = std::array::from_fn(|j| points[j].unwrap());
+                let mut across = [DVec3::ZERO; CURVE_SAMPLES];
+                let mut clearance = [0.0; CURVE_SAMPLES];
+                for i in 0..CURVE_SAMPLES {
+                    let p = points[2 * i];
+                    let ahead = points[(2 * i + 1).min(LINE_POINTS - 1)] - points[(2 * i).saturating_sub(1)];
+                    across[i] = screen
+                        .tangent_toward(p, arc.tangent_at(arc.sample_at(i)).perp())
+                        .unwrap_or_else(|| p.cross(ahead).normalize_or_zero());
+                    clearance[i] = arc.clearance[i] / screen.step_px(p, across[i]).max(1e-9);
+                }
+                return Some(LabelLine { points, across, clearance });
+            }
+            let mid = ((middle + arc.half_length) / (2.0 * arc.half_length) * (LINE_POINTS - 1) as f64).round() as usize;
+            points.get(mid)?.as_ref()?;
+            let first = (0..=mid).rev().take_while(|&j| points[j].is_some()).last()?;
+            let last = (mid..LINE_POINTS).take_while(|&j| points[j].is_some()).last()?;
+            let (from, to) = (along(first), along(last));
+            if to - from <= 0.0 {
+                return None;
+            }
+            let centre = (from + to) * 0.5;
+            middle -= centre;
+            arc = Bow {
+                centre: arc.point(centre),
+                tangent: arc.tangent_at(centre),
+                half_length: (to - from) * 0.5,
+                ..arc
+            };
+            self.profile(&mut arc);
+        }
+        None
+    }
+
+    //the room's clearance at each of the arc's samples
+    fn profile(&self, arc: &mut Bow) {
+        for i in 0..CURVE_SAMPLES {
+            arc.clearance[i] = self.signed_clearance(arc.point(arc.sample_at(i)));
+        }
+    }
+
+    //the room's middle along the axis through origin, one station every delta (each cross-section reading only the segments whose span along the axis reaches it, bucketed per station first): the cross-section through origin takes the stretch nearest it, each later one the stretch overlapping its neighbour's the most, both ways until none does, the stretch is narrower than NECK or wider than WIDE times the clearance, the middle turns steeper than MAX_SLOPE, or the march passes reach. a section through origin already too wide marches nowhere: the axis runs across the room
+    fn march(&self, origin: DVec2, axis: DVec2, delta: f64, clearance: f64, reach: f64) -> Vec<Station> {
+        let (neck, wide) = (clearance * NECK, clearance * WIDE);
+        let across = axis.perp();
+        let n = MAX_STATIONS as i64;
+        let buckets = |outline: &Outline| {
+            let mut sections: Vec<Vec<u32>> = vec![Vec::new(); 2 * MAX_STATIONS + 1];
+            for (i, &(a, b)) in outline.segments.iter().enumerate() {
+                let (u, v) = ((a - origin).dot(axis), (b - origin).dot(axis));
+                let (lo, hi) = (((u.min(v) / delta).floor() as i64).max(-n), ((u.max(v) / delta).ceil() as i64).min(n));
+                for k in lo..=hi {
+                    sections[(k + n) as usize].push(i as u32);
+                }
+            }
+            sections
+        };
+        let (shape, view) = (buckets(&self.shape), buckets(&self.view));
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let mut section = |k: i64, out: &mut Vec<(f64, f64)>| {
+            let o = origin + axis * (k as f64 * delta);
+            self.shape.intervals(&shape[(k + n) as usize], o, across, &mut a);
+            self.view.intervals(&view[(k + n) as usize], o, across, &mut b);
+            intersect(&a, &b, out);
+        };
+        let mut stretches = Vec::new();
+        section(0, &mut stretches);
+        let Some(&first) = stretches.iter().min_by(|a, b| distance_to(a, 0.0).total_cmp(&distance_to(b, 0.0))) else {
+            return Vec::new();
+        };
+        let station = |x: f64, (lo, hi): (f64, f64)| Station {
+            x,
+            mid: (lo + hi) * 0.5,
+            half: (hi - lo) * 0.5,
+        };
+        let mut stations = vec![station(0.0, first)];
+        if stations[0].half > wide {
+            return stations;
+        }
+        for sign in [1i64, -1] {
+            let mut prev = first;
+            for i in 1..=n {
+                let x = (sign * i) as f64 * delta;
+                if x.abs() > reach {
+                    break;
+                }
+                section(sign * i, &mut stretches);
+                let overlap = |&(lo, hi): &(f64, f64)| hi.min(prev.1) - lo.max(prev.0);
+                let Some(&next) = stretches
+                    .iter()
+                    .filter(|s| overlap(s) > 0.0)
+                    .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
+                else {
+                    break;
+                };
+                let next_station = station(x, next);
+                let slope = (next_station.mid - (prev.0 + prev.1) * 0.5).abs() / delta;
+                if next_station.half < neck || next_station.half > wide || slope > MAX_SLOPE {
+                    break;
+                }
+                stations.push(next_station);
+                prev = next;
+            }
+        }
+        stations.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+        stations
+    }
+}
+
+//one square cell of the pole search: its centre, half its side, and the room's signed clearance at its centre
+struct Cell {
+    c: DVec2,
+    half: f64,
+    d: f64,
+}
+
+impl Cell {
+    fn potential(&self) -> f64 {
+        self.d + self.half * SQRT_2
+    }
+}
+
+impl PartialEq for Cell {
+    fn eq(&self, other: &Self) -> bool {
+        self.potential() == other.potential()
+    }
+}
+
+impl Eq for Cell {}
+
+impl PartialOrd for Cell {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Cell {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.potential().total_cmp(&other.potential())
+    }
+}
+
+//the closed polygon through these points, as directed segments
+fn closed(points: &[DVec2]) -> Vec<(DVec2, DVec2)> {
+    (0..points.len()).map(|i| (points[i], points[(i + 1) % points.len()])).collect()
+}
+
+//the segments clamped onto the rect: each cut where it crosses the rect's sides' lines, so clamping each piece's ends clamps all of it, and pieces clamped to a point dropped
+fn clamp_to((min, max): (DVec2, DVec2), segments: &[(DVec2, DVec2)]) -> Vec<(DVec2, DVec2)> {
+    let mut out = Vec::with_capacity(segments.len());
+    for &(a, b) in segments {
+        let d = b - a;
+        let mut cuts = [0.0; 6];
+        let mut n = 1;
+        for (lo, hi, from, step) in [(min.x, max.x, a.x, d.x), (min.y, max.y, a.y, d.y)] {
+            for line in [lo, hi] {
+                if step != 0.0 {
+                    let t = (line - from) / step;
+                    if t > 0.0 && t < 1.0 {
+                        cuts[n] = t;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        cuts[n] = 1.0;
+        n += 1;
+        cuts[..n].sort_unstable_by(f64::total_cmp);
+        for w in cuts[..n].windows(2) {
+            let (p, q) = ((a + d * w[0]).clamp(min, max), (a + d * w[1]).clamp(min, max));
+            if p != q {
+                out.push((p, q));
+            }
+        }
+    }
+    out
+}
+
+//the boundary arc u -> v halved until each piece lies within FLATNESS_PX of its chord on screen, as the points after its start (at q0); project places a point, continuing from the one before. a piece lying far off the rect past one of its sides is left whole, as clamping lays it on that side wherever it runs
+fn subdivide(project: &impl Fn(DVec3, DVec2) -> DVec2, rect: (DVec2, DVec2), (u, q0): (DVec3, DVec2), v: DVec3, out: &mut Vec<DVec2>) {
+    fn halve(
+        project: &impl Fn(DVec3, DVec2) -> DVec2,
+        rect: (DVec2, DVec2),
+        (u, q0): (DVec3, DVec2),
+        (v, q1): (DVec3, DVec2),
+        depth: u32,
+        out: &mut Vec<DVec2>,
+    ) {
+        let m = slerp(u, v, 0.5);
+        let qm = project(m, q0);
+        let margin = (q1 - q0).length() + FLATNESS_PX;
+        let beyond = |f: &dyn Fn(DVec2) -> bool| f(q0) && f(q1) && f(qm);
+        let far = beyond(&|q| q.x < rect.0.x - margin)
+            || beyond(&|q| q.x > rect.1.x + margin)
+            || beyond(&|q| q.y < rect.0.y - margin)
+            || beyond(&|q| q.y > rect.1.y + margin);
+        if depth < MAX_HALVINGS && !far && (qm - (q0 + q1) * 0.5).length() > FLATNESS_PX {
+            halve(project, rect, (u, q0), (m, qm), depth + 1, out);
+            halve(project, rect, (m, qm), (v, q1), depth + 1, out);
+        } else {
+            out.push(q1);
+        }
+    }
+    let q1 = project(v, q0);
+    halve(project, rect, (u, q0), (v, q1), 0, out);
+}
+
+//the shape's boundary on the globe as one closed chain (see Room): each arc cut where it crosses the horizon, its pieces in front projected, its pieces behind replaced by a route at radius round the disc turning as they turn about the eye, and a piece's end joined radially to the route where the point it ends at falls on the other side of the horizon from the piece
+fn globe_chain(screen: &Screen, boundary: &[(DVec3, DVec3)], eye: DVec3, horizon: f64, radius: f64, rect: (DVec2, DVec2)) -> Vec<(DVec2, DVec2)> {
+    let project = |p: DVec3, _: DVec2| screen.surface_near(p, None);
+    let around = |p: DVec3| screen.surface_near(p, None).normalize_or(DVec2::X) * radius;
+    let mut chain = Vec::new();
+    let mut path: Vec<DVec2> = Vec::new();
+    for &(u, v) in boundary {
+        let theta = spherical_distance(u, v);
+        let Some(w) = (v - u * u.dot(v)).try_normalize() else { continue };
+        let at = |t: f64| {
+            if t <= 0.0 {
+                u
+            } else if t >= theta {
+                v
+            } else {
+                (u * t.cos() + w * t.sin()).normalize()
+            }
+        };
+        let (a, b) = (u.dot(eye), w.dot(eye));
+        let amp = a.hypot(b);
+        let mut cuts = vec![0.0, theta];
+        if amp > horizon.abs() {
+            let (phi, spread) = (b.atan2(a), (horizon / amp).acos());
+            for t in [phi - spread, phi + spread] {
+                let t = t.rem_euclid(TAU);
+                if t > 0.0 && t < theta {
+                    cuts.push(t);
+                }
+            }
+        }
+        cuts.sort_unstable_by(f64::total_cmp);
+        for w in cuts.windows(2) {
+            let (t0, t1) = (w[0], w[1]);
+            let (p0, p1) = (at(t0), at(t1));
+            //an end on the horizon counts as in front, a vertex by its own side of it
+            let front = |p: DVec3, t: f64| (t > 0.0 && t < theta) || p.dot(eye) >= horizon;
+            let (f0, f1) = (front(p0, t0), front(p1, t1));
+            path.clear();
+            if at((t0 + t1) * 0.5).dot(eye) >= horizon {
+                if !f0 {
+                    path.push(around(p0));
+                }
+                let q0 = project(p0, DVec2::ZERO);
+                path.push(q0);
+                subdivide(&project, rect, (p0, q0), p1, &mut path);
+                if !f1 {
+                    path.push(around(p1));
+                }
+            } else {
+                if f0 {
+                    path.push(project(p0, DVec2::ZERO));
+                }
+                route_behind(&around, (t0, p0), (t1, p1), &at, &mut path);
+                if f1 {
+                    path.push(project(p1, DVec2::ZERO));
+                }
+            }
+            chain.extend(path.windows(2).map(|w| (w[0], w[1])));
+        }
+    }
+    chain
+}
+
+//the route round the disc for the boundary behind the globe from t0 to t1: the points around places, at least every MAX_HIDDEN_STEP of arc and every MAX_HIDDEN_TURN of turn, so the route turns as far round as the arc does
+fn route_behind(around: &impl Fn(DVec3) -> DVec2, (t0, p0): (f64, DVec3), (t1, p1): (f64, DVec3), at: &impl Fn(f64) -> DVec3, out: &mut Vec<DVec2>) {
+    fn step(
+        around: &impl Fn(DVec3) -> DVec2,
+        at: &impl Fn(f64) -> DVec3,
+        (t0, a): (f64, DVec2),
+        (t1, b): (f64, DVec2),
+        depth: u32,
+        out: &mut Vec<DVec2>,
+    ) {
+        if depth < 16 && (t1 - t0 > MAX_HIDDEN_STEP || a.perp_dot(b).atan2(a.dot(b)).abs() > MAX_HIDDEN_TURN) {
+            let tm = (t0 + t1) * 0.5;
+            let m = around(at(tm));
+            step(around, at, (t0, a), (tm, m), depth + 1, out);
+            step(around, at, (tm, m), (t1, b), depth + 1, out);
+        } else {
+            out.push(b);
+        }
+    }
+    let a = around(p0);
+    out.push(a);
+    step(around, at, (t0, a), (t1, around(p1)), 0, out);
+}
+
+//the shape's boundary on the flat map as one closed chain (see Room): each arc projected from its start's copy nearest the rect's middle, unwrapped along it and held within a pixel past the map's top and bottom, then laid in every copy from one period left of the rect to one right of it. an arc crossing the copies' seam ends in the next copy along from where the arc after it starts, so the chain runs on through the copies, and its loose ends past the rect's sides are joined over the top
+fn flat_chain(screen: &Screen, boundary: &[(DVec3, DVec3)], period: f64, y_limit: f64, rect: (DVec2, DVec2)) -> Vec<(DVec2, DVec2)> {
+    let hold = |q: DVec2| DVec2::new(q.x, q.y.clamp(-y_limit - 1.0, y_limit + 1.0));
+    let project = |p: DVec3, prev: DVec2| hold(screen.surface_near(p, Some(prev)));
+    let middle = DVec2::new((rect.0.x + rect.1.x) * 0.5, 0.0);
+    let mut base = Vec::new();
+    let mut seams: Vec<(DVec2, i64)> = Vec::new();
+    let mut path = Vec::new();
+    for &(u, v) in boundary {
+        if spherical_distance(u, v) <= 0.0 {
+            continue;
+        }
+        let q0 = project(u, middle);
+        path.clear();
+        path.push(q0);
+        subdivide(&project, rect, (u, q0), v, &mut path);
+        base.extend(path.windows(2).map(|w| (w[0], w[1])));
+        let end = *path.last().unwrap();
+        let shift = ((end.x - project(v, middle).x) / period).round() as i64;
+        if shift != 0 {
+            seams.push((end, shift));
+        }
+    }
+    let Some((lo, hi)) = base
+        .iter()
+        .flat_map(|&(a, b)| [a.x, b.x])
+        .fold(None, |r: Option<(f64, f64)>, x| Some(r.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x)))))
+    else {
+        return Vec::new();
+    };
+    let (k0, k1) = (
+        ((rect.0.x - hi) / period).ceil() as i64 - 1,
+        ((rect.1.x - lo) / period).floor() as i64 + 1,
+    );
+    let mut chain = Vec::with_capacity(base.len() * (k1 - k0 + 1).max(0) as usize);
+    for k in k0..=k1 {
+        let shift = DVec2::new(k as f64 * period, 0.0);
+        chain.extend(base.iter().map(|&(a, b)| (a + shift, b + shift)));
+    }
+    let top = rect.1.y + (rect.1.y - rect.0.y) + 1.0;
+    let hub = DVec2::new(middle.x, top);
+    for (end, shift) in seams {
+        let (last, first) = if shift > 0 { (k1, k0) } else { (k0, k1) };
+        let loose_end = end + DVec2::new(last as f64 * period, 0.0);
+        let loose_start = end + DVec2::new((first - shift) as f64 * period, 0.0);
+        chain.push((loose_end, DVec2::new(loose_end.x, top)));
+        chain.push((DVec2::new(loose_end.x, top), hub));
+        chain.push((hub, DVec2::new(loose_start.x, top)));
+        chain.push((DVec2::new(loose_start.x, top), loose_start));
+    }
+    chain
+}
+
+//one cross-section of the march: where along the axis, the middle of the room across it there, and half the room's width
+#[derive(Clone, Copy, Debug)]
+struct Station {
+    x: f64,
+    mid: f64,
+    half: f64,
+}
+
+fn distance_to(&(lo, hi): &(f64, f64), y: f64) -> f64 {
+    if y < lo {
+        lo - y
+    } else if y > hi {
+        y - hi
+    } else {
+        0.0
+    }
+}
+
+//a circular arc in the surface plane, a bow for a name to be written along: its middle point, the unit tangent there, its curvature (positive bending left), its half length, and its clearance profile, one sample every 2 × half_length / (CURVE_SAMPLES - 1) from -half_length to half_length
+#[derive(Clone, Copy, Debug)]
+struct Bow {
+    centre: DVec2,
+    tangent: DVec2,
+    curvature: f64,
+    half_length: f64,
+    clearance: [f64; CURVE_SAMPLES],
+}
+
+impl Bow {
+    fn point(&self, s: f64) -> DVec2 {
+        let (k, n) = (self.curvature, self.tangent.perp());
+        let turn = k * s;
+        if turn.abs() < 1e-9 {
+            return self.centre + self.tangent * s + n * (turn * s * 0.5);
+        }
+        self.centre + self.tangent * (turn.sin() / k) + n * ((1.0 - turn.cos()) / k)
+    }
+
+    fn tangent_at(&self, s: f64) -> DVec2 {
+        DVec2::from_angle(self.curvature * s).rotate(self.tangent)
+    }
+
+    fn sample_at(&self, i: usize) -> f64 {
+        -self.half_length + 2.0 * self.half_length * i as f64 / (CURVE_SAMPLES - 1) as f64
+    }
+}
+
+//the arc along the stations, unprofiled: the parabola y = a + b x + c x² across the axis fitted through their middles, weighted by their width squared, then the circle through its points at both ends and the middle of the marched span, its bend held to MAX_BEND, reaching OVERSHOOT past the span
+fn arc_along(stations: &[Station], origin: DVec2, axis: DVec2, delta: f64) -> Option<Bow> {
+    let (first, last) = (stations.first()?, stations.last()?);
+    let (a, b, c) = fit_parabola(stations);
+    let across = axis.perp();
+    let at = |x: f64| origin + axis * x + across * (a + b * x + c * x * x);
+    let (start, centre, end) = (at(first.x), at((first.x + last.x) * 0.5), at(last.x));
+    let (s, e) = (start - centre, end - centre);
+    let d = 2.0 * s.perp_dot(e);
+    let (tangent, mut curvature) = if d.abs() > 1e-9 * s.length_squared().max(e.length_squared()) {
+        let o = DVec2::new(
+            s.length_squared() * e.y - e.length_squared() * s.y,
+            e.length_squared() * s.x - s.length_squared() * e.x,
+        ) / d;
+        let t = (-o).perp().try_normalize()?;
+        let t = if t.dot(end - start) < 0.0 { -t } else { t };
+        (t, t.perp_dot(o).signum() / o.length())
+    } else {
+        ((end - start).try_normalize().unwrap_or(axis), 0.0)
+    };
+    let half_length = s.length().max(e.length()) * OVERSHOOT + delta * 0.5;
+    if curvature.abs() * 2.0 * half_length > MAX_BEND {
+        curvature = curvature.signum() * MAX_BEND / (2.0 * half_length);
+    }
+    Some(Bow {
+        centre,
+        tangent,
+        curvature,
+        half_length,
+        clearance: [0.0; CURVE_SAMPLES],
+    })
+}
+
+//(a, b, c) of the parabola y = a + b x + c x² nearest the stations' middles by least squares, each weighted by its width squared; a line through fewer than three stations, a level line through one
+fn fit_parabola(stations: &[Station]) -> (f64, f64, f64) {
+    let weight = |s: &Station| (s.half * s.half).max(1e-18);
+    if stations.len() < 3 {
+        let (w0, w1): (f64, f64) = (weight(&stations[0]), stations.get(1).map_or(0.0, weight));
+        if stations.len() == 1 || (stations[1].x - stations[0].x).abs() < 1e-15 {
+            return ((stations[0].mid * w0 + stations.get(1).map_or(0.0, |s| s.mid) * w1) / (w0 + w1), 0.0, 0.0);
+        }
+        let b = (stations[1].mid - stations[0].mid) / (stations[1].x - stations[0].x);
+        return (stations[0].mid - b * stations[0].x, b, 0.0);
+    }
+    //the normal equations, scaled by the span so their entries stay near 1
+    let scale = stations.iter().map(|s| s.x.abs()).fold(0.0, f64::max).max(1e-15);
+    let mut m = [[0.0; 3]; 3];
+    let mut r = [0.0; 3];
+    for s in stations {
+        let (w, x) = (weight(s), s.x / scale);
+        let powers = [1.0, x, x * x];
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += w * powers[i] * powers[j];
+            }
+            r[i] += w * powers[i] * s.mid;
+        }
+    }
+    let Some([a, b, c]) = solve3(m, r) else {
+        let w: f64 = stations.iter().map(weight).sum();
+        return (stations.iter().map(|s| s.mid * weight(s)).sum::<f64>() / w, 0.0, 0.0);
+    };
+    (a, b / scale, c / (scale * scale))
+}
+
+//m x = r by Cramer's rule; None when m is near singular
+fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> Option<[f64; 3]> {
+    let det = |m: [[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det(m);
+    let size = m.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
+    if d.abs() <= 1e-12 * size * size * size {
+        return None;
+    }
+    let mut out = [0.0; 3];
+    for (k, o) in out.iter_mut().enumerate() {
+        let mut mk = m;
+        for i in 0..3 {
+            mk[i][k] = r[i];
+        }
+        *o = det(mk) / d;
+    }
+    Some(out)
+}
+
+//where along a profiled line a text sits: the stretch it fills (from and to, in the profile's distances), its em size (in the same units) and its extra letter spacing, em per gap between characters
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Stretch {
+    pub from: f64,
+    pub to: f64,
+    pub em: f64,
+    pub tracking: f64,
+}
+
+impl Stretch {
+    pub(crate) fn middle(&self) -> f64 {
+        (self.from + self.to) * 0.5
+    }
+}
+
+//the largest text of this box (em: its advance width and line height) with gaps gaps between characters that a line holds, given its room (the clearance on each side, negative off the shape) at ascending distances at along it: over the stretch where the text's height fits BAND of the room on each side and its width (each gap BASE_TRACKING em wide) fits the length, the largest size up to max_em, then the longest stretch near it, then the most central. the text is spaced out to fill that stretch, up to MAX_TRACKING per gap. None when the room is nowhere positive
+pub(crate) fn fit_profile(at: &[f64], room: &[f64], size: DVec2, gaps: usize, max_em: f64) -> Option<Stretch> {
+    let n = at.len().min(room.len());
+    if n == 0 {
+        return None;
+    }
+    let width = size.x + gaps as f64 * BASE_TRACKING;
+    let mut stretches = Vec::new();
+    for i in 0..n {
+        let mut least = f64::INFINITY;
+        for j in i..n {
+            least = least.min(room[j]);
+            if least <= 0.0 {
+                break;
+            }
+            let em = (2.0 * least * BAND / size.y.max(1e-9)).min((at[j] - at[i]) / width.max(1e-9)).min(max_em);
+            if em > 0.0 {
+                stretches.push((i, j, em));
+            }
+        }
+    }
+    let largest = stretches.iter().map(|s| s.2).fold(0.0, f64::max);
+    let usable = |&(i, j, em): &(usize, usize, f64)| (at[j] - at[i]).min(em * (size.x + gaps as f64 * MAX_TRACKING));
+    let centre = (at[0] + at[n - 1]) * 0.5;
+    let off_centre = |&(i, j, _): &(usize, usize, f64)| ((at[i] + at[j]) * 0.5 - centre).abs();
+    let (i, j, em) = stretches
+        .iter()
+        .filter(|s| s.2 >= largest * 0.97)
+        .max_by(|a, b| usable(a).total_cmp(&usable(b)).then(off_centre(b).total_cmp(&off_centre(a))))
+        .copied()?;
+    let tracking = if gaps == 0 {
+        0.0
+    } else {
+        ((usable(&(i, j, em)) / em - size.x) / gaps as f64).clamp(BASE_TRACKING, MAX_TRACKING)
+    };
+    Some(Stretch {
+        from: at[i],
+        to: at[j],
+        em,
+        tracking,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Projection, View, Viewport,
+        map::{Area, AreaId, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
+        pick::Rect,
+        sphere::primitives::lat_lon_to_unit,
+    };
+
+    const SIZE: DVec2 = DVec2::new(400.0, 300.0);
+
+    fn deg(lat: f64, lon: f64) -> DVec3 {
+        lat_lon_to_unit(lat.to_radians(), lon.to_radians())
+    }
+
+    //one area per ring of (lat, lon) corners, each wound with its interior on the left
+    fn map_of(rings: &[Vec<(f64, f64)>]) -> Map {
+        let mut b = MapBuilder::default();
+        for (q, ring) in rings.iter().enumerate() {
+            let base = b.vertices.len() as u32;
+            for &(lat, lon) in ring {
+                b.vertices.push(Vertex {
+                    pos: deg(lat, lon),
+                    tag: b.vertices.len() as u64,
+                });
+            }
+            let e = b.edges.len() as u32;
+            let n = ring.len() as u32;
+            for k in 0..n {
+                b.edges.push(Edge {
+                    v0: VertexId(base + k),
+                    v1: VertexId(base + (k + 1) % n),
+                    tag: b.edges.len() as u64,
+                });
+            }
+            b.areas.push(Area {
+                cycles: vec![(e..e + n).map(|i| (EdgeId(i), false)).collect()],
+                tag: q as u64,
+            });
+        }
+        b.build()
+    }
+
+    //a box from (lat0, lon0) to (lat1, lon1), counter-clockwise seen from outside, its sides cut every few degrees so they follow the parallels and meridians
+    fn boxed(lat0: f64, lat1: f64, lon0: f64, lon1: f64) -> Vec<(f64, f64)> {
+        let steps = |a: f64, b: f64| ((b - a).abs() / 4.0).ceil().max(1.0) as usize;
+        let mut ring = Vec::new();
+        let (nx, ny) = (steps(lon0, lon1), steps(lat0, lat1));
+        ring.extend((0..nx).map(|k| (lat0, lon0 + (lon1 - lon0) * k as f64 / nx as f64)));
+        ring.extend((0..ny).map(|k| (lat0 + (lat1 - lat0) * k as f64 / ny as f64, lon1)));
+        ring.extend((0..nx).map(|k| (lat1, lon1 - (lon1 - lon0) * k as f64 / nx as f64)));
+        ring.extend((0..ny).map(|k| (lat1 - (lat1 - lat0) * k as f64 / ny as f64, lon0)));
+        ring
+    }
+
+    //an arch: a band bent over the north, its feet down at the equator, thicker at the top than at its feet, as a list of corners around it
+    fn arch() -> Vec<(f64, f64)> {
+        let mut ring = Vec::new();
+        for k in 0..=12 {
+            let a = PI * k as f64 / 12.0;
+            ring.push((30.0 * a.sin(), -36.0 * a.cos()));
+        }
+        for k in (0..=12).rev() {
+            let a = PI * k as f64 / 12.0;
+            ring.push((24.0 * a.sin(), -32.0 * a.cos()));
+        }
+        ring.reverse();
+        ring
+    }
+
+    //a view of SIZE centred on (lat, lon) showing span radians of latitude
+    fn screen(view: View, lat: f64, lon: f64, span: f64) -> Screen {
+        let mut viewport = Viewport { view, ..Viewport::default() };
+        viewport.set_anchor(lat.to_radians(), lon.to_radians(), span);
+        viewport.clamp(SIZE.x / SIZE.y);
+        let rect = Rect {
+            min: glam::Vec2::ZERO,
+            size: SIZE.as_vec2(),
+        };
+        Screen::new(rect.size * 0.5, rect, &viewport).unwrap()
+    }
+
+    fn contains<'a>(map: &'a Map, members: &'a [AreaId]) -> impl Fn(DVec3) -> bool + 'a {
+        move |p| map.region_contains(members, p)
+    }
+
+    fn room(s: &Screen, map: &Map, members: &[AreaId]) -> Room {
+        Room::new(s, SIZE, &map.region_boundary(members), contains(map, members)).unwrap()
+    }
+
+    fn line(s: &Screen, map: &Map, members: &[AreaId]) -> LabelLine {
+        match place_name(s, SIZE, &map.region_boundary(members), contains(map, members), true, 1.0) {
+            Some(Placement::Line(line)) => *line,
+            other => panic!("no line: {other:?}"),
+        }
+    }
+
+    //where a point of the sphere draws, logical pixels, y down
+    fn at(s: &Screen, p: DVec3) -> DVec2 {
+        s.project_on_map(p).unwrap()
+    }
+
+    //the room holds exactly the shape's points on the drawn map, whatever the view leaves off: a shape cut by the screen's edge, across the flat map's seam, round a pole, over the globe's limb and round the point facing away from the eye
+    #[test]
+    fn the_room_holds_what_the_view_shows_of_the_shape() {
+        let cap: Vec<(f64, f64)> = (0..24).map(|k| (70.0, 15.0 * k as f64)).collect();
+        let cases = [
+            (screen(View::Flat(Projection::Equirectangular), 10.0, -20.0, 0.8), arch()),
+            (
+                screen(View::Flat(Projection::Equirectangular), 0.0, 180.0, 0.8),
+                boxed(-10.0, 10.0, 160.0, 200.0),
+            ),
+            (screen(View::Flat(Projection::Mercator), 60.0, 0.0, 1.0), cap.clone()),
+            (
+                screen(View::Flat(Projection::Equirectangular), 0.0, 150.0, 3.2),
+                boxed(-10.0, 10.0, 160.0, 200.0),
+            ),
+            (screen(View::Flat(Projection::Equirectangular), 0.0, 150.0, 3.2), cap.clone()),
+            (screen(View::Globe, 0.0, 0.0, 2.0), boxed(-20.0, 20.0, 50.0, 140.0)),
+            (screen(View::Globe, 0.0, 0.0, 2.0), boxed(-60.0, 60.0, 30.0, 330.0)),
+            (screen(View::Globe, 60.0, 0.0, 2.0), cap),
+        ];
+        for (n, (s, ring)) in cases.iter().enumerate() {
+            let map = map_of(std::slice::from_ref(ring));
+            let members = [AreaId(0)];
+            let room = room(s, &map, &members);
+            let (mut inside, mut outside) = (0, 0);
+            for i in 0..80 {
+                for j in 0..60 {
+                    let px = DVec2::new(i as f64 + 0.5, j as f64 + 0.5) * 5.0;
+                    let q = s.screen_to_surface(px);
+                    let d = room.signed_clearance(q);
+                    if d.abs() < 1.0 {
+                        continue;
+                    }
+                    let truth = s.surface_to_sphere(q).is_some_and(|p| map.region_contains(&members, p));
+                    assert_eq!(d > 0.0, truth, "case {n}, at {px}: clearance {d}");
+                    if truth { inside += 1 } else { outside += 1 }
+                }
+            }
+            assert!(inside > 20 && outside > 20, "case {n}: {inside} inside, {outside} outside");
+        }
+    }
+
+    //an outline's grid gives every point the winding and clearance a scan over all its segments does
+    #[test]
+    fn the_outline_grid_answers_as_every_segment_would() {
+        let map = map_of(&[arch()]);
+        let s = screen(View::Flat(Projection::Equirectangular), 15.0, 0.0, 1.2);
+        let outline = room(&s, &map, &[AreaId(0)]).shape;
+        assert!(outline.cols > 4 && outline.rows > 4);
+        let winding = |p: DVec2| {
+            let mut w = 0;
+            for &(a, b) in &outline.segments {
+                let left = (b - a).perp_dot(p - a);
+                if a.y <= p.y {
+                    if b.y > p.y && left > 0.0 {
+                        w += 1;
+                    }
+                } else if b.y <= p.y && left < 0.0 {
+                    w -= 1;
+                }
+            }
+            w
+        };
+        let distance = |p: DVec2| {
+            outline
+                .segments
+                .iter()
+                .map(|&(a, b)| {
+                    let ab = b - a;
+                    (p - (a + ab * ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0))).length()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (mut inside, mut outside) = (0, 0);
+        for i in 0..60 {
+            for j in 0..45 {
+                let p = s.screen_to_surface(DVec2::new(i as f64 * 6.7 + 0.13, j as f64 * 6.7 + 0.07));
+                let w = winding(p);
+                assert_eq!(outline.winding(p), w, "winding at {p}");
+                let d = if outline.base + w > 0 { distance(p) } else { -distance(p) };
+                assert!(
+                    (outline.signed_clearance(p) - d).abs() < 1e-9,
+                    "clearance at {p}: {} vs {d}",
+                    outline.signed_clearance(p)
+                );
+                if d > 0.0 { inside += 1 } else { outside += 1 }
+            }
+        }
+        assert!(inside > 100 && outside > 100, "{inside} inside, {outside} outside");
+    }
+
+    //a long, thin box takes a level line along its length, inside it and centred, its room about the box's half height where it is widest and gone past its ends
+    #[test]
+    fn a_long_box_takes_a_level_line_along_it() {
+        let map = map_of(&[boxed(-3.0, 3.0, -20.0, 20.0)]);
+        let s = screen(View::Flat(Projection::Equirectangular), 0.0, 0.0, 0.9);
+        let line = line(&s, &map, &[AreaId(0)]);
+        let (first, last) = (at(&s, line.points[0]), at(&s, line.points[LINE_POINTS - 1]));
+        assert!(
+            (first.y - last.y).abs() < 1.0 && (last.x - first.x).abs() > 0.0,
+            "level: {first} to {last}"
+        );
+        let middle = at(&s, line.middle());
+        assert!((middle - SIZE * 0.5).length() < 3.0, "centred: {middle}");
+        assert!(spherical_distance(line.points[0], line.points[LINE_POINTS - 1]) > 36f64.to_radians());
+        let room = line.clearance[CURVE_SAMPLES / 2];
+        assert!((room - 3f64.to_radians()).abs() < 0.2f64.to_radians(), "{}", room.to_degrees());
+        assert!(
+            line.clearance[0] < 0.0 && line.clearance[CURVE_SAMPLES - 1] < 0.0,
+            "the profile overshoots the ends"
+        );
+    }
+
+    //a tall box reads up or down it, as no level line fits text half as large
+    #[test]
+    fn a_tall_box_takes_a_steep_line() {
+        let map = map_of(&[boxed(-20.0, 20.0, -3.0, 3.0)]);
+        let s = screen(View::Flat(Projection::Equirectangular), 0.0, 0.0, 0.9);
+        let line = line(&s, &map, &[AreaId(0)]);
+        let (first, last) = (at(&s, line.points[0]), at(&s, line.points[LINE_POINTS - 1]));
+        assert!((first.x - last.x).abs() < 1.0, "upright: {first} to {last}");
+    }
+
+    //an arch over the north bends with it on screen, its middle above its ends, and stays inside it wherever its room is positive
+    #[test]
+    fn an_arch_takes_a_bent_line_inside_it() {
+        let map = map_of(&[arch()]);
+        let s = screen(View::Flat(Projection::Equirectangular), 15.0, 0.0, 1.2);
+        let line = line(&s, &map, &[AreaId(0)]);
+        let (first, middle, last) = (at(&s, line.points[0]), at(&s, line.middle()), at(&s, line.points[LINE_POINTS - 1]));
+        assert!(middle.y < first.y.min(last.y) - 20.0, "bends over: {first} {middle} {last}");
+        let inside = (0..CURVE_SAMPLES).filter(|&i| line.clearance[i] > 0.0).count();
+        assert!(inside > CURVE_SAMPLES * 3 / 4, "{inside}");
+        for i in (0..CURVE_SAMPLES).filter(|&i| line.clearance[i] > 1e-3) {
+            assert_eq!(map.area_at(line.points[2 * i], 1e-7), Some(AreaId(0)), "sample {i} is inside the arch");
+        }
+    }
+
+    //two boxes side by side make one long room, whose line runs across their shared border, longer than either's own
+    #[test]
+    fn a_group_line_runs_across_its_members() {
+        let map = map_of(&[boxed(-4.0, 4.0, -24.0, 0.0), boxed(-4.0, 4.0, 0.0, 24.0)]);
+        let s = screen(View::Flat(Projection::Equirectangular), 0.0, 0.0, 0.9);
+        let length = |l: &LabelLine| spherical_distance(l.points[0], l.points[LINE_POINTS - 1]);
+        let pair = line(&s, &map, &[AreaId(0), AreaId(1)]);
+        assert!(length(&line(&s, &map, &[AreaId(0)])) < length(&pair) * 0.7);
+        assert!(pair.points[0].z * pair.points[LINE_POINTS - 1].z < 0.0, "across the border");
+    }
+
+    //the search skips only axes too short to win, so it picks the bow profiling every axis would, on rooms long, tall, round, bent and lobed
+    #[test]
+    fn the_pruned_search_picks_the_bow_every_axis_would() {
+        let blob = |lat: f64, lon: f64, size: f64, lobes: f64, turn: f64| -> Vec<(f64, f64)> {
+            (0..48)
+                .map(|k| {
+                    let a = 2.0 * PI * k as f64 / 48.0;
+                    let r = size * (1.0 + 0.45 * (lobes * a + turn).cos() + 0.2 * (3.0 * a).sin());
+                    (lat + r * a.sin(), lon + r * a.cos() * 1.6)
+                })
+                .collect()
+        };
+        let shapes = [
+            boxed(-4.0, 4.0, -30.0, 30.0),
+            boxed(-25.0, 25.0, -3.0, 3.0),
+            boxed(-5.0, 5.0, -7.0, 7.0),
+            arch(),
+            blob(0.0, 0.0, 6.0, 2.0, 0.7),
+            blob(0.0, 0.0, 5.0, 3.0, 1.9),
+            blob(0.0, 0.0, 7.0, 1.0, 0.3),
+        ];
+        let s = screen(View::Flat(Projection::Equirectangular), 10.0, 0.0, 1.3);
+        for (n, shape) in shapes.into_iter().enumerate() {
+            let map = map_of(&[shape]);
+            let room = room(&s, &map, &[AreaId(0)]);
+            let (pole, clearance) = room.pole();
+            let pruned = room.best_bow(pole, clearance).map(|(bow, _)| bow);
+            let (reach, delta) = room.reach(pole, clearance);
+            let mut best: Option<(f64, Bow)> = None;
+            for k in 0..DIRECTIONS {
+                let axis = DVec2::from_angle(PI * k as f64 / DIRECTIONS as f64);
+                let Some(mut bow) = arc_along(&room.march(pole, axis, delta, clearance, reach), pole, axis, delta) else {
+                    continue;
+                };
+                room.profile(&mut bow);
+                let at: [f64; CURVE_SAMPLES] = std::array::from_fn(|i| bow.sample_at(i));
+                let Some(fit) = fit_profile(&at, &bow.clearance, NOMINAL_BOX, NOMINAL_GAPS, f64::INFINITY) else {
+                    continue;
+                };
+                let score = fit.em * (1.0 - HORIZONTAL_BIAS * bow.tangent_at(fit.middle()).y.abs());
+                if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                    best = Some((score, bow));
+                }
+            }
+            let every = best.map(|(_, bow)| bow);
+            assert!(pruned.is_some(), "shape {n} takes a bow");
+            let same = |a: &Bow, b: &Bow| a.centre == b.centre && a.tangent == b.tangent && a.half_length == b.half_length;
+            assert!(same(pruned.as_ref().unwrap(), every.as_ref().unwrap()), "shape {n}");
+        }
+    }
+
+    //a text fills the stretch of the profile where its height fits: a short name spreads out to MAX_TRACKING and centres, a long one tracks less; one longer than the room fits smaller
+    #[test]
+    fn a_fit_fills_the_profile_up_to_its_tracking() {
+        let at: Vec<f64> = (0..CURVE_SAMPLES).map(|i| i as f64 * 10.0).collect();
+        let room: Vec<f64> = (0..CURVE_SAMPLES).map(|i| if (2..=30).contains(&i) { 20.0 } else { -5.0 }).collect();
+        let short = fit_profile(&at, &room, DVec2::new(1.5, 1.2), 2, f64::INFINITY).unwrap();
+        assert_eq!(short.tracking, MAX_TRACKING);
+        let band = 2.0 * 20.0 * BAND / 1.2;
+        assert!((short.em - band).abs() < band * 0.05, "height-bound: {} vs {band}", short.em);
+        assert!((short.middle() - 160.0).abs() < 1e-9, "centred");
+        let long = fit_profile(&at, &room, DVec2::new(8.0, 1.2), 12, f64::INFINITY).unwrap();
+        assert!(long.tracking < short.tracking && long.tracking >= BASE_TRACKING);
+        assert!((8.0 + 12.0 * long.tracking) * long.em <= 280.0 + 1e-9, "fits the room's length");
+        let huge = fit_profile(&at, &room, DVec2::new(60.0, 1.2), 0, f64::INFINITY).unwrap();
+        assert!(huge.em < short.em / 2.0, "length-bound");
+        assert_eq!(fit_profile(&at, &room, DVec2::new(1.5, 1.2), 2, 10.0).unwrap().em, 10.0, "capped");
+    }
+
+    //a cap wholly behind the globe, off the view's rect, or too small on screen for the name's least size, is passed over before it is traced
+    #[test]
+    fn caps_that_cannot_show_are_passed_over() {
+        let globe = screen(View::Globe, 0.0, 0.0, 2.0);
+        let cap = |lat, lon, radius: f64| (deg(lat, lon), radius.to_radians());
+        assert!(may_show(&globe, cap(0.0, 0.0, 5.0), 6.0));
+        assert!(!may_show(&globe, cap(0.0, 180.0, 20.0), 6.0), "behind the globe");
+        assert!(may_show(&globe, cap(0.0, 120.0, 90.0), 6.0), "reaching round the limb");
+        assert!(!may_show(&globe, cap(0.0, 0.0, 0.01), 6.0), "too small");
+        let near = screen(View::Globe, 0.0, 0.0, 0.3);
+        assert!(!may_show(&near, cap(0.0, 40.0, 5.0), 6.0), "in front of the globe, off the rect's side");
+        assert!(!may_show(&near, cap(40.0, 0.0, 5.0), 6.0), "in front of the globe, above the rect");
+        assert!(may_show(&near, cap(0.0, 40.0, 40.0), 6.0), "reaching into the rect");
+        let flat = screen(View::Flat(Projection::Mercator), 0.0, 0.0, 1.0);
+        assert!(may_show(&flat, cap(0.0, 10.0, 5.0), 6.0) && !may_show(&flat, cap(0.0, 0.0, 0.01), 6.0));
+        assert!(!may_show(&flat, cap(0.0, 170.0, 5.0), 6.0), "off the rect's side");
+        assert!(!may_show(&flat, cap(60.0, 0.0, 5.0), 6.0), "above the rect");
+        assert!(may_show(&flat, cap(0.0, 170.0, 150.0), 6.0), "reaching round into the rect");
+        assert!(may_show(&flat, cap(85.0, 180.0, 70.0), 6.0), "round the pole, every longitude");
+        let wide = screen(View::Flat(Projection::Equirectangular), 0.0, 170.0, 1.0);
+        assert!(may_show(&wide, cap(0.0, -175.0, 5.0), 6.0), "across the antimeridian");
+    }
+
+    //a name goes where its shape lies in the view: in the part in front of the globe's limb, in the part of a large shape on screen, held from the view's edges; a shape off screen or behind the globe has none
+    #[test]
+    fn a_name_goes_where_its_shape_shows() {
+        let map = map_of(&[boxed(-10.0, 10.0, 40.0, 140.0), boxed(-40.0, 40.0, -80.0, 80.0)]);
+        let point = |s: &Screen, a: u32| match place_name(s, SIZE, &map.region_boundary(&[AreaId(a)]), contains(&map, &[AreaId(a)]), false, 1.0) {
+            Some(Placement::Point { anchor, clearance }) => Some((anchor, clearance)),
+            None => None,
+            other => panic!("{other:?}"),
+        };
+        let globe = screen(View::Globe, 0.0, 0.0, 2.0);
+        let (anchor, _) = point(&globe, 0).expect("its front part shows");
+        let (_, lon) = crate::sphere::primitives::unit_to_lat_lon(anchor);
+        assert!(lon.to_degrees() > 40.0 && lon.to_degrees() < 85.0, "in front: {}", lon.to_degrees());
+        assert!(point(&screen(View::Globe, 0.0, -100.0, 2.0), 0).is_none(), "behind the globe");
+        assert!(
+            point(&screen(View::Flat(Projection::Equirectangular), 0.0, -100.0, 0.5), 0).is_none(),
+            "off screen"
+        );
+        let zoomed = screen(View::Flat(Projection::Equirectangular), 30.0, 60.0, 0.3);
+        let (anchor, clearance) = point(&zoomed, 1).expect("the part on screen");
+        let c = at(&zoomed, anchor);
+        let px = clearance * zoomed.local_scales(anchor).0.min(zoomed.local_scales(anchor).1);
+        assert!(
+            c.x - px > -1.0 && c.x + px < SIZE.x + 1.0 && c.y - px > -1.0 && c.y + px < SIZE.y + 1.0,
+            "within the view: {c} ± {px}"
+        );
+        assert!(px > 30.0, "filling the corner of the shape on screen: {px}");
+    }
+}

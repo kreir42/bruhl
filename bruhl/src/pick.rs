@@ -4,10 +4,10 @@ use crate::{
         Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, View, Viewport,
         renderer::DEFAULT_EPSILON,
     },
-    sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, spherical_distance},
+    sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, spherical_distance, unit_to_lat_lon},
 };
 use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, Vec2};
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const CANDIDATE_SLACK: f64 = 2.0; //widens the angular search radius around the cursor past pixel_radius_to_rad's, whose four axis samples undershoot a foreshortened circle tilted off the axes; candidates are then measured on screen
 const TANGENT_STEP_RAD: f64 = 1e-6; //the step along an arc whose projection gives the arc's screen direction at a point
@@ -164,6 +164,15 @@ fn pick_edge(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, map: &Map, m
 pub(crate) struct Screen {
     cursor: DVec2,
     proj: ScreenProjection,
+    rect: Rect,
+    viewport: Viewport,
+}
+
+//the drawn map as it lies in surface_point's plane: the globe's disc of visible sphere (centred on the origin, the projection of the sphere's centre), or the flat map's band, |y| up to y_limit, repeating every period along x
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SurfaceKind {
+    Globe { eye_dir: DVec3, horizon: f64, disc_radius: f64 },
+    Flat { period: f64, y_limit: f64 },
 }
 
 enum ScreenProjection {
@@ -209,7 +218,84 @@ impl Screen {
         Some(Self {
             cursor: cursor.as_dvec2(),
             proj,
+            rect,
+            viewport: *viewport,
         })
+    }
+
+    pub(crate) fn surface_kind(&self) -> SurfaceKind {
+        match self.proj {
+            ScreenProjection::Globe { eye_dir, horizon, .. } => {
+                let limb = eye_dir * horizon + eye_dir.any_orthonormal_vector() * (1.0 - horizon * horizon).max(0.0).sqrt();
+                SurfaceKind::Globe {
+                    eye_dir,
+                    horizon,
+                    disc_radius: self.surface_point(limb, 0.0).length(),
+                }
+            }
+            ScreenProjection::Flat {
+                proj, params, px_per_unit, ..
+            } => SurfaceKind::Flat {
+                period: TAU * px_per_unit,
+                y_limit: proj.y_limit(params) * px_per_unit,
+            },
+        }
+    }
+
+    //whether some of the cap of this centre and angular radius may draw within the view's rect, false only where it surely lies wholly off it: on the globe, the ball holding the cap is wholly outside one of the view frustum's sides; on a flat map, the cap's latitude band lies wholly above or below the rect, or its longitude span (all of them round a pole) misses every period's copy of the rect's
+    pub(crate) fn cap_may_reach_rect(&self, centre: DVec3, radius: f64) -> bool {
+        match self.proj {
+            ScreenProjection::Globe { view_proj, .. } => {
+                let (ball, ball_radius) = if radius < FRAC_PI_2 {
+                    (centre * radius.cos(), radius.sin())
+                } else {
+                    (DVec3::ZERO, 1.0)
+                };
+                let (x, y, w) = (view_proj.row(0), view_proj.row(1), view_proj.row(3));
+                [w + x, w - x, w + y, w - y].iter().all(|side| {
+                    let normal = side.truncate();
+                    normal.dot(ball) + side.w >= -ball_radius * normal.length()
+                })
+            }
+            ScreenProjection::Flat {
+                proj, params, px_per_unit, ..
+            } => {
+                let slack = 1.0 / px_per_unit; //a logical pixel
+                let top_left = self.screen_to_surface(self.rect.min.as_dvec2()) / px_per_unit;
+                let bottom_right = self.screen_to_surface((self.rect.min + self.rect.size).as_dvec2()) / px_per_unit;
+                let (lat, lon) = unit_to_lat_lon(centre);
+                let (south, north) = ((lat - radius).max(-FRAC_PI_2), (lat + radius).min(FRAC_PI_2));
+                if proj.lat_to_y(north, params) < bottom_right.y - slack || proj.lat_to_y(south, params) > top_left.y + slack {
+                    return false;
+                }
+                let half_rect = 0.5 * (bottom_right.x - top_left.x);
+                if lat.abs() + radius >= FRAC_PI_2 || half_rect >= PI {
+                    return true;
+                }
+                let half_cap = (radius.sin() / lat.cos()).min(1.0).asin();
+                let dx = lon - 0.5 * (top_left.x + bottom_right.x);
+                (dx - TAU * (dx / TAU).round()).abs() <= half_cap + half_rect + slack
+            }
+        }
+    }
+
+    //the surface_point position of the screen point s (the cursor's logical points, y down): surface_to_screen's inverse
+    pub(crate) fn screen_to_surface(&self, s: DVec2) -> DVec2 {
+        match self.proj {
+            ScreenProjection::Globe { min, size, .. } => {
+                let d = s - min - size * 0.5;
+                DVec2::new(d.x, -d.y)
+            }
+            ScreenProjection::Flat { cursor_map, px_per_unit, .. } => DVec2::new(
+                s.x - self.cursor.x + cursor_map.x * px_per_unit,
+                cursor_map.y * px_per_unit - (s.y - self.cursor.y),
+            ),
+        }
+    }
+
+    //the unit point drawn at the surface_point position q, or None where q is off the drawn map
+    pub(crate) fn surface_to_sphere(&self, q: DVec2) -> Option<DVec3> {
+        cursor_to_surface(self.surface_to_screen(q).as_vec2(), self.rect, &self.viewport).map(|hit| hit.point)
     }
 
     //where the unit point p draws, as project, or None where it is off the drawn map: behind the globe's horizon, or past the flat map's top or bottom edge

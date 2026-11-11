@@ -18,13 +18,14 @@ use crate::{
     },
     sphere::primitives::{arc_is_well_defined, is_unit},
 };
-use glam::{Mat4, Vec2, Vec3};
+use glam::{DVec2, Mat4, Vec2, Vec3};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 pub const DEFAULT_EPSILON: f64 = 1e-3; //default minimum feature size; the embedder overrides it via set_epsilon to match its own topology tolerance; TODO max/min limits
@@ -79,8 +80,10 @@ pub struct MapView {
     sprites: SpriteLayer,
     marker_layers: Vec<MarkerLayer>,                    //one per Markers set the last prepare was handed, in draw order
     label_layers: Vec<LabelLayer>,                      //one per Labels set the last prepare was handed, in draw order
-    mode_labels: ModeLabels,                            //the mode's area and group labels, fitted to their areas under this view's groups
+    mode_labels: ModeLabels,                            //the mode's area and group labels, fitted to their areas on screen under this view's groups
     mode_label_layer: LabelLayer,                       //and the layer drawing them
+    names_view: Option<(Viewport, DVec2)>,              //the camera and logical size the names were last placed for
+    name_budget: Option<Duration>,                      //per frame for placing names; None places them all at once
     tessellated: Option<(u64, View, ProjectionParams)>, //(map id, view, projection params) the edges were last tessellated for; a change re-bakes them
     synced: Option<Synced>,                             //the mode state the retained styles reflect
     graticule_built: Option<(View, ProjectionParams, LineStyle)>, //what the graticule lines were last built for; None when the mode hides it
@@ -410,6 +413,8 @@ impl MapView {
             label_layers: Vec::new(),
             mode_label_layer: LabelLayer::new(device, mode_labels.store.id()),
             mode_labels,
+            names_view: None,
+            name_budget: None,
             tessellated: None,
             synced: None,
             graticule_built: None,
@@ -435,12 +440,17 @@ impl MapView {
         self.pixels_per_point = pixels_per_point;
     }
 
+    //how long each prepare may spend placing the mode's area and group names again after the camera or size changed: None (the default) places them all in the frame of the change, so they always fit the view; Some(budget) places them in order (never placed, then by priority, then the longest waiting) until the budget runs out, at least one a frame, the rest keeping their last place meanwhile, which bounds a frame's cost on maps with many names. each view has its own budget
+    pub fn set_name_budget(&mut self, budget: Option<Duration>) {
+        self.name_budget = budget;
+    }
+
     //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, so it matches what the view draws: the topmost marker, else the nearest path, else the nearest edge, else the area (see pick::pick). map, mode and markers should be what this view draws: the mode decides which edges are hidden and so unpickable, and a Hit::Marker or Hit::Path names its set by its index in markers
     pub fn pick(&self, cursor: Vec2, rect: Rect, map: &Map, mode: &MapMode, markers: &[&Markers], options: PickOptions) -> Option<Hit> {
         pick(cursor, rect, &self.viewport, map, mode, markers, options)
     }
 
-    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels the placement shows or hides (see Label); a set not handed in is dropped with its GPU buffers. the mode's area and group labels are found again only where their labels or the groups' areas changed. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
+    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels the placement shows or hides (see Label); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget). rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -491,7 +501,24 @@ impl MapView {
             },
         });
         self.sync_markers(markers, &core.icons, view, params, device, queue);
-        self.sync_labels(core, labels, viewport_px, device, queue);
+        let size = (viewport_px / self.pixels_per_point.max(1e-6)).as_dvec2();
+        let screen = Screen::new(
+            size.as_vec2() * 0.5,
+            Rect {
+                min: Vec2::ZERO,
+                size: size.as_vec2(),
+            },
+            &self.viewport,
+        );
+        if let Some(screen) = &screen {
+            if self.names_view != Some((self.viewport, size)) {
+                self.mode_labels.view_moved();
+                self.names_view = Some((self.viewport, size));
+            }
+            let deadline = self.name_budget.map(|b| Instant::now() + b);
+            self.mode_labels.place_names(&core.map, screen, size, deadline);
+        }
+        self.sync_labels(core, labels, screen.as_ref(), size, device, queue);
         self.globe.prepare(queue, &cam, mode.background_color);
         self.background_id = None;
         if let Some(id) = mode.background
@@ -526,7 +553,15 @@ impl MapView {
     }
 
     //one label layer per set handed in, in the order given, synced like the marker layers, plus the mode's: each lays out what changed, the glyphs that made are uploaded, and the view's placement then shows or hides every label, before each layer uploads its frame's changes. a repack of the glyph atlas while laying out moves glyphs the layers synced before it name, so they sync again until it holds still
-    fn sync_labels(&mut self, core: &mut Bruhl, labels: &[&Labels], viewport_px: Vec2, device: &wgpu::Device, queue: &wgpu::Queue) {
+    fn sync_labels(
+        &mut self,
+        core: &mut Bruhl,
+        labels: &[&Labels],
+        screen: Option<&Screen>,
+        size: DVec2,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
         debug_assert!(
             labels.iter().enumerate().all(|(i, l)| labels[..i].iter().all(|m| m.id() != l.id())),
             "MapView::prepare: a Labels set is handed in twice"
@@ -550,15 +585,10 @@ impl MapView {
             }
         }
         core.text.sync_atlas(device, queue, &mut core.glyphs);
-        let size = (viewport_px / self.pixels_per_point.max(1e-6)).as_dvec2();
-        let rect = Rect {
-            min: Vec2::ZERO,
-            size: size.as_vec2(),
-        };
-        if let Some(screen) = Screen::new(rect.size * 0.5, rect, &self.viewport) {
+        if let Some(screen) = screen {
             let mut layers: Vec<(&mut LabelGlyphs, &Labels)> = vec![(&mut self.mode_label_layer.glyphs, &self.mode_labels.store)];
             layers.extend(self.label_layers.iter_mut().map(|l| &mut l.glyphs).zip(labels.iter().copied()));
-            place(&mut layers, &screen, size);
+            place(&mut layers, screen, size);
         }
         self.mode_label_layer.flush(device, queue);
         for layer in &mut self.label_layers {

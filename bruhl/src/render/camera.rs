@@ -4,7 +4,7 @@ pub const MIN_DISTANCE: f64 = 1.15;
 pub const MAX_DISTANCE: f64 = 5.0;
 pub const PITCH_LIMIT: f64 = std::f64::consts::FRAC_PI_2 - 0.01; //to avoid gimbal flip
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub yaw: f64,
     pub pitch: f64,

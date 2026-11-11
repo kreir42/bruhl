@@ -1152,7 +1152,7 @@ fn nation_names(font: FontId) -> AreaLabelStyle {
     AreaLabelStyle::new(font, NATION_NAME, 10.0, 34.0).with_halo(NAME_HALO, 2.0)
 }
 
-//showcase 11: a political world of its own, each nation named Paradox-style, its name spaced out along a curve through it (a curved group label), traced again whenever the nation's borders shift; rivers and a road, drawn as marker paths, named along them by path labels; and the equator, a run of the map's own edges strung together by Map::edge_chains, named along it at the view's longitude
+//showcase 11: a political world of its own, each nation's name spaced out along a curve through it (a curved group label), traced again whenever the nation's borders shift; rivers and a road, drawn as marker paths, named along them by path labels; and the equator, a run of the map's own edges strung together by Map::edge_chains, named along it at the view's longitude
 struct CurvedNames {
     world: Political,
     set: usize,   //the rivers' and the road's marker set among the showcase's

@@ -9,6 +9,7 @@ pub mod globe;
 pub(crate) mod graticule;
 pub mod icons;
 pub(crate) mod label_layer;
+pub(crate) mod label_trace;
 pub mod labels;
 pub mod lines;
 pub(crate) mod marker_layer;

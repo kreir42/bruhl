@@ -1,7 +1,7 @@
 use crate::render::{Camera, Camera2D, Projection, View};
 
 //the central viewport's camera state: the 3D orbit camera, the flat-map camera, and which view is active. one camera is live at a time, selected by "view"
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Viewport {
     pub globe: Camera,
     pub flat: Camera2D,
