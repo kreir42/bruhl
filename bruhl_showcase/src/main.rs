@@ -1327,6 +1327,87 @@ struct ShowcaseApp {
     labels: LabelsDemo,          //showcase 9; its marker set follows the icons showcase's
     war: War,                    //showcase 10
     curved: CurvedNames,         //showcase 11; its marker and label sets follow the labels showcase's
+    fps: Fps,
+}
+
+//the top-left frame-rate readout: the mean over the recent frames, over a graph of each one's time
+struct Fps {
+    last_frame: Instant,
+    frame_times: VecDeque<f32>, //seconds, oldest first: the graph's frames, or the average's window if that holds more
+    window: f64,                //seconds the frame times span
+}
+
+impl Fps {
+    const FRAMES: usize = 120; //graphed
+    const AVERAGE_SECS: f64 = 3.0;
+    const SIZE: egui::Vec2 = egui::vec2(160.0, 48.0);
+    const GRAPH_MAX_MS: f32 = 50.0; //taller frames clip at the top
+
+    fn new() -> Self {
+        Fps {
+            last_frame: Instant::now(),
+            frame_times: VecDeque::with_capacity(Self::FRAMES),
+            window: 0.0,
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        self.frame_times.push_back(dt);
+        self.window += dt as f64;
+        while self.frame_times.len() > Self::FRAMES && self.window - self.frame_times[0] as f64 >= Self::AVERAGE_SECS {
+            self.window -= self.frame_times.pop_front().unwrap() as f64;
+        }
+    }
+
+    fn draw(&self, painter: &egui::Painter, corner: egui::Pos2) {
+        let rect = egui::Rect::from_min_size(corner + egui::vec2(6.0, 6.0), Self::SIZE);
+        painter.rect_filled(rect, 3.0, egui::Color32::from_black_alpha(170));
+        let (mut sum, mut count) = (0.0, 0);
+        for &t in self.frame_times.iter().rev() {
+            if sum >= Self::AVERAGE_SECS as f32 {
+                break;
+            }
+            sum += t;
+            count += 1;
+        }
+        let mean = sum / count.max(1) as f32;
+        let fps = if mean > 0.0 { 1.0 / mean } else { 0.0 };
+        painter.text(
+            rect.min + egui::vec2(5.0, 3.0),
+            egui::Align2::LEFT_TOP,
+            format!("{fps:.0} FPS  {:.1} ms", mean * 1e3),
+            egui::FontId::monospace(11.0),
+            egui::Color32::from_white_alpha(220),
+        );
+        let graph = egui::Rect::from_min_max(rect.min + egui::vec2(4.0, 18.0), rect.max - egui::vec2(4.0, 4.0));
+        //guides at 60 and 30 FPS
+        for (ms, color) in [
+            (1e3 / 60.0, egui::Color32::from_rgb(60, 140, 60)),
+            (1e3 / 30.0, egui::Color32::from_rgb(150, 120, 40)),
+        ] {
+            let y = graph.max.y - graph.height() * ms / Self::GRAPH_MAX_MS;
+            painter.hline(graph.x_range(), y, egui::Stroke::new(1.0_f32, color));
+        }
+        let step = graph.width() / Self::FRAMES as f32;
+        let shown = self.frame_times.len().min(Self::FRAMES);
+        let offset = Self::FRAMES - shown; //right-aligned, newest at the right edge
+        let points: Vec<egui::Pos2> = self
+            .frame_times
+            .range(self.frame_times.len() - shown..)
+            .enumerate()
+            .map(|(i, &t)| {
+                let h = (t * 1e3 / Self::GRAPH_MAX_MS).min(1.0) * graph.height();
+                egui::pos2(graph.min.x + (offset + i) as f32 * step, graph.max.y - h)
+            })
+            .collect();
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(230, 230, 240)),
+        ));
+    }
 }
 
 impl ShowcaseApp {
@@ -1403,6 +1484,7 @@ impl ShowcaseApp {
             labels,
             war,
             curved,
+            fps: Fps::new(),
         }
     }
 
@@ -1465,6 +1547,7 @@ impl ShowcaseApp {
 impl eframe::App for ShowcaseApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.ctx().request_repaint(); //keep animating / ticking the timers
+        self.fps.tick();
 
         //bottom control panel
         self.show_controls(ui);
@@ -1712,6 +1795,7 @@ impl eframe::App for ShowcaseApp {
                     egui::Color32::from_white_alpha(200),
                 );
             }
+            self.fps.draw(&painter, rect.min);
         });
     }
 }
