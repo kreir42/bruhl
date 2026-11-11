@@ -29,6 +29,8 @@ const PATH_STEP_RAD: f64 = 0.0087; //a path label's path is walked on screen in 
 const MAX_PATH_PIECES: usize = 256; //per arc of the path
 const MAX_GLYPH_TURN: f64 = 0.4; //radians a path label's glyph may turn from the one before it: past about this, neighbours' corners meet on the inside of the bend
 const PATH_SHIFTS: usize = 12; //places a path label tries either side of its own, half an em apart, when its own bends too sharply
+const LAY_TRIES: usize = 4; //times a curved or path label's text is moved back (or a curved one's shrunk) to end within its line, each by what it last ran short
+const LAY_MARGIN_PX: f64 = 0.01; //added to each such move, as the chords' cut across the bends changes a little with where the text lies
 
 //how a label's glyphs are placed: around its anchor on screen, or along its label line or its path, laid on screen by the placement every frame
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -605,9 +607,9 @@ fn curved_boxes(
         };
     }
     let line = ScreenLine::new(points, 0.0);
-    let em = stretch.em;
     let (middles, bounds, width) = text.cells(stretch.tracking);
-    let placed = line.lay(stretch.middle() - width * em * 0.5, &middles, &bounds, em)?;
+    let from = stretch.middle() - width * stretch.em * 0.5;
+    let (placed, em) = line.lay_fitted(from, &middles, &bounds, stretch.em, min_px as f64)?;
     line.footprint(screen, placed, label, text, em).shown(size)
 }
 
@@ -624,6 +626,16 @@ struct Step {
 struct LinePos {
     k: usize,
     t: f64,
+}
+
+//glyphs laid along a line by ScreenLine::lay: each one's centre on screen, the way it faces (y up) and its place on the line
+type Laid = Vec<(DVec2, DVec2, LinePos)>;
+
+//why ScreenLine::lay could not lay a text: it ran this many logical pixels past the line's end, as far as its glyphs' shares measure, or a glyph turned more than MAX_GLYPH_TURN from the one before
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unlaid {
+    End(f64),
+    Turn,
 }
 
 //one point of a line glyphs are laid along: where it draws (surface_point coordinates, y up), and the point of the sphere it is
@@ -705,18 +717,21 @@ impl ScreenLine {
         None
     }
 
-    //the glyphs laid from from along the line at em logical pixels per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells): each spans a chord of the line as long as its share, from where the glyph before it ends, so neighbours meet on the line however it bends, its middle on the chord as on its share. each glyph's centre on screen, the way it faces (y up) and its place on the line; None where the text runs off the line's end or a glyph turns more than MAX_GLYPH_TURN from the one before
-    fn lay(&self, from: f64, middles: &[f64], bounds: &[f64], em: f64) -> Option<Vec<(DVec2, DVec2, LinePos)>> {
+    //the glyphs laid from from along the line at em logical pixels per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells): each spans a chord of the line as long as its share, from where the glyph before it ends, so neighbours meet on the line however it bends, its middle on the chord as on its share. each glyph's centre on screen, the way it faces (y up) and its place on the line; or why it could not be laid
+    fn lay(&self, from: f64, middles: &[f64], bounds: &[f64], em: f64) -> Result<Laid, Unlaid> {
         let mut pos = self.pos_at(from.max(0.0));
         let mut placed = Vec::with_capacity(middles.len());
         let mut prev_dir: Option<DVec2> = None;
         for (i, &m) in middles.iter().enumerate() {
             let share = (bounds[i + 1] - bounds[i]).max(0.0);
-            let next = self.reach_from(pos, (share * em).max(1e-6))?;
+            let Some(next) = self.reach_from(pos, (share * em).max(1e-6)) else {
+                let reach = (self.line[self.line.len() - 1] - self.point_at(pos)).length();
+                return Err(Unlaid::End(share * em - reach + (bounds[middles.len()] - bounds[i + 1]) * em));
+            };
             let (a, b) = (self.point_at(pos), self.point_at(next));
             let dir = (b - a).normalize_or(prev_dir.unwrap_or(DVec2::X));
             if prev_dir.is_some_and(|p| p.perp_dot(dir).atan2(p.dot(dir)).abs() > MAX_GLYPH_TURN) {
-                return None;
+                return Err(Unlaid::Turn);
             }
             let frac = ((m - bounds[i]) / share.max(1e-9)).clamp(0.0, 1.0);
             let centre = a.lerp(b, frac);
@@ -725,11 +740,34 @@ impl ScreenLine {
             prev_dir = Some(dir);
             pos = next;
         }
-        Some(placed)
+        Ok(placed)
+    }
+
+    //the text laid as lay does from from, moved back by what it runs short past the line's end, or where it is longer than the whole line, from its start at the em that fits it: its glyphs' chords cut the line's bends, so a text as long as the stretch it was fitted to runs a little past that stretch's end. the glyphs and their em; None where a glyph turns too far or the text would shrink below min_em
+    fn lay_fitted(&self, mut from: f64, middles: &[f64], bounds: &[f64], mut em: f64, min_em: f64) -> Option<(Laid, f64)> {
+        for _ in 0..LAY_TRIES {
+            match self.lay(from, middles, bounds, em) {
+                Ok(placed) => return Some((placed, em)),
+                Err(Unlaid::Turn) => return None,
+                Err(Unlaid::End(short)) => {
+                    let short = short.max(0.0) + LAY_MARGIN_PX;
+                    if from >= short {
+                        from -= short;
+                    } else {
+                        em *= self.total() / (self.total() - from + short);
+                        from = 0.0;
+                        if em < min_em {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     //the boxes and places of glyphs laid by lay, at em logical pixels per em: each anchored at its place's point of the sphere, its tangent there turned to the way it faces, and shifted to its centre
-    fn footprint(&self, screen: &Screen, placed: Vec<(DVec2, DVec2, LinePos)>, label: &Label, text: &LineText, em: f64) -> Footprint {
+    fn footprint(&self, screen: &Screen, placed: Laid, label: &Label, text: &LineText, em: f64) -> Footprint {
         let halo = halo_px(&label.style, em);
         let mut footprint = Footprint {
             boxes: Vec::with_capacity(placed.len()),
@@ -773,7 +811,7 @@ impl Footprint {
     }
 }
 
-//a path label's glyph boxes and places this frame, laid along the path on screen at the style's size. the walk runs both ways from the anchor over the path's visible points, far enough to hold the text even shifted to one side, and reads left to right, so it runs backwards along a path heading left; offset_px[1] moves the line the glyphs' middles sit on down off it. the text centres on the anchor moved offset_px[0] along, shifted back within the line if that leaves it short, and is laid by ScreenLine::lay; where that fails on a glyph turning too far, the text tries places up to PATH_SHIFTS half ems either side along the line, nearest first, and hides if none is straight enough
+//a path label's glyph boxes and places this frame, laid along the path on screen at the style's size. the walk runs both ways from the anchor over the path's visible points, far enough to hold the text even shifted to one side, and reads left to right, so it runs backwards along a path heading left; offset_px[1] moves the line the glyphs' middles sit on down off it. the text centres on the anchor moved offset_px[0] along, shifted back within the line if that leaves it short, and is laid by ScreenLine::lay_fitted at its own size (moved back where it runs a little past the line's end); where that fails on a glyph turning too far, the text tries places up to PATH_SHIFTS half ems either side along the line, nearest first, and hides if none is straight enough
 fn path_boxes(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText, size: DVec2) -> Option<Footprint> {
     let em = label.style.size_px as f64;
     let width = text.box_em.x as f64 * em;
@@ -854,7 +892,8 @@ fn path_boxes(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText
     let placed = (0..=2 * PATH_SHIFTS)
         .map(|j| preferred + shift * j.div_ceil(2) as f64 * if j % 2 == 1 { -1.0 } else { 1.0 })
         .filter(|&from| (0.0..=total - width).contains(&from))
-        .find_map(|from| line.lay(from, &middles, &bounds, em))?;
+        .find_map(|from| line.lay_fitted(from, &middles, &bounds, em, em))?
+        .0;
     line.footprint(screen, placed, label, text, em).shown(size)
 }
 
@@ -1549,6 +1588,41 @@ mod tests {
             .fold(0.0, f64::max)
     }
 
+    //a text as long as a bent line runs past its end by what its glyphs' chords cut across the bend, so it is moved back where the line leaves room before it, and shrunk to fit where it does not
+    #[test]
+    fn a_text_as_long_as_its_bent_line_still_lays_on_it() {
+        let (radius, bend) = (300.0, 1.2);
+        let line = ScreenLine::new(
+            (0..LINE_POINTS)
+                .map(|k| {
+                    let a = bend * (k as f64 / (LINE_POINTS - 1) as f64 - 0.5);
+                    LinePoint {
+                        at: DVec2::new(a.sin(), a.cos()) * radius,
+                        p: DVec3::Z,
+                    }
+                })
+                .collect(),
+            0.0,
+        );
+        let middles: Vec<f64> = (0..6).map(|i| i as f64 + 0.5).collect();
+        let bounds: Vec<f64> = (0..=6).map(|i| i as f64).collect();
+        let total = line.total();
+        let Err(Unlaid::End(short)) = line.lay(0.0, &middles, &bounds, total / 6.0) else {
+            panic!("the chords cut the bend, so the text runs past the end")
+        };
+        assert!(short > 0.0 && short < 2.0, "by a little: {short}");
+        let (placed, em) = line.lay_fitted(0.0, &middles, &bounds, total / 6.0, 0.0).unwrap();
+        assert!(placed.len() == 6 && em < total / 6.0 && em > total / 6.0 * 0.99, "shrunk a little: {em}");
+        let em = (total - 20.0) / 6.0;
+        assert!(line.lay(20.0, &middles, &bounds, em).is_err());
+        let (placed, fitted) = line.lay_fitted(20.0, &middles, &bounds, em, 0.0).unwrap();
+        assert!(placed.len() == 6 && fitted == em, "moved back, at its size");
+        assert!(
+            line.lay_fitted(0.0, &middles, &bounds, total / 6.0, total / 6.0).is_none(),
+            "not below the least size"
+        );
+    }
+
     //a curved area label is laid along its area's line: spaced out along the strip, level, in reading order, and sized by the strip's height rather than squeezed into its clearance circle
     #[test]
     fn a_curved_area_label_spreads_along_its_area() {
@@ -1767,6 +1841,42 @@ mod tests {
             let first = at[0].0.y - corner.y;
             assert!((first - down as f64).abs() < 1.0, "down off the line by its offset: {first} vs {down}");
         }
+    }
+
+    //a path label on a bent path barely longer than its text, anchored at its end: the glyphs' chords cut the bend, so the text laid flush with the end runs a little past it and is moved back, as no shift of half an em fits
+    #[test]
+    fn a_path_label_fits_a_bent_path_barely_longer_than_it() {
+        let (mut atlas, font) = atlas_with_font();
+        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 0.6);
+        let s = screen(&viewport);
+        let style = LabelStyle::new(font, 14.0, [1.0; 4]);
+        let width = atlas.lay_out(font, "Riverrun").size.x as f64 * 14.0;
+        let arc = |radius_deg: f64| -> Vec<DVec3> {
+            (0..=40)
+                .map(|k| {
+                    let a = 1.0 * (k as f64 / 40.0 - 0.5);
+                    deg(radius_deg * (1.0 - a.cos()), radius_deg * a.sin())
+                })
+                .collect()
+        };
+        let length = |path: &[DVec3]| {
+            path.windows(2)
+                .map(|w| (s.project(w[1]).unwrap() - s.project(w[0]).unwrap()).length())
+                .sum::<f64>()
+        };
+        let path = arc((width + 1.0) / length(&arc(1.0)));
+        let mut set = Labels::new();
+        let id = set.add(Label {
+            anchor: path[path.len() - 1],
+            ..Label::along(path.clone(), "Riverrun", style)
+        });
+        let mut glyphs = [LabelGlyphs::default()];
+        place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
+        assert!(
+            glyphs[0].visible(id),
+            "shown on a path {:.2} px longer than its text",
+            length(&path) - width
+        );
     }
 
     //a path label whose place on its path bends too sharply moves along the path to a straight stretch, and hides on a path that bends sharply everywhere
