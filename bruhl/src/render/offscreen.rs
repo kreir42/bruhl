@@ -1317,3 +1317,119 @@ fn a_path_label_draws_along_its_path_either_way() {
         "the same text either way: {a:?} vs {b:?}"
     );
 }
+
+//warped text draws painted on the map: centred on its anchor at its em's size on screen where the view faces it in every view, twice as large zoomed in twice, whole across the flat map's seam, cut at the globe's limb rather than collapsed, and with its halo; it draws in the warped run under the flat labels
+#[test]
+fn warped_text_draws_painted_on_the_map() {
+    let Some(mut rig) = Rig::new("warped_text_draws_painted_on_the_map", Map::default()) else {
+        return;
+    };
+    let font = test_font(&mut rig);
+    let em_rad = 40.0 * SPAN / SIZE as f64; //40 px at the view's middle
+    let style = LabelStyle::warped(font, em_rad, TEXT).with_halo(HALO, 0.1);
+    let mut set = Labels::new();
+    let id = set.add(Label::new(DVec3::X, "HH", style));
+    rig.labels.push(set);
+    let mut widths = Vec::new();
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        let frame = rig.draw(&format!("warped_{i}"), view, Overlays::default());
+        let (x0, y0, x1, y1) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the text draws"));
+        let centre = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+        assert!(
+            (centre.0 - SIZE as f32 / 2.0).abs() < 3.0 && (centre.1 - SIZE as f32 / 2.0).abs() < 3.0,
+            "{view:?}: centred, {centre:?}"
+        );
+        assert!(
+            x1 - x0 > 33 && x1 - x0 < 56 && y1 - y0 > 20 && y1 - y0 < 34,
+            "{view:?}: two caps at 40 px, {:?}",
+            (x0, y0, x1, y1)
+        );
+        assert!(frame.count(HALO) > 50, "{view:?}: its halo draws");
+        widths.push(x1 - x0);
+        let mut near = Viewport { view, ..Viewport::default() };
+        near.set_anchor(0.0, 0.0, SPAN / 2.0);
+        let frame = rig.draw_at(&format!("warped_near_{i}"), near, Overlays::default());
+        let (x0, _, x1, _) = extent(&frame, TEXT).expect("draws zoomed in");
+        assert!(
+            ((x1 - x0) as f64 / widths[i] as f64 - 2.0).abs() < 0.2,
+            "{view:?}: twice as wide zoomed in twice"
+        );
+    }
+    rig.labels[0].set_anchor(id, lat_lon_to_unit(0.0, PI - 0.01));
+    let mut seam = Viewport::flat(Camera2D::default(), Projection::Equirectangular);
+    seam.set_anchor(0.0, PI, SPAN);
+    let frame = rig.draw_at("warped_seam", seam, Overlays::default());
+    let (x0, _, x1, _) = extent(&frame, TEXT).expect("draws across the seam");
+    assert!((x1 - x0).abs_diff(widths[1]) <= 3, "whole across the seam: {:?}", (x0, x1));
+    rig.labels[0].set_anchor(id, DVec3::X);
+    let mut limb = Viewport::globe(crate::Camera::default());
+    limb.set_anchor(0.0, 0.0, 3.0); //the whole disc in the frame
+    let whole = rig.draw_at("warped_front", limb, Overlays::default());
+    let horizon = (1.0 / limb.globe.eye().length()).acos();
+    assert!(whole.count(TEXT) > 0);
+    //the globe squashes the surface toward its rim to nothing, so a label large enough to show there: its near glyph in front, its far one behind
+    rig.labels[0].set_style(id, LabelStyle::warped(font, 0.5, TEXT));
+    rig.labels[0].set_anchor(id, lat_lon_to_unit(0.0, horizon - 0.1));
+    let frame = rig.draw_at("warped_limb", limb, Overlays::default());
+    let (x0, _, x1, _) = extent(&frame, TEXT).expect("its near side draws");
+    assert!(x1 > SIZE / 2 && x1 - x0 < SIZE / 3, "up to the rim: {:?}", (x0, x1));
+}
+
+//a decal is a disc or icon painted on the map: its radius in radians at the view's scale, larger toward the Mercator pole as the map stretches, cut at the globe's limb where its centre has gone behind, and drawn with the flat sprites of its set in their order
+#[test]
+fn decals_draw_painted_on_the_map() {
+    let Some(mut rig) = Rig::new("decals_draw_painted_on_the_map", Map::default()) else {
+        return;
+    };
+    let set = rig.add_markers();
+    let radius = 0.1;
+    let decal = MarkerStyle::disc(FILL, 0.0).with_size(MarkerSize::decal(radius));
+    let id = rig.markers[set].add(Marker::new(DVec3::X, decal));
+    let r = radius * SIZE as f64 / SPAN;
+    for view in VIEWS {
+        let drawn = rig.draw(&format!("decal_{view:?}"), view, Overlays::default()).count(FILL) as f64;
+        let core = PI * (0.72 * r).powi(2); //the disc's unshaded core
+        assert!(
+            (drawn / core - 1.0).abs() < 0.2,
+            "{view:?}: radius_rad at the view's scale: {drawn} vs {core}"
+        );
+    }
+    let lat: f64 = 0.8;
+    let params = crate::ProjectionParams::default();
+    let north = Viewport::flat(
+        Camera2D {
+            center_y: Projection::Mercator.lat_to_y(lat, params),
+            height: SPAN,
+            ..Camera2D::default()
+        },
+        Projection::Mercator,
+    );
+    rig.markers[set].set_pos(id, lat_lon_to_unit(lat, 0.0));
+    let up = rig.draw_at("decal_mercator_north", north, Overlays::default()).count(FILL) as f64;
+    let stretch = 1.0 / lat.cos();
+    let core = PI * (0.72 * r * stretch).powi(2);
+    assert!((up / core - 1.0).abs() < 0.25, "stretched by sec(lat) both ways: {up} vs {core}");
+    let mut limb = Viewport::globe(crate::Camera::default());
+    limb.set_anchor(0.0, 0.0, 3.0); //the whole disc in the frame
+    let horizon = (1.0 / limb.globe.eye().length()).acos();
+    //the globe squashes the surface toward its rim to nothing, so decals large enough to show there
+    let large = MarkerStyle::disc(FILL, 0.0).with_size(MarkerSize::decal(0.5));
+    rig.markers[set].set_style(id, large);
+    rig.markers[set].set_pos(id, DVec3::X);
+    let facing = rig.draw_at("decal_facing", limb, Overlays::default()).count(FILL);
+    rig.markers[set].set_pos(id, lat_lon_to_unit(0.0, horizon - 0.2));
+    let straddling = rig.draw_at("decal_straddling", limb, Overlays::default()).count(FILL);
+    rig.markers[set].set_pos(id, lat_lon_to_unit(0.0, horizon + 0.12));
+    let behind = rig.draw_at("decal_limb", limb, Overlays::default()).count(FILL);
+    assert!(straddling > 0 && straddling < facing / 2, "its near part draws: {straddling} of {facing}");
+    assert!(
+        behind > 0 && behind < straddling / 2,
+        "its centre behind, the sliver in front draws, its far side cut rather than folded over the disc: {behind}"
+    );
+    rig.markers[set].set_pos(id, lat_lon_to_unit(0.0, horizon + 0.6));
+    assert_eq!(
+        rig.draw_at("decal_behind", limb, Overlays::default()).count(FILL),
+        0,
+        "wholly behind, nothing"
+    );
+}

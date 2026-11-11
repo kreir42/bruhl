@@ -453,7 +453,7 @@ impl MapView {
         pick(cursor, rect, &self.viewport, map, mode, markers, options)
     }
 
-    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels the placement shows or hides (see Label); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget). rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
+    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels the placement shows or hides (see Label); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -741,7 +741,7 @@ impl MapView {
         self.edge_runs = join_runs(shown, lines::RUN_GAP);
     }
 
-    //draw order: shaded globe, background image, face fills, graticule, edges, the mode's area and group labels, then each marker set's paths and sprites in the order prepare was handed them, then each label set's labels in that order, then the overlay arcs and points. draws with the shared core's pipelines + face geometry and this view's own camera/buffers, as staged by the last prepare. a label layer laid out before another view's labels repacked the glyph atlas this frame names moved glyphs, so it sits this frame out
+    //draw order: shaded globe, background image, face fills, graticule, edges, every warped label (the mode's area and group labels first, then each label set's in the order prepare was handed them), the mode's flat area and group labels, then each marker set's paths and sprites in that order (a set's flat sprites and decals together in its draw order), then each label set's flat labels in that order, then the overlay arcs and points. draws with the shared core's pipelines + face geometry and this view's own camera/buffers, as staged by the last prepare. a label layer laid out before another view's labels repacked the glyph atlas this frame names moved glyphs, so it sits this frame out
     pub fn paint(&self, core: &Bruhl, render_pass: &mut wgpu::RenderPass<'static>) {
         let view = self.viewport.view;
         self.globe.paint(render_pass, &core.globe);
@@ -754,19 +754,24 @@ impl MapView {
         }
         self.lines
             .paint_map(render_pass, &core.lines, view, self.graticule_count, &self.edge_runs);
-        let text = |render_pass: &mut wgpu::RenderPass<'static>, layer: &LabelLayer| {
+        //warped text is painted on the map, so every layer's lies under the markers and the flat text
+        let text = |render_pass: &mut wgpu::RenderPass<'static>, layer: &LabelLayer, warped: bool| {
             if layer.current(&core.glyphs) {
-                core.text.draw(render_pass, self.sprites.camera(), view, &layer.buffer, layer.count());
+                let range = if warped { layer.warped() } else { layer.flat() };
+                core.text.draw(render_pass, self.sprites.camera(), view, &layer.buffer, range, warped);
             }
         };
-        text(render_pass, &self.mode_label_layer);
+        for layer in std::iter::once(&self.mode_label_layer).chain(&self.label_layers) {
+            text(render_pass, layer, true);
+        }
+        text(render_pass, &self.mode_label_layer, false);
         for layer in &self.marker_layers {
             self.lines.draw(render_pass, &core.lines, view, &layer.path_buffer, layer.path_count());
             self.sprites
-                .draw(render_pass, &core.sprites, view, &layer.sprite_buffer, layer.sprite_count());
+                .draw(render_pass, &core.sprites, view, &layer.sprite_buffer, layer.sprite_runs());
         }
         for layer in &self.label_layers {
-            text(render_pass, layer);
+            text(render_pass, layer, false);
         }
         self.lines.paint_overlay(render_pass, &core.lines, view, self.overlay_line_count);
         self.sprites.paint_overlay(render_pass, &core.sprites, view, self.overlay_sprite_count);

@@ -57,6 +57,33 @@ pub fn slerp(a: DVec3, b: DVec3, t: f64) -> DVec3 {
     (a * ((1.0 - t) * l).sin() + b * (t * l).sin()) / s
 }
 
+//the unit tangent pointing east at p (east is -Z at lon 0); at a pole, where east names no direction, -Z. mirrors local_east in sprite_screen.wgsl
+pub fn local_east(p: DVec3) -> DVec3 {
+    let e = DVec3::Y.cross(p);
+    if e.length() < 1e-6 { DVec3::NEG_Z } else { e.normalize() }
+}
+
+//the exponential map at c: the unit point reached from c by walking |uv| radians along the great circle that leaves c in the direction uv of its tangent plane, whose x axis is the unit tangent x_axis and whose y axis is c × x_axis (north when x_axis is east). distances and directions from c are kept exactly, so a shape laid out in the plane in radians lands on the sphere as if painted there; the shaders mirror it as warp in sprite_screen.wgsl
+pub fn exp_map(c: DVec3, x_axis: DVec3, uv: glam::DVec2) -> DVec3 {
+    let d = uv.length();
+    if d < 1e-15 {
+        return c;
+    }
+    let dir = (x_axis * uv.x + c.cross(x_axis) * uv.y) / d;
+    let (sin, cos) = d.sin_cos();
+    (c * cos + dir * sin).normalize()
+}
+
+//exp_map's inverse: where the unit point p lies in c's tangent plane (x along x_axis, y along c × x_axis), in radians from c along the great circle to p, the same direction. the antipode of c, which every direction reaches, maps to (π, 0)
+pub fn log_map(c: DVec3, x_axis: DVec3, p: DVec3) -> glam::DVec2 {
+    let off = p - c * c.dot(p);
+    let d = spherical_distance(c, p);
+    match off.try_normalize() {
+        Some(dir) => glam::DVec2::new(dir.dot(x_axis), dir.dot(c.cross(x_axis))) * d,
+        None => glam::DVec2::new(d, 0.0),
+    }
+}
+
 //compute the intersection of two shorter great-circle arcs, returns None if there's no unique crossing
 pub fn arc_arc_intersect(a0: DVec3, a1: DVec3, b0: DVec3, b1: DVec3) -> Option<DVec3> {
     debug_assert!(
@@ -1157,5 +1184,29 @@ mod tests {
             lat_lon_to_unit(0.0, 0.1),
         ];
         point_in_spherical_polygon(DVec3::X, &ring);
+    }
+
+    //exp_map keeps distance and direction from its centre, east and north on the plane's axes, and log_map undoes it, also across a pole
+    #[test]
+    fn the_tangent_plane_maps_round_trip() {
+        use glam::DVec2;
+        for c in [lat_lon_to_unit(0.3, -1.2), lat_lon_to_unit(-1.4, 2.9), DVec3::Y] {
+            let east = local_east(c);
+            let north = c.cross(east);
+            for uv in [DVec2::new(0.1, 0.0), DVec2::new(0.0, 0.2), DVec2::new(-0.7, 0.4), DVec2::new(1.9, -1.1)] {
+                let p = exp_map(c, east, uv);
+                assert!(is_unit(p));
+                assert!((spherical_distance(c, p) - uv.length()).abs() < 1e-12, "{c:?} {uv:?}");
+                assert!((log_map(c, east, p) - uv).length() < 1e-9, "{c:?} {uv:?}: {:?}", log_map(c, east, p));
+            }
+            let step = |t: DVec3, uv: DVec2| ((exp_map(c, east, uv) - c).normalize() - t).length();
+            assert!(step(east, DVec2::new(1e-4, 0.0)) < 1e-3 && step(north, DVec2::new(0.0, 1e-4)) < 1e-3);
+        }
+        assert_eq!(exp_map(DVec3::X, DVec3::NEG_Z, DVec2::ZERO), DVec3::X);
+        assert!((log_map(DVec3::X, DVec3::NEG_Z, DVec3::NEG_X) - DVec2::new(PI, 0.0)).length() < 1e-12);
+        assert!(
+            (lat_lon_to_unit(0.0, FRAC_PI_4).cross(local_east(lat_lon_to_unit(0.0, FRAC_PI_4)))).y > 0.99,
+            "north is c × east"
+        );
     }
 }

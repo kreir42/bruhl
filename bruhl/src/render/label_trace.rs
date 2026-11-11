@@ -1,6 +1,6 @@
 use crate::{
     pick::{Screen, SurfaceKind},
-    sphere::primitives::{slerp, spherical_distance},
+    sphere::primitives::{exp_map, local_east, log_map, slerp, spherical_distance},
 };
 use glam::{DVec2, DVec3};
 use std::{
@@ -38,6 +38,8 @@ const KEEP: f64 = 1.25; //a name keeps its place until a fresh one would fit a n
 const CLIMB_PX: f64 = 0.25; //a kept point climbs the room's clearance in steps down to this
 const CLIMB_TRIES: usize = 256; //and tries at most this many steps
 const CLIMB_GAIN: f64 = 0.25; //a step is taken only where it gains this share of its length, so a point near its peak stays put rather than creeping round it by slivers
+const PLANE_SPAN: f64 = 1000.0; //units a shape traced on the sphere spans from its anchor to its farthest boundary point, so the pixel-tuned constants above read them as pixels
+const PLANE_STEP_RAD: f64 = 1e-6; //radians stepped along the surface to read a direction or scale off the sphere's plane
 const SAME_CLEARANCE: f64 = 0.01; //a kept point's clearance measured again within this share of what it was stays as it was
 
 //where an area's or a group's name goes in a view, found on screen and pinned to the sphere so it stays on the map as the view moves: at a point, sized by a clearance (radians, as Sizing::Fit takes it), or along a line
@@ -546,7 +548,7 @@ impl Room {
     }
 
     //the arc pinned to the sphere, cut first to the run of it around middle that lies on the drawn map
-    fn pin(&self, screen: &Screen, mut arc: Bow, mut middle: f64) -> Option<LabelLine> {
+    fn pin(&self, screen: &impl Plane, mut arc: Bow, mut middle: f64) -> Option<LabelLine> {
         for _ in 0..2 {
             let along = |j: usize| -arc.half_length + 2.0 * arc.half_length * j as f64 / (LINE_POINTS - 1) as f64;
             let points: Vec<Option<DVec3>> = (0..LINE_POINTS).map(|j| screen.surface_to_sphere(arc.point(along(j)))).collect();
@@ -658,6 +660,128 @@ impl Room {
         stations.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
         stations
     }
+}
+
+//a plane the sphere is laid on that a room is traced in: a view's screen, or the tangent plane at a shape's anchor (SpherePlane). what pinning a line traced there to the sphere reads of it
+pub(crate) trait Plane {
+    //the unit point drawn at the plane point q, or None where q is off what the plane shows of the sphere
+    fn surface_to_sphere(&self, q: DVec2) -> Option<DVec3>;
+    //the unit tangent at p whose step runs the plane's unit direction dir, or None where it foreshortens to a line
+    fn tangent_toward(&self, p: DVec3, dir: DVec2) -> Option<DVec3>;
+    //the plane's units per radian of surface stepped from p along the unit tangent t
+    fn step_px(&self, p: DVec3, t: DVec3) -> f64;
+}
+
+impl Plane for Screen {
+    fn surface_to_sphere(&self, q: DVec2) -> Option<DVec3> {
+        Screen::surface_to_sphere(self, q)
+    }
+
+    fn tangent_toward(&self, p: DVec3, dir: DVec2) -> Option<DVec3> {
+        Screen::tangent_toward(self, p, dir)
+    }
+
+    fn step_px(&self, p: DVec3, t: DVec3) -> f64 {
+        Screen::step_px(self, p, t)
+    }
+}
+
+//the tangent plane at a shape's anchor, the sphere laid on it by log_map (distances and directions from the anchor kept, x east, y north), scaled so the shape reaches PLANE_SPAN units from it: the plane a warped name's room is traced in, once, the same for every view
+pub(crate) struct SpherePlane {
+    centre: DVec3,
+    east: DVec3,
+    scale: f64, //units per radian
+}
+
+impl SpherePlane {
+    pub(crate) fn new(centre: DVec3, boundary: &[(DVec3, DVec3)]) -> Self {
+        let reach = boundary.iter().map(|&(u, _)| spherical_distance(centre, u)).fold(0.0, f64::max);
+        Self {
+            centre,
+            east: local_east(centre),
+            scale: PLANE_SPAN / reach.max(1e-9),
+        }
+    }
+
+    fn to_plane(&self, p: DVec3) -> DVec2 {
+        log_map(self.centre, self.east, p) * self.scale
+    }
+
+    //the plane's step for a PLANE_STEP_RAD step from p along t
+    fn step(&self, p: DVec3, t: DVec3) -> DVec2 {
+        self.to_plane((p + t * PLANE_STEP_RAD).normalize()) - self.to_plane(p)
+    }
+}
+
+impl Plane for SpherePlane {
+    fn surface_to_sphere(&self, q: DVec2) -> Option<DVec3> {
+        Some(exp_map(self.centre, self.east, q / self.scale))
+    }
+
+    fn tangent_toward(&self, p: DVec3, dir: DVec2) -> Option<DVec3> {
+        let east = local_east(p);
+        let north = p.cross(east);
+        let (se, sn) = (self.step(p, east), self.step(p, north));
+        let det = se.perp_dot(sn);
+        if det.abs() < 1e-18 {
+            return None;
+        }
+        (east * dir.perp_dot(sn) / det + north * se.perp_dot(dir) / det).try_normalize()
+    }
+
+    fn step_px(&self, p: DVec3, t: DVec3) -> f64 {
+        self.step(p, t).length() / PLANE_STEP_RAD
+    }
+}
+
+impl Room {
+    //the shape's room traced in a SpherePlane: its boundary laid on the plane (each arc halved until within FLATNESS_PX of its chord there) and bounded by a square half as wide again as the shape all round, so only the shape bounds it; the shape holds the plane's far reaches when it holds the anchor's antipode
+    fn on_sphere(plane: &SpherePlane, boundary: &[(DVec3, DVec3)], contains: impl Fn(DVec3) -> bool) -> Option<Self> {
+        let project = |p: DVec3, _: DVec2| plane.to_plane(p);
+        let everywhere = (DVec2::splat(f64::NEG_INFINITY), DVec2::splat(f64::INFINITY));
+        let mut segments = Vec::new();
+        let mut points = Vec::new();
+        for &(u, v) in boundary {
+            points.clear();
+            points.push(plane.to_plane(u));
+            subdivide(&project, everywhere, (u, points[0]), v, &mut points);
+            segments.extend(points.windows(2).map(|w| (w[0], w[1])));
+        }
+        let (min, max) = segments.iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), &(a, b)| {
+            (lo.min(a).min(b), hi.max(a).max(b))
+        });
+        if !(min.x < max.x && min.y < max.y) {
+            return None;
+        }
+        let pad = (max - min) * 0.5;
+        let (lo, hi) = (min - pad, max + pad);
+        let square = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)];
+        Some(Self {
+            shape: Outline::new(segments, contains(-plane.centre) as i32),
+            view: Outline::new(closed(&square), 0),
+        })
+    }
+}
+
+//where a warped name goes: fitted once to its whole shape on the surface, the same in every view. a straight name at the shape's anchor (its pole of inaccessibility on the sphere, clearance radians from its boundary); a curved one along a circular arc through the pole of its room in the tangent plane at that anchor, found as a flat curved name's is on screen (fresh_place: the march, the bow and its profile) and pinned to the sphere with its room in radians; where no arc fits, at the anchor. contains says whether a point of the sphere is in the shape
+pub(crate) fn place_on_sphere(
+    (anchor, clearance): (DVec3, f64),
+    boundary: &[(DVec3, DVec3)],
+    contains: impl Fn(DVec3) -> bool,
+    curved: bool,
+) -> Placement {
+    let point = Placement::Point { anchor, clearance };
+    if !curved || boundary.is_empty() {
+        return point;
+    }
+    let plane = SpherePlane::new(anchor, boundary);
+    let Some(room) = Room::on_sphere(&plane, boundary, contains) else {
+        return point;
+    };
+    let (pole, d) = room.pole();
+    room.best_bow(pole, d)
+        .and_then(|(bow, middle)| room.pin(&plane, bow, middle))
+        .map_or(point, |line| Placement::Line(Box::new(line)))
 }
 
 //one square cell of the pole search: its centre, half its side, and the room's signed clearance at its centre
@@ -1372,6 +1496,38 @@ mod tests {
         for i in (0..CURVE_SAMPLES).filter(|&i| line.clearance[i] > 1e-3) {
             assert_eq!(map.area_at(line.points[2 * i], 1e-7), Some(AreaId(0)), "sample {i} is inside the arch");
         }
+    }
+
+    //traced on the sphere, the arch takes a line bent over inside it, the same as a view would find facing it, its room in radians of surface: about the arch's half width at its middle. a straight name takes the area's anchor as it is
+    #[test]
+    fn an_arch_traced_on_the_sphere_takes_a_bent_line_inside_it() {
+        let map = map_of(&[arch()]);
+        let a = map.area_anchor(AreaId(0));
+        let boundary = map.region_boundary(&[AreaId(0)]);
+        let Placement::Line(line) = place_on_sphere((a.pos, a.clearance), &boundary, contains(&map, &[AreaId(0)]), true) else {
+            panic!("no line")
+        };
+        let lat = |p: DVec3| p.y.asin().to_degrees();
+        let (first, middle, last) = (lat(line.points[0]), lat(line.middle()), lat(line.points[LINE_POINTS - 1]));
+        assert!(middle > first.max(last) + 10.0, "bends over: {first} {middle} {last}");
+        for i in (0..CURVE_SAMPLES).filter(|&i| line.clearance[i] > 1e-4) {
+            assert_eq!(map.area_at(line.points[2 * i], 1e-7), Some(AreaId(0)), "sample {i} is inside the arch");
+        }
+        let half_width = 3f64.to_radians();
+        let room = line.clearance[CURVE_SAMPLES / 2];
+        assert!(
+            (room - half_width).abs() < 0.3 * half_width,
+            "{room} radians either side, about {half_width}"
+        );
+        let length: f64 = line.points.windows(2).map(|w| spherical_distance(w[0], w[1])).sum();
+        assert!(length > 40f64.to_radians(), "along the arch: {length}");
+        assert_eq!(
+            place_on_sphere((a.pos, a.clearance), &boundary, contains(&map, &[AreaId(0)]), false),
+            Placement::Point {
+                anchor: a.pos,
+                clearance: a.clearance
+            }
+        );
     }
 
     //two boxes side by side make one long room, whose line runs across their shared border, longer than either's own

@@ -225,6 +225,21 @@ fn turn_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let f = ScreenFrame(mat4x4<f32>(inputs[0], inputs[1], inputs[2], inputs[3]), inputs[4].xy, u32(inputs[4].z), inputs[4].w);
     outputs[i] = vec4<f32>(step_dir(f, inputs[2u * i + 5u].xyz, inputs[2u * i + 6u].xyz), 0.0, 0.0);
 }
+
+//inputs: rows 0-4 as screen_main, row 5 (center_lon, horizon), row 6 the eye direction, then three rows per sample: its anchor, its plane's x axis, and xy the plane point (radians). outputs: one row per sample, xy where warp puts the point in NDC (warped_clip, the first copy), z 1 where on_map keeps it, else 0
+@compute @workgroup_size(64)
+fn warp_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if 3u * i + 9u >= arrayLength(&inputs) {
+        return;
+    }
+    let f = ScreenFrame(mat4x4<f32>(inputs[0], inputs[1], inputs[2], inputs[3]), inputs[4].xy, u32(inputs[4].z), inputs[4].w);
+    let anchor = inputs[3u * i + 7u].xyz;
+    let p = warp(anchor, inputs[3u * i + 8u].xyz, inputs[3u * i + 9u].xy);
+    let clip = warped_clip(f, inputs[5].x, anchor, p, false);
+    let kept = on_map(f.mode, p, inputs[6].xyz, inputs[5].y, f.proj_param);
+    outputs[i] = vec4<f32>(clip.xy / clip.w, select(0.0, 1.0, kept), 0.0);
+}
 "#;
 
 fn harness_source() -> String {
@@ -520,6 +535,101 @@ fn gpu_turned_glyphs_match_placement() {
                 viewport.view,
                 &got[..2]
             );
+        }
+    }
+}
+
+//a warped glyph's or decal's vertex lands where label placement's and picking's f64 mirror (exp_map, then Screen::project) puts it, through the real shader in every view: around a point near the view's middle, across the globe's limb (where on_map cuts what lies behind) and across the flat maps' seam (where warped_clip keeps the shape whole, on the anchor's side)
+#[test]
+fn gpu_warp_matches_placement() {
+    use crate::{
+        Camera, Camera2D, Viewport,
+        pick::{Rect, Screen},
+        render::renderer::CameraFrame,
+        sphere::primitives::{exp_map, local_east},
+    };
+    use glam::{DVec2, Vec2};
+    let _gpu_lock = super::shader_tests::lock_gpu();
+    let rect = Rect {
+        min: Vec2::ZERO,
+        size: Vec2::new(400.0, 300.0),
+    };
+    let flat = |proj, lon| {
+        let mut viewport = Viewport::flat(Camera2D::default(), proj);
+        viewport.set_anchor(0.3, lon, 0.8);
+        viewport
+    };
+    let globe = Viewport::globe(Camera {
+        yaw: -0.3,
+        pitch: 0.4,
+        ..Camera::default()
+    });
+    let viewports = [
+        globe,
+        flat(Projection::Equirectangular, 0.4),
+        flat(Projection::Mercator, 0.4),
+        flat(Projection::Equirectangular, PI - 0.05),
+        flat(Projection::Mercator, -PI + 0.05),
+    ];
+    for viewport in viewports {
+        let frame = CameraFrame::build(&viewport, 400.0 / 300.0, rect.size, 1.0);
+        let screen = Screen::new(rect.size * 0.5, rect, &viewport).unwrap();
+        let mut inputs: Vec<[f32; 4]> = frame.view_proj.to_cols_array_2d().to_vec();
+        inputs.push([rect.size.x, rect.size.y, frame.view.shader_mode() as f32, frame.proj_param]);
+        inputs.push([frame.center_lon, frame.horizon, 0.0, 0.0]);
+        let eye = frame.eye_dir.normalize();
+        inputs.push([eye.x, eye.y, eye.z, 0.0]);
+        let (lat, lon) = viewport.center_lat_lon();
+        let mut samples = Vec::new();
+        let mut anchors = vec![lat_lon_to_unit(lat + 0.05, lon - 0.1), lat_lon_to_unit(lat - 0.1, lon + 0.15)];
+        if viewport.view == View::Globe {
+            let limb = (-frame.eye_dir.as_dvec3().normalize()).cross(DVec3::Y).normalize(); //a point on the globe's rim, seen edge-on
+            anchors.push((limb + frame.eye_dir.as_dvec3().normalize() * 0.02).normalize());
+        } else {
+            anchors.push(lat_lon_to_unit(lat, PI - 0.02)); //on the seam's east side, its glyph reaching across it
+        }
+        for anchor in anchors {
+            let east = local_east(anchor);
+            for (turn, plane) in [
+                (0.0, DVec2::new(0.06, 0.02)),
+                (0.8, DVec2::new(-0.05, 0.04)),
+                (2.0, DVec2::new(0.03, -0.07)),
+            ] {
+                let x_axis = east * f64::cos(turn) + anchor.cross(east) * f64::sin(turn);
+                samples.push((anchor, x_axis, plane));
+            }
+        }
+        for &(a, x, plane) in &samples {
+            let (a, x) = (a.as_vec3(), x.as_vec3());
+            inputs.push([a.x, a.y, a.z, 0.0]);
+            inputs.push([x.x, x.y, x.z, 0.0]);
+            inputs.push([plane.x as f32, plane.y as f32, 0.0, 0.0]);
+        }
+        let Some(results) = dispatch("gpu_warp_matches_placement", "warp_main", &inputs, samples.len()) else {
+            return;
+        };
+        let mut cut = 0;
+        for (&(anchor, x_axis, plane), got) in samples.iter().zip(&results) {
+            let p = exp_map(anchor, x_axis, plane);
+            let kept = screen.project_on_map(p).is_some();
+            assert_eq!(
+                got[2] == 1.0,
+                kept,
+                "{:?} {p:?}: the shader and placement agree on what is on the map",
+                viewport.view
+            );
+            cut += usize::from(!kept);
+            //the same unwrapped point as placement walks to from the anchor, in pixels from the rect's corner
+            let q = screen.surface_to_screen(screen.surface_near(p, Some(screen.surface_near(anchor, None))));
+            let gpu = DVec2::new((got[0] as f64 + 1.0) * 200.0, (1.0 - got[1] as f64) * 150.0);
+            assert!(
+                (gpu - q).length() < 0.5,
+                "{:?} anchor {anchor:?} plane {plane:?}: GPU {gpu:?} vs placement {q:?}",
+                viewport.view
+            );
+        }
+        if viewport.view == View::Globe {
+            assert!(cut > 0 && cut < samples.len(), "the limb's samples straddle the horizon");
         }
     }
 }

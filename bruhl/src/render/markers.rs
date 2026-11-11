@@ -1,5 +1,5 @@
 use crate::{
-    render::{icons::IconId, lines::LineStyle},
+    render::{icons::IconId, labels::WARPED_MIN_PX, lines::LineStyle},
     sphere::primitives::{arc_is_well_defined, is_unit},
 };
 use glam::DVec3;
@@ -15,13 +15,25 @@ new_key_type! {
     pub struct PathId;
 }
 
-//how big a marker draws, in logical pixels (see MapView::set_pixels_per_point): its radius, a disc's or half an icon's longer side
+//how big a marker draws: its radius, a disc's or half an icon's longer side. Px and Surface are flat: a disc or icon upright on screen (or turned by its Rotation), sized in logical pixels (see MapView::set_pixels_per_point). Decal lies on the map instead: a disc or icon painted on the surface and projected with it, foreshortening toward the globe's limb and stretching toward the Mercator poles, a unit counter or a city's footprint
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MarkerSize {
     //a constant size on screen at any zoom, in every view
     Px(f32),
     //a disc of radius_rad on the surface, converted at the view's local scale around the marker, so it grows as the view zooms in and with the projection's stretch (larger toward the Mercator poles), clamped to [min_px, max_px]. the local scale is the larger of the north-south and east-west ones, so the marker covers its surface disc's projection. a min_px of 0 lets the marker shrink to nothing when zoomed out
     Surface { radius_rad: f64, min_px: f32, max_px: f32 },
+    //a disc of radius_rad on the surface (an icon's longer side spanning its diameter), laid on the map and projected with it, never clamped: tiny when zoomed out, huge when zoomed in, hidden while it draws smaller than min_px logical pixels across its radius (at the larger of the view's local scales at the marker). its Rotation turns it on the surface: ScreenUp draws it north up and Screen(a) as Bearing(a), as a decal has no screen to be upright on. picked where the cursor's surface point lies within radius_rad of the marker (plus the pick's margin at the local scale), exact under any projection
+    Decal { radius_rad: f64, min_px: f32 },
+}
+
+impl MarkerSize {
+    //a decal of radius_rad, hidden below 1.5 logical pixels
+    pub const fn decal(radius_rad: f64) -> Self {
+        Self::Decal {
+            radius_rad,
+            min_px: WARPED_MIN_PX,
+        }
+    }
 }
 
 //how a marker draws: with an icon, the icon's image multiplied by mix(color, secondary, mask), the mask being the one added with the icon (zero without one), so a white color keeps the art and secondary recolours only the masked part; the icon's longer side spans the size's diameter, keeping its aspect. without an icon, or once its icon is removed, a disc of the size in color. icons are sampled bilinearly without mipmaps, so they look best added at about the size they draw at
@@ -59,7 +71,7 @@ impl MarkerStyle {
     }
 }
 
-//which way up an icon draws; a disc ignores it
+//which way up an icon draws; a disc ignores it. a decal (MarkerSize::Decal), lying on the surface, reads ScreenUp as north up and Screen(a) as Bearing(a), and at a pole takes -Z (the prime meridian's east) as its right
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Rotation {
     //the icon's top toward the top of the screen

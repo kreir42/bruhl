@@ -26,7 +26,7 @@ pub use faces::{AreaPattern, Pattern};
 pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
 pub use fonts::{FontId, InvalidFont};
 pub use icons::{AtlasFull, IconId};
-pub use labels::{AreaLabel, AreaLabelStyle, Halo, Label, LabelId, LabelStyle, Labels};
+pub use labels::{AreaLabel, AreaLabelStyle, Halo, Label, LabelId, LabelStyle, Labels, TextSize};
 pub use lines::{Dash, LineStyle, OverlayArc};
 pub use markers::{Marker, MarkerId, MarkerSize, MarkerStyle, Markers, PathId, Rotation};
 pub use renderer::{Bruhl, MapMode, MapView, Overlays};

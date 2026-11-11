@@ -4,7 +4,7 @@ use crate::render::{
     icons::IconAtlas,
     lines::{LineInstance, push_arc},
     markers::{MarkerId, Markers, PathId},
-    sprites::SpriteInstance,
+    sprites::{SpriteInstance, SpriteRun, sprite_runs},
 };
 use slotmap::SecondaryMap;
 use std::ops::Range;
@@ -23,6 +23,7 @@ pub(crate) enum Upload {
 #[derive(Default)]
 pub(crate) struct SpriteOrder {
     pub(crate) instances: Vec<SpriteInstance>,
+    pub(crate) runs: Vec<SpriteRun>, //the instances' runs of flat sprites and decals, found again whenever an instance changes
     slot: SecondaryMap<MarkerId, u32>,
     atlas_layout: Option<u64>, //the icon atlas layout the instances' icon rects were taken from
 }
@@ -30,6 +31,14 @@ pub(crate) struct SpriteOrder {
 impl SpriteOrder {
     //catch up on the set from the stamp seen (None for a set never synced): a changed layout, of the set or of the icon atlas, rebuilds the order whole, otherwise only the markers stamped since (moved, turned, restyled) are rewritten
     pub(crate) fn sync(&mut self, markers: &Markers, seen: Option<u64>, atlas: &IconAtlas) -> Upload {
+        let upload = self.sync_instances(markers, seen, atlas);
+        if upload != Upload::Nothing {
+            self.runs = sprite_runs(&self.instances);
+        }
+        upload
+    }
+
+    fn sync_instances(&mut self, markers: &Markers, seen: Option<u64>, atlas: &IconAtlas) -> Upload {
         let current = self.atlas_layout == Some(atlas.layout());
         let Some(seen) = seen.filter(|&s| current && markers.marker_layout() <= s) else {
             self.atlas_layout = Some(atlas.layout());
@@ -190,8 +199,8 @@ impl MarkerLayer {
         self.seen = Some(markers.stamp());
     }
 
-    pub(crate) fn sprite_count(&self) -> u32 {
-        self.sprites.instances.len() as u32
+    pub(crate) fn sprite_runs(&self) -> &[SpriteRun] {
+        &self.sprites.runs
     }
 
     pub(crate) fn path_count(&self) -> u32 {

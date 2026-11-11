@@ -73,3 +73,36 @@ fn step_dir(f: ScreenFrame, p: vec3<f32>, t: vec3<f32>) -> vec2<f32> {
     }
     return normalize(d);
 }
+
+//the exponential map at anchor: the unit point reached by walking length(plane) radians from anchor along the great circle leaving it in the direction plane of its tangent plane, x along the unit tangent x_axis and y along cross(anchor, x_axis). a warped glyph's or decal's grid runs through this, so it lies on the sphere as if painted there. mirrors sphere::primitives::exp_map
+fn warp(anchor: vec3<f32>, x_axis: vec3<f32>, plane: vec2<f32>) -> vec3<f32> {
+    let d = length(plane);
+    if (d < 1e-7) {
+        return anchor;
+    }
+    let dir = (x_axis * plane.x + cross(anchor, x_axis) * plane.y) / d;
+    return normalize(anchor * cos(d) + dir * sin(d));
+}
+
+//the clip position of the unit point p of a shape warped around anchor. on the flat views p's longitude is unwrapped to the anchor's, so a shape straddling the seam stays whole, and the shape goes to the anchor's period nearest center_lon, or with copy to the next one past the camera, as the flat views draw every sprite and glyph twice
+fn warped_clip(f: ScreenFrame, center_lon: f32, anchor: vec3<f32>, p: vec3<f32>, copy: bool) -> vec4<f32> {
+    if (f.mode == 0u) {
+        return f.view_proj * vec4<f32>(p, 1.0);
+    }
+    let a = unit_to_flat(f.mode, anchor, f.proj_param).x;
+    let m = unit_to_flat(f.mode, p, f.proj_param);
+    var shift = round((a - center_lon) / TAU) * TAU;
+    if (copy) {
+        shift = shift + select(-TAU, TAU, a - shift > center_lon);
+    }
+    let x = m.x - round((m.x - a) / TAU) * TAU - shift;
+    return f.view_proj * vec4<f32>(x, m.y, 0.0, 1.0);
+}
+
+//whether the unit point p of a warped shape lies on the drawn map: in front of the globe's horizon (eye_dir and horizon as the uniforms give them), or within the flat map's band. a warped shape is cut here per fragment rather than culled whole, so one crossing the globe's limb or the Mercator map's edge draws up to it
+fn on_map(mode: u32, p: vec3<f32>, eye_dir: vec3<f32>, horizon: f32, proj_param: f32) -> bool {
+    if (mode == 0u) {
+        return dot(p, eye_dir) >= horizon;
+    }
+    return abs(unit_to_flat(mode, p, proj_param).y) <= flat_half_height(mode, proj_param);
+}

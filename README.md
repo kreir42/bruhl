@@ -11,9 +11,9 @@ The workspace holds 3 crates:
 ## Build and run
 
 ```
-cargo build
-cargo run -p bruhl_showcase   # the engine demo
-cargo run -p globe_tiler      # the editor
+cargo build --release
+cargo run --release -p bruhl_showcase   # the engine demo
+cargo run --release -p globe_tiler      # the editor
 cargo test
 ```
 

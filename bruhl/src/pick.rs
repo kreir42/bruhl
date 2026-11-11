@@ -54,7 +54,7 @@ pub struct Hit {
     pub point: Option<DVec3>, //the surface point under the cursor; None only for a marker hit where its disc overhangs the globe's limb or the map's top or bottom edge
 }
 
-//what lies under the cursor in this viewport, in priority order: the topmost marker whose disc (its drawn radius plus marker_margin_px) covers the cursor, topmost by the draw order (a later set over an earlier one, then z, then order of addition); else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
+//what lies under the cursor in this viewport, in priority order: the topmost marker whose disc (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (a later set over an earlier one, then z, then order of addition); else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
 pub(crate) fn pick(
     cursor: Vec2,
     rect: Rect,
@@ -68,7 +68,7 @@ pub(crate) fn pick(
     let point = cursor_to_surface(cursor, rect, viewport).map(|hit| hit.point);
     let hit = |target| Some(Hit { target, point });
     if options.markers
-        && let Some(target) = pick_marker(&screen, markers, options.marker_margin_px as f64)
+        && let Some(target) = pick_marker(&screen, point, markers, options.marker_margin_px as f64)
     {
         return hit(target);
     }
@@ -95,7 +95,8 @@ pub(crate) fn pick(
     None
 }
 
-fn pick_marker(screen: &Screen, markers: &[&Markers], margin: f64) -> Option<HitTarget> {
+//point is the surface point under the cursor, which a decal is hit by
+fn pick_marker(screen: &Screen, point: Option<DVec3>, markers: &[&Markers], margin: f64) -> Option<HitTarget> {
     let mut best: Option<((usize, i32, u64), HitTarget)> = None;
     for (set, markers) in markers.iter().enumerate() {
         for (id, marker, (z, seq), _) in markers.marker_slots() {
@@ -103,13 +104,18 @@ fn pick_marker(screen: &Screen, markers: &[&Markers], margin: f64) -> Option<Hit
             if !marker.pickable || marker.style.color[3] <= 0.0 || best.is_some_and(|(b, _)| key < b) {
                 continue;
             }
-            let radius = screen.marker_radius(marker);
-            if radius <= 0.0 {
-                continue;
-            }
-            let Some(at) = screen.project(marker.pos) else { continue };
-            let reach = radius + margin;
-            if at.distance_squared(screen.cursor) <= reach * reach {
+            let hit = match marker.style.size {
+                MarkerSize::Decal { radius_rad, min_px } => point.is_some_and(|p| screen.decal_covers(marker.pos, radius_rad, min_px, p, margin)),
+                _ => {
+                    let radius = screen.marker_radius(marker);
+                    let reach = radius + margin;
+                    radius > 0.0
+                        && screen
+                            .project(marker.pos)
+                            .is_some_and(|at| at.distance_squared(screen.cursor) <= reach * reach)
+                }
+            };
+            if hit {
                 best = Some((key, HitTarget::Marker { set, id }));
             }
         }
@@ -343,14 +349,21 @@ impl Screen {
         self.cursor + DVec2::new(dx, cursor_map.y - m.y) * px_per_unit
     }
 
-    //a marker's drawn radius in logical pixels, as sprites.wgsl sizes it
+    //a flat marker's drawn radius in logical pixels, as sprites.wgsl sizes it
     fn marker_radius(&self, marker: &Marker) -> f64 {
         match marker.style.size {
             MarkerSize::Px(r) => r as f64,
             MarkerSize::Surface { radius_rad, min_px, max_px } => {
                 (radius_rad * self.local_px_per_rad(marker.pos)).max(min_px as f64).min(max_px as f64)
             }
+            MarkerSize::Decal { .. } => 0.0,
         }
+    }
+
+    //whether a decal of radius_rad at pos, drawn (sprites.wgsl hides it below min_px at the larger local scale there), covers the surface point p under the cursor: p within its radius on the surface, grown by margin pixels at that scale. the test runs on the sphere, the cursor inverted onto it rather than the decal projected, so it is exact however the projection stretches or cuts the decal
+    fn decal_covers(&self, pos: DVec3, radius_rad: f64, min_px: f32, p: DVec3, margin: f64) -> bool {
+        let px_per_rad = self.local_px_per_rad(pos);
+        radius_rad > 0.0 && radius_rad * px_per_rad >= min_px as f64 && spherical_distance(pos, p) <= radius_rad + margin / px_per_rad.max(1e-9)
     }
 
     //logical pixels per radian of surface around the unit point p: the larger of the north-south and east-west scales. mirrors local_px_per_rad in sprite_screen.wgsl, which works in physical pixels
@@ -961,6 +974,67 @@ mod tests {
         assert!(
             (scale * one_px - 1.0).abs() < 1e-2,
             "at the globe's centre a pixel spans 1/scale radians: {scale} {one_px}"
+        );
+    }
+
+    //a decal is hit where the cursor's surface point lies within its radius on the surface, however the view stretches or cuts it: in Mercator out to its edge, which reaches farther on screen toward the pole than toward the equator, and on the globe on the part of it still in front of the horizon though its centre has gone behind; one drawn too small is not hit
+    #[test]
+    fn decals_are_hit_on_the_surface_as_drawn() {
+        use crate::sphere::primitives::{exp_map, local_east};
+        use glam::DVec2;
+        let (map, mode) = (hemispheres(), MapMode::new());
+        let radius = 0.05;
+        let mut set = Markers::new();
+        let pos = deg(60.0, 10.0);
+        let id = set.add(Marker::new(pos, style(0.0).with_size(MarkerSize::decal(radius))));
+        let hit = Some(HitTarget::Marker { set: 0, id });
+        let mercator = flat(55.0, 10.0, 0.6, Projection::Mercator);
+        let rect = rect_400();
+        let screen = Screen::new(rect.min + rect.size * 0.5, rect, &mercator).unwrap();
+        let margin = PickOptions::default().marker_margin_px as f64 / screen.local_px_per_rad(pos);
+        let at = |pos: DVec3, d: DVec2| exp_map(pos, local_east(pos), d);
+        let mut reach_px = Vec::new();
+        for dir in [DVec2::Y, -DVec2::Y, DVec2::X] {
+            let inside = at(pos, dir * (radius + margin * 0.5));
+            let outside = at(pos, dir * (radius + margin * 1.5));
+            assert_eq!(pick_at(screen_of(inside, &mercator), &mercator, &map, &mode, &[&set]), hit, "{dir:?}");
+            assert_ne!(pick_at(screen_of(outside, &mercator), &mercator, &map, &mode, &[&set]), hit, "{dir:?}");
+            reach_px.push((screen_of(inside, &mercator) - screen_of(pos, &mercator)).length());
+        }
+        assert!(reach_px[0] > reach_px[1] * 1.05, "stretched toward the pole: {reach_px:?}");
+        let globe = Viewport::globe(Camera::default());
+        let screen = Screen::new(rect.min + rect.size * 0.5, rect, &globe).unwrap();
+        let horizon = (0..=9000)
+            .map(|k| k as f64 * 0.01)
+            .take_while(|&lon| screen.project(deg(0.0, lon)).is_some())
+            .last()
+            .unwrap();
+        let behind = set.add(Marker::new(
+            deg(0.0, horizon + 2.0),
+            style(0.0).with_size(MarkerSize::decal(4f64.to_radians())),
+        ));
+        let hit = Some(HitTarget::Marker { set: 0, id: behind });
+        assert_eq!(
+            pick_at(screen_of(deg(0.0, horizon - 1.0), &globe), &globe, &map, &mode, &[&set]),
+            hit,
+            "its part in front"
+        );
+        assert_ne!(
+            pick_at(screen_of(deg(0.0, horizon - 3.0), &globe), &globe, &map, &mode, &[&set]),
+            hit,
+            "past its edge"
+        );
+        set.set_style(
+            behind,
+            style(0.0).with_size(MarkerSize::Decal {
+                radius_rad: 4f64.to_radians(),
+                min_px: 1e4,
+            }),
+        );
+        assert_ne!(
+            pick_at(screen_of(deg(0.0, horizon - 1.0), &globe), &globe, &map, &mode, &[&set]),
+            hit,
+            "drawn too small"
         );
     }
 

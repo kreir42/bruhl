@@ -15,7 +15,7 @@ use std::{
 };
 
 const PANEL_COUNT: usize = 3;
-const SHOWCASE_NAMES: [&str; 11] = [
+const SHOWCASE_NAMES: [&str; 12] = [
     "World map",
     "Regions",
     "Provinces",
@@ -27,6 +27,7 @@ const SHOWCASE_NAMES: [&str; 11] = [
     "Labels",
     "Patterns",
     "Curved names",
+    "Warped lettering",
 ];
 const TRANSPARENT: [f32; 4] = [0.0; 4];
 const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in showcase 2
@@ -133,6 +134,15 @@ const RIVER_NAME: [f32; 4] = [0.1, 0.22, 0.55, 1.0];
 const PALE_HALO: [f32; 4] = [0.95, 0.97, 1.0, 0.75];
 const ROAD: LineStyle = LineStyle::dashed([0.45, 0.25, 0.08, 1.0], 2.5, Dash { on_px: 9.0, off_px: 4.0 });
 const ROAD_NAME: [f32; 4] = [0.35, 0.18, 0.04, 1.0];
+const WARPED_ZOOM_PERIOD: f64 = 20.0;
+const WARPED_TURN_RATE: f64 = 0.1; //radians of longitude per second: a turn a minute, so the antimeridian and every limb pass by
+const WARPED_CITIES: usize = 30; //in each hemisphere, the south's mirroring the north's
+const WARPED_UNITS: usize = 12; //likewise
+const PAINTED_NAME: [f32; 4] = [0.14, 0.09, 0.06, 0.85]; //ink on the map
+const PAINTED_HALO: [f32; 4] = [1.0, 0.97, 0.88, 0.55];
+const CITY_EM_RAD: f64 = 0.02;
+const CITY_DECAL_RAD: f64 = 0.018;
+const UNIT_DECAL_RAD: f64 = 0.025;
 const EQUATOR: LineStyle = LineStyle::dashed([1.0, 1.0, 1.0, 0.7], 1.0, Dash { on_px: 6.0, off_px: 4.0 });
 
 //the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), the marker and label sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
@@ -1122,7 +1132,7 @@ impl LabelsDemo {
             cities.add(Marker::new(pos, MarkerStyle::disc(CITY_COLOR, if large { 5.0 } else { 3.5 })));
             let style = LabelStyle::new(font, if large { 15.0 } else { 12.0 }, WHITE).with_halo(NAME_HALO, 2.0);
             let id = names.add(Label {
-                offset_px: CITY_NAME_OFFSET,
+                offset: CITY_NAME_OFFSET,
                 priority: CITY_PRIORITY + (LABEL_CITIES - i) as i32,
                 ..Label::new(pos, name.clone(), style)
             });
@@ -1182,7 +1192,7 @@ impl CurvedNames {
             };
             set.add_path(points.clone(), LineStyle::solid(RIVER_COLOR, 2.0));
             names.add(Label {
-                offset_px: [0.0, -8.0],
+                offset: [0.0, -8.0],
                 priority: 50,
                 ..Label::along(points, place_name(500 + seed as u64, Script::Latin, 2), river)
             });
@@ -1191,7 +1201,7 @@ impl CurvedNames {
         if let Some(road) = (0..50).find_map(|_| world.wander(map, rng, 3 * RIVER_STEPS, false)) {
             set.add_path(road.clone(), ROAD);
             names.add(Label {
-                offset_px: [0.0, 9.0],
+                offset: [0.0, 9.0],
                 priority: 60,
                 ..Label::along(road, "Amber Road", LabelStyle::new(font, 13.0, ROAD_NAME).with_halo(PALE_HALO, 2.0))
             });
@@ -1210,7 +1220,7 @@ impl CurvedNames {
             .next()
             .expect("the province grid has an equator");
         let equator = names.add(Label {
-            offset_px: [0.0, 9.0],
+            offset: [0.0, 9.0],
             priority: 40,
             ..Label::along(ring, "Equator", LabelStyle::new(font, 12.0, WHITE).with_halo(NAME_HALO, 2.0))
         });
@@ -1248,6 +1258,103 @@ impl Political {
             points.push(next);
         }
         (points.len() > steps / 2).then_some(points)
+    }
+}
+
+//showcase 12: one map lettered two ways side by side. north of the equator everything is painted on the map: the countries' names (warped curved group labels, fitted once to each whole country on the surface), cities as tower decals named by warped labels, units as arrow decals facing their bearings, a river named along it on the surface; south of it the mirror image, the same names, towers, units and river, flat: names fitted to their room on screen, icons and names upright and pixel-sized. under a slow zoom and a turn round the globe, the painted lettering foreshortens toward the globe's limb (cut at it), stretches toward the Mercator pole and grows and shrinks with the zoom, while the flat stays put on screen. one painted city sits on the antimeridian, its name across it on the flat maps
+struct WarpedDemo {
+    set: usize,   //the towers', units' and rivers' marker set among the showcase's
+    names: usize, //the cities' and rivers' label set among its label sets
+}
+
+impl WarpedDemo {
+    fn new(map: &Map, mode: &mut MapMode, sets: &mut Vec<Markers>, labels: &mut Vec<Labels>, icons: Icons, font: FontId, rng: &mut Rng) -> Self {
+        let countries = country_styles(map);
+        mode.set_area_groups(&countries.groups);
+        mode.set_area_colors(&countries.colors);
+        mode.set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
+        mode.set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
+        let flat_nation = AreaLabelStyle::new(font, NATION_NAME, 9.0, 72.0).with_halo(NAME_HALO, 2.0).curved();
+        let painted_nation = AreaLabelStyle::new(font, PAINTED_NAME, 4.0, 72.0)
+            .with_halo(PAINTED_HALO, 0.08)
+            .curved()
+            .warped();
+        let bands = 180 / COUNTRY_DEG; //country rows, south to north
+        let mut named = std::collections::HashSet::new();
+        for &group in &countries.groups {
+            if group >= u32::MAX - 1 || !named.insert(group) {
+                continue; //the polar caps, or named already
+            }
+            let (band, col) = (group / 100, group % 100);
+            let north = band >= bands / 2;
+            let seed = band.min(bands - 1 - band) * 100 + col; //a country and its mirror across the equator share a name
+            let style = if north { painted_nation } else { flat_nation };
+            mode.set_group_label(group, Some(AreaLabel::new(place_name(seed as u64 + 31, Script::Latin, 3), style)));
+        }
+        let mut set = Markers::new();
+        let mut names = Labels::new();
+        let deg = |lat: f64, lon: f64| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
+        let painted_city = LabelStyle::warped(font, CITY_EM_RAD, PAINTED_NAME).with_halo(PAINTED_HALO, 0.1);
+        let flat_city = LabelStyle::new(font, 12.0, WHITE).with_halo(NAME_HALO, 2.0);
+        let mut cities: Vec<(f64, f64)> = (0..WARPED_CITIES)
+            .map(|_| (8.0 + 52.0 * rng.unit() as f64, 360.0 * rng.unit() as f64 - 180.0))
+            .collect();
+        cities[0] = (20.0, 179.9); //on the antimeridian
+        for (i, &(lat, lon)) in cities.iter().enumerate() {
+            let name = place_name(2000 + i as u64, Script::Latin, 2 + i % 2);
+            let priority = CITY_PRIORITY + (WARPED_CITIES - i) as i32;
+            let tower = MarkerStyle::icon(icons.city, CITY_COLOR, 0.0);
+            set.add(Marker::new(deg(lat, lon), tower.with_size(MarkerSize::decal(CITY_DECAL_RAD))));
+            names.add(Label {
+                offset: [0.0, 1.6], //em, under the tower
+                priority,
+                ..Label::new(deg(lat, lon), name.clone(), painted_city)
+            });
+            let size = MarkerSize::Surface {
+                radius_rad: CITY_DECAL_RAD,
+                min_px: CITY_MIN_PX,
+                max_px: CITY_MAX_PX,
+            };
+            set.add(Marker::new(deg(-lat, lon), tower.with_size(size)));
+            names.add(Label {
+                offset: CITY_NAME_OFFSET,
+                priority,
+                ..Label::new(deg(-lat, lon), name, flat_city)
+            });
+        }
+        for k in 0..WARPED_UNITS {
+            let (lat, lon) = (25.0 + 20.0 * rng.unit() as f64, 360.0 * k as f64 / WARPED_UNITS as f64 + 7.0);
+            let bearing = std::f32::consts::TAU * rng.unit();
+            let color = FACTION_COLORS[k % FACTION_COLORS.len()];
+            let counter = MarkerStyle::icon(icons.army, WHITE, ARMY_ICON_RADIUS).with_secondary(color);
+            for (lat, size) in [(lat, MarkerSize::decal(UNIT_DECAL_RAD)), (-lat, MarkerSize::Px(ARMY_ICON_RADIUS))] {
+                set.add(Marker {
+                    rotation: Rotation::Bearing(bearing),
+                    z: 1,
+                    ..Marker::new(deg(lat, lon), counter.with_size(size))
+                });
+            }
+        }
+        let river: Vec<(f64, f64)> = (0..=24).map(|k| (35.0 + 4.0 * (k as f64 * 0.6).sin(), -40.0 + 2.5 * k as f64)).collect();
+        let river_name = place_name(4242, Script::Latin, 3);
+        for (north, style) in [
+            (true, LabelStyle::warped(font, CITY_EM_RAD, RIVER_NAME).with_halo(PALE_HALO, 0.1)),
+            (false, LabelStyle::new(font, 12.0, RIVER_NAME).with_halo(PALE_HALO, 2.0)),
+        ] {
+            let points: Vec<DVec3> = river.iter().map(|&(lat, lon)| deg(if north { lat } else { -lat }, lon)).collect();
+            set.add_path(points.clone(), LineStyle::solid(RIVER_COLOR, 2.0));
+            names.add(Label {
+                offset: if north { [0.0, -0.9] } else { [0.0, -8.0] }, //above the river: em on the surface, pixels on screen
+                priority: 50,
+                ..Label::along(points, river_name.clone(), style)
+            });
+        }
+        sets.push(set);
+        labels.push(names);
+        Self {
+            set: sets.len() - 1,
+            names: labels.len() - 1,
+        }
     }
 }
 
@@ -1327,6 +1434,7 @@ struct ShowcaseApp {
     labels: LabelsDemo,          //showcase 9; its marker set follows the icons showcase's
     war: War,                    //showcase 10
     curved: CurvedNames,         //showcase 11; its marker and label sets follow the labels showcase's
+    warped: WarpedDemo,          //showcase 12; its marker and label sets follow the curved names showcase's
     fps: Fps,
 }
 
@@ -1440,15 +1548,16 @@ impl ShowcaseApp {
         modes[7].set_background(Some(BG_ID));
         style_labelled_countries(&mut modes[8], &province_map, &countries, font);
         let war = War::new(&province_map, &mut modes[9], font, &mut rng);
-        let icons = Icons::add(&mut core);
-        let mut armies = Armies::new(icons, &mut rng);
+        let icon_ids = Icons::add(&mut core);
+        let mut armies = Armies::new(icon_ids, &mut rng);
         let mut markers = std::mem::take(&mut armies.sets);
         let picking = Picking::new(&mut markers, &mut rng);
-        let icons = IconsDemo::new(&mut markers, icons);
+        let icons = IconsDemo::new(&mut markers, icon_ids);
         let mut label_sets = Vec::new();
         let (lat, lon, _) = labels_anchor(0.0);
         let labels = LabelsDemo::new(&mut markers, &mut label_sets, font, lat_lon_to_unit(lat, lon), &mut rng);
         let curved = CurvedNames::new(&province_map, &mut modes[10], &mut markers, &mut label_sets, font, &mut rng);
+        let warped = WarpedDemo::new(&province_map, &mut modes[11], &mut markers, &mut label_sets, icon_ids, font, &mut rng);
         {
             let mut renderer = wgpu.renderer.write();
             let views = (0..PANEL_COUNT).map(|_| MapView::new(&wgpu.device, &core)).collect();
@@ -1484,6 +1593,7 @@ impl ShowcaseApp {
             labels,
             war,
             curved,
+            warped,
             fps: Fps::new(),
         }
     }
@@ -1520,6 +1630,11 @@ impl ShowcaseApp {
                 let seconds = self.start.elapsed().as_secs_f64();
                 let phase = seconds / CURVED_ZOOM_PERIOD * std::f64::consts::TAU;
                 (0.25, 0.3 + seconds * PAN_RATE * 0.2, 1.6 - 0.7 * phase.cos())
+            }
+            11 => {
+                let seconds = self.start.elapsed().as_secs_f64();
+                let phase = seconds / WARPED_ZOOM_PERIOD * std::f64::consts::TAU;
+                (0.0, seconds * WARPED_TURN_RATE, 1.7 - 0.9 * phase.cos())
             }
             _ => (0.0, 0.0, 2.8),
         }
@@ -1749,6 +1864,17 @@ impl eframe::App for ShowcaseApp {
                             self.curved.world.flips
                         ));
                     }
+                    11 => {
+                        core.set_map(self.province_map.clone());
+                        for (panel, label_panel) in shown.iter_mut().zip(shown_labels.iter_mut()) {
+                            *panel = vec![self.warped.set];
+                            *label_panel = vec![self.warped.names];
+                        }
+                        readout = Some(
+                            "north of the equator the names, towers, units and river are painted on the map (warped labels, decals), south of it the same flat: painted lettering foreshortens at the limb, stretches toward the Mercator pole and scales with the zoom"
+                                .to_owned(),
+                        );
+                    }
                     _ => {
                         core.set_map(self.province_map.clone());
                         //one pick through the panel's view finds a marker (honouring z and skipping the unpickable halos), a route, a border or a province, in that order
@@ -1786,7 +1912,7 @@ impl eframe::App for ShowcaseApp {
                     egui::Color32::from_white_alpha(200),
                 );
             }
-            if matches!(self.current, 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10) {
+            if matches!(self.current, 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11) {
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y - 8.0),
                     egui::Align2::CENTER_BOTTOM,

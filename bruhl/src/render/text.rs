@@ -5,6 +5,7 @@ use crate::render::{
     fonts::{GlyphAtlas, GlyphQuad},
 };
 use bytemuck::{Pod, Zeroable};
+use std::ops::Range;
 
 //the shared projection math and the sprite screen math prepended to this pass's own source
 pub(crate) const SHADER_SOURCE: &str = concat!(
@@ -18,24 +19,26 @@ pub(crate) const SHADER_SOURCE: &str = concat!(
 //GlyphInstance::flags, mirrored in text.wgsl
 pub(crate) const SIZE_FIT: u32 = 1;
 pub(crate) const HIDDEN: u32 = 2;
+pub(crate) const WARPED: u32 = 8; //the glyph is painted on the map: its quad laid out in the tangent plane at its anchor (x along its tangent) at size radians per em, shifted by its offset in em, cut into GLYPH_CELLS × GLYPH_CELLS cells and projected vertex by vertex
+pub(crate) const GLYPH_CELLS: u32 = 4; //mirrored in text.wgsl
 pub(crate) const TURNED: u32 = 4; //the glyph is centred on its anchor (shifted along and across itself by the offset) and turned to the screen direction of its tangent there, as the placement lays a curved or path label's glyphs along their line
 
-//one glyph of one label, expanded to a quad around the label's projected anchor in the vertex shader: screen-aligned, or under TURNED turned to its tangent's direction on screen. the instance is view-independent like a sprite's, so a label culled or shown rewrites only its own glyphs' flags
+//one glyph of one label, expanded to a quad around the label's projected anchor in the vertex shader: screen-aligned, or under TURNED turned to its tangent's direction on screen, or under WARPED painted on the map around its anchor. the instance is view-independent like a sprite's, so a label culled or shown rewrites only its own glyphs' flags
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct GlyphInstance {
     pub anchor: [f32; 3],
-    pub size: f32,          //em: logical pixels, or under SIZE_FIT radians of surface, scaled at the anchor's smaller local scale
-    pub min: [f32; 2],      //the quad's lower-left corner, em, from the text box's centre, y up
-    pub extent: [f32; 2],   //the quad's size, em
-    pub offset: [f32; 2],   //the label's shift off its anchor, logical pixels, y up
+    pub size: f32, //em: logical pixels, or under SIZE_FIT radians of surface, scaled at the anchor's smaller local scale, or under WARPED radians of surface
+    pub min: [f32; 2], //the quad's lower-left corner, em, from the text box's centre, y up
+    pub extent: [f32; 2], //the quad's size, em
+    pub offset: [f32; 2], //the label's shift off its anchor, logical pixels, y up; under WARPED em, along and across the tangent
     pub clamp_px: [f32; 2], //under SIZE_FIT, the em size's bounds in logical pixels
     pub color: [f32; 4],
     pub halo: [f32; 4],
     pub atlas: [u16; 4], //the glyph's field in the atlas, texels (x, y, w, h)
-    pub halo_px: f32,
+    pub halo_px: f32,    //logical pixels, or under WARPED em
     pub flags: u32,
-    pub tangent: [f32; 3], //under TURNED, the unit tangent the glyph faces along
+    pub tangent: [f32; 3], //under TURNED, the unit tangent the glyph faces along; under WARPED, its plane's x axis
 }
 
 impl GlyphInstance {
@@ -166,27 +169,29 @@ impl TextProgram {
         atlas.pending.clear();
     }
 
-    //draw count glyph instances from buffer under the camera bind group of a view's sprite layer; the flat view draws every instance twice, the copy one period over
+    //draw the glyph instances in range from buffer under the camera bind group of a view's sprite layer, all warped or all flat: a flat glyph is one quad, a warped one its grid of cells. the flat view draws every instance twice, the copy one period over
     pub(crate) fn draw(
         &self,
         render_pass: &mut wgpu::RenderPass<'static>,
         camera: &wgpu::BindGroup,
         view: View,
         buffer: &GrowableBuffer,
-        count: u32,
+        range: Range<u32>,
+        warped: bool,
     ) {
-        if count == 0 {
+        if range.is_empty() {
             return;
         }
-        let vertices = match view {
-            View::Globe => 0..6,
-            View::Flat(_) => 0..12,
+        let per_copy = if warped { GLYPH_CELLS * GLYPH_CELLS * 6 } else { 6 };
+        let copies = match view {
+            View::Globe => 1,
+            View::Flat(_) => 2,
         };
         render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, camera, &[]);
         render_pass.set_bind_group(1, &self.texture.bind_group, &[]);
         render_pass.set_vertex_buffer(0, buffer.buffer().slice(..));
-        render_pass.draw(vertices, 0..count);
+        render_pass.draw(0..per_copy * copies, range);
     }
 }
 
@@ -235,6 +240,8 @@ mod tests {
             format!("const SIZE_FIT: u32 = {SIZE_FIT}u;"),
             format!("const HIDDEN: u32 = {HIDDEN}u;"),
             format!("const TURNED: u32 = {TURNED}u;"),
+            format!("const WARPED: u32 = {WARPED}u;"),
+            format!("const GLYPH_CELLS: u32 = {GLYPH_CELLS}u;"),
             format!("const SDF_EM: f32 = {SDF_EM:.1};"),
             format!("const SDF_SPREAD: f32 = {SDF_SPREAD:.1};"),
         ] {

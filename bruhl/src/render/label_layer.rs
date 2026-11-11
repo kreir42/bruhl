@@ -4,13 +4,13 @@ use crate::{
     render::{
         buffer::GrowableBuffer,
         fonts::{GlyphAtlas, SDF_EM, SDF_SPREAD, TextLayout},
-        label_trace::{CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, fit_profile, may_show, place_name},
-        labels::{AreaLabel, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, nearest_on_path},
+        label_trace::{CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, fit_profile, may_show, place_name, place_on_sphere},
+        labels::{AreaLabel, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, TextSize, nearest_on_path},
         marker_layer::Upload,
         renderer::MapMode,
-        text::{GlyphInstance, HIDDEN, SIZE_FIT, TURNED},
+        text::{GlyphInstance, HIDDEN, SIZE_FIT, TURNED, WARPED},
     },
-    sphere::primitives::{slerp, spherical_distance},
+    sphere::primitives::{exp_map, local_east, slerp, spherical_distance},
 };
 use bytemuck::Zeroable;
 use glam::{DVec2, DVec3, Vec2};
@@ -54,6 +54,7 @@ struct Slot {
     gaps: u32,    //between the text's chars, which a curved label's letter spacing widens
     visible: bool,
     kind: Kind,
+    warped: bool,
 }
 
 //a path label's path cut into pieces of at most PATH_STEP_RAD, with the point nearest its anchor among them
@@ -73,6 +74,7 @@ pub(crate) struct LabelGlyphs {
     middles: Vec<f32>, //per instance, the glyph's middle along its text, em from the text box's centre
     chars: Vec<u32>,   //per instance, the index of the glyph's char in the text
     paths: SecondaryMap<LabelId, PathPoints>,
+    warped_len: u32,   //the warped labels' slots come first, in this many instances, so they draw in one call apart from the flat ones
     whole: bool,       //the next upload sends every instance
     dirty: Vec<usize>, //slots whose glyphs the next upload rewrites
 }
@@ -118,8 +120,13 @@ impl LabelLayer {
         }
     }
 
-    pub(crate) fn count(&self) -> u32 {
-        self.glyphs.instances.len() as u32
+    //the warped glyphs' instances, then the flat ones'
+    pub(crate) fn warped(&self) -> Range<u32> {
+        0..self.glyphs.warped_len
+    }
+
+    pub(crate) fn flat(&self) -> Range<u32> {
+        self.glyphs.warped_len..self.glyphs.instances.len() as u32
     }
 }
 
@@ -129,6 +136,7 @@ struct LaidOut {
     box_em: Vec2,
     gaps: u32,
     kind: Kind,
+    warped: bool,
 }
 
 impl LabelGlyphs {
@@ -148,11 +156,14 @@ impl LabelGlyphs {
         self.seen = Some(labels.stamp());
     }
 
-    //rewrite the labels stamped since seen in place; false when a new text has more glyphs than its slot holds
+    //rewrite the labels stamped since seen in place; false when a new text has more glyphs than its slot holds, or a label turns warped or flat, which moves it between the slots' two runs
     fn patch(&mut self, labels: &Labels, glyphs: &mut GlyphAtlas, seen: u64) -> bool {
         for s in labels.slots().filter(|s| s.stamp > seen) {
             let i = self.index[s.id] as usize;
             let slot = &mut self.slots[i];
+            if slot.warped != s.label.style.is_warped() {
+                return false;
+            }
             let range = slot.start as usize..(slot.start + slot.capacity) as usize;
             if s.shape > seen || slot.kind != Kind::Point || s.label.path.is_some() || matches!(s.sizing, Sizing::Curve { .. }) {
                 let laid = lay_out(&s, glyphs, slot.visible);
@@ -186,11 +197,12 @@ impl LabelGlyphs {
         true
     }
 
-    //lay every label out again, in order of addition, each slot as long as its text; a label keeps whether the view placed it
+    //lay every label out again, the warped ones first, each run in order of addition, each slot as long as its text; a label keeps whether the view placed it
     fn rebuild(&mut self, labels: &Labels, glyphs: &mut GlyphAtlas) {
         let mut shown: HashSet<LabelId> = self.slots.iter().filter(|s| s.visible).map(|s| s.id).collect();
         let mut order: Vec<_> = labels.slots().collect();
-        order.sort_unstable_by_key(|s| s.seq);
+        order.sort_unstable_by_key(|s| (!s.label.style.is_warped(), s.seq));
+        self.warped_len = 0;
         self.slots.clear();
         self.index.clear();
         self.instances.clear();
@@ -202,6 +214,9 @@ impl LabelGlyphs {
             let laid = lay_out(&s, glyphs, visible);
             let start = self.instances.len() as u32;
             let len = laid.glyphs.len() as u32;
+            if laid.warped {
+                self.warped_len += len;
+            }
             for (inst, middle, c) in laid.glyphs {
                 self.instances.push(inst);
                 self.middles.push(middle);
@@ -217,6 +232,7 @@ impl LabelGlyphs {
                 gaps: laid.gaps,
                 visible,
                 kind: laid.kind,
+                warped: laid.warped,
             });
             self.sync_path(&s);
         }
@@ -335,12 +351,13 @@ fn lay_out(s: &SlotView, atlas: &mut GlyphAtlas, visible: bool) -> LaidOut {
         (false, true) => Kind::Curved,
         (false, false) => Kind::Point,
     };
+    let warped = label.style.is_warped();
     let base = if kind == Kind::Point {
         base_instance(label, s.sizing, layout.size, visible)
     } else {
         GlyphInstance {
             offset: [0.0; 2],
-            flags: TURNED | if visible { 0 } else { HIDDEN },
+            flags: if warped { WARPED } else { TURNED } | if visible { 0 } else { HIDDEN },
             ..base_instance(label, &Sizing::Px, layout.size, visible)
         }
     };
@@ -363,6 +380,7 @@ fn lay_out(s: &SlotView, atlas: &mut GlyphAtlas, visible: bool) -> LaidOut {
         box_em: size,
         gaps,
         kind,
+        warped,
     }
 }
 
@@ -379,30 +397,42 @@ fn fitting(sizing: &Sizing) -> Option<(f64, f32, f32, bool)> {
     }
 }
 
-//a label's glyph instance with everything but the glyph itself
+//a flat label's em size in logical pixels; warped text has none
+fn px_size(style: &LabelStyle) -> f32 {
+    match style.size {
+        TextSize::Px(px) => px,
+        TextSize::Warped { .. } => 0.0,
+    }
+}
+
+//a label's glyph instance with everything but the glyph itself. flat text is sized in pixels or fitted in the shader (SIZE_FIT); warped text in radians, a fitted one's found here, and laid out heading east from its anchor
 fn base_instance(label: &Label, sizing: &Sizing, box_em: Vec2, visible: bool) -> GlyphInstance {
     let style = &label.style;
-    let (size, flags, clamp_px) = match fitting(sizing) {
-        None => (style.size_px, 0, [0.0; 2]),
-        Some((clearance, min_px, max_px, _)) => (fit_em_rad(clearance, box_em) as f32, SIZE_FIT, [min_px, max_px]),
+    let (size, flags, clamp_px) = match (style.size, fitting(sizing)) {
+        (TextSize::Px(px), None) => (px, 0, [0.0; 2]),
+        (TextSize::Px(_), Some((clearance, min_px, max_px, _))) => (fit_em_rad(clearance, box_em) as f32, SIZE_FIT, [min_px, max_px]),
+        (TextSize::Warped { em_rad, .. }, None) => (em_rad as f32, WARPED, [0.0; 2]),
+        (TextSize::Warped { .. }, Some((clearance, ..))) => (fit_em_rad(clearance, box_em) as f32, WARPED, [0.0; 2]),
     };
-    let halo = style.halo.unwrap_or(Halo {
-        color: [0.0; 4],
-        width_px: 0.0,
-    });
+    let halo = style.halo.unwrap_or(Halo { color: [0.0; 4], width: 0.0 });
+    let tangent = if flags == WARPED {
+        local_east(label.anchor).as_vec3().into()
+    } else {
+        [0.0; 3]
+    };
     GlyphInstance {
         anchor: label.anchor.as_vec3().into(),
         size,
         min: [0.0; 2],
         extent: [0.0; 2],
-        offset: [label.offset_px[0], -label.offset_px[1]],
+        offset: [label.offset[0], -label.offset[1]],
         clamp_px,
         color: style.color,
         halo: halo.color,
         atlas: [0; 4],
-        halo_px: halo.width_px,
+        halo_px: halo.width,
         flags: flags | if visible { 0 } else { HIDDEN },
-        tangent: [0.0; 3],
+        tangent,
     }
 }
 
@@ -426,7 +456,7 @@ struct LineGlyph {
     size: f32,
 }
 
-//where a label would draw in this view, or None where it is hidden: behind the globe or off the map, transparent, fitted outside its size bounds, wholly off screen, or along a path too short on screen for it. a point label is one box, a curved or path label one per glyph. max_fit_px_per_rad is the screen's, which hides a fitted label too small at any scale on it before it is projected
+//where a label would draw in this view, or None where it is hidden: behind the globe or off the map, transparent, fitted outside its size bounds, wholly off screen, or along a path too short on screen for it. a point label is one box, a curved or path label one per glyph; warped text one per glyph, each boxed as projected (warped_point, warped_curved, warped_path). max_fit_px_per_rad is the screen's, which hides a fitted label too small at any scale on it before it is projected
 fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &LabelGlyphs, slot: &Slot, size: DVec2) -> Option<Footprint> {
     let style = &s.label.style;
     let reveal = if slot.visible { 1.0 } else { REVEAL_SIZE };
@@ -441,6 +471,26 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
         box_em: slot.box_em,
         gaps: slot.gaps,
     };
+    if slot.warped {
+        let reveal_px = |min_px: f32| min_px * reveal;
+        return match slot.kind {
+            Kind::Point => warped_point(screen, s.label, s.sizing, &text, reveal_px),
+            Kind::Curved => match s.sizing {
+                Sizing::Curve {
+                    line,
+                    min_px,
+                    max_px,
+                    hide_above,
+                } => warped_curved(screen, line, (reveal_px(*min_px), *max_px, *hide_above), s.label, &text),
+                _ => None,
+            },
+            Kind::Path => {
+                let path = glyphs.paths.get(s.id)?;
+                warped_path(screen, path, s.label, &text, reveal_px)
+            }
+        }
+        .and_then(|f| f.shown(size));
+    }
     match slot.kind {
         Kind::Point => label_rect(screen, max_fit_px_per_rad, s.label, s.sizing, slot.box_em, size, reveal).map(|r| Footprint {
             boxes: vec![r],
@@ -471,14 +521,14 @@ fn label_rect(screen: &Screen, max_fit_px_per_rad: f64, label: &Label, sizing: &
     {
         return None;
     }
-    let c = screen.project_on_map(label.anchor)? + DVec2::from(label.offset_px.map(|v| v as f64));
+    let c = screen.project_on_map(label.anchor)? + DVec2::from(label.offset.map(|v| v as f64));
     //a label whose largest rect is off screen is hidden at any size, which spares finding its fitted size
-    let max_px = fit.map_or(style.size_px, |f| f.2);
+    let max_px = fit.map_or(px_size(style), |f| f.2);
     if !on_screen(c, box_em.as_dvec2() * max_px as f64 * 0.5 + halo_px(style, max_px as f64), size) {
         return None;
     }
     let em = match fit {
-        None => style.size_px as f64,
+        None => px_size(style) as f64,
         Some((clearance, min_px, max_px, hide_above)) => fitted_em(screen, label.anchor, fit_em_rad(clearance, box_em), min_px, max_px, hide_above)?,
     };
     if em <= 0.0 {
@@ -506,7 +556,7 @@ fn within(c: DVec2, half: DVec2, size: DVec2) -> bool {
 
 //the halo's reach at this em size, capped at the field's spread as the shader caps it
 fn halo_px(style: &LabelStyle, em: f64) -> f64 {
-    style.halo.map_or(0.0, |h| (h.width_px as f64).min(em * (SDF_SPREAD / SDF_EM) as f64))
+    style.halo.map_or(0.0, |h| (h.width as f64).min(em * (SDF_SPREAD / SDF_EM) as f64))
 }
 
 //a fitted em size in logical pixels at p, as text.wgsl finds it: radians per em at the smaller local scale, clamped to max_px, or None below min_px or, with hide_above, past max_px
@@ -815,11 +865,11 @@ impl Footprint {
     }
 }
 
-//a path label's glyph boxes and places this frame, laid along the path on screen at the style's size. the walk runs both ways from the anchor over the path's visible points, far enough to hold the text even shifted to one side, and reads left to right, so it runs backwards along a path heading left; offset_px[1] moves the line the glyphs' middles sit on down off it. the text centres on the anchor moved offset_px[0] along, shifted back within the line if that leaves it short, and is laid by ScreenLine::lay_fitted at its own size (moved back where it runs a little past the line's end); where that fails on a glyph turning too far, the text tries places up to PATH_SHIFTS half ems either side along the line, nearest first, and hides if none is straight enough
+//a path label's glyph boxes and places this frame, laid along the path on screen at the style's size. the walk runs both ways from the anchor over the path's visible points, far enough to hold the text even shifted to one side, and reads left to right, so it runs backwards along a path heading left; offset[1] moves the line the glyphs' middles sit on down off it. the text centres on the anchor moved offset[0] along, shifted back within the line if that leaves it short, and is laid by ScreenLine::lay_fitted at its own size (moved back where it runs a little past the line's end); where that fails on a glyph turning too far, the text tries places up to PATH_SHIFTS half ems either side along the line, nearest first, and hides if none is straight enough
 fn path_boxes(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText, size: DVec2) -> Option<Footprint> {
-    let em = label.style.size_px as f64;
+    let em = px_size(&label.style) as f64;
     let width = text.box_em.x as f64 * em;
-    let along = label.offset_px[0] as f64;
+    let along = label.offset[0] as f64;
     let shift = 0.5 * em;
     let reach = width + 2.0 * along.abs() + PATH_SHIFTS as f64 * shift;
     let points = &path.points;
@@ -888,7 +938,7 @@ fn path_boxes(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText
                 p: points[s.point],
             })
             .collect(),
-        label.offset_px[1] as f64,
+        label.offset[1] as f64,
     );
     let (middles, bounds, _) = text.cells(0.0);
     let total = line.total();
@@ -899,6 +949,209 @@ fn path_boxes(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText
         .find_map(|from| line.lay_fitted(from, &middles, &bounds, em, em))?
         .0;
     line.footprint(screen, placed, label, text, em).shown(size)
+}
+
+//a warped label's halo, em, capped at the field's spread as text.wgsl caps it
+fn warped_halo(style: &LabelStyle) -> f64 {
+    style.halo.map_or(0.0, |h| (h.width as f64).clamp(0.0, (SDF_SPREAD / SDF_EM) as f64))
+}
+
+//the box on screen round one warped glyph as text.wgsl draws it: its ink's width (its quad less the field's padding) by the text's height, both grown by the halo, laid out in the tangent plane at anchor (x along tangent, shifted by offset, em) at em_rad radians per em, sampled at its corners, edge middles and centre, each walked onto the sphere and projected. only the samples on the drawn map count, so a glyph across the globe's limb or the Mercator map's edge is boxed up to it; None where no sample is on it
+#[allow(clippy::too_many_arguments)]
+fn warped_glyph_box(
+    screen: &Screen,
+    anchor: DVec3,
+    tangent: DVec3,
+    inst: &GlyphInstance,
+    offset: DVec2,
+    height_em: f32,
+    em_rad: f64,
+    halo_em: f64,
+) -> Option<[f64; 4]> {
+    let pad = (SDF_SPREAD / SDF_EM) as f64;
+    let (x0, x1) = (inst.min[0] as f64 + pad - halo_em, (inst.min[0] + inst.extent[0]) as f64 - pad + halo_em);
+    let half = height_em as f64 * 0.5 + halo_em;
+    let start = screen.surface_near(anchor, None);
+    let (mut lo, mut hi) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+    for i in 0..3 {
+        for j in 0..3 {
+            let at = DVec2::new(x0 + (x1 - x0) * 0.5 * i as f64, half * (j as f64 - 1.0)) + offset;
+            let p = exp_map(anchor, tangent, at * em_rad);
+            if screen.project_on_map(p).is_none() {
+                continue;
+            }
+            let q = screen.surface_to_screen(screen.surface_near(p, Some(start)));
+            (lo, hi) = (lo.min(q), hi.max(q));
+        }
+    }
+    (lo.x <= hi.x).then_some([lo.x, lo.y, hi.x, hi.y])
+}
+
+//a warped point label's glyph boxes this frame, each glyph boxed as drawn, none past a cap round the anchor holding the text that cannot show (label_trace::may_show), nor below its least size or (a warped name with hide_above_max) past its largest, its em measured at the larger local scale at its anchor. a name fitted to its area (Sizing::Fit) takes the em that makes its box's diagonal span its clearance circle, as a flat one does, but on the surface
+fn warped_point(screen: &Screen, label: &Label, sizing: &Sizing, text: &LineText, reveal_px: impl Fn(f32) -> f32) -> Option<Footprint> {
+    let (em_rad, min_px, max_px) = match (label.style.size, fitting(sizing)) {
+        (_, Some((clearance, min_px, max_px, hide_above))) => (fit_em_rad(clearance, text.box_em), min_px, hide_above.then_some(max_px)),
+        (TextSize::Warped { em_rad, min_px }, None) => (em_rad, min_px, None),
+        (TextSize::Px(_), None) => return None,
+    };
+    let halo = warped_halo(&label.style);
+    let offset = DVec2::new(label.offset[0] as f64, -label.offset[1] as f64);
+    let reach = ((text.box_em.as_dvec2() * 0.5 + halo).length() + offset.length()) * em_rad;
+    if em_rad <= 0.0 || !may_show(screen, (label.anchor, reach), 0.0) {
+        return None;
+    }
+    let em_px = em_rad * screen.local_px_per_rad(label.anchor);
+    if em_px < reveal_px(min_px) as f64 || max_px.is_some_and(|m| em_px > m as f64) {
+        return None;
+    }
+    let tangent = local_east(label.anchor);
+    let boxes = text
+        .instances
+        .iter()
+        .filter_map(|inst| warped_glyph_box(screen, label.anchor, tangent, inst, offset, text.box_em.y, em_rad, halo))
+        .collect();
+    Some(Footprint { boxes, glyphs: Vec::new() })
+}
+
+//the arc length along a polyline of the sphere to each of its points
+fn arc_lengths(points: &[DVec3]) -> Vec<f64> {
+    let mut lengths = Vec::with_capacity(points.len());
+    lengths.push(0.0);
+    for w in points.windows(2) {
+        lengths.push(lengths.last().unwrap() + spherical_distance(w[0], w[1]));
+    }
+    lengths
+}
+
+//the point d radians along a polyline of the sphere with these arc lengths, held to its ends
+fn point_along(points: &[DVec3], lengths: &[f64], d: f64) -> DVec3 {
+    let n = points.len();
+    let k = lengths.partition_point(|&l| l <= d).clamp(1, n - 1);
+    let span = lengths[k] - lengths[k - 1];
+    if span <= 0.0 {
+        return points[k];
+    }
+    slerp(points[k - 1], points[k], ((d - lengths[k - 1]) / span).clamp(0.0, 1.0))
+}
+
+//a warped curved or path label's glyphs laid along a polyline of the sphere (its points and the arc length to each) from `from` radians along it, at em_rad radians per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells; width em in all): each spans the great-circle chord between the points its share's ends fall on along the line, so neighbours meet on the line however it bends, its middle on the chord as on its share, and faces along it, shifted down_em off the line (to the right of the way it reads). the text reads left to right on screen, so where it would run leftward there it is laid along the line reversed instead, which a view finds afresh every frame. the glyphs' boxes are as drawn (warped_glyph_box)
+#[allow(clippy::too_many_arguments)]
+fn lay_warped(
+    screen: &Screen,
+    points: &[DVec3],
+    lengths: &[f64],
+    from: f64,
+    (middles, bounds, width): (&[f64], &[f64], f64),
+    em_rad: f64,
+    down_em: f64,
+    label: &Label,
+    text: &LineText,
+) -> Footprint {
+    let total = lengths[lengths.len() - 1];
+    let len = width * em_rad;
+    let (first, last) = (point_along(points, lengths, from), point_along(points, lengths, from + len));
+    let start = screen.surface_near(first, None);
+    let backwards = screen.surface_near(last, Some(start)).x < start.x;
+    let from = if backwards { total - from - len } else { from };
+    let at = |d: f64| point_along(points, lengths, if backwards { total - d } else { d });
+    let halo = warped_halo(&label.style);
+    let offset = DVec2::new(0.0, -down_em);
+    let mut footprint = Footprint {
+        boxes: Vec::with_capacity(middles.len()),
+        glyphs: Vec::with_capacity(middles.len()),
+    };
+    for (i, (inst, &m)) in text.instances.iter().zip(middles).enumerate() {
+        let (a, b) = (from + bounds[i] * em_rad, from + bounds[i + 1] * em_rad);
+        let (pa, pb) = (at(a), at(b));
+        let share = bounds[i + 1] - bounds[i];
+        let frac = if share > 0.0 { ((m - bounds[i]) / share).clamp(0.0, 1.0) } else { 0.5 };
+        let (centre, chord) = if spherical_distance(pa, pb) > 1e-12 {
+            (slerp(pa, pb, frac), pb - pa)
+        } else {
+            let p = at(a + (m - bounds[i]) * em_rad);
+            (p, at(a + 1e-6) - at(a - 1e-6))
+        };
+        let tangent = (chord - centre * centre.dot(chord)).try_normalize().unwrap_or_else(|| local_east(centre));
+        if let Some(b) = warped_glyph_box(screen, centre, tangent, inst, offset, text.box_em.y, em_rad, halo) {
+            footprint.boxes.push(b);
+        }
+        footprint.glyphs.push(LineGlyph {
+            anchor: centre,
+            tangent,
+            offset: [0.0, -down_em as f32],
+            size: em_rad as f32,
+        });
+    }
+    footprint
+}
+
+//a warped curved name's glyphs this frame, laid along its line on the surface: its em and letter spacing fitted once, view-independent, to the room along the line in radians (fit_profile), hidden below min_px or, with hide_above, past max_px at the larger local scale at the line's middle, and where the cap round the line holding the text cannot show
+fn warped_curved(
+    screen: &Screen,
+    line: &LabelLine,
+    (min_px, max_px, hide_above): (f32, f32, bool),
+    label: &Label,
+    text: &LineText,
+) -> Option<Footprint> {
+    let lengths = arc_lengths(&line.points);
+    let at: [f64; CURVE_SAMPLES] = std::array::from_fn(|i| lengths[2 * i]);
+    let stretch = fit_profile(&at, &line.clearance, text.box_em.as_dvec2(), text.gaps as usize, f64::INFINITY)?;
+    let total = lengths[LINE_POINTS - 1];
+    if !may_show(screen, (line.middle(), total * 0.5 + stretch.em * text.box_em.y as f64), 0.0) {
+        return None;
+    }
+    let em_px = stretch.em * screen.local_px_per_rad(line.middle());
+    if em_px < min_px as f64 || hide_above && em_px > max_px as f64 {
+        return None;
+    }
+    let (middles, bounds, width) = text.cells(stretch.tracking);
+    let from = (stretch.middle() - width * stretch.em * 0.5).clamp(0.0, (total - width * stretch.em).max(0.0));
+    Some(lay_warped(
+        screen,
+        &line.points,
+        &lengths,
+        from,
+        (&middles, &bounds, width),
+        stretch.em,
+        0.0,
+        label,
+        text,
+    ))
+}
+
+//a warped path label's glyphs this frame, laid along its path on the surface at its em: centred on the path's point nearest its anchor moved offset[0] em along the path (held within it), offset[1] em down off it; hidden below its least size at the larger local scale at the anchor, where the path is shorter than the text, and where the cap round the anchor holding the text cannot show
+fn warped_path(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText, reveal_px: impl Fn(f32) -> f32) -> Option<Footprint> {
+    let TextSize::Warped { em_rad, min_px } = label.style.size else {
+        return None;
+    };
+    let points = &path.points;
+    let anchor = points[path.anchor];
+    let [along, down] = label.offset.map(|v| v as f64);
+    let (box_em, width) = (text.box_em.as_dvec2(), text.box_em.x as f64 * em_rad);
+    if em_rad <= 0.0 || !may_show(screen, (anchor, (box_em.x + box_em.y + along.abs() + down.abs()) * em_rad), 0.0) {
+        return None;
+    }
+    if em_rad * screen.local_px_per_rad(anchor) < reveal_px(min_px) as f64 {
+        return None;
+    }
+    let lengths = arc_lengths(points);
+    let total = lengths[lengths.len() - 1];
+    if total < width {
+        return None;
+    }
+    let middle = (lengths[path.anchor] + along * em_rad).clamp(width * 0.5, total - width * 0.5);
+    let (middles, bounds, w) = text.cells(0.0);
+    Some(lay_warped(
+        screen,
+        points,
+        &lengths,
+        middle - width * 0.5,
+        (&middles, &bounds, w),
+        em_rad,
+        down,
+        label,
+        text,
+    ))
 }
 
 //a coarse grid over the view of the rects placed so far, so testing a label against them reads only the cells it covers
@@ -1149,13 +1402,13 @@ impl ModeLabels {
         self.generation += 1;
     }
 
-    //place the names not placed since the view last moved (see label_trace::place_name): those never placed first, then by priority, then the longest unplaced, until deadline passes (at least one per call; None places them all). a name with no room on screen leaves the store
+    //place the names not placed since the view last moved (see label_trace::place_name): those never placed first, then by priority, then the longest unplaced, until deadline passes (at least one per call; None places them all). a name with no room on screen leaves the store. a warped name is fitted to its whole shape on the surface (label_trace::place_on_sphere), the same in every view, so it is placed once, when it is new or its text, style or areas change, and never again for a move of the view
     pub(crate) fn place_names(&mut self, map: &Map, screen: &Screen, size: DVec2, deadline: Option<Instant>) {
         let generation = self.generation;
         let mut due: Vec<(bool, Reverse<i32>, u64, Named)> = self
             .names
             .iter()
-            .filter(|(_, n)| n.placed != Some(generation))
+            .filter(|(_, n)| n.placed != Some(generation) && !(n.label.style.warped && n.placed.is_some()))
             .map(|(&k, n)| (n.placed.is_some(), Reverse(n.label.style.priority), n.placed.unwrap_or(0), k))
             .collect();
         due.sort_unstable();
@@ -1166,6 +1419,24 @@ impl ModeLabels {
             let Some(name) = self.names.get_mut(&key) else { continue };
             let members = &name.members;
             let style = &name.label.style;
+            if style.warped {
+                let anchor = match members.as_slice() {
+                    &[a] => Some(map.area_anchor(a)),
+                    _ => map.region_anchor(members),
+                };
+                let placement =
+                    anchor.map(|a| place_on_sphere((a.pos, a.clearance), &name.boundary, |p| map.region_contains(members, p), style.curved));
+                name.placed = Some(generation);
+                match placement {
+                    Some(placement) => name.id = Some(upsert(&mut self.store, name.id, &name.label, placement)),
+                    None => {
+                        if let Some(id) = name.id.take() {
+                            self.store.remove(id);
+                        }
+                    }
+                }
+                continue;
+            }
             let previous = name.id.and_then(|id| self.store.slot(id)).and_then(|s| match s.sizing {
                 Sizing::Fit { clearance, .. } if !style.curved => Some(Placement::Point {
                     anchor: s.label.anchor,
@@ -1221,9 +1492,18 @@ fn cap_of(map: &Map, members: &[AreaId]) -> (DVec3, f64) {
 //write an area label into the store where it was placed, at a point or along a line: in place over the label it had, else as a new one
 fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, placement: Placement) -> LabelId {
     let s = &label.style;
+    //a name's size comes from its sizing, which fits it to its room; the style only says whether it is warped
+    let size = if s.warped {
+        TextSize::Warped {
+            em_rad: 0.0,
+            min_px: s.min_px,
+        }
+    } else {
+        TextSize::Px(s.max_px)
+    };
     let style = LabelStyle {
         font: s.font,
-        size_px: s.max_px,
+        size,
         color: s.color,
         halo: s.halo,
     };
@@ -1626,6 +1906,210 @@ mod tests {
             .fold(0.0, f64::max)
     }
 
+    //a label's footprint in this view, synced and unplaced
+    fn footprint_of(set: &Labels, glyphs: &mut LabelGlyphs, atlas: &mut GlyphAtlas, id: LabelId, viewport: &Viewport) -> Option<Footprint> {
+        glyphs.sync(set, atlas);
+        let s = screen(viewport);
+        let slot = glyphs.slots[glyphs.index[id] as usize];
+        footprint(&s, s.max_fit_px_per_rad(), &set.slot(id).unwrap(), glyphs, &slot, SIZE)
+    }
+
+    //the box round all of a footprint's boxes, and its width and height
+    fn bounds(f: &Footprint) -> ([f64; 4], DVec2) {
+        let b = f
+            .boxes
+            .iter()
+            .fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |a, b| {
+                [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+            });
+        (b, DVec2::new(b[2] - b[0], b[3] - b[1]))
+    }
+
+    //a warped label is boxed glyph by glyph as drawn: the size a flat label of its em on screen takes where the globe faces the eye, squeezed across toward the limb, stretched toward the Mercator pole, whole across the flat map's seam, and hidden below its least size; its glyphs sit in the layer's warped run, ahead of the flat ones
+    #[test]
+    fn a_warped_label_is_boxed_as_drawn() {
+        let (mut atlas, font) = atlas_with_font();
+        let em_rad = 0.04;
+        let mut set = Labels::new();
+        let warped = |at| Label::new(at, "HHHH", LabelStyle::warped(font, em_rad, [1.0; 4]));
+        let flat_first = set.add(label(font, deg(30.0, 30.0), "Flat", 0));
+        let middle = set.add(warped(deg(0.0, 0.0)));
+        let globe = centred(crate::View::Globe, 2.0);
+        let s = screen(&globe);
+        let horizon_lon = (0..=9000)
+            .map(|k| k as f64 * 0.01)
+            .take_while(|&lon| s.project(deg(0.0, lon)).is_some())
+            .last()
+            .unwrap();
+        let toward_limb = set.add(warped(deg(0.0, horizon_lon - 15.0)));
+        let limb = set.add(warped(deg(0.0, horizon_lon)));
+        let north = set.add(warped(deg(60.0, 0.0)));
+        let seam = set.add(warped(deg(0.0, 179.0)));
+        let mut glyphs = LabelGlyphs::default();
+        let f = footprint_of(&set, &mut glyphs, &mut atlas, middle, &globe).expect("shows");
+        assert_eq!(f.boxes.len(), 4, "a box per glyph");
+        assert_eq!(glyphs.warped_len, 20, "the warped labels' glyphs run first");
+        assert!(glyphs.instances[..20].iter().all(|g| g.flags & (WARPED | TURNED | SIZE_FIT) == WARPED));
+        assert_eq!(glyphs.slots.last().unwrap().id, flat_first, "the flat label after them");
+        let em_px = em_rad * screen(&globe).local_px_per_rad(deg(0.0, 0.0));
+        let flat = set.add(Label::new(deg(0.0, 0.0), "HHHH", LabelStyle::new(font, em_px as f32, [1.0; 4])));
+        let flat = footprint_of(&set, &mut glyphs, &mut atlas, flat, &globe).unwrap();
+        let (_, size) = bounds(&f);
+        let (_, flat_size) = bounds(&flat);
+        assert!(
+            (size - flat_size).abs().max_element() < 0.06 * flat_size.x,
+            "{size:?} as a flat label's {flat_size:?}"
+        );
+        let (_, turned) = bounds(&footprint_of(&set, &mut glyphs, &mut atlas, toward_limb, &globe).unwrap());
+        assert!(
+            turned.x < 0.7 * size.x && turned.y > 0.8 * size.y,
+            "foreshortened across: {turned:?} vs {size:?}"
+        );
+        let (b, _) = bounds(&footprint_of(&set, &mut glyphs, &mut atlas, limb, &globe).expect("its near side shows"));
+        let horizon_x = (0..=900)
+            .map(|k| deg(0.0, k as f64 * 0.1))
+            .filter_map(|p| s.project(p))
+            .map(|q| q.x)
+            .fold(0.0, f64::max);
+        assert!(b[2] <= horizon_x + 0.5, "cut at the horizon: {b:?} past {horizon_x}");
+        let p = |x: f64| exp_map(deg(0.0, horizon_lon), local_east(deg(0.0, horizon_lon)), DVec2::new(x, 0.0));
+        assert!(
+            s.project(p(-2.0 * em_rad)).is_some() && s.project(p(2.0 * em_rad)).is_none(),
+            "the label straddles the horizon"
+        );
+        let mercator = centred(crate::View::Flat(Projection::Mercator), 3.0);
+        let (_, low) = bounds(&footprint_of(&set, &mut glyphs, &mut atlas, middle, &mercator).unwrap());
+        let (_, high) = bounds(&footprint_of(&set, &mut glyphs, &mut atlas, north, &mercator).unwrap());
+        assert!(
+            (high.x / low.x - 2.0).abs() < 0.15 && (high.y / low.y - 2.0).abs() < 0.3,
+            "twice as large at 60°: {high:?} vs {low:?}"
+        );
+        let mut over_seam = Viewport::flat(crate::Camera2D::default(), Projection::Equirectangular);
+        over_seam.set_anchor(0.0, std::f64::consts::PI, 1.0);
+        let f = footprint_of(&set, &mut glyphs, &mut atlas, seam, &over_seam).expect("shows across the seam");
+        let (b, across) = bounds(&f);
+        assert!(across.x < 0.25 * SIZE.x, "whole, not torn across the screen: {b:?}");
+        assert!(
+            b[0] < SIZE.x * 0.5 && b[2] > SIZE.x * 0.5,
+            "it straddles the seam at the view's middle: {b:?}"
+        );
+        let style = LabelStyle::warped(font, em_rad, [1.0; 4]);
+        set.set_style(
+            middle,
+            LabelStyle {
+                size: TextSize::Warped {
+                    em_rad,
+                    min_px: 2.0 * em_px as f32,
+                },
+                ..style
+            },
+        );
+        assert!(
+            footprint_of(&set, &mut glyphs, &mut atlas, middle, &globe).is_none(),
+            "smaller than its least size"
+        );
+    }
+
+    //a warped path label lies along its path on the surface, its glyphs spaced by their advances in radians whatever the view, reading left to right on screen whichever way the path runs, down off it by its offset in em
+    #[test]
+    fn a_warped_path_label_lies_along_its_path() {
+        let (mut atlas, font) = atlas_with_font();
+        let em_rad = 0.03;
+        let path: Vec<DVec3> = (0..=12).map(|k| deg(10.0 * (k as f64 * 0.5).sin(), -30.0 + 5.0 * k as f64)).collect();
+        let reversed: Vec<DVec3> = path.iter().rev().copied().collect();
+        let style = LabelStyle::warped(font, em_rad, [1.0; 4]);
+        let mut set = Labels::new();
+        let ahead = set.add(Label::along(path.clone(), "Riverrun", style));
+        let back = set.add(Label::along(reversed, "Riverrun", style));
+        let down = set.add(Label {
+            offset: [0.0, 1.0],
+            ..Label::along(path.clone(), "Riverrun", style)
+        });
+        let mut glyphs = LabelGlyphs::default();
+        for viewport in [centred(crate::View::Globe, 1.5), centred(crate::View::Flat(Projection::Mercator), 1.5)] {
+            let s = screen(&viewport);
+            let laid = |id, glyphs: &mut LabelGlyphs, atlas: &mut GlyphAtlas| footprint_of(&set, glyphs, atlas, id, &viewport).expect("shows").glyphs;
+            for id in [ahead, back] {
+                let g = laid(id, &mut glyphs, &mut atlas);
+                assert_eq!(g.len(), 8);
+                for w in g.windows(2) {
+                    let gap = spherical_distance(w[0].anchor, w[1].anchor);
+                    assert!(gap > 0.3 * em_rad && gap < 1.0 * em_rad, "spaced by its advances: {gap}");
+                    assert!(s.project(w[1].anchor).unwrap().x > s.project(w[0].anchor).unwrap().x, "left to right");
+                }
+                for x in &g {
+                    let near = path
+                        .windows(2)
+                        .map(|w| spherical_distance(x.anchor, nearest_point_on_arc(x.anchor, w[0], w[1])))
+                        .fold(f64::MAX, f64::min);
+                    assert!(near < 0.05 * em_rad, "on the path: {near}");
+                    assert_eq!((x.size, x.offset), (em_rad as f32, [0.0, 0.0]));
+                }
+            }
+            let g = laid(down, &mut glyphs, &mut atlas);
+            assert_eq!(g[0].offset, [0.0, -1.0], "an em down off the path");
+        }
+        let short = set.add(Label::along(vec![deg(0.0, 0.0), deg(0.0, 1.0)], "Riverrun", style));
+        assert!(
+            footprint_of(&set, &mut glyphs, &mut atlas, short, &centred(crate::View::Globe, 1.5)).is_none(),
+            "a path shorter than its text"
+        );
+    }
+
+    //a warped area name is fitted once to its whole area on the surface, at its pole or along a curved line through it: the same place and size whatever the view, kept as the view moves, and shown under its size bounds without clamping
+    #[test]
+    fn a_warped_area_name_is_fitted_once_on_the_surface() {
+        let (mut atlas, font) = atlas_with_font();
+        let map = strip();
+        let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0).warped();
+        for curved in [false, true] {
+            let style = if curved { style.curved() } else { style };
+            let mut mode = MapMode::new();
+            mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
+            let near = centred(crate::View::Flat(Projection::Equirectangular), 0.3);
+            let mut mirror = mirrored(&map, &mode, &[0], &near);
+            let id = mirror.label_of(Named::Area(0)).expect("placed though the view shows a sliver of it");
+            let before = (mirror.store.slot(id).unwrap().sizing.clone(), mirror.store.stamp());
+            assert!(mirror.store.get(id).unwrap().style.is_warped());
+            mirror.view_moved();
+            let globe = centred(crate::View::Globe, 2.0);
+            mirror.place_names(&map, &screen(&globe), SIZE, None);
+            assert_eq!(
+                (mirror.store.slot(id).unwrap().sizing.clone(), mirror.store.stamp()),
+                before,
+                "kept as the view moves"
+            );
+            match &before.0 {
+                Sizing::Fit { clearance, .. } => {
+                    assert!(!curved);
+                    //the strip's edges are great circles through its corners at ±3°, which bulge to ±3.31° at its middle
+                    assert!(
+                        (clearance - 3.31f64.to_radians()).abs() < 0.1f64.to_radians(),
+                        "the strip's half width: {clearance}"
+                    );
+                }
+                Sizing::Curve { line, .. } => {
+                    assert!(curved);
+                    let length = arc_lengths(&line.points).last().copied().unwrap();
+                    assert!(length > 30f64.to_radians(), "along the strip: {length}");
+                    let middle = line.clearance[CURVE_SAMPLES / 2];
+                    assert!(
+                        (middle - 3.31f64.to_radians()).abs() < 0.5f64.to_radians(),
+                        "its room in radians: {middle}"
+                    );
+                }
+                Sizing::Px => panic!("an area name is fitted"),
+            }
+            let mut glyphs = LabelGlyphs::default();
+            glyphs.sync(&mirror.store, &mut atlas);
+            let slot = glyphs.slots[0];
+            let s = screen(&globe);
+            let f = footprint(&s, s.max_fit_px_per_rad(), &mirror.store.slot(id).unwrap(), &glyphs, &slot, SIZE).expect("shows");
+            let (_, size) = bounds(&f);
+            assert!(size.y > 4.0, "not clamped to any pixel size: {size:?}");
+        }
+    }
+
     //a text as long as a bent line runs past its end by what its glyphs' chords cut across the bend, so it is moved back where the line leaves room before it, and shrunk to fit where it does not
     #[test]
     fn a_text_as_long_as_its_bent_line_still_lays_on_it() {
@@ -1840,13 +2324,13 @@ mod tests {
         assert!(at_start > start + 10.0, "shifted onto the path: {at_start} vs {start}");
         let plain = centre_x(Label::along(path.clone(), "Shore", style));
         let moved = centre_x(Label {
-            offset_px: [30.0, 0.0],
+            offset: [30.0, 0.0],
             ..Label::along(path, "Shore", style)
         });
         assert!((moved - plain - 30.0).abs() < 2.0, "{moved} vs {plain}");
     }
 
-    //a path label laid round a bend: each glyph a chord of the line, so neighbours keep their spacing on screen, turning gently, and down by offset_px[1] on the bend's outside
+    //a path label laid round a bend: each glyph a chord of the line, so neighbours keep their spacing on screen, turning gently, and down by offset[1] on the bend's outside
     #[test]
     fn a_path_label_keeps_its_spacing_round_a_bend() {
         let (mut atlas, font) = atlas_with_font();
@@ -1860,7 +2344,7 @@ mod tests {
             let mut set = Labels::new();
             let id = set.add(Label {
                 anchor: deg(0.0, 0.0),
-                offset_px: [0.0, down],
+                offset: [0.0, down],
                 ..Label::along(path.clone(), "Riverrun", style)
             });
             let mut glyphs = [LabelGlyphs::default()];

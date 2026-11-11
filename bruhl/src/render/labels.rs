@@ -16,47 +16,73 @@ new_key_type! {
     pub struct LabelId;
 }
 
-//an outline drawn around text from the same distance field, so the text reads over any background. its width is in logical pixels, capped at what the glyph atlas's field reaches: a quarter of the text's em size
+//an outline drawn around text from the same distance field, so the text reads over any background. its width is in logical pixels on text sized in pixels (TextSize::Px) and in em on warped text, so it scales with the lettering; either way it is capped at what the glyph atlas's field reaches, a quarter of the em
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Halo {
     pub color: [f32; 4],
-    pub width_px: f32,
+    pub width: f32,
 }
 
-//how a point label's text draws: its font (from Bruhl::add_font), its em size in logical pixels, its colour and an optional halo
+//how large a label's text draws. Px is flat lettering: an em of this many logical pixels, rigid and upright on screen (or turned along a path label's path) at every zoom. Warped is lettering painted on the map: its text laid out in surface distance, an em of em_rad radians, and projected with the map, so it foreshortens toward the globe's limb, stretches toward the Mercator poles and bends over the sphere, tiny when zoomed out and huge when zoomed in; it is hidden while its em draws smaller than min_px logical pixels (at the larger of the view's local scales at its anchor)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TextSize {
+    Px(f32),
+    Warped { em_rad: f64, min_px: f32 },
+}
+
+pub(crate) const WARPED_MIN_PX: f32 = 1.5; //LabelStyle::warped's and MarkerSize::decal's least size on screen: below about this, lettering is a smudge
+
+//how a point or path label's text draws: its font (from Bruhl::add_font), its size, its colour and an optional halo
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LabelStyle {
     pub font: FontId,
-    pub size_px: f32,
+    pub size: TextSize,
     pub color: [f32; 4],
     pub halo: Option<Halo>,
 }
 
 impl LabelStyle {
+    //flat text, an em of size_px logical pixels
     pub const fn new(font: FontId, size_px: f32, color: [f32; 4]) -> Self {
         Self {
             font,
-            size_px,
+            size: TextSize::Px(size_px),
             color,
             halo: None,
         }
     }
 
-    pub const fn with_halo(self, color: [f32; 4], width_px: f32) -> Self {
+    //warped text, an em of em_rad radians of surface, hidden below 1.5 logical pixels
+    pub const fn warped(font: FontId, em_rad: f64, color: [f32; 4]) -> Self {
         Self {
-            halo: Some(Halo { color, width_px }),
+            size: TextSize::Warped {
+                em_rad,
+                min_px: WARPED_MIN_PX,
+            },
+            ..Self::new(font, 0.0, color)
+        }
+    }
+
+    //width in logical pixels, or in em on warped text
+    pub const fn with_halo(self, color: [f32; 4], width: f32) -> Self {
+        Self {
+            halo: Some(Halo { color, width }),
             ..self
         }
     }
+
+    pub(crate) const fn is_warped(&self) -> bool {
+        matches!(self.size, TextSize::Warped { .. })
+    }
 }
 
-//one retained label: one line of text, left to right. a point label (a city's name, a counter) is screen-aligned and centred on its anchor shifted by offset_px (logical pixels, x right, y down), so a label can sit beside its marker. a path label (a river's, a route's or a border's name; Label::along) follows its path on screen instead: a polyline of great-circle arcs between its points, as a Markers path draws, its text centred on the path's point nearest anchor, each glyph turned to the path's direction under it, reading left to right whichever way the path runs; offset_px then moves the text along the path and down from it (up for a negative y), at the style's pixel size. each view draws the labels it is handed that fit: it hides those whose anchor is behind the globe or off the map and those off screen, a path label also where the path's run on screen around its anchor is shorter than its text, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed (a path label's text tested glyph by glyph)
+//one retained label: one line of text, left to right. a point label (a city's name, a counter) is centred on its anchor shifted by offset (x right, y down, so a label can sit beside its marker; logical pixels on flat text, em on warped text), flat text upright on screen and warped text laid out heading east from its anchor on the surface. a path label (a river's, a route's or a border's name; Label::along) follows its path instead: a polyline of great-circle arcs between its points, as a Markers path draws, its text centred on the path's point nearest anchor, each glyph turned to the path's direction under it, reading left to right on screen whichever way the path runs; offset then moves the text along the path and down from it (up for a negative y). flat text is laid along the path as it runs on screen, at the style's pixel size; warped text along the path on the surface, by distance, so it bends with the path in every view. each view draws the labels it is handed that fit: it hides those whose anchor is behind the globe or off the map (warped text: whose every glyph is) and those off screen, warped text below its least size, a path label also where the path's run (on screen, or for warped text on the surface) around its anchor is shorter than its text, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed (a path label's or warped label's text tested glyph by glyph, each warped glyph by the box round its outline as projected)
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub anchor: DVec3,
     pub text: String,
     pub style: LabelStyle,
-    pub offset_px: [f32; 2],
+    pub offset: [f32; 2],
     pub priority: i32,
     pub path: Option<Arc<[DVec3]>>,
 }
@@ -68,7 +94,7 @@ impl Label {
             anchor,
             text: text.into(),
             style,
-            offset_px: [0.0; 2],
+            offset: [0.0; 2],
             priority: 0,
             path: None,
         }
@@ -115,7 +141,7 @@ fn path_is_valid(path: &[DVec3]) -> bool {
     path.len() >= 2 && path.iter().all(|&p| is_unit(p)) && path.windows(2).all(|w| arc_is_well_defined(w[0], w[1]))
 }
 
-//how an area or group label (MapMode::set_area_label / set_group_label) draws, flat in every view and fitted to the room its area has on screen: each view finds where the area (or the group's areas) lies within it, nothing behind the globe or off the map, and writes the name in the largest circle that fits there (the text box's diagonal across it), hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a curved label is written along a line bent to the room's long axis instead, as large as the room around the line holds it (hidden or clamped as above), its letters spaced out along the line's length and each turned to it, the text read left to right; where no line fits, it takes the circle. a view finds these again as its camera moves or the areas change, all in that frame or, under a name budget (MapView::set_name_budget), a few each frame, the rest keeping their last place on the map meanwhile. a label of this priority then takes part in the view's placement with the point labels
+//how an area or group label (MapMode::set_area_label / set_group_label) draws. a flat one (the default) is fitted to the room its area has on screen: each view finds where the area (or the group's areas) lies within it, nothing behind the globe or off the map, and writes the name in the largest circle that fits there (the text box's diagonal across it), hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a curved label is written along a line bent to the room's long axis instead, as large as the room around the line holds it (hidden or clamped as above), its letters spaced out along the line's length and each turned to it, the text read left to right; where no line fits, it takes the circle. a view finds these again as its camera moves or the areas change, all in that frame or, under a name budget (MapView::set_name_budget), a few each frame, the rest keeping their last place on the map meanwhile. a warped label (AreaLabelStyle::warped) is lettering painted on the map instead: fitted once to the whole area on the surface (the circle round its pole of inaccessibility, or a curved one's line along the area's long axis, traced on the sphere), the same in every view and cut off at the view's edge as the map is, and projected with the map like warped point labels (TextSize::Warped); it is never clamped, only hidden while its em draws smaller than min_px or, with hide_above_max, larger than max_px. a label of this priority then takes part in the view's placement with the point labels
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaLabelStyle {
     pub font: FontId,
@@ -126,6 +152,7 @@ pub struct AreaLabelStyle {
     pub hide_above_max: bool,
     pub priority: i32,
     pub curved: bool,
+    pub warped: bool,
 }
 
 impl AreaLabelStyle {
@@ -139,12 +166,14 @@ impl AreaLabelStyle {
             hide_above_max: false,
             priority: 0,
             curved: false,
+            warped: false,
         }
     }
 
-    pub const fn with_halo(self, color: [f32; 4], width_px: f32) -> Self {
+    //width in logical pixels, or in em on a warped name
+    pub const fn with_halo(self, color: [f32; 4], width: f32) -> Self {
         Self {
-            halo: Some(Halo { color, width_px }),
+            halo: Some(Halo { color, width }),
             ..self
         }
     }
@@ -162,6 +191,10 @@ impl AreaLabelStyle {
 
     pub const fn curved(self) -> Self {
         Self { curved: true, ..self }
+    }
+
+    pub const fn warped(self) -> Self {
+        Self { warped: true, ..self }
     }
 }
 
@@ -281,8 +314,8 @@ impl Labels {
         }
     }
 
-    pub fn set_offset(&mut self, id: LabelId, offset_px: [f32; 2]) {
-        self.update(id, |l| l.offset_px = offset_px);
+    pub fn set_offset(&mut self, id: LabelId, offset: [f32; 2]) {
+        self.update(id, |l| l.offset = offset);
     }
 
     //a label's path, making it a path label, or None to make it a point label at its anchor. a new path keeps the anchor, so the text sits at the new path's point nearest it
@@ -430,7 +463,7 @@ mod tests {
         set.set_text(id, "Paris 2");
         let slot = set.slot(id).unwrap();
         assert_eq!((slot.stamp, slot.shape), (set.stamp(), set.stamp()));
-        set.set_style(other, LabelStyle { size_px: 20.0, ..style() });
+        set.set_style(other, LabelStyle::new(FontId::default(), 20.0, [1.0; 4]));
         assert!(
             set.slot(other).unwrap().shape < set.stamp(),
             "a new size keeps the layout, which is in em"

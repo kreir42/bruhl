@@ -12,7 +12,7 @@ pub use pick::{Hit, HitTarget, PickOptions, Rect, SphereHit, cursor_to_surface, 
 pub use render::{
     AreaLabel, AreaLabelStyle, AreaPattern, AtlasFull, BackgroundFrame, Bruhl, Camera, Camera2D, Dash, DecodedImage, FontId, Halo, IconId,
     InvalidFont, Label, LabelId, LabelStyle, Labels, LineStyle, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, Marker, MarkerId, MarkerSize,
-    MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT, PathId, Pattern, Projection, ProjectionParams, Rotation, View, Viewport,
-    mercator_max_lat,
+    MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT, PathId, Pattern, Projection, ProjectionParams, Rotation, TextSize, View,
+    Viewport, mercator_max_lat,
 };
 pub use sphere::primitives as geo;

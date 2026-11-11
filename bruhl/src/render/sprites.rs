@@ -7,6 +7,7 @@ use crate::render::{
 };
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
+use std::ops::Range;
 
 //the shared projection math and the sprite screen math prepended to this pass's own source
 pub(crate) const SHADER_SOURCE: &str = concat!(
@@ -17,23 +18,25 @@ pub(crate) const SHADER_SOURCE: &str = concat!(
     include_str!("sprites.wgsl")
 );
 
-//SpriteInstance::flags, mirrored in sprites.wgsl: bits 0-1 the rotation, bit 2 a surface size
+//SpriteInstance::flags, mirrored in sprites.wgsl: bits 0-1 the rotation, bit 2 a surface size, bit 3 a decal (whose angle is always a bearing)
 pub(crate) const ROTATION_BEARING: u32 = 1;
 pub(crate) const ROTATION_SCREEN: u32 = 2;
 pub(crate) const SIZE_SURFACE: u32 = 4;
+pub(crate) const SIZE_DECAL: u32 = 8;
+pub(crate) const DECAL_CELLS: u32 = 8; //a decal's quad is cut into this many cells each way, so it bends over the sphere; mirrored in sprites.wgsl
 
 //one sprite, a disc or an icon, expanded to a screen-space quad in the vertex shader. the position is the unit-sphere point in every view: the shader projects it, turns it and sizes it, so the instance is view-independent and a moved or turned marker rewrites only its own 72 bytes
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct SpriteInstance {
     pub pos: [f32; 3],
-    pub radius: f32, //logical pixels, or radians on the surface under SIZE_SURFACE
+    pub radius: f32, //logical pixels, or radians on the surface under SIZE_SURFACE and SIZE_DECAL
     pub color: [f32; 4],
     pub secondary: [f32; 4],
     pub icon: [u16; 4], //the icon's atlas rect in texels (x, y, w, h); zero width draws a disc
     pub angle: f32,     //radians clockwise, from north under ROTATION_BEARING, from screen up under ROTATION_SCREEN
     pub flags: u32,
-    pub clamp_px: [f32; 2], //under SIZE_SURFACE, the radius's bounds in logical pixels
+    pub clamp_px: [f32; 2], //under SIZE_SURFACE, the radius's bounds in logical pixels; under SIZE_DECAL, the least radius drawn first
 }
 
 impl SpriteInstance {
@@ -52,7 +55,9 @@ impl SpriteInstance {
         let (radius, size, clamp_px) = match style.size {
             MarkerSize::Px(r) => (r, 0, [0.0; 2]),
             MarkerSize::Surface { radius_rad, min_px, max_px } => (radius_rad as f32, SIZE_SURFACE, [min_px, max_px]),
+            MarkerSize::Decal { radius_rad, min_px } => (radius_rad as f32, SIZE_DECAL, [min_px, 0.0]),
         };
+        let rotation = if size == SIZE_DECAL { 0 } else { rotation };
         Self {
             radius,
             secondary: style.secondary,
@@ -62,6 +67,10 @@ impl SpriteInstance {
             clamp_px,
             ..Self::disc(marker.pos, style.color, 0.0)
         }
+    }
+
+    pub(crate) fn is_decal(&self) -> bool {
+        self.flags & SIZE_DECAL != 0
     }
 
     pub(crate) fn disc(pos: DVec3, color: [f32; 4], radius_px: f32) -> Self {
@@ -76,6 +85,29 @@ impl SpriteInstance {
             clamp_px: [0.0; 2],
         }
     }
+}
+
+//a run of a buffer's sprite instances drawn alike: flat sprites, or decals, which take a grid of cells each
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpriteRun {
+    pub(crate) instances: Range<u32>,
+    pub(crate) decal: bool,
+}
+
+//the runs of flat sprites and decals in instances, in order
+pub(crate) fn sprite_runs(instances: &[SpriteInstance]) -> Vec<SpriteRun> {
+    let mut runs: Vec<SpriteRun> = Vec::new();
+    for (i, inst) in instances.iter().enumerate() {
+        let i = i as u32;
+        match runs.last_mut() {
+            Some(run) if run.decal == inst.is_decal() => run.instances.end = i + 1,
+            _ => runs.push(SpriteRun {
+                instances: i..i + 1,
+                decal: inst.is_decal(),
+            }),
+        }
+    }
+    runs
 }
 
 //one sprite overlay in world space, drawn for one frame
@@ -289,23 +321,42 @@ impl SpriteLayer {
     }
 
     pub(crate) fn paint_overlay(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &SpriteProgram, view: View, count: u32) {
-        self.draw(render_pass, program, view, &self.overlay_buffer, count);
+        self.draw(
+            render_pass,
+            program,
+            view,
+            &self.overlay_buffer,
+            &[SpriteRun {
+                instances: 0..count,
+                decal: false,
+            }],
+        );
     }
 
-    //draw count sprite instances from buffer under this view's camera. the flat view draws every instance twice, the copy one period over (see sprites.wgsl)
-    pub(crate) fn draw(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &SpriteProgram, view: View, buffer: &GrowableBuffer, count: u32) {
-        if count == 0 {
+    //draw the runs of sprite instances from buffer under this view's camera, in order: a flat sprite as one quad, a decal as its grid of cells. the flat view draws every instance twice, the copy one period over (see sprites.wgsl)
+    pub(crate) fn draw(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        program: &SpriteProgram,
+        view: View,
+        buffer: &GrowableBuffer,
+        runs: &[SpriteRun],
+    ) {
+        if runs.iter().all(|r| r.instances.is_empty()) {
             return;
         }
-        let vertices = match view {
-            View::Globe => 0..6,
-            View::Flat(_) => 0..12,
+        let copies = match view {
+            View::Globe => 1,
+            View::Flat(_) => 2,
         };
         render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
         render_pass.set_bind_group(1, &program.atlas.bind_group, &[]);
         render_pass.set_vertex_buffer(0, buffer.buffer().slice(..));
-        render_pass.draw(vertices, 0..count);
+        for run in runs.iter().filter(|r| !r.instances.is_empty()) {
+            let per_copy = if run.decal { DECAL_CELLS * DECAL_CELLS * 6 } else { 6 };
+            render_pass.draw(0..per_copy * copies, run.instances.clone());
+        }
     }
 }
 
@@ -352,6 +403,63 @@ mod tests {
             ROTATION_SCREEN | SIZE_SURFACE
         );
         assert_eq!(SpriteInstance::new(&marker(Rotation::ScreenUp), &atlas).flags, SIZE_SURFACE);
+    }
+
+    //a decal carries its radius in radians and its least size, its angle a bearing whatever its rotation (screen up reading as north up), and draws in runs apart from the flat sprites around it
+    #[test]
+    fn a_decal_instance_reads_its_rotation_as_a_bearing() {
+        let style = MarkerStyle::disc([1.0; 4], 0.0).with_size(MarkerSize::Decal {
+            radius_rad: 0.05,
+            min_px: 2.0,
+        });
+        let atlas = IconAtlas::new(1024);
+        let decal = |rotation| {
+            SpriteInstance::new(
+                &Marker {
+                    rotation,
+                    ..Marker::new(DVec3::X, style)
+                },
+                &atlas,
+            )
+        };
+        let inst = decal(Rotation::Screen(0.7));
+        assert_eq!((inst.flags, inst.angle, inst.radius, inst.clamp_px[0]), (SIZE_DECAL, 0.7, 0.05, 2.0));
+        assert_eq!((decal(Rotation::ScreenUp).angle, decal(Rotation::Bearing(-1.0)).angle), (0.0, -1.0));
+        let flat = SpriteInstance::disc(DVec3::X, [1.0; 4], 4.0);
+        let runs = sprite_runs(&[flat, flat, inst, inst, flat]);
+        assert_eq!(
+            runs,
+            vec![
+                SpriteRun {
+                    instances: 0..2,
+                    decal: false
+                },
+                SpriteRun {
+                    instances: 2..4,
+                    decal: true
+                },
+                SpriteRun {
+                    instances: 4..5,
+                    decal: false
+                }
+            ]
+        );
+        assert!(sprite_runs(&[]).is_empty());
+    }
+
+    //the shader's copies of the flags and the grid match the Rust ones
+    #[test]
+    fn the_shader_mirrors_the_constants() {
+        let src = include_str!("sprites.wgsl");
+        for line in [
+            format!("const ROTATION_BEARING: u32 = {ROTATION_BEARING}u;"),
+            format!("const ROTATION_SCREEN: u32 = {ROTATION_SCREEN}u;"),
+            format!("const SIZE_SURFACE: u32 = {SIZE_SURFACE}u;"),
+            format!("const SIZE_DECAL: u32 = {SIZE_DECAL}u;"),
+            format!("const DECAL_CELLS: u32 = {DECAL_CELLS}u;"),
+        ] {
+            assert!(src.contains(&line), "sprites.wgsl lacks `{line}`");
+        }
     }
 
     //an icon's sprite carries its atlas rect, and falls back to a disc once the icon is gone
