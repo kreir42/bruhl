@@ -54,18 +54,14 @@ impl Graph {
         groups.into_iter().map(|(_, idxs)| idxs).collect()
     }
 
-    //walk the next-cycle starting at start, returning its member half-edges in order
+    //walk the next-cycle starting at start, yielding its member half-edges in order
+    pub(crate) fn cycle(&self, start: HalfEdgeId) -> impl Iterator<Item = HalfEdgeId> + '_ {
+        std::iter::successors(Some(start), move |&h| Some(self.half_edges[h].next).filter(|&n| n != start))
+    }
+
+    //the member half-edges of the next-cycle starting at start, in order
     pub(crate) fn collect_cycle(&self, start: HalfEdgeId) -> Vec<HalfEdgeId> {
-        let mut members = Vec::new();
-        let mut h = start;
-        loop {
-            members.push(h);
-            h = self.half_edges[h].next;
-            if h == start {
-                break;
-            }
-        }
-        members
+        self.cycle(start).collect()
     }
 
     //walk every distinct next-cycle reachable from seeds, in seed order, skipping dead or already-visited seeds. each cycle's members start at its seed
@@ -129,16 +125,7 @@ impl Graph {
 
     //return the ring of vertex positions of the cycle starting at start, in order
     pub(crate) fn cycle_ring(&self, start: HalfEdgeId) -> Vec<DVec3> {
-        let mut ring = Vec::new();
-        let mut h = start;
-        loop {
-            ring.push(self.vertex_position(self.half_edges[h].origin));
-            h = self.half_edges[h].next;
-            if h == start {
-                break;
-            }
-        }
-        ring
+        self.cycle(start).map(|h| self.vertex_position(self.half_edges[h].origin)).collect()
     }
 
     //return the boundary cycles of a face, one ring of vertex positions per cycle
@@ -166,7 +153,7 @@ impl Graph {
 
     //returns true if the boundary cycle starting at start is a filament: a dangling chain (or tree of edges) that encloses no area. such a cycle traverses each of its edges in both directions, so every member half-edge's twin is also a member
     fn cycle_is_filament(&self, start: HalfEdgeId) -> bool {
-        let members: HashSet<HalfEdgeId> = self.collect_cycle(start).into_iter().collect();
+        let members: HashSet<HalfEdgeId> = self.cycle(start).collect();
         members.iter().all(|&h| members.contains(&self.half_edges[h].twin))
     }
 

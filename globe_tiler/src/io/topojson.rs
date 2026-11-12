@@ -380,7 +380,7 @@ fn face_border_he_rings(graph: &Graph, f: FaceId) -> Vec<Vec<HalfEdgeId>> {
     let mut visited: HashSet<HalfEdgeId> = HashSet::new();
     let mut rings = Vec::new();
     for &seed in &graph.faces[f].boundaries {
-        for start in graph.collect_cycle(seed) {
+        for start in graph.cycle(seed) {
             if !is_border(start) || visited.contains(&start) {
                 continue;
             }
