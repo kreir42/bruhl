@@ -13,8 +13,8 @@ use crate::{
         label_layer::{GroupChanges, LabelGlyphs, LabelLayer, LabelsSeen, ModeLabels, place},
         labels::{AreaLabel, Labels},
         lines::{self, EDGE_STYLE, HIDDEN, LineInstance, push_arc, tessellate_arcs},
-        marker_layer::MarkerLayer,
-        sprites::SpriteInstance,
+        marker_layer::{MarkerLayer, SpriteOrder},
+        sprites::{SpriteInstance, SpriteRun},
         text::TextProgram,
         tracked::Tracked,
     },
@@ -450,12 +450,19 @@ impl MapView {
         self.name_budget = budget;
     }
 
-    //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, so it matches what the view draws: the topmost marker, else the nearest path, else the nearest edge, else the area (see pick::pick). map, mode and markers should be what this view draws: the mode decides which edges are hidden and so unpickable, and a Hit::Marker or Hit::Path names its set by its index in markers
+    //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, so it matches what the view draws: the topmost marker this view's placement shows, else the nearest path, else the nearest edge, else the area (see pick::pick). map, mode and markers should be what this view draws: the mode decides which edges are hidden and so unpickable, and a Hit::Marker or Hit::Path names its set by its index in markers
     pub fn pick(&self, cursor: Vec2, rect: Rect, map: &Map, mode: &MapMode, markers: &[&Markers], options: PickOptions) -> Option<Hit> {
-        pick(cursor, rect, &self.viewport, map, mode, markers, options)
+        //a marker this view's placement hides is not picked, the layer found by its set's id
+        let hidden = |set: usize, id| {
+            self.marker_layers
+                .iter()
+                .find(|l| l.id == markers[set].id())
+                .is_some_and(|l| l.sprites().hidden(id))
+        };
+        pick(cursor, rect, &self.viewport, map, mode, markers, hidden, options)
     }
 
-    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels the placement shows or hides (see Label); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view
+    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: by z first, then a later set over an earlier one; see Label) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -520,9 +527,11 @@ impl MapView {
                 self.names_view = Some((self.viewport, size));
             }
             let deadline = self.name_budget.map(|b| Instant::now() + b);
-            self.mode_labels.place_names(&core.map, &mut core.glyphs, screen, size, deadline);
+            let glyphs = &self.mode_label_layer.glyphs;
+            self.mode_labels
+                .place_names(&core.map, &mut core.glyphs, screen, size, deadline, |id| glyphs.blocked(id));
         }
-        self.sync_labels(core, labels, screen.as_ref(), size, device, queue);
+        self.sync_labels(core, labels, markers, screen.as_ref(), size, device, queue);
         self.globe.prepare(queue, &cam, mode.background_color);
         self.background_id = None;
         if let Some(id) = mode.background
@@ -557,10 +566,12 @@ impl MapView {
     }
 
     //one label layer per set handed in, in the order given, synced like the marker layers, plus the mode's: each lays out what changed, the glyphs that made are uploaded, and the view's placement then shows or hides every label, before each layer uploads its frame's changes. a repack of the glyph atlas while laying out moves glyphs the layers synced before it name, so they sync again until it holds still
+    #[allow(clippy::too_many_arguments)]
     fn sync_labels(
         &mut self,
         core: &mut Bruhl,
         labels: &[&Labels],
+        markers: &[&Markers],
         screen: Option<&Screen>,
         size: DVec2,
         device: &wgpu::Device,
@@ -592,7 +603,16 @@ impl MapView {
         if let Some(screen) = screen {
             let mut layers: Vec<(&mut LabelGlyphs, &Labels)> = vec![(&mut self.mode_label_layer.glyphs, &self.mode_labels.store)];
             layers.extend(self.label_layers.iter_mut().map(|l| &mut l.glyphs).zip(labels.iter().copied()));
-            place(&mut layers, screen, size);
+            let mut sprites: Vec<(&mut SpriteOrder, &Markers)> = self
+                .marker_layers
+                .iter_mut()
+                .map(|l| l.sprites_mut())
+                .zip(markers.iter().copied())
+                .collect();
+            place(&mut layers, &mut sprites, screen, size);
+        }
+        for layer in &mut self.marker_layers {
+            layer.flush_hidden(queue);
         }
         self.mode_label_layer.flush(device, queue);
         for layer in &mut self.label_layers {
@@ -756,24 +776,38 @@ impl MapView {
         }
         self.lines
             .paint_map(render_pass, &core.lines, view, self.graticule_count, &self.edge_runs);
-        //warped text is painted on the map, so every layer's lies under the markers and the flat text
-        let text = |render_pass: &mut wgpu::RenderPass<'static>, layer: &LabelLayer, warped: bool| {
-            if layer.current(&core.glyphs) {
-                let range = if warped { layer.warped() } else { layer.flat() };
-                core.text.draw(render_pass, self.sprites.camera(), view, &layer.buffer, range, warped);
+        //the markers and labels by z, ascending; within a z the paths, warped text (painted on the map), sprites, then flat text; then by layer (the marker sets, and the mode's names before the label sets, in the order handed in)
+        enum Step<'a> {
+            Paths(&'a MarkerLayer, std::ops::Range<u32>),
+            Sprites(&'a MarkerLayer, &'a [SpriteRun]),
+            Text(&'a LabelLayer, std::ops::Range<u32>, bool),
+        }
+        let mut steps: Vec<((i32, u8, usize), Step)> = Vec::new();
+        for (k, layer) in self.marker_layers.iter().enumerate() {
+            steps.extend(layer.path_runs().iter().map(|(z, run)| ((*z, 0, k), Step::Paths(layer, run.clone()))));
+            let runs = layer.sprite_runs();
+            for run in runs.chunk_by(|a, b| a.z == b.z) {
+                steps.push(((run[0].z, 2, k), Step::Sprites(layer, run)));
             }
-        };
-        for layer in std::iter::once(&self.mode_label_layer).chain(&self.label_layers) {
-            text(render_pass, layer, true);
         }
-        text(render_pass, &self.mode_label_layer, false);
-        for layer in &self.marker_layers {
-            self.lines.draw(render_pass, &core.lines, view, &layer.path_buffer, layer.path_count());
-            self.sprites
-                .draw(render_pass, &core.sprites, view, &layer.sprite_buffer, layer.sprite_runs());
+        let label_layers = std::iter::once(&self.mode_label_layer).chain(&self.label_layers);
+        for (k, layer) in label_layers.enumerate().filter(|(_, layer)| layer.current(&core.glyphs)) {
+            for warped in [true, false] {
+                let kind = if warped { 1 } else { 3 };
+                steps.extend(
+                    layer
+                        .runs(warped)
+                        .map(|run| ((run.z, kind, k), Step::Text(layer, run.range.clone(), warped))),
+                );
+            }
         }
-        for layer in &self.label_layers {
-            text(render_pass, layer, false);
+        steps.sort_by_key(|(key, _)| *key);
+        for (_, step) in steps {
+            match step {
+                Step::Paths(layer, run) => self.lines.draw_range(render_pass, &core.lines, view, &layer.path_buffer, run),
+                Step::Sprites(layer, runs) => self.sprites.draw(render_pass, &core.sprites, view, &layer.sprite_buffer, runs),
+                Step::Text(layer, range, warped) => core.text.draw(render_pass, self.sprites.camera(), view, &layer.buffer, range, warped),
+            }
         }
         self.lines.paint_overlay(render_pass, &core.lines, view, self.overlay_line_count);
         self.sprites.paint_overlay(render_pass, &core.sprites, view, self.overlay_sprite_count);

@@ -1,8 +1,9 @@
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
-    AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Dash, DecodedImage, FontId, Label, LabelStyle, Labels, LineStyle,
-    MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Pattern, Projection, Rotation, View, Viewport,
+    AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Collision, Dash, DecodedImage, FontId, Label, LabelStyle, Labels,
+    LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Pattern, Projection,
+    Rotation, View, Viewport,
     map::{Area, AreaId, BorderClass, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
@@ -803,7 +804,7 @@ fn markers_draw_where_they_are_and_follow_their_moves() {
     assert_eq!(rig.draw("marker_removed", View::Globe, Overlays::default()).count(FILL), 0);
 }
 
-//within a set a higher z draws on top, and a later set draws over an earlier one
+//a higher z draws on top, across sets, and a later set draws over an earlier one at one z
 #[test]
 fn markers_stack_by_z_and_by_set_order() {
     let Some(mut rig) = Rig::new("markers_stack_by_z_and_by_set_order", Map::default()) else {
@@ -816,11 +817,17 @@ fn markers_stack_by_z_and_by_set_order() {
     rig.markers[low].set_z(under, 2);
     assert_eq!(rig.draw("z_after", View::Globe, Overlays::default()).center(), rgba(FILL));
     const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
-    rig.markers[high].add(disc(DVec3::X, BLUE, -5));
+    let blue = rig.markers[high].add(disc(DVec3::X, BLUE, -5));
+    assert_eq!(
+        rig.draw("sets_under", View::Globe, Overlays::default()).center(),
+        rgba(FILL),
+        "a lower z draws under, whatever its set"
+    );
+    rig.markers[high].set_z(blue, 2);
     assert_eq!(
         rig.draw("sets_on_top", View::Globe, Overlays::default()).center(),
         rgba(BLUE),
-        "the later set wins whatever its z"
+        "the later set wins a tie"
     );
     rig.shown[0] = vec![high, low];
     assert_eq!(rig.draw("sets_swapped", View::Globe, Overlays::default()).center(), rgba(FILL));
@@ -1569,4 +1576,28 @@ fn background_minifies_without_aliasing_or_seam() {
             }
         }
     }
+}
+
+//markers and labels draw by z across their sets: a label on a z above a marker's draws over it, one below under it, and a hiding marker on a label's z gives way to a label of higher priority there
+#[test]
+fn labels_and_markers_draw_and_place_by_z() {
+    let Some(mut rig) = Rig::new("labels_and_markers_draw_and_place_by_z", Map::default()) else {
+        return;
+    };
+    let font = test_font(&mut rig);
+    let set = rig.add_markers();
+    let disc = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::disc(FILL, 40.0)));
+    let mut labels = Labels::new();
+    let text = labels.add(Label::new(DVec3::X, "HH", LabelStyle::new(font, 40.0, OTHER_FILL)));
+    rig.labels.push(labels);
+    let over = rig.draw("label_over", View::Globe, Overlays::default()).count(OTHER_FILL);
+    assert!(over > 50, "a label at LABEL_Z over a marker at MARKER_Z");
+    rig.labels[0].set_z(text, MARKER_Z - 1);
+    let frame = rig.draw("label_under", View::Globe, Overlays::default());
+    assert!(frame.count(OTHER_FILL) == 0 && frame.count(FILL) > 50, "under the marker");
+    rig.labels[0].set_z(text, MARKER_Z);
+    rig.labels[0].set_priority(text, 1);
+    rig.markers[set].set_collision(disc, Collision::Hide);
+    let frame = rig.draw("marker_hidden", View::Globe, Overlays::default());
+    assert!(frame.count(FILL) == 0 && frame.count(OTHER_FILL) > 50, "the hiding marker gives way");
 }

@@ -1,5 +1,9 @@
 use crate::{
-    render::{icons::IconId, labels::WARPED_MIN_PX, lines::LineStyle},
+    render::{
+        icons::IconId,
+        labels::{Collision, MARKER_Z, WARPED_MIN_PX},
+        lines::LineStyle,
+    },
     sphere::primitives::{arc_is_well_defined, is_unit},
 };
 use glam::DVec3;
@@ -83,28 +87,45 @@ pub enum Rotation {
     Screen(f32),
 }
 
-//one retained marker (a unit, a city): a unit-sphere position, its style, which way up its icon draws, its draw order within its set (higher z draws on top, ties in the order the markers were added), whether MapView::pick can hit it (an unpickable one, e.g. a decorative halo, lets the pick fall through to what lies under it) and the embedder's own tag
+//one retained marker (a unit, a city): a unit-sphere position, its style, which way up its icon draws, its z (which placement it takes part in and its draw order across every marker and label set: higher on top, ties to the later set handed in, then in the order the markers were added; see Label), how it takes part in its z's placement and at what priority (see Collision: by default it always shows and the labels on its z keep clear of it; a hiding one is hidden, and not picked, where it would overlap one placed before it), whether MapView::pick can hit it (an unpickable one, e.g. a decorative halo, lets the pick fall through to what lies under it) and the embedder's own tag
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Marker {
     pub pos: DVec3,
     pub style: MarkerStyle,
     pub rotation: Rotation,
     pub z: i32,
+    pub collision: Collision,
+    pub priority: i32,
     pub pickable: bool,
     pub tag: u64,
 }
 
 impl Marker {
-    //a pickable, screen-up marker at z 0 with tag 0; set the rest with struct update syntax
+    //a pickable, screen-up marker at MARKER_Z that blocks and never hides, at priority 0, with tag 0; set the rest with struct update syntax
     pub fn new(pos: DVec3, style: MarkerStyle) -> Self {
         Self {
             pos,
             style,
             rotation: Rotation::ScreenUp,
-            z: 0,
+            z: MARKER_Z,
+            collision: Collision::Block,
+            priority: 0,
             pickable: true,
             tag: 0,
         }
+    }
+}
+
+//a marker named across sets: its set's id (Markers::id) and its id there, as a label attached to it holds it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MarkerRef {
+    pub set: u64,
+    pub id: MarkerId,
+}
+
+impl MarkerRef {
+    pub fn new(set: &Markers, id: MarkerId) -> Self {
+        Self { set: set.id(), id }
     }
 }
 
@@ -117,6 +138,7 @@ struct MarkerSlot {
 struct PathSlot {
     points: Vec<DVec3>,
     style: LineStyle,
+    z: i32,
     stamp: u64, //the set's stamp at this path's latest restyle
     shape: u64, //the set's stamp when its points were last set
 }
@@ -209,6 +231,18 @@ impl Markers {
         }
     }
 
+    pub fn set_collision(&mut self, id: MarkerId, collision: Collision) {
+        if let Some(slot) = self.markers.get_mut(id) {
+            slot.marker.collision = collision; //placement reads the set itself every frame, so it stamps nothing
+        }
+    }
+
+    pub fn set_priority(&mut self, id: MarkerId, priority: i32) {
+        if let Some(slot) = self.markers.get_mut(id) {
+            slot.marker.priority = priority; //as the collision
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.markers.len()
     }
@@ -232,7 +266,7 @@ impl Markers {
         (self.marker_layout, self.path_layout) = (stamp, stamp);
     }
 
-    //a polyline of great-circle arcs through points (a route, a front line), drawn by the line pass in style. its dash pattern runs on unbroken across the points. fewer than two points draw nothing
+    //a polyline of great-circle arcs through points (a route, a front line), drawn by the line pass in style at MARKER_Z (see set_path_z), under the sprites of its z. its dash pattern runs on unbroken across the points. fewer than two points draw nothing. a path takes no part in placement
     pub fn add_path(&mut self, points: Vec<DVec3>, style: LineStyle) -> PathId {
         debug_assert_path(&points);
         let stamp = self.bump();
@@ -240,9 +274,18 @@ impl Markers {
         self.paths.insert(PathSlot {
             points,
             style,
+            z: MARKER_Z,
             stamp,
             shape: stamp,
         })
+    }
+
+    //a path's draw order among every marker and label set's (see Marker); each view re-concatenates the set's paths
+    pub fn set_path_z(&mut self, id: PathId, z: i32) {
+        if self.paths.get(id).is_some_and(|slot| slot.z != z) {
+            self.paths[id].z = z;
+            self.path_layout = self.bump();
+        }
     }
 
     pub fn remove_path(&mut self, id: PathId) -> bool {
@@ -283,6 +326,10 @@ impl Markers {
         self.paths.get(id).map(|slot| slot.style)
     }
 
+    pub fn path_z(&self, id: PathId) -> Option<i32> {
+        self.paths.get(id).map(|slot| slot.z)
+    }
+
     pub fn path_count(&self) -> usize {
         self.paths.len()
     }
@@ -311,6 +358,11 @@ impl Markers {
     //every path with its points, style, and the stamps of its latest restyle and of its points
     pub(crate) fn path_slots(&self) -> impl Iterator<Item = (PathId, &[DVec3], &LineStyle, u64, u64)> {
         self.paths.iter().map(|(id, s)| (id, s.points.as_slice(), &s.style, s.stamp, s.shape))
+    }
+
+    //every path's z
+    pub(crate) fn path_zs(&self) -> impl Iterator<Item = (PathId, i32)> + '_ {
+        self.paths.iter().map(|(id, s)| (id, s.z))
     }
 
     fn bump(&mut self) -> u64 {
@@ -361,7 +413,8 @@ mod tests {
         set.set_pos(id, lat_lon_to_unit(0.0, 0.1));
         set.set_style(id, STYLE);
         set.set_rotation(id, Rotation::ScreenUp);
-        set.set_z(id, 0);
+        set.set_z(id, MARKER_Z);
+        set.set_path_z(PathId::default(), 3);
         set.set_tag(id, 9);
         set.set_pickable(id, false);
         assert_eq!(set.stamp(), stamp);

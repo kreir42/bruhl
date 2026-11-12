@@ -1,10 +1,10 @@
 use crate::{
     map::{AreaId, EdgeId, Map},
     render::{
-        Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, View, Viewport,
+        Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
         renderer::DEFAULT_EPSILON,
     },
-    sphere::primitives::{lat_lon_to_unit, local_east, nearest_point_on_arc, spherical_distance, unit_to_lat_lon},
+    sphere::primitives::{exp_map, lat_lon_to_unit, local_east, nearest_point_on_arc, spherical_distance, unit_to_lat_lon},
 };
 use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, Vec2};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -12,6 +12,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 const CANDIDATE_SLACK: f64 = 2.0; //widens the angular search radius around the cursor past pixel_radius_to_rad's, whose four axis samples undershoot a foreshortened circle tilted off the axes; candidates are then measured on screen
 const TANGENT_STEP_RAD: f64 = 1e-6; //the step along an arc whose projection gives the arc's screen direction at a point
 const SURFACE_STEP_RAD: f64 = 1e-3; //mirrors TANGENT_STEP in sprite_screen.wgsl, so a surface-sized marker is hit at the radius it draws at
+const DECAL_BOX_SAMPLES: usize = 8; //points round a decal's rim its box on screen is taken over
 
 //what a pick looks for, and how close the cursor has to be. the default picks everything
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,7 +55,8 @@ pub struct Hit {
     pub point: Option<DVec3>, //the surface point under the cursor; None only for a marker hit where its disc overhangs the globe's limb or the map's top or bottom edge
 }
 
-//what lies under the cursor in this viewport, in priority order: the topmost marker whose disc (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (a later set over an earlier one, then z, then order of addition); else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
+//what lies under the cursor in this viewport, in priority order: the topmost marker whose disc (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pick(
     cursor: Vec2,
     rect: Rect,
@@ -62,13 +64,14 @@ pub(crate) fn pick(
     map: &Map,
     mode: &MapMode,
     markers: &[&Markers],
+    hidden: impl Fn(usize, MarkerId) -> bool,
     options: PickOptions,
 ) -> Option<Hit> {
     let screen = Screen::new(cursor, rect, viewport)?;
     let point = cursor_to_surface(cursor, rect, viewport).map(|hit| hit.point);
     let hit = |target| Some(Hit { target, point });
     if options.markers
-        && let Some(target) = pick_marker(&screen, point, markers, options.marker_margin_px as f64)
+        && let Some(target) = pick_marker(&screen, point, markers, &hidden, options.marker_margin_px as f64)
     {
         return hit(target);
     }
@@ -96,12 +99,18 @@ pub(crate) fn pick(
 }
 
 //point is the surface point under the cursor, which a decal is hit by
-fn pick_marker(screen: &Screen, point: Option<DVec3>, markers: &[&Markers], margin: f64) -> Option<HitTarget> {
-    let mut best: Option<((usize, i32, u64), HitTarget)> = None;
+fn pick_marker(
+    screen: &Screen,
+    point: Option<DVec3>,
+    markers: &[&Markers],
+    hidden: &impl Fn(usize, MarkerId) -> bool,
+    margin: f64,
+) -> Option<HitTarget> {
+    let mut best: Option<((i32, usize, u64), HitTarget)> = None;
     for (set, markers) in markers.iter().enumerate() {
         for (id, marker, (z, seq), _) in markers.marker_slots() {
-            let key = (set, z, seq);
-            if !marker.pickable || marker.style.color[3] <= 0.0 || best.is_some_and(|(b, _)| key < b) {
+            let key = (z, set, seq);
+            if !marker.pickable || marker.style.color[3] <= 0.0 || best.is_some_and(|(b, _)| key < b) || hidden(set, id) {
                 continue;
             }
             let hit = match marker.style.size {
@@ -358,6 +367,49 @@ impl Screen {
             }
             MarkerSize::Decal { .. } => 0.0,
         }
+    }
+
+    //the box on screen (left, top, right, bottom; logical pixels, y down) a marker draws in, as sprites.wgsl draws it, given its icon's atlas rect (a zero width for a disc): a flat one's disc, or its icon at the icon's aspect where it stands upright (the circle's square where it turns), round its projection; a decal's disc on the surface, sampled at its centre and round its rim and projected, only the samples on the drawn map counting. None where it draws nothing: transparent, of no size, behind the globe or off the map, or a decal under its least size
+    pub(crate) fn marker_box(&self, marker: &Marker, icon: [u16; 4]) -> Option<[f64; 4]> {
+        if marker.style.color[3] <= 0.0 {
+            return None;
+        }
+        if let MarkerSize::Decal { radius_rad, min_px } = marker.style.size {
+            if radius_rad <= 0.0 || radius_rad * self.local_px_per_rad(marker.pos) < min_px as f64 {
+                return None;
+            }
+            let east = local_east(marker.pos);
+            let start = self.surface_near(marker.pos, None);
+            let (mut lo, mut hi) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+            for k in 0..=DECAL_BOX_SAMPLES {
+                let p = if k == DECAL_BOX_SAMPLES {
+                    marker.pos
+                } else {
+                    exp_map(
+                        marker.pos,
+                        east,
+                        DVec2::from_angle(TAU * k as f64 / DECAL_BOX_SAMPLES as f64) * radius_rad,
+                    )
+                };
+                if self.project_on_map(p).is_none() {
+                    continue;
+                }
+                let q = self.surface_to_screen(self.surface_near(p, Some(start)));
+                (lo, hi) = (lo.min(q), hi.max(q));
+            }
+            return (lo.x <= hi.x).then_some([lo.x, lo.y, hi.x, hi.y]);
+        }
+        let radius = self.marker_radius(marker);
+        let c = self.project(marker.pos).filter(|_| radius > 0.0)?;
+        let upright = matches!(marker.rotation, Rotation::ScreenUp);
+        let extent = if icon[2] > 0 && upright {
+            let size = DVec2::new(icon[2] as f64, icon[3] as f64);
+            size / size.max_element()
+        } else {
+            DVec2::ONE
+        };
+        let half = extent * radius;
+        Some([c.x - half.x, c.y - half.y, c.x + half.x, c.y + half.y])
     }
 
     //whether a decal of radius_rad at pos, drawn (sprites.wgsl hides it below min_px at the larger local scale there), covers the surface point p under the cursor: p within its radius on the surface, grown by margin pixels at that scale. the test runs on the sphere, the cursor inverted onto it rather than the decal projected, so it is exact however the projection stretches or cuts the decal
@@ -629,7 +681,7 @@ pub fn pixel_radius_to_rad(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Area, Edge, MapBuilder, Marker, MarkerStyle, Vertex, VertexId};
+    use crate::{Area, Edge, MARKER_Z, MapBuilder, Marker, MarkerStyle, Vertex, VertexId};
     use std::f64::consts::PI;
 
     fn rect_100() -> Rect {
@@ -828,7 +880,7 @@ mod tests {
     }
 
     fn pick_at(cursor: Vec2, viewport: &Viewport, map: &Map, mode: &MapMode, markers: &[&Markers]) -> Option<HitTarget> {
-        pick(cursor, rect_400(), viewport, map, mode, markers, PickOptions::default()).map(|hit| hit.target)
+        pick(cursor, rect_400(), viewport, map, mode, markers, |_, _| false, PickOptions::default()).map(|hit| hit.target)
     }
 
     fn flat(center_lat: f64, center_lon: f64, height: f64, proj: Projection) -> Viewport {
@@ -879,11 +931,11 @@ mod tests {
         assert_eq!(hit, Some(HitTarget::Marker { set: 0, id }));
         let miss = pick_at(at + Vec2::new(reach + 0.5, 0.0), &view, &map, &mode, &[&set]);
         assert_eq!(miss, Some(HitTarget::Area(AreaId(0))), "past the disc the pick falls through to the area");
-        let full = pick(at, rect_400(), &view, &map, &mode, &[&set], PickOptions::default()).unwrap();
+        let full = pick(at, rect_400(), &view, &map, &mode, &[&set], |_, _| false, PickOptions::default()).unwrap();
         assert!(spherical_distance(full.point.unwrap(), pos) < 1e-6, "the hit carries the surface point");
     }
 
-    //overlapping markers resolve by the draw order: a later set over an earlier one, then z, then the order of addition; skipped markers let the pick fall through
+    //overlapping markers resolve by the draw order: a higher z, then a later set over an earlier one, then the order of addition; skipped markers let the pick fall through
     #[test]
     fn the_topmost_drawn_marker_wins() {
         let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
@@ -891,22 +943,29 @@ mod tests {
         let at = screen_of(pos, &view);
         let mut lower = Markers::new();
         let raised = lower.add(Marker {
-            z: 1,
+            z: MARKER_Z + 1,
             ..Marker::new(pos, style(6.0))
         });
         let first = lower.add(Marker::new(pos, style(6.0)));
         let later = lower.add(Marker::new(pos, style(6.0)));
         let mut upper = Markers::new();
         let sunk = upper.add(Marker {
-            z: -5,
+            z: MARKER_Z - 5,
             ..Marker::new(pos, style(6.0))
         });
         assert_eq!(pick_at(at, &view, &map, &mode, &[&lower]), Some(HitTarget::Marker { set: 0, id: raised }));
         assert_eq!(
             pick_at(at, &view, &map, &mode, &[&lower, &upper]),
-            Some(HitTarget::Marker { set: 1, id: sunk })
+            Some(HitTarget::Marker { set: 0, id: raised }),
+            "a higher z wins whatever its set"
         );
-        lower.set_z(raised, 0);
+        upper.set_z(sunk, MARKER_Z + 1);
+        assert_eq!(
+            pick_at(at, &view, &map, &mode, &[&lower, &upper]),
+            Some(HitTarget::Marker { set: 1, id: sunk }),
+            "the later set wins a tie"
+        );
+        lower.set_z(raised, MARKER_Z);
         assert_eq!(pick_at(at, &view, &map, &mode, &[&lower]), Some(HitTarget::Marker { set: 0, id: later }));
         upper.set_pickable(sunk, false);
         lower.set_pickable(later, false);
@@ -1079,7 +1138,7 @@ mod tests {
             edges: false,
             ..PickOptions::default()
         };
-        let hit = pick(north(1.0), rect_400(), &view, &map, &mode, &[], areas_only).map(|hit| hit.target);
+        let hit = pick(north(1.0), rect_400(), &view, &map, &mode, &[], |_, _| false, areas_only).map(|hit| hit.target);
         assert_eq!(hit, Some(HitTarget::Area(AreaId(0))));
         for class in crate::BorderClass::ALL {
             mode.set_border_style(class, None);

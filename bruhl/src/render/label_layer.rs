@@ -5,10 +5,12 @@ use crate::{
         buffer::{GrowableBuffer, join_runs},
         fonts::{GlyphAtlas, SDF_EM, SDF_SPREAD, TextLayout},
         label_trace::{
-            CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, ViewRoom, fit_profile, may_show, place_name, place_on_sphere, segment_at,
+            Alternates, CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, ViewRoom, WINDOWS, fit_profile, may_show, place_name,
+            place_on_sphere, segment_at, windowed,
         },
-        labels::{AreaLabel, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, SurfaceFit, TextSize, nearest_on_path},
-        marker_layer::Upload,
+        labels::{AreaLabel, Collision, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, SurfaceFit, TextSize, nearest_on_path},
+        marker_layer::{SpriteOrder, Upload},
+        markers::{MarkerId, MarkerRef, Markers},
         renderer::MapMode,
         text::{GlyphInstance, HIDDEN, SIZE_FIT, TURNED, WARPED},
     },
@@ -57,8 +59,11 @@ struct Slot {
     box_em: Vec2, //the text box, em
     gaps: u32,    //between the text's chars, which a curved label's letter spacing widens
     visible: bool,
+    candidate: u8, //which of its places (see candidates) the view last showed it at
+    blocked: bool, //whether its own place would have shown there but for a label placed before it
     kind: Kind,
     warped: bool,
+    z: i32,
 }
 
 //a path label's path cut into pieces of at most PATH_STEP_RAD, the arc length to each of their points, and the point nearest its anchor among them
@@ -68,7 +73,7 @@ struct PathPoints {
     anchor: usize,
 }
 
-//a Labels set's glyphs for one view, every label's in order of addition, patched in place from what changed and from the view's placement each frame: the CPU side of one view's glyph buffer for one set
+//a Labels set's glyphs for one view, the warped labels' first, each run by z and then in order of addition, patched in place from what changed and from the view's placement each frame: the CPU side of one view's glyph buffer for one set
 #[derive(Default)]
 pub(crate) struct LabelGlyphs {
     seen: Option<u64>,         //the set's stamp at the last sync
@@ -79,9 +84,17 @@ pub(crate) struct LabelGlyphs {
     middles: Vec<f32>, //per instance, the glyph's middle along its text, em from the text box's centre
     chars: Vec<u32>,   //per instance, the index of the glyph's char in the text
     paths: SecondaryMap<LabelId, PathPoints>,
-    warped_len: u32,   //the warped labels' slots come first, in this many instances, so they draw in one call apart from the flat ones
-    whole: bool,       //the next upload sends every instance
+    runs: Vec<Run>, //the instances of each (warped, z) in turn, which draw in a call of their own, so the view can interleave every layer's by z
+    whole: bool,    //the next upload sends every instance
     dirty: Vec<usize>, //slots whose glyphs the next upload rewrites
+}
+
+//one run of a layer's instances: the warped or flat labels of one z
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Run {
+    pub(crate) warped: bool,
+    pub(crate) z: i32,
+    pub(crate) range: Range<u32>,
 }
 
 //one view's GPU realisation of one Labels set: its glyphs and the buffer they upload to once per frame
@@ -125,13 +138,9 @@ impl LabelLayer {
         }
     }
 
-    //the warped glyphs' instances, then the flat ones'
-    pub(crate) fn warped(&self) -> Range<u32> {
-        0..self.glyphs.warped_len
-    }
-
-    pub(crate) fn flat(&self) -> Range<u32> {
-        self.glyphs.warped_len..self.glyphs.instances.len() as u32
+    //the warped or the flat glyphs' runs, by z
+    pub(crate) fn runs(&self, warped: bool) -> impl Iterator<Item = &Run> {
+        self.glyphs.runs.iter().filter(move |r| r.warped == warped)
     }
 }
 
@@ -162,12 +171,12 @@ impl LabelGlyphs {
         self.seen = Some(labels.stamp());
     }
 
-    //rewrite the labels stamped since seen in place; false when a new text has more glyphs than its slot holds, or a label turns warped or flat, which moves it between the slots' two runs
+    //rewrite the labels stamped since seen in place; false when a new text has more glyphs than its slot holds, or a label turns warped or flat or takes a new z, which moves it to another run
     fn patch(&mut self, labels: &Labels, glyphs: &mut GlyphAtlas, seen: u64) -> bool {
         for s in labels.slots().filter(|s| s.stamp > seen) {
             let i = self.index[s.id] as usize;
             let slot = &mut self.slots[i];
-            if slot.warped != s.label.style.is_warped() {
+            if slot.warped != s.label.style.is_warped() || slot.z != s.label.z {
                 return false;
             }
             let range = slot.start as usize..(slot.start + slot.capacity) as usize;
@@ -203,12 +212,12 @@ impl LabelGlyphs {
         true
     }
 
-    //lay every label out again, the warped ones first, each run in order of addition, each slot as long as its text; a label keeps whether the view placed it
+    //lay every label out again, the warped ones first, each run by z and then in order of addition, each slot as long as its text; a label keeps whether the view placed it, where, and whether it was blocked
     fn rebuild(&mut self, labels: &Labels, glyphs: &mut GlyphAtlas) {
-        let mut shown: HashSet<LabelId> = self.slots.iter().filter(|s| s.visible).map(|s| s.id).collect();
+        let mut placed: HashMap<LabelId, (bool, u8, bool)> = self.slots.iter().map(|s| (s.id, (s.visible, s.candidate, s.blocked))).collect();
         let mut order: Vec<_> = labels.slots().collect();
-        order.sort_unstable_by_key(|s| (!s.label.style.is_warped(), s.seq));
-        self.warped_len = 0;
+        order.sort_unstable_by_key(|s| (!s.label.style.is_warped(), s.label.z, s.seq));
+        self.runs.clear();
         self.slots.clear();
         self.index.clear();
         self.instances.clear();
@@ -216,12 +225,17 @@ impl LabelGlyphs {
         self.chars.clear();
         self.paths.clear();
         for s in order {
-            let visible = shown.remove(&s.id);
+            let (visible, candidate, blocked) = placed.remove(&s.id).unwrap_or_default();
             let laid = lay_out(&s, glyphs, visible);
             let start = self.instances.len() as u32;
             let len = laid.glyphs.len() as u32;
-            if laid.warped {
-                self.warped_len += len;
+            match self.runs.last_mut() {
+                Some(run) if run.warped == laid.warped && run.z == s.label.z => run.range.end += len,
+                _ => self.runs.push(Run {
+                    warped: laid.warped,
+                    z: s.label.z,
+                    range: start..start + len,
+                }),
             }
             for (inst, middle, c) in laid.glyphs {
                 self.instances.push(inst);
@@ -237,8 +251,11 @@ impl LabelGlyphs {
                 box_em: laid.box_em,
                 gaps: laid.gaps,
                 visible,
+                candidate,
+                blocked,
                 kind: laid.kind,
                 warped: laid.warped,
+                z: s.label.z,
             });
             self.sync_path(&s);
         }
@@ -281,6 +298,11 @@ impl LabelGlyphs {
         self.slots[self.index[id] as usize].visible
     }
 
+    //whether the last placement found the label's own place covered by a label placed before it
+    pub(crate) fn blocked(&self, id: LabelId) -> bool {
+        self.index.get(id).is_some_and(|&i| self.slots[i as usize].blocked)
+    }
+
     fn set_visible(&mut self, i: usize, visible: bool) {
         let slot = &mut self.slots[i];
         if slot.visible == visible {
@@ -310,6 +332,22 @@ impl LabelGlyphs {
         if moved {
             self.dirty.push(i);
         }
+    }
+
+    //move a fitted point label's glyphs to the place the placement showed it at: its anchor (turning warped text to the east there) and its em fitted to the clearance there; rewrites them only if it moved
+    fn set_point_glyphs(&mut self, i: usize, anchor: DVec3, clearance: f64) {
+        let slot = self.slots[i];
+        let size = fit_em_rad(clearance, slot.box_em) as f32;
+        let at: [f32; 3] = anchor.as_vec3().into();
+        let range = slot.start as usize..(slot.start + slot.len) as usize;
+        if self.instances[range.clone()].iter().all(|inst| inst.anchor == at && inst.size == size) {
+            return;
+        }
+        let tangent = if slot.warped { local_east(anchor).as_vec3().into() } else { [0.0; 3] };
+        for inst in &mut self.instances[range] {
+            (inst.anchor, inst.size, inst.tangent) = (at, size, tangent);
+        }
+        self.dirty.push(i);
     }
 
     //what this frame's changes ask of the buffer: everything after a rebuild or when most of the set changed, else the rewritten labels' glyphs in merged runs
@@ -386,8 +424,30 @@ fn fitting(sizing: &Sizing) -> Option<(f64, f32, f32, bool)> {
             min_px,
             max_px,
             hide_above,
+            ..
         } => Some((clearance, min_px, max_px, hide_above)),
         Sizing::Px | Sizing::Curve { .. } => None,
+    }
+}
+
+//where a point label shows at one of its places (see candidates): its anchor and, for a fitted one, the clearance there with its size bounds
+fn point_at(label: &Label, sizing: &Sizing, candidate: usize) -> (DVec3, Option<(f64, f32, f32, bool)>) {
+    match (fitting(sizing), sizing) {
+        (Some((clearance, min_px, max_px, hide_above)), Sizing::Fit { alternates, .. }) => {
+            let (anchor, clearance) = candidate.checked_sub(1).map_or((label.anchor, clearance), |k| alternates[k]);
+            (anchor, Some((clearance, min_px, max_px, hide_above)))
+        }
+        _ => (label.anchor, None),
+    }
+}
+
+//how many places a label can show at, tried in turn by the placement: a fitted point label's own and then its alternates; a flat curved label's line, then its text fitted to each later one of the line's WINDOWS; a warped curved one's stretch, then its alternates (SurfaceFit); any other label its one
+fn candidates(s: &SlotView, slot: &Slot) -> usize {
+    match (slot.kind, s.sizing) {
+        (Kind::Point, Sizing::Fit { alternates, .. }) => 1 + alternates.len(),
+        (Kind::Curved, Sizing::Curve { surface: Some(fit), .. }) => 1 + fit.alternates.len(),
+        (Kind::Curved, Sizing::Curve { surface: None, .. }) => WINDOWS.len(),
+        _ => 1,
     }
 }
 
@@ -450,10 +510,23 @@ struct LineGlyph {
     size: f32,
 }
 
-//where a label would draw in this view, or None where it is hidden: behind the globe or off the map, transparent, fitted outside its size bounds, wholly off screen, or along a path too short on screen for it. a point label is one box, a curved or path label one per glyph; warped text one per glyph, each boxed as projected (warped_point, warped_curved, warped_path). max_fit_px_per_rad is the screen's, which hides a fitted label too small at any scale on it before it is projected
-fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &LabelGlyphs, slot: &Slot, size: DVec2) -> Option<Footprint> {
+//where a label would draw in this view at one of its places (see candidates), or None where it is hidden there: behind the globe or off the map, transparent, fitted outside its size bounds (REVEAL_SIZE times its least for a place it is not shown at now), wholly off screen, or along a path too short on screen for it. a point label is one box, a curved or path label one per glyph; warped text one per glyph, each boxed as projected (warped_point, warped_curved, warped_path). max_fit_px_per_rad is the screen's, which hides a fitted label too small at any scale on it before it is projected
+#[allow(clippy::too_many_arguments)]
+fn footprint(
+    screen: &Screen,
+    max_fit_px_per_rad: f64,
+    s: &SlotView,
+    glyphs: &LabelGlyphs,
+    slot: &Slot,
+    size: DVec2,
+    candidate: usize,
+) -> Option<Footprint> {
     let style = &s.label.style;
-    let reveal = if slot.visible { 1.0 } else { REVEAL_SIZE };
+    let reveal = if slot.visible && slot.candidate as usize == candidate {
+        1.0
+    } else {
+        REVEAL_SIZE
+    };
     if style.color[3] <= 0.0 && style.halo.is_none_or(|h| h.color[3] <= 0.0) {
         return None;
     }
@@ -468,7 +541,7 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
     if slot.warped {
         let reveal_px = |min_px: f32| min_px * reveal;
         return match slot.kind {
-            Kind::Point => warped_point(screen, s.label, s.sizing, &text, reveal_px),
+            Kind::Point => warped_point(screen, s.label, point_at(s.label, s.sizing, candidate), &text, reveal_px),
             Kind::Curved => match s.sizing {
                 Sizing::Curve {
                     line,
@@ -476,7 +549,17 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
                     min_px,
                     max_px,
                     hide_above,
-                } => warped_curved(screen, line, surface, (reveal_px(*min_px), *max_px, *hide_above), s.label, &text),
+                } => {
+                    let stretch = candidate.checked_sub(1).map_or(surface.stretch, |k| surface.alternates[k]);
+                    warped_curved(
+                        screen,
+                        line,
+                        (&surface.lengths, stretch),
+                        (reveal_px(*min_px), *max_px, *hide_above),
+                        s.label,
+                        &text,
+                    )
+                }
                 _ => None,
             },
             Kind::Path => {
@@ -487,7 +570,16 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
         .and_then(|f| f.shown(size));
     }
     match slot.kind {
-        Kind::Point => label_rect(screen, max_fit_px_per_rad, s.label, s.sizing, slot.box_em, size, reveal).map(|r| Footprint {
+        Kind::Point => label_rect(
+            screen,
+            max_fit_px_per_rad,
+            s.label,
+            point_at(s.label, s.sizing, candidate),
+            slot.box_em,
+            size,
+            reveal,
+        )
+        .map(|r| Footprint {
             boxes: vec![r],
             glyphs: Vec::new(),
         }),
@@ -498,7 +590,15 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
                 max_px,
                 hide_above,
                 ..
-            } => curved_boxes(screen, line, (*min_px * reveal, *max_px, *hide_above), s.label, &text, size),
+            } => curved_boxes(
+                screen,
+                line,
+                WINDOWS[candidate],
+                (*min_px * reveal, *max_px, *hide_above),
+                s.label,
+                &text,
+                size,
+            ),
             _ => None,
         },
         Kind::Path => {
@@ -508,16 +608,24 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
     }
 }
 
-//a point label's rect, as footprint, a fitted one hidden below reveal times its least size
-fn label_rect(screen: &Screen, max_fit_px_per_rad: f64, label: &Label, sizing: &Sizing, box_em: Vec2, size: DVec2, reveal: f32) -> Option<[f64; 4]> {
+//a point label's rect at this anchor (with, fitted, its clearance and size bounds there; see point_at), as footprint, a fitted one hidden below reveal times its least size
+fn label_rect(
+    screen: &Screen,
+    max_fit_px_per_rad: f64,
+    label: &Label,
+    (anchor, fit): (DVec3, Option<(f64, f32, f32, bool)>),
+    box_em: Vec2,
+    size: DVec2,
+    reveal: f32,
+) -> Option<[f64; 4]> {
     let style = &label.style;
-    let fit = fitting(sizing).map(|(clearance, min_px, max_px, hide_above)| (clearance, (min_px * reveal).min(max_px), max_px, hide_above));
+    let fit = fit.map(|(clearance, min_px, max_px, hide_above)| (clearance, (min_px * reveal).min(max_px), max_px, hide_above));
     if let Some((clearance, min_px, ..)) = fit
         && fit_em_rad(clearance, box_em) * max_fit_px_per_rad < min_px as f64
     {
         return None;
     }
-    let c = screen.project_on_map(label.anchor)? + DVec2::from(label.offset.map(|v| v as f64));
+    let c = screen.project_on_map(anchor)? + DVec2::from(label.offset.map(|v| v as f64));
     //a label whose largest rect is off screen is hidden at any size, which spares finding its fitted size
     let max_px = fit.map_or(px_size(style), |f| f.2);
     if !on_screen(c, box_em.as_dvec2() * max_px as f64 * 0.5 + halo_px(style, max_px as f64), size) {
@@ -525,7 +633,7 @@ fn label_rect(screen: &Screen, max_fit_px_per_rad: f64, label: &Label, sizing: &
     }
     let em = match fit {
         None => px_size(style) as f64,
-        Some((clearance, min_px, max_px, hide_above)) => fitted_em(screen, label.anchor, fit_em_rad(clearance, box_em), min_px, max_px, hide_above)?,
+        Some((clearance, min_px, max_px, hide_above)) => fitted_em(screen, anchor, fit_em_rad(clearance, box_em), min_px, max_px, hide_above)?,
     };
     if em <= 0.0 {
         return None;
@@ -600,10 +708,11 @@ impl LineText<'_> {
     }
 }
 
-//a curved label's glyph boxes and places this frame, laid along its line as drawn on screen, every glyph at one size: the room at each of the line's samples is its clearance across the line on screen (the clearance times the screen's scale across it there), held to the distance to the view's edge, and nothing behind the globe or off the map. the text is fitted to that room by fit_profile, in logical pixels up to max_px (or, with hide_above, any size, hidden past max_px), hidden below min_px; it reads left to right, so it runs backwards along a line heading left there, and is laid as a path label's is, hidden where a glyph would turn more than MAX_GLYPH_TURN
+//a curved label's glyph boxes and places this frame, laid along its line as drawn on screen, every glyph at one size: the room at each of the line's samples is its clearance across the line on screen (the clearance times the screen's scale across it there), held to the distance to the view's edge, nothing behind the globe or off the map, and none outside this one of its WINDOWS. the text is fitted to that room by fit_profile, in logical pixels up to max_px (or, with hide_above, any size, hidden past max_px), hidden below min_px; it reads left to right, so it runs backwards along a line heading left there, and is laid as a path label's is, hidden where a glyph would turn more than MAX_GLYPH_TURN
 fn curved_boxes(
     screen: &Screen,
     line: &LabelLine,
+    window: (f64, f64),
     (min_px, max_px, hide_above): (f32, f32, bool),
     label: &Label,
     text: &LineText,
@@ -632,6 +741,7 @@ fn curved_boxes(
             (line.clearance[i] * screen.step_px(p, line.across[i])).min(edge)
         })
         .collect();
+    let room = if window == WINDOWS[0] { room } else { windowed(&room, window) };
     let max_em = if hide_above { f64::INFINITY } else { max_px as f64 };
     let mut stretch = fit_profile(&at, &room, text.box_em.as_dvec2(), text.gaps as usize, max_em)?;
     if stretch.em < min_px as f64 || stretch.em > max_px as f64 {
@@ -962,9 +1072,15 @@ fn warped_glyph_box(
     (lo.x <= hi.x).then_some([lo.x, lo.y, hi.x, hi.y])
 }
 
-//a warped point label's glyph boxes this frame, each glyph boxed as drawn, none past a cap round the anchor holding the text that cannot show (label_trace::may_show), nor below its least size or (a warped name with hide_above_max) past its largest, its em measured at the larger local scale at its anchor. a name fitted to its area (Sizing::Fit) takes the em that makes its box's diagonal span its clearance circle, as a flat one does, but on the surface
-fn warped_point(screen: &Screen, label: &Label, sizing: &Sizing, text: &LineText, reveal_px: impl Fn(f32) -> f32) -> Option<Footprint> {
-    let (em_rad, min_px, max_px) = match (label.style.size, fitting(sizing)) {
+//a warped point label's glyph boxes this frame at this anchor (with, fitted, its clearance and size bounds there; see point_at), each glyph boxed as drawn, none past a cap round the anchor holding the text that cannot show (label_trace::may_show), nor below its least size or (a warped name with hide_above_max) past its largest, its em measured at the larger local scale at its anchor. a name fitted to its area (Sizing::Fit) takes the em that makes its box's diagonal span its clearance circle, as a flat one does, but on the surface
+fn warped_point(
+    screen: &Screen,
+    label: &Label,
+    (anchor, fit): (DVec3, Option<(f64, f32, f32, bool)>),
+    text: &LineText,
+    reveal_px: impl Fn(f32) -> f32,
+) -> Option<Footprint> {
+    let (em_rad, min_px, max_px) = match (label.style.size, fit) {
         (_, Some((clearance, min_px, max_px, hide_above))) => (fit_em_rad(clearance, text.box_em), min_px, hide_above.then_some(max_px)),
         (TextSize::Warped { em_rad, min_px }, None) => (em_rad, min_px, None),
         (TextSize::Px(_), None) => return None,
@@ -972,18 +1088,18 @@ fn warped_point(screen: &Screen, label: &Label, sizing: &Sizing, text: &LineText
     let halo = warped_halo(&label.style);
     let offset = DVec2::new(label.offset[0] as f64, -label.offset[1] as f64);
     let reach = ((text.box_em.as_dvec2() * 0.5 + halo).length() + offset.length()) * em_rad;
-    if em_rad <= 0.0 || !may_show(screen, (label.anchor, reach), 0.0) {
+    if em_rad <= 0.0 || !may_show(screen, (anchor, reach), 0.0) {
         return None;
     }
-    let em_px = em_rad * screen.local_px_per_rad(label.anchor);
+    let em_px = em_rad * screen.local_px_per_rad(anchor);
     if em_px < reveal_px(min_px) as f64 || max_px.is_some_and(|m| em_px > m as f64) {
         return None;
     }
-    let tangent = local_east(label.anchor);
+    let tangent = local_east(anchor);
     let boxes = text
         .instances
         .iter()
-        .filter_map(|inst| warped_glyph_box(screen, label.anchor, tangent, inst, offset, text.box_em.y, em_rad, halo))
+        .filter_map(|inst| warped_glyph_box(screen, anchor, tangent, inst, offset, text.box_em.y, em_rad, halo))
         .collect();
     Some(Footprint { boxes, glyphs: Vec::new() })
 }
@@ -1055,11 +1171,11 @@ fn lay_warped(
     footprint
 }
 
-//a warped curved name's glyphs this frame, laid along its line on the surface at the em and letter spacing fitted to it once (SurfaceFit), hidden below min_px or, with hide_above, past max_px at the larger local scale at the line's middle, and where the cap round the line holding the text cannot show
+//a warped curved name's glyphs this frame, laid along its line on the surface (the arc length to each of its points given) by one of the stretches fitted to it once (SurfaceFit): its em and letter spacing, hidden below min_px or, with hide_above, past max_px at the larger local scale at the line's middle, and where the cap round the line holding the text cannot show
 fn warped_curved(
     screen: &Screen,
     line: &LabelLine,
-    &SurfaceFit { ref lengths, stretch }: &SurfaceFit,
+    (lengths, stretch): (&[f64; LINE_POINTS], Stretch),
     (min_px, max_px, hide_above): (f32, f32, bool),
     label: &Label,
     text: &LineText,
@@ -1122,12 +1238,29 @@ fn warped_path(screen: &Screen, path: &PathPoints, label: &Label, text: &LineTex
     ))
 }
 
-//a coarse grid over the view of the rects placed so far, so testing a label against them reads only the cells it covers
+//who placed a rect, for the exemption between a marker and the labels attached to it: the marker itself, or a label attached to that marker (None for one attached to none)
+#[derive(Clone, Copy, PartialEq)]
+enum Owner {
+    Marker(MarkerRef),
+    Label(Option<MarkerRef>),
+}
+
+impl Owner {
+    //whether a rect this owner placed and one other placed may overlap: a marker and a label attached to it
+    fn exempt(self, other: Owner) -> bool {
+        match (self, other) {
+            (Owner::Marker(m), Owner::Label(Some(a))) | (Owner::Label(Some(a)), Owner::Marker(m)) => m == a,
+            _ => false,
+        }
+    }
+}
+
+//a coarse grid over the view of the rects placed so far on one z, each with its owner, so testing an item against them reads only the cells it covers
 struct Grid {
     cols: usize,
     rows: usize,
     cells: Vec<Vec<usize>>,
-    rects: Vec<[f64; 4]>,
+    rects: Vec<([f64; 4], Owner)>,
 }
 
 impl Grid {
@@ -1148,30 +1281,31 @@ impl Grid {
         (col(r[0])..col(r[2]) + 1, row(r[1])..row(r[3]) + 1)
     }
 
-    fn overlaps(&self, r: [f64; 4]) -> bool {
+    //whether r overlaps a rect placed that its owner is not exempt from
+    fn overlaps(&self, r: [f64; 4], owner: Owner) -> bool {
         let (cols, rows) = self.span(r);
         rows.into_iter().any(|y| {
             self.cells[y * self.cols + cols.start..y * self.cols + cols.end]
                 .iter()
                 .flatten()
                 .any(|&k| {
-                    let o = &self.rects[k];
-                    r[0] < o[2] && o[0] < r[2] && r[1] < o[3] && o[1] < r[3]
+                    let (o, other) = &self.rects[k];
+                    !owner.exempt(*other) && r[0] < o[2] && o[0] < r[2] && r[1] < o[3] && o[1] < r[3]
                 })
         })
     }
 
-    //place every one of rects unless one, grown by margin, overlaps a rect already placed
-    fn try_place(&mut self, rects: &[[f64; 4]], margin: f64) -> bool {
-        if rects
+    //whether none of rects, grown by margin, overlaps a rect placed that its owner is not exempt from
+    fn fits(&self, rects: &[[f64; 4]], margin: f64, owner: Owner) -> bool {
+        !rects
             .iter()
-            .any(|&r| self.overlaps([r[0] - margin, r[1] - margin, r[2] + margin, r[3] + margin]))
-        {
-            return false;
-        }
+            .any(|&r| self.overlaps([r[0] - margin, r[1] - margin, r[2] + margin, r[3] + margin], owner))
+    }
+
+    fn insert(&mut self, rects: &[[f64; 4]], owner: Owner) {
         for &r in rects {
             let k = self.rects.len();
-            self.rects.push(r);
+            self.rects.push((r, owner));
             let (cols, rows) = self.span(r);
             for y in rows {
                 for c in &mut self.cells[y * self.cols + cols.start..y * self.cols + cols.end] {
@@ -1179,40 +1313,155 @@ impl Grid {
                 }
             }
         }
-        true
+    }
+
+    //place rects unless they overlap one placed before (see fits)
+    #[cfg(test)]
+    fn try_place(&mut self, rects: &[[f64; 4]], margin: f64, owner: Owner) -> bool {
+        let fits = self.fits(rects, margin, owner);
+        if fits {
+            self.insert(rects, owner);
+        }
+        fits
     }
 }
 
-//one view's label placement for a frame, over every layer it draws with the set each one realises, in the order they were handed in: the labels that can show (see footprint), placed greedily by priority, higher first, ties to the later layer and then to the earlier label added, each hidden if any of its boxes would overlap one placed before it. a path label shown moves its glyphs to their places on the path. size is the view's size in logical pixels
-pub(crate) fn place(layers: &mut [(&mut LabelGlyphs, &Labels)], screen: &Screen, size: DVec2) {
+//one item of a view's placement: the ith slot of a label layer, or the ith sprite of a marker layer (with its marker's id)
+#[derive(Clone, Copy)]
+enum Item {
+    Label(usize, usize),
+    Marker(usize, usize, MarkerId),
+}
+
+//the order the hiding items are placed in: higher priority first; ties to markers, then to the later set, then to the earlier added. a label attached to a hiding marker comes straight after it, by its own set and order
+type PlaceKey = (Reverse<i32>, u8, Reverse<usize>, u64, u8, Reverse<usize>, u64);
+
+//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realises, in the order they were handed in (see Collision): each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, and hidden while that marker, hiding, is. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
+pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(&mut SpriteOrder, &Markers)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
-    let mut candidates = Vec::new();
-    for (l, (layer, labels)) in layers.iter().enumerate() {
+    let mut contested: HashSet<i32> = HashSet::new();
+    let mut first: Vec<(i32, Item)> = Vec::new();
+    let mut order: Vec<(PlaceKey, i32, Item)> = Vec::new();
+    let mut hiding_markers: HashMap<MarkerRef, PlaceKey> = HashMap::new();
+    for (m, (sprites, set)) in markers.iter_mut().enumerate() {
+        for (id, marker, (z, seq), _) in set.marker_slots() {
+            let i = sprites.slot[id] as usize;
+            let item = Item::Marker(m, i, id);
+            match marker.collision {
+                Collision::Hide => {
+                    contested.insert(z);
+                    let key = (Reverse(marker.priority), 0, Reverse(m), seq, 0, Reverse(0), 0);
+                    hiding_markers.insert(MarkerRef { set: set.id(), id }, key);
+                    order.push((key, z, item));
+                }
+                Collision::Block => {
+                    sprites.set_hidden(i, false);
+                    first.push((z, item));
+                }
+                Collision::Ignore => sprites.set_hidden(i, false),
+            }
+        }
+    }
+    for (l, (layer, set)) in labels.iter().enumerate() {
         for (i, slot) in layer.slots.iter().enumerate() {
             if slot.len == 0 {
                 continue;
             }
-            let Some(s) = labels.slot(slot.id) else { continue };
-            if let Some(footprint) = footprint(screen, max_fit_px_per_rad, &s, layer, slot, size) {
-                let margin = if slot.visible { 0.0 } else { REVEAL_MARGIN_PX };
-                candidates.push(((Reverse(s.label.priority), Reverse(l), s.seq), l, i, footprint, margin));
+            let Some(s) = set.slot(slot.id) else { continue };
+            let (z, item) = (s.label.z, Item::Label(l, i));
+            match s.label.collision {
+                Collision::Hide => {
+                    contested.insert(z);
+                    let key = match s.label.attached.and_then(|a| hiding_markers.get(&a)) {
+                        Some(&(p, kind, set, seq, ..)) => (p, kind, set, seq, 1, Reverse(l), s.seq),
+                        None => (Reverse(s.label.priority), 1, Reverse(l), s.seq, 0, Reverse(0), 0),
+                    };
+                    order.push((key, z, item));
+                }
+                Collision::Block | Collision::Ignore => first.push((z, item)),
             }
         }
     }
-    candidates.sort_unstable_by_key(|c| c.0);
-    let mut shown: Vec<Vec<bool>> = layers.iter().map(|(layer, _)| vec![false; layer.slots.len()]).collect();
-    let mut grid = Grid::new(size);
-    for (_, l, i, footprint, margin) in candidates {
-        if grid.try_place(&footprint.boxes, margin) {
-            shown[l][i] = true;
-            if !footprint.glyphs.is_empty() {
-                layers[l].0.set_line_glyphs(i, &footprint.glyphs);
+    order.sort_unstable_by_key(|c| c.0);
+    let mut grids: HashMap<i32, Grid> = HashMap::new();
+    let mut hidden_markers: HashSet<MarkerRef> = HashSet::new();
+    let mut shown: Vec<Vec<Option<u8>>> = labels.iter().map(|(layer, _)| vec![None; layer.slots.len()]).collect();
+    let ordered = first
+        .into_iter()
+        .map(|(z, item)| (z, item, false))
+        .chain(order.into_iter().map(|(_, z, item)| (z, item, true)));
+    for (z, item, hides) in ordered {
+        let grid = if contested.contains(&z) {
+            Some(grids.entry(z).or_insert_with(|| Grid::new(size)))
+        } else {
+            None
+        };
+        match item {
+            Item::Marker(m, i, id) => {
+                let Some(grid) = grid else { continue };
+                let (sprites, set) = &mut markers[m];
+                let Some(marker) = set.get(id) else { continue };
+                let owner = Owner::Marker(MarkerRef { set: set.id(), id });
+                let Some(rect) = screen.marker_box(marker, sprites.instances[i].icon) else {
+                    sprites.set_hidden(i, false);
+                    continue;
+                };
+                let margin = if sprites.is_hidden(i) { REVEAL_MARGIN_PX } else { 0.0 };
+                let fits = !hides || grid.fits(&[rect], margin, owner);
+                if fits {
+                    grid.insert(&[rect], owner);
+                } else {
+                    hidden_markers.insert(MarkerRef { set: set.id(), id });
+                }
+                sprites.set_hidden(i, !fits);
+            }
+            Item::Label(l, i) => {
+                let (layer, set) = &labels[l];
+                let slot = layer.slots[i];
+                let Some(s) = set.slot(slot.id) else { continue };
+                let owner = Owner::Label(s.label.attached);
+                let collision = s.label.collision;
+                let mut blocked = false;
+                let placed = if s.label.attached.is_some_and(|a| hidden_markers.contains(&a)) {
+                    None
+                } else {
+                    (0..candidates(&s, &slot)).find_map(|k| {
+                        let footprint = footprint(screen, max_fit_px_per_rad, &s, layer, &slot, size, k)?;
+                        let margin = if slot.visible && slot.candidate as usize == k {
+                            0.0
+                        } else {
+                            REVEAL_MARGIN_PX
+                        };
+                        let fits = !hides || grid.as_ref().is_none_or(|g| g.fits(&footprint.boxes, margin, owner));
+                        blocked |= k == 0 && !fits;
+                        fits.then_some((k, footprint))
+                    })
+                };
+                labels[l].0.slots[i].blocked = blocked;
+                let Some((k, footprint)) = placed else { continue };
+                if let Some(grid) = grid
+                    && collision != Collision::Ignore
+                {
+                    grid.insert(&footprint.boxes, owner);
+                }
+                let point = (slot.kind == Kind::Point).then(|| point_at(s.label, s.sizing, k));
+                shown[l][i] = Some(k as u8);
+                let layer = &mut labels[l].0;
+                if !footprint.glyphs.is_empty() {
+                    layer.set_line_glyphs(i, &footprint.glyphs);
+                }
+                if let Some((anchor, Some((clearance, ..)))) = point {
+                    layer.set_point_glyphs(i, anchor, clearance);
+                }
             }
         }
     }
-    for ((layer, _), shown) in layers.iter_mut().zip(shown) {
-        for (i, visible) in shown.into_iter().enumerate() {
-            layer.set_visible(i, visible);
+    for ((layer, _), shown) in labels.iter_mut().zip(shown) {
+        for (i, candidate) in shown.into_iter().enumerate() {
+            layer.set_visible(i, candidate.is_some());
+            if let Some(k) = candidate {
+                layer.slots[i].candidate = k;
+            }
         }
     }
 }
@@ -1240,7 +1489,7 @@ impl Named {
     }
 }
 
-//one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary and a cap (centre, angular radius) holding them, its label in the store while it shows somewhere, the view generation it was last placed at, and its text box's diagonal (em) once measured
+//one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary and a cap (centre, angular radius) holding them, its label in the store while it shows somewhere, the view generation it was last placed at, whether its fallback places were found, and its text box's diagonal (em) once measured
 struct Name {
     label: AreaLabel,
     members: Vec<AreaId>,
@@ -1248,6 +1497,7 @@ struct Name {
     cap: (DVec3, f64),
     id: Option<LabelId>,
     placed: Option<u64>,
+    fallbacks: bool, //whether its fallback places were found since it was last placed anew
     box_diagonal: Option<f64>,
 }
 
@@ -1335,6 +1585,7 @@ impl ModeLabels {
                 if name.label != *label {
                     name.label = label.clone();
                     name.placed = None;
+                    name.fallbacks = false;
                     name.box_diagonal = None;
                 }
             }
@@ -1344,6 +1595,7 @@ impl ModeLabels {
                 name.members = members;
                 name.label = label.clone();
                 name.placed = None;
+                name.fallbacks = false;
                 name.box_diagonal = None;
             }
             None => {
@@ -1356,6 +1608,7 @@ impl ModeLabels {
                         members,
                         id: None,
                         placed: None,
+                        fallbacks: false,
                         box_diagonal: None,
                     },
                 );
@@ -1374,14 +1627,23 @@ impl ModeLabels {
         self.generation += 1;
     }
 
-    //place the names not placed since the view last moved (see label_trace::place_name): those never placed first, then by priority, then the longest unplaced, until deadline passes (at least one per call; None places them all). a name with no room on screen leaves the store, as does a straight name whose room is too small for its text box at its least size (fit_em_rad), which the view would hide anyway (one already placed only well below that, KEEP_BELOW); the box is measured in the atlas once per text. a warped name is fitted to its whole shape on the surface (label_trace::place_on_sphere), the same in every view, so it is placed once, when it is new or its text, style or areas change, and never again for a move of the view
-    pub(crate) fn place_names(&mut self, map: &Map, atlas: &mut GlyphAtlas, screen: &Screen, size: DVec2, deadline: Option<Instant>) {
+    //place the names not placed since the view last moved (see label_trace::place_name), and those whose own place the view's last placement found blocked (see place) that have no fallback places yet, searched afresh with them: those never placed first, then by priority, then the longest unplaced, until deadline passes (at least one per call; None places them all). a name searched afresh finds its fallback places only while blocked, keeping the ones it had otherwise, so a name that shows where it is spends nothing on them. a name with no room on screen leaves the store, as does a straight name whose room is too small for its text box at its least size (fit_em_rad), which the view would hide anyway (one already placed only well below that, KEEP_BELOW); the box is measured in the atlas once per text. a warped name is fitted to its whole shape on the surface (label_trace::place_on_sphere), the same in every view, so it is placed once, when it is new or its text, style or areas change, and never again for a move of the view
+    pub(crate) fn place_names(
+        &mut self,
+        map: &Map,
+        atlas: &mut GlyphAtlas,
+        screen: &Screen,
+        size: DVec2,
+        deadline: Option<Instant>,
+        blocked: impl Fn(LabelId) -> bool,
+    ) {
         let generation = self.generation;
         let view = ViewRoom::new(screen, size);
+        let wants_fallbacks = |n: &Name| !n.label.style.warped && !n.fallbacks && n.id.is_some_and(&blocked);
         let mut due: Vec<(bool, Reverse<i32>, u64, Named)> = self
             .names
             .iter()
-            .filter(|(_, n)| n.placed != Some(generation) && !(n.label.style.warped && n.placed.is_some()))
+            .filter(|(_, n)| (n.placed != Some(generation) && !(n.label.style.warped && n.placed.is_some())) || wants_fallbacks(n))
             .map(|(&k, n)| (n.placed.is_some(), Reverse(n.label.style.priority), n.placed.unwrap_or(0), k))
             .collect();
         due.sort_unstable();
@@ -1390,6 +1652,12 @@ impl ModeLabels {
                 break;
             }
             let Some(name) = self.names.get_mut(&key) else { continue };
+            let had: Arc<[(DVec3, f64)]> = match name.id.and_then(|id| self.store.slot(id)).map(|s| s.sizing) {
+                Some(Sizing::Fit { alternates, .. }) if name.fallbacks => alternates.clone(),
+                _ => Arc::new([]),
+            };
+            let fallbacks = name.id.is_some_and(&blocked).then_some(&*had);
+            let search = (generation + key.turn()).is_multiple_of(SEARCH_EVERY) || wants_fallbacks(name);
             let members = &name.members;
             let style = &name.label.style;
             if style.warped {
@@ -1400,17 +1668,19 @@ impl ModeLabels {
                 let placement =
                     anchor.map(|a| place_on_sphere((a.pos, a.clearance), &name.boundary, |p| map.region_contains(members, p), style.curved));
                 //a curved name's text is fitted to its line here, once, as the line is; one whose line has no room for it leaves the store
-                let placement = placement.and_then(|placement| match &placement {
+                let placement = placement.and_then(|(placement, alternates)| match &placement {
                     Placement::Line(line) => {
                         let layout = atlas.lay_out(style.font, &name.label.text);
                         let fit = surface_fit(line, layout.size, layout.char_count.saturating_sub(1))?;
-                        Some((placement, Some(Box::new(fit))))
+                        Some((placement, Some(Box::new(fit)), alternates))
                     }
-                    Placement::Point { .. } => Some((placement, None)),
+                    Placement::Point { .. } => Some((placement, None, alternates)),
                 });
                 name.placed = Some(generation);
                 match placement {
-                    Some((placement, surface)) => name.id = Some(upsert(&mut self.store, name.id, &name.label, placement, surface)),
+                    Some((placement, surface, alternates)) => {
+                        name.id = Some(upsert(&mut self.store, name.id, &name.label, placement, surface, Some(alternates)))
+                    }
                     None => {
                         if let Some(id) = name.id.take() {
                             self.store.remove(id);
@@ -1453,12 +1723,18 @@ impl ModeLabels {
                         |p| map.region_contains(members, p),
                         style.curved,
                         least_px,
-                        previous.map(|p| (p, (generation + key.turn()).is_multiple_of(SEARCH_EVERY))),
+                        previous.map(|p| (p, search)),
+                        fallbacks,
                     )
                 });
             name.placed = Some(generation);
             match placement {
-                Some(placement) => name.id = Some(upsert(&mut self.store, name.id, &name.label, placement, None)),
+                Some((placement, alternates)) => {
+                    //a name placed anew drops the fallback places it had, found for its old text or areas
+                    let alternates = alternates.or_else(|| (!name.fallbacks).then(Vec::new));
+                    name.fallbacks |= fallbacks.is_some() && alternates.is_some();
+                    name.id = Some(upsert(&mut self.store, name.id, &name.label, placement, None, alternates))
+                }
                 None => {
                     if let Some(id) = name.id.take() {
                         self.store.remove(id);
@@ -1487,16 +1763,37 @@ fn cap_of(map: &Map, members: &[AreaId]) -> (DVec3, f64) {
     (centre, radius.min(std::f64::consts::PI))
 }
 
-//a warped curved name's text, of this box (em) with gaps gaps between characters, fitted to its line on the surface; None where the line has no room for it
+//a warped curved name's text, of this box (em) with gaps gaps between characters, fitted to its line on the surface, and as fallbacks to each later one of the line's WINDOWS, those that differ from the fits before them; None where the line has no room for it
 fn surface_fit(line: &LabelLine, box_em: Vec2, gaps: u32) -> Option<SurfaceFit> {
     let lengths: [f64; LINE_POINTS] = arc_lengths(&line.points).try_into().unwrap();
     let at: [f64; CURVE_SAMPLES] = std::array::from_fn(|i| lengths[2 * i]);
-    let stretch = fit_profile(&at, &line.clearance, box_em.as_dvec2(), gaps as usize, f64::INFINITY)?;
-    Some(SurfaceFit { lengths, stretch })
+    let fit = |room: &[f64]| fit_profile(&at, room, box_em.as_dvec2(), gaps as usize, f64::INFINITY);
+    let stretch = fit(&line.clearance)?;
+    let mut alternates: Vec<Stretch> = Vec::new();
+    for &window in &WINDOWS[1..] {
+        if let Some(s) = fit(&windowed(&line.clearance, window))
+            && s != stretch
+            && !alternates.contains(&s)
+        {
+            alternates.push(s);
+        }
+    }
+    Some(SurfaceFit {
+        lengths,
+        stretch,
+        alternates,
+    })
 }
 
-//write an area label into the store where it was placed, at a point or along a line (with a warped curved name's fit on the surface): in place over the label it had, else as a new one
-fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, placement: Placement, surface: Option<Box<SurfaceFit>>) -> LabelId {
+//write an area label into the store where it was placed, at a point (with its fallback places, None keeping the ones the label had) or along a line (with a warped curved name's fit on the surface): in place over the label it had, else as a new one
+fn upsert(
+    store: &mut Labels,
+    id: Option<LabelId>,
+    label: &AreaLabel,
+    placement: Placement,
+    surface: Option<Box<SurfaceFit>>,
+    alternates: Option<Alternates>,
+) -> LabelId {
     let s = &label.style;
     //a name's size comes from its sizing, which fits it to its room; the style only says whether it is warped
     let size = if s.warped {
@@ -1513,6 +1810,13 @@ fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, placement:
         color: s.color,
         halo: s.halo,
     };
+    let alternates: Arc<[(DVec3, f64)]> = match alternates {
+        Some(alternates) => alternates.into(),
+        None => match id.and_then(|id| store.slot(id)).map(|s| s.sizing) {
+            Some(Sizing::Fit { alternates, .. }) => alternates.clone(),
+            _ => Arc::new([]),
+        },
+    };
     let (anchor, sizing) = match placement {
         Placement::Point { anchor, clearance } => (
             anchor,
@@ -1521,6 +1825,7 @@ fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, placement:
                 min_px: s.min_px,
                 max_px: s.max_px,
                 hide_above: s.hide_above_max,
+                alternates,
             },
         ),
         Placement::Line(line) => (
@@ -1538,6 +1843,8 @@ fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, placement:
         return store.add_sized(
             Label {
                 priority: s.priority,
+                collision: s.collision,
+                z: s.z,
                 ..Label::new(anchor, label.text.clone(), style)
             },
             sizing,
@@ -1547,6 +1854,8 @@ fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, placement:
     store.set_style(id, style);
     store.set_anchor(id, anchor);
     store.set_priority(id, s.priority);
+    store.set_collision(id, s.collision);
+    store.set_z(id, s.z);
     store.set_sizing(id, sizing);
     id
 }
@@ -1563,7 +1872,7 @@ mod tests {
                 FontId,
                 tests::{atlas_with_font, small_atlas_with_font},
             },
-            labels::AreaLabelStyle,
+            labels::{AREA_NAME_Z, AreaLabelStyle, LABEL_Z, MARKER_Z},
         },
         sphere::primitives::lat_lon_to_unit,
         sphere::primitives::nearest_point_on_arc,
@@ -1604,7 +1913,7 @@ mod tests {
             g.sync(set, atlas);
         }
         let mut layers: Vec<(&mut LabelGlyphs, &Labels)> = glyphs.iter_mut().zip(sets.iter().copied()).collect();
-        place(&mut layers, &screen(viewport), SIZE);
+        place(&mut layers, &mut [], &screen(viewport), SIZE);
     }
 
     //of two overlapping labels the higher priority shows; on a tie the later set wins, then the earlier label in a set. labels apart all show
@@ -1732,13 +2041,16 @@ mod tests {
             min_px,
             max_px,
             hide_above,
+            alternates: Arc::new([]),
         };
         let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.0);
         let s = screen(&viewport);
         let (north, east) = s.local_scales(deg(0.0, 0.0));
         let em = fit_em_rad(0.1, layout.size) * north.min(east);
         let label = Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, 0.0, [1.0; 4]));
-        let width = |sizing: Sizing| label_rect(&s, s.max_fit_px_per_rad(), &label, &sizing, layout.size, SIZE, 1.0).map(|r| r[2] - r[0]);
+        let width = |sizing: Sizing| {
+            label_rect(&s, s.max_fit_px_per_rad(), &label, point_at(&label, &sizing, 0), layout.size, SIZE, 1.0).map(|r| r[2] - r[0])
+        };
         assert!((width(fit(1.0, 1e3, false)).unwrap() - em * layout.size.x as f64).abs() < 1e-6);
         assert!((width(fit(1.0, em as f32 / 2.0, false)).unwrap() - em * layout.size.x as f64 / 2.0).abs() < 1e-3);
         assert_eq!(width(fit(1.0, em as f32 / 2.0, true)), None);
@@ -1759,8 +2071,12 @@ mod tests {
             min_px: 1.0,
             max_px: 20.0,
             hide_above: false,
+            alternates: Arc::new([]),
         };
-        let rect = |x: f64, sizing: &Sizing| label_rect(&s, s.max_fit_px_per_rad(), &label(x), sizing, layout.size, SIZE, 1.0);
+        let rect = |x: f64, sizing: &Sizing| {
+            let label = label(x);
+            label_rect(&s, s.max_fit_px_per_rad(), &label, point_at(&label, sizing, 0), layout.size, SIZE, 1.0)
+        };
         assert!(rect(100.0, &fit).is_some());
         assert!(rect(20.0, &fit).is_none(), "cut by the edge");
         assert!(rect(20.0, &Sizing::Px).is_some());
@@ -1770,11 +2086,323 @@ mod tests {
     #[test]
     fn a_hidden_label_shows_again_only_clear_of_its_neighbours() {
         let mut grid = Grid::new(SIZE);
-        assert!(grid.try_place(&[[10.0, 10.0, 50.0, 20.0]], 0.0));
+        assert!(grid.try_place(&[[10.0, 10.0, 50.0, 20.0]], 0.0, Owner::Label(None)));
         let near = [[52.0, 10.0, 90.0, 20.0]];
-        assert!(!grid.try_place(&near, REVEAL_MARGIN_PX), "2 px off, hidden before");
-        assert!(grid.try_place(&near, 0.0), "2 px off, shown before");
-        assert!(grid.try_place(&[[10.0, 24.0, 50.0, 34.0]], REVEAL_MARGIN_PX), "4 px off, hidden before");
+        assert!(!grid.try_place(&near, REVEAL_MARGIN_PX, Owner::Label(None)), "2 px off, hidden before");
+        assert!(grid.try_place(&near, 0.0, Owner::Label(None)), "2 px off, shown before");
+        assert!(
+            grid.try_place(&[[10.0, 24.0, 50.0, 34.0]], REVEAL_MARGIN_PX, Owner::Label(None)),
+            "4 px off, hidden before"
+        );
+    }
+
+    //two overlapping labels on one z hide one another, by priority, while on different z both show; a blocking label always shows and hides one under it, an ignoring one shows and hides none
+    #[test]
+    fn overlapping_labels_collide_only_on_one_z() {
+        let (mut atlas, font) = atlas_with_font();
+        let viewport = centred(crate::View::Globe, 1.0);
+        let mut set = Labels::new();
+        let high = set.add(label(font, deg(0.0, 0.0), "Hightown", 5));
+        let low = set.add(label(font, deg(0.0, 0.5), "Lowtown", 1));
+        let shown = |set: &Labels, atlas: &mut GlyphAtlas| {
+            let mut glyphs = [LabelGlyphs::default()];
+            place_all(&[set], &mut glyphs, atlas, &viewport);
+            (glyphs[0].visible(high), glyphs[0].visible(low))
+        };
+        assert_eq!(shown(&set, &mut atlas), (true, false), "one z, by default");
+        set.set_z(low, LABEL_Z + 1);
+        assert_eq!(shown(&set, &mut atlas), (true, true), "apart on two z");
+        set.set_z(low, LABEL_Z);
+        for (high_c, low_c, shows) in [
+            (Collision::Hide, Collision::Block, (false, true)),
+            (Collision::Hide, Collision::Ignore, (true, true)),
+            (Collision::Ignore, Collision::Hide, (true, true)),
+            (Collision::Block, Collision::Block, (true, true)),
+        ] {
+            set.set_collision(high, high_c);
+            set.set_collision(low, low_c);
+            assert_eq!(shown(&set, &mut atlas), shows, "{high_c:?} over {low_c:?}");
+        }
+    }
+
+    //markers take part in their z's placement: a label keeps clear of a blocking marker on its z, never of one on another z; a hiding marker is hidden where a label of higher priority covers it, and not picked; a label attached to a marker keeps clear of every other marker but its own, and hides while its marker, hiding, is hidden
+    #[test]
+    fn markers_take_part_in_their_zs_placement() {
+        let (mut atlas, font) = atlas_with_font();
+        let icons = crate::render::icons::IconAtlas::new(1024);
+        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let s = screen(&viewport);
+        let disc = crate::render::markers::MarkerStyle::disc([1.0; 4], 10.0);
+        let mut markers = Markers::new();
+        let tower = markers.add(crate::render::markers::Marker::new(deg(0.0, 0.0), disc));
+        let mut names = Labels::new();
+        let town = names.add(label(font, deg(0.0, 0.0), "Town", 0));
+        let place_both = |names: &Labels, markers: &Markers, atlas: &mut GlyphAtlas, glyphs: &mut LabelGlyphs, sprites: &mut SpriteOrder| {
+            glyphs.sync(names, atlas);
+            sprites.sync(markers, None, &icons);
+            place(&mut [(glyphs, names)], &mut [(sprites, markers)], &s, SIZE);
+        };
+        let (mut glyphs, mut sprites) = (LabelGlyphs::default(), SpriteOrder::default());
+        place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
+        assert!(glyphs.visible(town) && !sprites.hidden(tower), "the label's z is not the marker's");
+        names.set_z(town, MARKER_Z);
+        place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
+        assert!(!glyphs.visible(town) && !sprites.hidden(tower), "kept clear of the blocking marker");
+        names.set_attached(town, Some(MarkerRef::new(&markers, tower)));
+        place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
+        assert!(glyphs.visible(town), "attached, so exempt from its own marker");
+        let other = markers.add(crate::render::markers::Marker::new(deg(0.0, 1.0), disc));
+        place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
+        assert!(!glyphs.visible(town) && !sprites.hidden(other), "but not from another");
+        markers.remove(other);
+        markers.set_collision(tower, Collision::Hide);
+        names.set_attached(town, None);
+        names.set_priority(town, 5);
+        place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
+        assert!(glyphs.visible(town) && sprites.hidden(tower), "the hiding marker gives way to the label");
+        let map = two_quads();
+        let mode = MapMode::new();
+        let at = s.project(deg(0.0, 0.0)).unwrap().as_vec2();
+        let rect = Rect {
+            min: glam::Vec2::ZERO,
+            size: SIZE.as_vec2(),
+        };
+        let pick = |hidden: bool| {
+            crate::pick::pick(
+                at,
+                rect,
+                &viewport,
+                &map,
+                &mode,
+                &[&markers],
+                |_, _| hidden,
+                crate::PickOptions::default(),
+            )
+        };
+        assert!(matches!(pick(false).map(|h| h.target), Some(crate::HitTarget::Marker { .. })));
+        assert!(
+            !matches!(pick(true).map(|h| h.target), Some(crate::HitTarget::Marker { .. })),
+            "a hidden marker is not picked"
+        );
+        names.set_attached(town, Some(MarkerRef::new(&markers, tower)));
+        names.set_priority(town, 0);
+        markers.set_priority(tower, 9);
+        names.add(Label {
+            priority: 7,
+            ..label(font, deg(0.0, 0.3), "Bigtown", 0)
+        });
+        names.set_z(town, MARKER_Z);
+        let big = names.iter().find(|(_, l)| l.text == "Bigtown").unwrap().0;
+        names.set_z(big, MARKER_Z);
+        place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
+        assert!(
+            !sprites.hidden(tower) && glyphs.visible(town),
+            "the marker first, then its own label straight after it"
+        );
+        assert!(!glyphs.visible(big), "before the label of lower priority than the marker");
+    }
+
+    //a set's glyphs run warped first, then by z, each run in order of addition; a new z moves a label to its run
+    #[test]
+    fn glyphs_run_by_z() {
+        let (mut atlas, font) = atlas_with_font();
+        let mut set = Labels::new();
+        let at = deg(0.0, 0.0);
+        let flat = LabelStyle::new(font, 14.0, [1.0; 4]);
+        let top = set.add(Label {
+            z: 1,
+            ..Label::new(at, "ab", flat)
+        });
+        let bottom = set.add(Label {
+            z: -1,
+            ..Label::new(at, "c", flat)
+        });
+        set.add(Label::new(at, "d", flat));
+        set.add(Label {
+            z: 5,
+            ..Label::new(at, "ef", LabelStyle::warped(font, 0.01, [1.0; 4]))
+        });
+        let mut glyphs = LabelGlyphs::default();
+        glyphs.sync(&set, &mut atlas);
+        let runs = |g: &LabelGlyphs| g.runs.iter().map(|r| (r.warped, r.z, r.range.clone())).collect::<Vec<_>>();
+        assert_eq!(
+            runs(&glyphs),
+            [(true, 5, 0..2), (false, -1, 2..3), (false, 1, 3..5), (false, LABEL_Z, 5..6)]
+        );
+        assert_eq!(glyphs.slots[glyphs.index[bottom] as usize].start, 2);
+        set.set_z(top, -1);
+        set.set_z(bottom, 2);
+        glyphs.sync(&set, &mut atlas);
+        assert_eq!(
+            runs(&glyphs),
+            [(true, 5, 0..2), (false, -1, 2..4), (false, 2, 4..5), (false, LABEL_Z, 5..6)]
+        );
+        assert_eq!(
+            glyphs.slots[glyphs.index[top] as usize].start, 2,
+            "first in its new run, added before the others there"
+        );
+    }
+
+    //a fitted name a label placed before it covers shows at its first alternate that is clear, its glyphs moved there and sized to its clearance there, and goes back to its own place once that is clear again
+    #[test]
+    fn a_covered_fitted_name_falls_back_to_an_alternate() {
+        let (mut atlas, font) = atlas_with_font();
+        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let (own, covered, clear) = (deg(0.0, 0.0), deg(0.0, 20.0), deg(0.0, -20.0));
+        let mut names = Labels::new();
+        let name = names.add_sized(
+            Label::new(own, "Atlantis", LabelStyle::new(font, 30.0, [1.0; 4])),
+            Sizing::Fit {
+                clearance: 0.06,
+                min_px: 4.0,
+                max_px: 30.0,
+                hide_above: false,
+                alternates: Arc::new([(covered, 0.05), (clear, 0.04)]),
+            },
+        );
+        let mut towns = Labels::new();
+        let big = LabelStyle::new(font, 30.0, [1.0; 4]);
+        let blockers = [own, covered].map(|at| {
+            towns.add(Label {
+                priority: 9,
+                ..Label::new(at, "Town", big)
+            })
+        });
+        let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
+        let anchor = |g: &LabelGlyphs| {
+            let slot = g.slots[g.index[name] as usize];
+            (slot.candidate, DVec3::from(g.instances[slot.start as usize].anchor.map(|v| v as f64)))
+        };
+        place_all(&[&names, &towns], &mut glyphs, &mut atlas, &viewport);
+        assert!(blockers.iter().all(|&id| glyphs[1].visible(id)));
+        assert!(glyphs[0].visible(name), "falls back rather than hides");
+        let (candidate, at) = anchor(&glyphs[0]);
+        assert_eq!(candidate, 2);
+        assert!(spherical_distance(at, clear) < 1e-6, "drawn at its clear alternate");
+        let slot = glyphs[0].slots[0];
+        assert!((glyphs[0].instances[slot.start as usize].size as f64 - fit_em_rad(0.04, slot.box_em)).abs() < 1e-6);
+        for id in blockers {
+            towns.remove(id);
+        }
+        place_all(&[&names, &towns], &mut glyphs, &mut atlas, &viewport);
+        let (candidate, at) = anchor(&glyphs[0]);
+        assert_eq!(candidate, 0);
+        assert!(spherical_distance(at, own) < 1e-6, "back at its own place");
+    }
+
+    //a curved name whose middle a label placed before it covers shows along a window of its line clear of that label, smaller, and keeps its place there while it fits
+    #[test]
+    fn a_curved_name_covered_in_its_middle_takes_a_window_of_its_line() {
+        let (mut atlas, font) = atlas_with_font();
+        let map = strip();
+        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.4);
+        let s = screen(&viewport);
+        let mut mode = MapMode::new();
+        mode.set_area_label(
+            AreaId(0),
+            Some(AreaLabel::new("Strip", AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0).curved())),
+        );
+        let mirror = mirrored(&map, &mode, &[0], &viewport);
+        let mut towns = Labels::new();
+        let town = towns.add(Label {
+            priority: 9,
+            z: AREA_NAME_Z,
+            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 40.0, [1.0; 4]))
+        });
+        let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
+        let whole = {
+            glyphs[0].sync(&mirror.store, &mut atlas);
+            let slot = glyphs[0].slots[0];
+            footprint(
+                &s,
+                s.max_fit_px_per_rad(),
+                &mirror.store.slot(slot.id).unwrap(),
+                &glyphs[0],
+                &slot,
+                SIZE,
+                0,
+            )
+            .unwrap()
+        };
+        place_all(&[&mirror.store, &towns], &mut glyphs, &mut atlas, &viewport);
+        let slot = glyphs[0].slots[0];
+        assert!(glyphs[0].visible(slot.id) && glyphs[1].visible(town));
+        assert!(slot.candidate > 0, "not along its whole line");
+        let view = mirror.store.slot(slot.id).unwrap();
+        let window = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs[0], &slot, SIZE, slot.candidate as usize).unwrap();
+        let blocker = footprint_of(&towns, &mut glyphs[1], &mut atlas, town, &viewport).unwrap().boxes[0];
+        let clear = |b: &[f64; 4]| b[2] <= blocker[0] || blocker[2] <= b[0] || b[3] <= blocker[1] || blocker[3] <= b[1];
+        assert!(window.boxes.iter().all(clear), "clear of the town");
+        assert!(bounds(&window).1.x < bounds(&whole).1.x, "shorter than along the whole line");
+        place_all(&[&mirror.store, &towns], &mut glyphs, &mut atlas, &viewport);
+        assert_eq!(glyphs[0].slots[0].candidate, slot.candidate, "stays put");
+    }
+
+    //a name carries its style's z and collision into the store, a straight one its fallback places once blocked (searched for them though the view has not moved) and a warped curved one its text fitted to the windows of its line, each a shorter stretch of it
+    #[test]
+    fn a_name_carries_its_z_collision_and_fallbacks() {
+        let (_, font) = atlas_with_font();
+        let map = strip();
+        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.4);
+        let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0)
+            .with_z(-2)
+            .with_collision(Collision::Block);
+        for style in [style, style.curved().warped()] {
+            let mut mode = MapMode::new();
+            mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
+            let mut mirror = mirrored(&map, &mode, &[0], &viewport);
+            if !style.warped {
+                let slot = mirror.store.slots().next().unwrap();
+                assert!(
+                    matches!(slot.sizing, Sizing::Fit { alternates, .. } if alternates.is_empty()),
+                    "none until blocked"
+                );
+                mirror.place_names(&map, &mut atlas_with_font().0, &screen(&viewport), SIZE, None, |_| true);
+            }
+            let slot = mirror.store.slots().next().unwrap();
+            assert_eq!((slot.label.z, slot.label.collision), (-2, Collision::Block));
+            match slot.sizing {
+                Sizing::Fit { alternates, .. } => assert!(!style.curved && !alternates.is_empty()),
+                Sizing::Curve { surface: Some(fit), .. } => {
+                    assert!(style.warped && !fit.alternates.is_empty());
+                    let length = |s: &Stretch| s.to - s.from;
+                    assert!(fit.alternates.iter().all(|a| length(a) < length(&fit.stretch)), "{fit:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    //a straight name a town covers is marked blocked, so on the next frame, the view still, it finds its fallback places and shows at one, clear of the town
+    #[test]
+    fn a_blocked_name_finds_its_fallbacks_on_the_next_frame() {
+        let (mut atlas, font) = atlas_with_font();
+        let map = strip();
+        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.4);
+        let s = screen(&viewport);
+        let mut mode = MapMode::new();
+        mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0))));
+        let mut mirror = ModeLabels::default();
+        mirror.sync(&map, &mode, None, &[0], GroupChanges::All);
+        let mut towns = Labels::new();
+        let pole = map.area_anchor(AreaId(0)).pos;
+        let town = towns.add(Label {
+            priority: 9,
+            z: AREA_NAME_Z,
+            ..Label::new(pole, "T", LabelStyle::new(font, 30.0, [1.0; 4]))
+        });
+        let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
+        let mut frame = |mirror: &mut ModeLabels, glyphs: &mut [LabelGlyphs; 2]| {
+            let names = &glyphs[0];
+            mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None, |id| names.blocked(id));
+            place_all(&[&mirror.store, &towns], glyphs, &mut atlas, &viewport);
+            mirror.label_of(Named::Area(0)).unwrap()
+        };
+        let name = frame(&mut mirror, &mut glyphs);
+        assert!(!glyphs[0].visible(name) && glyphs[0].blocked(name) && glyphs[1].visible(town));
+        let name = frame(&mut mirror, &mut glyphs);
+        let slot = glyphs[0].slots[glyphs[0].index[name] as usize];
+        assert!(glyphs[0].visible(name) && slot.candidate > 0, "shown at a fallback");
     }
 
     //two disjoint quads, the second larger, with no area around them
@@ -1808,7 +2436,7 @@ mod tests {
     fn mirrored(map: &Map, mode: &MapMode, groups: &[u32], viewport: &Viewport) -> ModeLabels {
         let mut mirror = ModeLabels::default();
         mirror.sync(map, mode, None, groups, GroupChanges::All);
-        mirror.place_names(map, &mut atlas_with_font().0, &screen(viewport), SIZE, None);
+        mirror.place_names(map, &mut atlas_with_font().0, &screen(viewport), SIZE, None, |_| false);
         mirror
     }
 
@@ -1830,7 +2458,7 @@ mod tests {
         let mut mirror = ModeLabels::default();
         mirror.sync(&map, &mode, None, &[7, 0], GroupChanges::All);
         assert_eq!(mirror.store.len(), 0, "placed only once the view has looked");
-        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None, |_| false);
         let realm = mirror.label_of(Named::Group(7)).unwrap();
         let west = mirror.label_of(Named::Area(0)).unwrap();
         let in_area = |m: &ModeLabels, id: LabelId| map.area_at(m.store.get(id).unwrap().anchor, 1e-7);
@@ -1839,13 +2467,13 @@ mod tests {
         assert_eq!(mirror.store.get(realm).unwrap().priority, 3);
         let s0 = seen(&mode);
         mirror.sync(&map, &mode, Some(s0), &[7, 7], GroupChanges::Some(vec![0, 7]));
-        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None, |_| false);
         assert_eq!(in_area(&mirror, realm), Some(a1), "the larger quad joined, roomier");
         mode.set_group_label(7, Some(AreaLabel::new("Empire", style)));
         mode.set_area_label(a0, None);
         mode.set_area_label(a1, Some(AreaLabel::new("East", style)));
         mirror.sync(&map, &mode, Some(s0), &[7, 7], GroupChanges::Some(vec![]));
-        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None, |_| false);
         assert_eq!(mirror.label_of(Named::Group(7)), Some(realm));
         assert_eq!(mirror.store.get(realm).unwrap().text, "Empire", "rewritten in place");
         assert!(mirror.label_of(Named::Area(0)).is_none() && mirror.label_of(Named::Area(1)).is_some());
@@ -1856,7 +2484,7 @@ mod tests {
         let s2 = seen(&mode);
         mode.set_group_label(8, Some(AreaLabel::new("Nowhere", style)));
         mirror.sync(&map, &mode, Some(s2), &[7, 7], GroupChanges::Some(vec![]));
-        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None, |_| false);
         assert!(mirror.label_of(Named::Group(8)).is_none(), "a group without areas draws no label");
     }
 
@@ -1873,23 +2501,23 @@ mod tests {
         let mut mirror = ModeLabels::default();
         mirror.sync(&map, &mode, None, &[0, 1], GroupChanges::All);
         let past = Some(Instant::now());
-        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, past);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, past, |_| false);
         assert!(
             mirror.label_of(Named::Area(1)).is_some() && mirror.label_of(Named::Area(0)).is_none(),
             "the higher priority first"
         );
-        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, past);
+        mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, past, |_| false);
         let (west, east) = (mirror.label_of(Named::Area(0)).unwrap(), mirror.label_of(Named::Area(1)).unwrap());
         mirror.view_moved();
         let moved = screen(&centred(crate::View::Globe, 1.4));
-        mirror.place_names(&map, &mut atlas_with_font().0, &moved, SIZE, past);
+        mirror.place_names(&map, &mut atlas_with_font().0, &moved, SIZE, past, |_| false);
         assert_eq!(mirror.names.values().filter(|n| n.placed == Some(mirror.generation)).count(), 1);
         assert_eq!(
             (mirror.label_of(Named::Area(0)), mirror.label_of(Named::Area(1))),
             (Some(west), Some(east)),
             "both still shown"
         );
-        mirror.place_names(&map, &mut atlas_with_font().0, &moved, SIZE, past);
+        mirror.place_names(&map, &mut atlas_with_font().0, &moved, SIZE, past, |_| false);
         assert!(mirror.names.values().all(|n| n.placed == Some(mirror.generation)));
     }
 
@@ -1947,7 +2575,7 @@ mod tests {
         glyphs.sync(set, atlas);
         let s = screen(viewport);
         let slot = glyphs.slots[glyphs.index[id] as usize];
-        footprint(&s, s.max_fit_px_per_rad(), &set.slot(id).unwrap(), glyphs, &slot, SIZE)
+        footprint(&s, s.max_fit_px_per_rad(), &set.slot(id).unwrap(), glyphs, &slot, SIZE, 0)
     }
 
     //the box round all of a footprint's boxes, and its width and height
@@ -1984,7 +2612,15 @@ mod tests {
         let mut glyphs = LabelGlyphs::default();
         let f = footprint_of(&set, &mut glyphs, &mut atlas, middle, &globe).expect("shows");
         assert_eq!(f.boxes.len(), 4, "a box per glyph");
-        assert_eq!(glyphs.warped_len, 20, "the warped labels' glyphs run first");
+        assert_eq!(
+            glyphs.runs.first(),
+            Some(&Run {
+                warped: true,
+                z: LABEL_Z,
+                range: 0..20
+            }),
+            "the warped labels' glyphs run first"
+        );
         assert!(glyphs.instances[..20].iter().all(|g| g.flags & (WARPED | TURNED | SIZE_FIT) == WARPED));
         assert_eq!(glyphs.slots.last().unwrap().id, flat_first, "the flat label after them");
         let em_px = em_rad * screen(&globe).local_px_per_rad(deg(0.0, 0.0));
@@ -2109,7 +2745,7 @@ mod tests {
             assert!(mirror.store.get(id).unwrap().style.is_warped());
             mirror.view_moved();
             let globe = centred(crate::View::Globe, 2.0);
-            mirror.place_names(&map, &mut atlas_with_font().0, &screen(&globe), SIZE, None);
+            mirror.place_names(&map, &mut atlas_with_font().0, &screen(&globe), SIZE, None, |_| false);
             assert_eq!(
                 (mirror.store.slot(id).unwrap().sizing.clone(), mirror.store.stamp()),
                 before,
@@ -2140,7 +2776,7 @@ mod tests {
             glyphs.sync(&mirror.store, &mut atlas);
             let slot = glyphs.slots[0];
             let s = screen(&globe);
-            let f = footprint(&s, s.max_fit_px_per_rad(), &mirror.store.slot(id).unwrap(), &glyphs, &slot, SIZE).expect("shows");
+            let f = footprint(&s, s.max_fit_px_per_rad(), &mirror.store.slot(id).unwrap(), &glyphs, &slot, SIZE, 0).expect("shows");
             let (_, size) = bounds(&f);
             assert!(size.y > 4.0, "not clamped to any pixel size: {size:?}");
         }
@@ -2197,7 +2833,7 @@ mod tests {
             glyphs.sync(&mirror.store, atlas);
             let slot = glyphs.slots[0];
             let view = mirror.store.slot(slot.id).unwrap();
-            let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs, &slot, SIZE).expect("the label shows");
+            let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs, &slot, SIZE, 0).expect("the label shows");
             (slot, glyphs, f)
         };
         let (slot, glyphs, curved) = shown(style.curved(), &mut atlas);
@@ -2242,7 +2878,7 @@ mod tests {
             let slot = *glyphs.slots.first()?;
             let view = mirror.store.slot(slot.id).unwrap();
             let s = screen(&viewport);
-            let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs, &slot, SIZE)?;
+            let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs, &slot, SIZE, 0)?;
             let em = f.glyphs.first().map_or(f.boxes[0][3] - f.boxes[0][1], |g| g.size as f64);
             assert!(f.glyphs.iter().all(|g| g.size as f64 == em), "one size along the line");
             let centres = box_centres(&f);
@@ -2318,7 +2954,7 @@ mod tests {
             let anchor = s.project(set.get(id).unwrap().anchor).unwrap().x;
             assert!((mid - anchor).abs() < 15.0, "centred on the anchor: {mid} vs {anchor}");
             let view = set.slot(id).unwrap();
-            let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs[0], &slot, SIZE).unwrap();
+            let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs[0], &slot, SIZE, 0).unwrap();
             assert_eq!(f.boxes.len(), slot.len as usize, "a box per glyph");
             for ((c, _), b) in at.iter().zip(box_centres(&f)) {
                 assert!((*c - b).length() < 0.5, "drawn where placed: {c} vs {b}");
@@ -2585,9 +3221,9 @@ mod tests {
             let s = Screen::new(rect.size * 0.5, rect, viewport).unwrap();
             let started = Instant::now();
             mirror.view_moved();
-            mirror.place_names(map, &mut atlas_with_font().0, &s, size, None);
+            mirror.place_names(map, &mut atlas_with_font().0, &s, size, None, |id| glyphs.blocked(id));
             glyphs.sync(&mirror.store, &mut atlas);
-            place(&mut [(&mut glyphs, &mirror.store)], &s, size);
+            place(&mut [(&mut glyphs, &mirror.store)], &mut [], &s, size);
             stats.time.push(started.elapsed().as_secs_f64() * 1e3);
             let scale = s.max_fit_px_per_rad();
             let zoom = last_scale.map_or(1.0, |l| scale / l);

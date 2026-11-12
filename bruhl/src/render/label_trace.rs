@@ -42,6 +42,13 @@ const CLIMB_GAIN: f64 = 0.25; //a step is taken only where it gains this share o
 const PLANE_SPAN: f64 = 1000.0; //units a shape traced on the sphere spans from its anchor to its farthest boundary point, so the pixel-tuned constants above read them as pixels
 const PLANE_STEP_RAD: f64 = 1e-6; //radians stepped along the surface to read a direction or scale off the sphere's plane
 const SAME_CLEARANCE: f64 = 0.01; //a kept point's clearance measured again within this share of what it was stays as it was
+const ALTERNATES: usize = 3; //fallback places a straight name has, should a label placed before it cover its own
+const HOLE: f64 = 0.5; //each found clear of a hole round every place before it, this share of that place's clearance in radius
+const MIN_ALTERNATE: f64 = 0.25; //and holding at least this share of the first place's clearance
+const ALTERNATE_PRECISION: f64 = 0.05; //each found to within this share of the first place's clearance, a fallback needing no finer place
+const ALTERNATE_CELLS: usize = MAX_CELLS / 8; //and after evaluating at most this many cells
+//the windows of its label line a curved name falls back to, should a label placed before it cover its text: shares of the run of the line inside its room, the whole first, then either side of its middle, then its thirds
+pub(crate) const WINDOWS: [(f64, f64); 6] = [(0.0, 1.0), (0.0, 0.6), (0.4, 1.0), (0.0, 0.4), (0.3, 0.7), (0.6, 1.0)];
 
 //where an area's or a group's name goes in a view, found on screen and pinned to the sphere so it stays on the map as the view moves: at a point, sized by a clearance (radians, as Sizing::Fit takes it), or along a line
 #[derive(Clone, Debug, PartialEq)]
@@ -77,7 +84,24 @@ pub(crate) fn may_show(screen: &Screen, (centre, radius): (DVec3, f64), least_px
     }
 }
 
-//where a name goes on screen in this view, given where it went before (see fresh_place): the previous placement is measured in the room as it is now, a point first moved uphill in it (Room::climb) so it keeps clear of a view edge closing in, and kept unless its room is no longer least_px across (logical pixels: the least the name shows in) or the fresh placement fits a nominal name KEEP times larger, so a name stays put while the camera moves instead of jumping between near-equal places. previous holds the name's placement before and whether to search as well: without, a previous placement that still fits is kept without the fresh one being looked for. contains says whether a point of the sphere is in the shape
+//a straight name's fallback places, each an anchor and its clearance (radians, as Sizing::Fit takes them)
+pub(crate) type Alternates = Vec<(DVec3, f64)>;
+
+//the room along a label line held to one of its WINDOWS: none outside that share of the run from its first sample with room to its last
+pub(crate) fn windowed(room: &[f64], (lo, hi): (f64, f64)) -> Vec<f64> {
+    let (Some(first), Some(last)) = (room.iter().position(|&r| r > 0.0), room.iter().rposition(|&r| r > 0.0)) else {
+        return room.to_vec();
+    };
+    let span = (last - first) as f64;
+    let (from, to) = (first + (lo * span).floor() as usize, first + (hi * span).ceil() as usize);
+    room.iter()
+        .enumerate()
+        .map(|(i, &r)| if (from..=to).contains(&i) { r } else { -1.0 })
+        .collect()
+}
+
+//where a name goes on screen in this view, given where it went before (see fresh_place): the previous placement is measured in the room as it is now, a point first moved uphill in it (Room::climb) so it keeps clear of a view edge closing in, and kept unless its room is no longer least_px across (logical pixels: the least the name shows in) or the fresh placement fits a nominal name KEEP times larger, so a name stays put while the camera moves instead of jumping between near-equal places. previous holds the name's placement before and whether to search as well: without, a previous placement that still fits is kept without the fresh one being looked for. a search asked for fallbacks also finds a point's fallback places (Room::alternates, keeping those of before that still hold; none for a line), which are otherwise None, the name keeping the ones it had. contains says whether a point of the sphere is in the shape
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn place_name(
     screen: &Screen,
     view: &ViewRoom,
@@ -86,7 +110,8 @@ pub(crate) fn place_name(
     curved: bool,
     least_px: f32,
     previous: Option<(Placement, bool)>,
-) -> Option<Placement> {
+    fallbacks: Option<&[(DVec3, f64)]>,
+) -> Option<(Placement, Option<Alternates>)> {
     let room = Room::new(screen, view, boundary, contains);
     //a bounded shape holds no circle wider than its bounds
     let narrow = room.shape.base <= 0 && (room.shape.max - room.shape.min).min_element() < (least_px as f64).max(1.0);
@@ -96,14 +121,28 @@ pub(crate) fn place_name(
     let search = previous.as_ref().is_none_or(|&(_, search)| search);
     let kept = previous.and_then(|(p, _)| room.remeasure(screen, p, least_px));
     if !search && let Some((kept, _)) = kept {
-        return Some(kept);
+        return Some((kept, None));
     }
     let fresh = fresh_place(&room, screen, curved, least_px);
-    match (kept, fresh) {
-        (Some((kept, em)), Some(fresh)) if em * KEEP >= nominal_em(screen, &fresh).unwrap_or(0.0) => Some(kept),
-        (Some((kept, _)), None) => Some(kept),
-        (_, fresh) => fresh,
-    }
+    let placement = match (kept, fresh) {
+        (Some((kept, em)), Some(fresh)) if em * KEEP >= nominal_em(screen, &fresh).unwrap_or(0.0) => kept,
+        (Some((kept, _)), None) => kept,
+        (_, fresh) => fresh?,
+    };
+    let alternates = match (&placement, fallbacks) {
+        (_, None) => None,
+        (&Placement::Point { anchor, .. }, Some(before)) => {
+            let q = screen.surface_near(anchor, None);
+            let before: Vec<_> = before
+                .iter()
+                .filter(|&&(p, _)| screen.project_on_map(p).is_some())
+                .map(|&(p, c)| (p, screen.surface_near(p, None), c))
+                .collect();
+            Some(room.alternates(screen, (q, room.signed_clearance(q)), (least_px as f64).max(1.0), &before))
+        }
+        (Placement::Line(_), Some(_)) => Some(Vec::new()),
+    };
+    Some((placement, alternates))
 }
 
 //where a name goes on screen in this view, found afresh: the shape (the boundary's left side, its arcs directed so) as it draws within the view (ViewRoom). its room is found where both the shape and the view hold: the pole of that room (the point farthest inside it, by polylabel's search), and, for a curved name, a circular arc through it along the room's long axis: for each of DIRECTIONS axes through the pole, the room's middle is marched out along cross-sections both ways (each following the stretch that overlaps the last, until the room ends, narrows to a neck or turns away from the axis), a parabola is fitted through the middles weighted by width, and the arc through three of its points is bent to it, held to MAX_BEND; the axis whose arc fits a nominal name largest wins, a steep one only by HORIZONTAL_BIAS, ties to the first axis. the arcs are profiled for clearance longest first, and only while one could still win. None where the room is less than least_px across
@@ -518,12 +557,17 @@ impl<'a> Room<'a> {
 
     //the point farthest inside the room and that distance, by polylabel's search over the view: square cells, refined best potential first (the room's signed clearance is 1-Lipschitz, so no point of a cell is farther inside than its centre's clearance plus half its diagonal) until none can beat the best by POLE_PRECISION_PX, none can reach enough (the best found is then returned, short of it), or MAX_CELLS are spent
     fn pole(&self, enough: f64) -> (DVec2, f64) {
+        self.pole_apart(enough, &[], (POLE_PRECISION_PX, MAX_CELLS))
+    }
+
+    //the pole of the room with these holes (centre, radius) cut out of it, to within this precision and cell budget: the clearance searched is the least of the room's and the distance to each hole's rim, which is 1-Lipschitz too
+    fn pole_apart(&self, enough: f64, holes: &[(DVec2, f64)], (precision, max_cells): (f64, usize)) -> (DVec2, f64) {
         let (min, max) = (self.view.outline.min, self.view.outline.max);
         let side = (max - min).min_element().max(1e-9);
         let cell = |c: DVec2, half: f64| Cell {
             c,
             half,
-            d: self.signed_clearance(c),
+            d: holes.iter().fold(self.signed_clearance(c), |d, &(h, r)| d.min((c - h).length() - r)),
         };
         let mut best = cell((min + max) * 0.5, 0.0);
         let mut queue = BinaryHeap::new();
@@ -538,7 +582,7 @@ impl<'a> Room<'a> {
             if c.d > best.d {
                 best = Cell { half: 0.0, ..c };
             }
-            if c.potential() - best.d <= POLE_PRECISION_PX || c.potential() < enough || evaluated >= MAX_CELLS {
+            if c.potential() - best.d <= precision || c.potential() < enough || evaluated >= max_cells {
                 break;
             }
             let half = c.half / 2.0;
@@ -548,6 +592,37 @@ impl<'a> Room<'a> {
             evaluated += 4;
         }
         (best.c, best.d)
+    }
+
+    //a straight name's fallback places should first (a point of the plane and its clearance there) be covered: the places it had before (each its anchor, that drawn in the plane, and its clearance in radians) that still hold in the room apart from a hole round first and every place kept before it (HOLE of its clearance in radius), so a name shown at one stays put, then each the pole of the room apart from such holes (pole_apart, searched coarsely: ALTERNATE_PRECISION, ALTERNATE_CELLS), so each lies clear of the text before it; at most ALTERNATES, while they hold least across and MIN_ALTERNATE of first's clearance, each pinned to the sphere with its clearance in radians at the plane's smaller scale there (a kept one's as it was while within SAME_CLEARANCE of that)
+    fn alternates(&self, plane: &impl Plane, first: (DVec2, f64), least: f64, before: &[(DVec3, DVec2, f64)]) -> Alternates {
+        let floor = (0.5 * least).max(MIN_ALTERNATE * first.1);
+        let search = ((ALTERNATE_PRECISION * first.1).max(POLE_PRECISION_PX), ALTERNATE_CELLS);
+        let mut holes = vec![(first.0, HOLE * first.1)];
+        let mut out = Vec::new();
+        let rad = |anchor: DVec3, d: f64| {
+            let east = local_east(anchor);
+            d / plane.step_px(anchor, east).min(plane.step_px(anchor, anchor.cross(east))).max(1e-9)
+        };
+        for &(anchor, q, was) in before.iter().take(ALTERNATES) {
+            let d = holes.iter().fold(self.signed_clearance(q), |d, &(h, r)| d.min((q - h).length() - r));
+            if d < floor {
+                continue;
+            }
+            holes.push((q, HOLE * d));
+            let c = rad(anchor, d);
+            out.push((anchor, if (c - was).abs() <= SAME_CLEARANCE * was { was } else { c }));
+        }
+        while out.len() < ALTERNATES {
+            let (q, d) = self.pole_apart(floor, &holes, search);
+            if d < floor {
+                break;
+            }
+            holes.push((q, HOLE * d));
+            let Some(anchor) = plane.surface_to_sphere(q) else { continue };
+            out.push((anchor, rad(anchor, d)));
+        }
+        out
     }
 
     //how far the room can reach from the pole, to the view's farthest corner, and the march's step: half the clearance, or longer to cover that reach in MAX_STATIONS
@@ -806,25 +881,29 @@ impl Room<'static> {
     }
 }
 
-//where a warped name goes: fitted once to its whole shape on the surface, the same in every view. a straight name at the shape's anchor (its pole of inaccessibility on the sphere, clearance radians from its boundary); a curved one along a circular arc through the pole of its room in the tangent plane at that anchor, found as a flat curved name's is on screen (fresh_place: the march, the bow and its profile) and pinned to the sphere with its room in radians; where no arc fits, at the anchor. contains says whether a point of the sphere is in the shape
+//where a warped name goes: fitted once to its whole shape on the surface, the same in every view. a straight name at the shape's anchor (its pole of inaccessibility on the sphere, clearance radians from its boundary); a curved one along a circular arc through the pole of its room in the tangent plane at that anchor, found as a flat curved name's is on screen (fresh_place: the march, the bow and its profile) and pinned to the sphere with its room in radians; where no arc fits, at the anchor. a name at the anchor has its fallback places found in that plane too (Room::alternates). contains says whether a point of the sphere is in the shape
 pub(crate) fn place_on_sphere(
     (anchor, clearance): (DVec3, f64),
     boundary: &[(DVec3, DVec3)],
     contains: impl Fn(DVec3) -> bool,
     curved: bool,
-) -> Placement {
+) -> (Placement, Alternates) {
     let point = Placement::Point { anchor, clearance };
-    if !curved || boundary.is_empty() {
-        return point;
+    if boundary.is_empty() {
+        return (point, Vec::new());
     }
     let plane = SpherePlane::new(anchor, boundary);
     let Some(room) = Room::on_sphere(&plane, boundary, contains) else {
-        return point;
+        return (point, Vec::new());
     };
-    let (pole, d) = room.pole(f64::NEG_INFINITY);
-    room.best_bow(pole, d)
-        .and_then(|(bow, middle)| room.pin(&plane, bow, middle))
-        .map_or(point, |line| Placement::Line(Box::new(line)))
+    if curved {
+        let (pole, d) = room.pole(f64::NEG_INFINITY);
+        if let Some(line) = room.best_bow(pole, d).and_then(|(bow, middle)| room.pin(&plane, bow, middle)) {
+            return (Placement::Line(Box::new(line)), Vec::new());
+        }
+    }
+    let alternates = room.alternates(&plane, (DVec2::ZERO, clearance * plane.scale), 0.0, &[]);
+    (point, alternates)
 }
 
 //one square cell of the pole search: its centre, half its side, and the room's signed clearance at its centre
@@ -1397,6 +1476,24 @@ mod tests {
         }
     }
 
+    //place_name's placement alone, without its fallbacks
+    fn place_name(
+        screen: &Screen,
+        view: &ViewRoom,
+        boundary: &[(DVec3, DVec3)],
+        contains: impl Fn(DVec3) -> bool,
+        curved: bool,
+        least_px: f32,
+        previous: Option<(Placement, bool)>,
+    ) -> Option<Placement> {
+        super::place_name(screen, view, boundary, contains, curved, least_px, previous, None).map(|(p, _)| p)
+    }
+
+    //likewise place_on_sphere's
+    fn place_on_sphere((anchor, clearance): (DVec3, f64), boundary: &[(DVec3, DVec3)], contains: impl Fn(DVec3) -> bool, curved: bool) -> Placement {
+        super::place_on_sphere((anchor, clearance), boundary, contains, curved).0
+    }
+
     fn line(s: &Screen, map: &Map, members: &[AreaId]) -> LabelLine {
         match place_name(
             s,
@@ -1601,6 +1698,85 @@ mod tests {
             line.clearance[0] < 0.0 && line.clearance[CURVE_SAMPLES - 1] < 0.0,
             "the profile overshoots the ends"
         );
+    }
+
+    //a straight name's fallback places, found when asked for, lie in its area, each clear of a hole round its own place and the ones before it, smaller than its own but not by more than MIN_ALTERNATE, at most ALTERNATES of them; a curved name along a line has none, and a name kept without a search keeps the ones it had
+    #[test]
+    fn a_straight_name_falls_back_to_places_apart_from_its_own() {
+        let map = map_of(&[boxed(-10.0, 10.0, -20.0, 20.0)]);
+        let members = [AreaId(0)];
+        let s = screen(View::Flat(Projection::Equirectangular), 0.0, 0.0, 1.2);
+        let view = ViewRoom::new(&s, SIZE).unwrap();
+        let boundary = map.region_boundary(&members);
+        let place = |curved, previous, fallbacks| {
+            super::place_name(&s, &view, &boundary, contains(&map, &members), curved, 4.0, previous, fallbacks).unwrap()
+        };
+        assert_eq!(place(false, None, None).1, None, "none unless asked for");
+        let (own, alternates) = place(false, None, Some(&[]));
+        let Placement::Point { anchor, clearance } = own else {
+            panic!("a point")
+        };
+        let alternates = alternates.expect("found with the search");
+        assert!(!alternates.is_empty() && alternates.len() <= ALTERNATES, "{alternates:?}");
+        let mut before = vec![(anchor, clearance)];
+        for &(p, c) in &alternates {
+            assert_eq!(map.area_at(p, 1e-7), Some(AreaId(0)), "inside");
+            assert!(c < clearance && c >= MIN_ALTERNATE * clearance * 0.99, "{c} of {clearance}");
+            for &(q, d) in &before {
+                assert!(spherical_distance(p, q) >= HOLE * d * 0.99, "clear of the place before");
+            }
+            before.push((p, c));
+        }
+        assert_eq!(place(false, Some((own.clone(), false)), Some(&[])).1, None, "kept, so it keeps its own");
+        let nudged: Vec<_> = before[1..].iter().map(|&(p, c)| (slerp(p, anchor, 1e-3), c)).collect();
+        let (_, again) = place(false, Some((own.clone(), true)), Some(&nudged));
+        assert_eq!(
+            again.unwrap()[..nudged.len()],
+            nudged[..],
+            "the places it had still hold, so it keeps them"
+        );
+        let (line, alternates) = place(true, None, Some(&[]));
+        assert!(matches!(line, Placement::Line(_)) && alternates == Some(Vec::new()));
+    }
+
+    //a warped straight name falls back to places on the surface likewise, found in the plane at its anchor
+    #[test]
+    fn a_warped_straight_name_falls_back_to_places_on_the_surface() {
+        let map = map_of(&[boxed(-10.0, 10.0, -20.0, 20.0)]);
+        let a = map.area_anchor(AreaId(0));
+        let (point, alternates) = super::place_on_sphere(
+            (a.pos, a.clearance),
+            &map.region_boundary(&[AreaId(0)]),
+            contains(&map, &[AreaId(0)]),
+            false,
+        );
+        assert_eq!(
+            point,
+            Placement::Point {
+                anchor: a.pos,
+                clearance: a.clearance
+            }
+        );
+        assert!(!alternates.is_empty());
+        for &(p, c) in &alternates {
+            assert_eq!(map.area_at(p, 1e-7), Some(AreaId(0)));
+            assert!(spherical_distance(p, a.pos) >= HOLE * a.clearance);
+            assert!(c < a.clearance && c > 0.0);
+            assert!(
+                map.area_at(exp_map(p, local_east(p), DVec2::new(0.9 * c, 0.0)), 1e-7) == Some(AreaId(0)),
+                "its clearance holds"
+            );
+        }
+    }
+
+    //a window of a line keeps its room within that share of the line's run inside the shape and none past it
+    #[test]
+    fn a_window_keeps_the_room_within_its_share_of_the_run() {
+        let room = [-1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -1.0];
+        assert_eq!(windowed(&room, (0.0, 1.0)), room);
+        assert_eq!(windowed(&room, (0.0, 0.5)), [-1.0, 2.0, 3.0, 4.0, -1.0, -1.0, -1.0]);
+        assert_eq!(windowed(&room, (0.6, 1.0)), [-1.0, -1.0, -1.0, 4.0, 5.0, 6.0, -1.0]);
+        assert_eq!(windowed(&[-1.0; 3], (0.0, 0.5)), [-1.0; 3]);
     }
 
     //a tall box reads up or down it, as no level line fits text half as large

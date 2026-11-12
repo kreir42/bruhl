@@ -18,11 +18,12 @@ pub(crate) const SHADER_SOURCE: &str = concat!(
     include_str!("sprites.wgsl")
 );
 
-//SpriteInstance::flags, mirrored in sprites.wgsl: bits 0-1 the rotation, bit 2 a surface size, bit 3 a decal (whose angle is always a bearing)
+//SpriteInstance::flags, mirrored in sprites.wgsl: bits 0-1 the rotation, bit 2 a surface size, bit 3 a decal (whose angle is always a bearing), bit 4 hidden by the view's placement
 pub(crate) const ROTATION_BEARING: u32 = 1;
 pub(crate) const ROTATION_SCREEN: u32 = 2;
 pub(crate) const SIZE_SURFACE: u32 = 4;
 pub(crate) const SIZE_DECAL: u32 = 8;
+pub(crate) const HIDDEN: u32 = 16;
 pub(crate) const DECAL_CELLS: u32 = 8; //a decal's quad is cut into this many cells each way, so it bends over the sphere; mirrored in sprites.wgsl
 
 //one sprite, a disc or an icon, expanded to a screen-space quad in the vertex shader. the position is the unit-sphere point in every view: the shader projects it, turns it and sizes it, so the instance is view-independent and a moved or turned marker rewrites only its own 72 bytes
@@ -87,23 +88,25 @@ impl SpriteInstance {
     }
 }
 
-//a run of a buffer's sprite instances drawn alike: flat sprites, or decals, which take a grid of cells each
+//a run of a buffer's sprite instances drawn alike, all of one z: flat sprites, or decals, which take a grid of cells each
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SpriteRun {
     pub(crate) instances: Range<u32>,
     pub(crate) decal: bool,
+    pub(crate) z: i32,
 }
 
-//the runs of flat sprites and decals in instances, in order
-pub(crate) fn sprite_runs(instances: &[SpriteInstance]) -> Vec<SpriteRun> {
+//the runs of flat sprites and decals of each z in instances, in order, given each instance's z
+pub(crate) fn sprite_runs(instances: &[SpriteInstance], zs: &[i32]) -> Vec<SpriteRun> {
     let mut runs: Vec<SpriteRun> = Vec::new();
-    for (i, inst) in instances.iter().enumerate() {
+    for (i, (inst, &z)) in instances.iter().zip(zs).enumerate() {
         let i = i as u32;
         match runs.last_mut() {
-            Some(run) if run.decal == inst.is_decal() => run.instances.end = i + 1,
+            Some(run) if run.decal == inst.is_decal() && run.z == z => run.instances.end = i + 1,
             _ => runs.push(SpriteRun {
                 instances: i..i + 1,
                 decal: inst.is_decal(),
+                z,
             }),
         }
     }
@@ -329,6 +332,7 @@ impl SpriteLayer {
             &[SpriteRun {
                 instances: 0..count,
                 decal: false,
+                z: 0,
             }],
         );
     }
@@ -405,7 +409,7 @@ mod tests {
         assert_eq!(SpriteInstance::new(&marker(Rotation::ScreenUp), &atlas).flags, SIZE_SURFACE);
     }
 
-    //a decal carries its radius in radians and its least size, its angle a bearing whatever its rotation (screen up reading as north up), and draws in runs apart from the flat sprites around it
+    //a decal carries its radius in radians and its least size, its angle a bearing whatever its rotation (screen up reading as north up), and draws in runs apart from the flat sprites around it, as each z does
     #[test]
     fn a_decal_instance_reads_its_rotation_as_a_bearing() {
         let style = MarkerStyle::disc([1.0; 4], 0.0).with_size(MarkerSize::Decal {
@@ -426,25 +430,14 @@ mod tests {
         assert_eq!((inst.flags, inst.angle, inst.radius, inst.clamp_px[0]), (SIZE_DECAL, 0.7, 0.05, 2.0));
         assert_eq!((decal(Rotation::ScreenUp).angle, decal(Rotation::Bearing(-1.0)).angle), (0.0, -1.0));
         let flat = SpriteInstance::disc(DVec3::X, [1.0; 4], 4.0);
-        let runs = sprite_runs(&[flat, flat, inst, inst, flat]);
+        let runs = sprite_runs(&[flat, flat, inst, inst, flat, flat], &[0, 0, 0, 0, 0, 1]);
+        let run = |instances, decal, z| SpriteRun { instances, decal, z };
         assert_eq!(
             runs,
-            vec![
-                SpriteRun {
-                    instances: 0..2,
-                    decal: false
-                },
-                SpriteRun {
-                    instances: 2..4,
-                    decal: true
-                },
-                SpriteRun {
-                    instances: 4..5,
-                    decal: false
-                }
-            ]
+            vec![run(0..2, false, 0), run(2..4, true, 0), run(4..5, false, 0), run(5..6, false, 1)],
+            "a run per kind and z"
         );
-        assert!(sprite_runs(&[]).is_empty());
+        assert!(sprite_runs(&[], &[]).is_empty());
     }
 
     //the shader's copies of the flags and the grid match the Rust ones
@@ -456,6 +449,7 @@ mod tests {
             format!("const ROTATION_SCREEN: u32 = {ROTATION_SCREEN}u;"),
             format!("const SIZE_SURFACE: u32 = {SIZE_SURFACE}u;"),
             format!("const SIZE_DECAL: u32 = {SIZE_DECAL}u;"),
+            format!("const HIDDEN: u32 = {HIDDEN}u;"),
             format!("const DECAL_CELLS: u32 = {DECAL_CELLS}u;"),
         ] {
             assert!(src.contains(&line), "sprites.wgsl lacks `{line}`");
