@@ -60,7 +60,7 @@ fn hover_pick(edges: bool) -> PickOptions {
 
 //the per-frame ephemeral overlays handed to the renderer. the retained state is pushed via Bruhl/MapMode/MapView setters before the callback is queued
 struct BruhlShim {
-    viewport_px: glam::Vec2, //render target size, physical pixels
+    rect: egui::Rect, //where the map draws, in points
     arc_overlay: Vec<OverlayArc>,
     vertex_overlay: Vec<OverlayPoint>,
 }
@@ -70,10 +70,12 @@ impl CallbackTrait for BruhlShim {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _screen_descriptor: &ScreenDescriptor,
+        screen_descriptor: &ScreenDescriptor,
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        //the viewport egui_wgpu sets for the callback, whole pixels, which the face fill relies on to rebuild each pixel's place
+        let px = egui::epaint::ViewportInPixels::from_points(&self.rect, screen_descriptor.pixels_per_point, screen_descriptor.size_in_pixels);
         if let Some(MapRenderer {
             core, mode, view, vertices, ..
         }) = callback_resources.get_mut::<MapRenderer>()
@@ -86,7 +88,7 @@ impl CallbackTrait for BruhlShim {
                 &[],
                 device,
                 queue,
-                self.viewport_px,
+                glam::Vec2::new(px.width_px as f32, px.height_px as f32),
                 Overlays {
                     arcs: &self.arc_overlay,
                     points: &self.vertex_overlay,
@@ -753,7 +755,6 @@ impl eframe::App for GlobeTilerApp {
             let arc_overlay = arcs::build_overlay(&self.editor.graph, hovered_edge, &ghost_arcs);
             let vertex_overlay = vertices::build_overlay(&self.editor.graph, hovered_vertex, ghost_vertex);
             let ppp = ui.ctx().pixels_per_point();
-            let viewport = glam::Vec2::new(rect.width() * ppp, rect.height() * ppp);
 
             //the wrapped reference image, when enabled, composites over the globe; fragments outside its latitude band are discarded so the globe shows there
             let background = match (self.show_background, &self.background) {
@@ -809,7 +810,7 @@ impl eframe::App for GlobeTilerApp {
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 BruhlShim {
-                    viewport_px: viewport,
+                    rect,
                     arc_overlay,
                     vertex_overlay,
                 },

@@ -126,6 +126,7 @@ pub struct Overlays<'a> {
 //camera-derived uniforms shared across passes for one frame, built once by a MapView from its active view's camera and handed to every layer
 pub(crate) struct CameraFrame {
     pub view_proj: Mat4,
+    pub inv_view_proj: Mat4,
     pub eye: Vec3,     //camera world position (origin in the flat view)
     pub eye_dir: Vec3, //normalized view direction
     pub horizon: f32,  //sphere visibility cutoff; -1 in the flat view keeps every position visible
@@ -155,6 +156,7 @@ impl CameraFrame {
         let span = vp.angular_span();
         Self {
             view_proj,
+            inv_view_proj: view_proj.as_dmat4().inverse().as_mat4(),
             eye,
             eye_dir,
             horizon,
@@ -453,7 +455,7 @@ impl MapView {
         pick(cursor, rect, &self.viewport, map, mode, markers, options)
     }
 
-    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels the placement shows or hides (see Label); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels. the overlays are world-space arcs/points; the view tessellates them for its active view
+    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: a later set draws over an earlier one) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels the placement shows or hides (see Label); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,

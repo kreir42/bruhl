@@ -4,6 +4,7 @@
 
 const EPS: f32 = 1e-10;   //degeneracy guard: an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
 const CAP_MARGIN: f32 = 0.02; //angular slack on a cap's proxy so the fan's straight chords still cover the cap rim
+const FLAT_MARGIN: f32 = 1e-4; //slack in radians on each side of a flat proxy's bbox, so neighbouring areas' quads overlap along their shared edges and the membership test alone settles which of them a pixel on one falls in
 const GLOBE_FULL: u32 = 1u; //instance flag: cap too large (or whole-sphere face) -> use the full silhouette disk on the globe
 const FLAT_WIDE: u32 = 2u;  //instance flag: face spans over half the globe in longitude (around a pole, or whole-sphere) -> the flat proxy spans the map's width, between the face's latitudes
 //pattern ids, matching Pattern::shader_id in faces.rs; 0 is a plain fill
@@ -13,13 +14,15 @@ const CROSSHATCH: u32 = 3u;
 const DOTS: u32 = 4u;
 const DOT_RADIUS: f32 = 0.25; //in periods
 const POLE_SIN: f32 = 0.99999; //|sin(lat)| the Mercator ordinate is clamped to, ~89.7 degrees: the marks have faded to their mean colour well before
+const TIE: vec3<f32> = vec3<f32>(0.5257, 0.3249, 0.7864); //the direction a point on the boundary is nudged along to settle which side it falls on: off every plane a map's edges are likely to lie in (the equator's, a meridian's)
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>, //normalized device coordinates back to world, for rebuilding a pixel's surface point from its position on screen
     eye: vec3<f32>, //camera world position
     reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; a quarter of the epsilon set on the Bruhl, so the fill uses the same reference as a Map::area_at pick given that offset
     counts: vec4<u32>, //.x = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .y = bitcast f32 center longitude (flat mode)
-    params: vec4<f32>, //.x = flat-mode projection tunable (see projection.wgsl flat_half_height); .y = pattern period in physical pixels
+    params: vec4<f32>, //.x = flat-mode projection tunable (see projection.wgsl flat_half_height); .y = pattern period in physical pixels; .zw = viewport size in physical pixels
 };
 
 //the per-view camera uniform, owned by each view's FacesLayer
@@ -30,7 +33,8 @@ struct Uniforms {
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
+    @location(0) @interpolate(linear) ndc: vec2<f32>, //normalized device coordinates, only to find where the viewport sits in the framebuffer
+
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) rng: vec2<u32>, //.x = first cycle index, .y = cycle count for this instance
     @location(3) @interpolate(flat) pattern_color: vec4<f32>,
@@ -63,10 +67,10 @@ fn flat_face_vertex(vi: u32, bbox: vec4<f32>, wide: bool, mode: u32, p: f32, cen
     if vi >= 6u {
         shift = shift + select(TAU, -TAU, mid + shift > center_lon);
     }
-    let lon_min = select(bbox.x + shift, center_lon - PI, wide);
-    let lon_max = select(bbox.y + shift, center_lon + PI, wide);
-    let y_min = proxy_y(mode, bbox.z, p);
-    let y_max = proxy_y(mode, bbox.w, p);
+    let lon_min = select(bbox.x + shift - FLAT_MARGIN, center_lon - PI, wide);
+    let lon_max = select(bbox.y + shift + FLAT_MARGIN, center_lon + PI, wide);
+    let y_min = proxy_y(mode, bbox.z - FLAT_MARGIN, p);
+    let y_max = proxy_y(mode, bbox.w + FLAT_MARGIN, p);
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
@@ -114,12 +118,37 @@ fn vs_main(
         pos = cap_vertex(vi, cap.xyz, cap.w);
     }
     out.clip = u.view_proj * vec4<f32>(pos, 1.0);
-    out.world_pos = pos; //point on the proxy, used to recover this pixel's view ray
+    out.ndc = out.clip.xy / out.clip.w; //every proxy vertex lies in front of the eye, so w > 0
     return out;
+}
+
+//lexicographic order on vertices, so both areas along an edge name its endpoints in the same order
+fn vertex_before(a: vec3<f32>, b: vec3<f32>) -> bool {
+    if a.x != b.x {
+        return a.x < b.x;
+    }
+    if a.y != b.y {
+        return a.y < b.y;
+    }
+    return a.z < b.z;
+}
+
+//which side of edge a->b's great circle p is on, as the sign of a value that is positive on its left: dot(p, cross(a, b)) taken with the endpoints in vertex_before order and negated back, so the two areas along a shared edge, which run it in opposite directions, get exactly opposite signs, f32 rounding and all. p on the circle, or at an endpoint, takes the side of p nudged along TIE
+fn edge_side(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> f32 {
+    let flip = vertex_before(b, a);
+    let lo = select(a, b, flip);
+    let hi = select(b, a, flip);
+    let n = cross(lo, hi);
+    var s = dot(p, n);
+    if s == 0.0 || all(p == lo) || all(p == hi) {
+        s = dot(TIE, n);
+    }
+    return select(s, -s, flip);
 }
 
 //test whether p lies inside the cycle of count boundary vertices starting at start
 //f32 version of sphere::primitives::point_in_spherical_polygon (parity ray-casting on great circles with half-open side rule), see rust code for more explanations
+//on top of it, a p on the boundary is settled as if nudged along TIE, so of the areas meeting there exactly one holds it: a pixel centre on a shared edge (on the flat map, every pixel centre on a meridian or the equator) fills one side or the other, never neither
 fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
     if count < 3u {
         return false;
@@ -159,7 +188,7 @@ fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
         let a = points[start + i].xyz;
         let b = points[start + (i + 1u) % count].xyz;
         //half-open side rule: a vertex on the ray's great circle counts as the negative side
-        if (dot(a, n_ray) > 0.0) == (dot(b, n_ray) > 0.0) {
+        if ray_side(a, p, n_ray) == ray_side(b, p, n_ray) {
             continue;
         }
         let n_edge = cross(a, b);
@@ -170,24 +199,38 @@ fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
         }
         let i_hat = normalize(i_raw);
         let cand = select(i_hat, -i_hat, dot(i_hat, a + b) < 0.0);
-        if dot(cross(p, cand), n_ray) > 0.0 && dot(cross(cand, r), n_ray) > 0.0 {
+        //cand lies on the arc p->r iff it is past p and short of r. a crossing near p (or its antipode) can't be told past p from p x cand, which vanishes there, so it is past p iff p and r are on opposite sides of the edge's great circle, which edge_side settles alike for both areas along the edge
+        var past_p = dot(cross(p, cand), n_ray) > 0.0;
+        if abs(dot(cand, p)) >= abs(dot(cand, r)) {
+            past_p = (edge_side(p, a, b) > 0.0) != (dot(r, n_edge) > 0.0);
+        }
+        if past_p && dot(cross(cand, r), n_ray) > 0.0 {
             crossings = crossings + 1u;
         }
     }
     return (crossings & 1u) == 1u;
 }
 
+//the half-open rule's side of the ray's great circle for vertex v: the positive side iff v . n_ray > 0. a ray starting at a vertex starts from p nudged along TIE, which puts that vertex on the side of -TIE
+fn ray_side(v: vec3<f32>, p: vec3<f32>, n_ray: vec3<f32>) -> bool {
+    if all(v == p) {
+        return dot(TIE, n_ray) < 0.0;
+    }
+    return dot(v, n_ray) > 0.0;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    //this pixel's place on the map, rebuilt from its position on screen so that every area's proxy covering the pixel tests the same point to the last bit; one interpolated over each proxy differs in the last bits from proxy to proxy, enough that on a pixel centre on a shared edge neighbouring areas could each see the point on the other's side
+    let world = pixel_world(in.clip.xy, in.ndc);
     var p: vec3<f32>;
     var on_sphere = true;
     if u.counts.x != 0u {
-        //flat map: the fragment's map-plane position is (lon, y); rebuild the unit-sphere point the membership test runs on
-        p = lat_lon_to_unit(flat_y_to_lat(u.counts.x, in.world_pos.y, u.params.x), in.world_pos.x);
+        //flat map: the pixel's map-plane position is (lon, y); rebuild the unit-sphere point the membership test runs on
+        p = lat_lon_to_unit(flat_y_to_lat(u.counts.x, world.y, u.params.x), world.x);
     } else {
-        //the proxy is flat/chordal, so its rasterized position isn't on the true sphere
-        //ray-cast the analytic unit sphere along this pixel's view ray instead, so the fill boundary lands at radius 1 exactly
-        let rd = normalize(in.world_pos - u.eye);
+        //ray-cast the analytic unit sphere along this pixel's view ray, so the fill boundary lands at radius 1 exactly
+        let rd = normalize(world - u.eye);
         let b = dot(u.eye, rd);
         let c = dot(u.eye, u.eye) - 1.0;
         let disc = b * b - c;
@@ -197,7 +240,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     //the pattern coordinates and their change per pixel, taken before any fragment of the quad is discarded, which could leave the derivatives undefined, so whether or not the area has a pattern
     var lon = 0.0;
     if u.counts.x != 0u {
-        lon = in.world_pos.x; //unwrapped across the map's period, so continuous
+        lon = world.x; //unwrapped across the map's period, so continuous
     } else if length(p.xz) > 0.0 {
         lon = atan2(-p.z, p.x);
     }
@@ -242,6 +285,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let fill = vec4<f32>(in.color.rgb * in.color.a, in.color.a);
     let mark = vec4<f32>(in.pattern_color.rgb * in.pattern_color.a, in.pattern_color.a);
     return mix(fill, mark, cover);
+}
+
+//the world point under the pixel at framebuffer position frag (a pixel centre), given its interpolated normalized device coordinates ndc: on the map plane in the flat view, on the far plane on the globe, so the view ray from the eye through it is well conditioned. the viewport's origin in the framebuffer is a whole pixel, which ndc pins down despite its rounding, so the pixel's own coordinates, and with them the result, are the same whichever proxy covers it
+fn pixel_world(frag: vec2<f32>, ndc: vec2<f32>) -> vec3<f32> {
+    let half = 0.5 * u.params.zw;
+    let origin = round(frag - vec2<f32>(ndc.x + 1.0, 1.0 - ndc.y) * half);
+    let local = frag - origin;
+    let h = u.inv_view_proj * vec4<f32>(local.x / half.x - 1.0, 1.0 - local.y / half.y, 1.0, 1.0);
+    return h.xyz / h.w;
 }
 
 //the patterns' two surface coordinates, in turns: (lon + psi, lon - psi) / TAU, psi the Mercator ordinate, so each is constant along rhumb lines (bearings 135 and 45 degrees), and as Mercator is conformal the two families cross at right angles and are equally spaced everywhere. a turn of longitude is a whole number of every period a pattern uses, so the coordinates' jump at the antimeridian never shows

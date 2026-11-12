@@ -326,6 +326,80 @@ fn the_outer_face_fills_around_the_square() {
     }
 }
 
+//a lat/lon square around (0, 0) cut along the equator and the prime meridian into four quadrant areas (tags 1..=4), with the rest of the sphere as tag 5
+fn quadrants(half_deg: f64) -> Map {
+    let h = half_deg;
+    let grid = [-h, 0.0, h];
+    let vertices = (0..9).map(|k| map_vertex(grid[k / 3], grid[k % 3], k as u64)).collect();
+    let v = |lat: usize, lon: usize| (lat * 3 + lon) as u32;
+    let mut edges = Vec::new();
+    for i in 0..3 {
+        for j in 0..2 {
+            edges.push(map_edge(v(i, j), v(i, j + 1), edges.len() as u64));
+            edges.push(map_edge(v(j, i), v(j + 1, i), edges.len() as u64));
+        }
+    }
+    //a ring of grid vertices, as the edges joining them in turn
+    let ring = |corners: &[(usize, usize)]| {
+        let cycle = (0..corners.len())
+            .map(|k| {
+                let (a, b) = (corners[k], corners[(k + 1) % corners.len()]);
+                let (a, b) = (v(a.0, a.1), v(b.0, b.1));
+                let e = edges
+                    .iter()
+                    .position(|e: &Edge| (e.v0.0, e.v1.0) == (a, b) || (e.v0.0, e.v1.0) == (b, a))
+                    .unwrap();
+                (EdgeId(e as u32), edges[e].v0.0 != a)
+            })
+            .collect();
+        vec![cycle]
+    };
+    let mut areas: Vec<Area> = [(0, 0), (0, 1), (1, 0), (1, 1)]
+        .into_iter()
+        .zip(1..)
+        .map(|((i, j), tag)| Area {
+            cycles: ring(&[(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)]),
+            tag,
+        })
+        .collect();
+    areas.push(Area {
+        cycles: ring(&[(0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (1, 2), (0, 2), (0, 1)]),
+        tag: 5,
+    });
+    MapBuilder { vertices, edges, areas }.build()
+}
+
+//a pixel centre on an edge two areas share falls in exactly one of them, so with the border hidden no seam of the globe shows between the two fills, wherever the pixel grid lands against the edge
+#[test]
+fn no_seam_shows_between_neighbouring_fills() {
+    let Some(mut rig) = Rig::new("no_seam_shows_between_neighbouring_fills", quadrants(20.0)) else {
+        return;
+    };
+    rig.mode.set_area_colors(&[FILL; 4]);
+    style_all_edges(&mut rig.mode, None);
+    let pixel = SPAN / SIZE as f64;
+    let steps = 4;
+    let mut failures = Vec::new();
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        for k in 0..=steps {
+            let nudge = pixel * k as f64 / steps as f64;
+            let mut viewport = Viewport { view, ..Viewport::default() };
+            viewport.set_anchor(nudge, nudge, SPAN);
+            let frame = rig.draw_at(&format!("no_seam_{i}_{k}"), viewport, Overlays::default());
+            let middle = SIZE * 3 / 8..SIZE * 5 / 8;
+            let gaps: Vec<(u32, u32)> = middle
+                .clone()
+                .flat_map(|y| middle.clone().map(move |x| (x, y)))
+                .filter(|&(x, y)| !frame.is(x, y, FILL))
+                .collect();
+            if !gaps.is_empty() {
+                failures.push(format!("{view:?} nudged {k}/{steps} px: unfilled pixels {gaps:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 //a new Map has a new id, so everything baked from the old one is replaced with no further prompting
 #[test]
 fn set_map_rebakes_fills_and_edges() {
@@ -625,12 +699,11 @@ fn patterns_run_on_across_borders() {
         rig.mode.set_area_patterns(&[striped, None, striped]);
         let halves = rig.draw(&format!("pattern_halves_{i}"), view, Overlays::default());
         assert!(mark_share(&whole).0 > 5000, "{view:?}");
-        //each half's proxy differs from the whole's, so the globe's ray, and with it the pattern, can differ in the last bit
         let differ = whole
             .pixels
             .chunks_exact(4)
             .zip(halves.pixels.chunks_exact(4))
-            .filter(|(a, b)| a.iter().zip(*b).any(|(&p, &q)| (p as i32 - q as i32).abs() > 2))
+            .filter(|(a, b)| a != b)
             .count();
         assert_eq!(differ, 0, "{view:?}: {differ} pixels differ");
     }
