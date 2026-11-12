@@ -80,13 +80,16 @@ fn cap_vertex(vi: u32, cc: vec3<f32>, cr: f32) -> vec3<f32> {
     return cc * cos(r) + rim * sin(r);
 }
 
-//flat-view quad over a face's [lon_min, lon_max] x [lat_min, lat_max] bbox, shifted to the map period nearest the camera, or for a wide face over the period centred on the camera. the first 6 vertices form the quad, the rest of the fan degenerates to a point
+//flat-view quad over a face's [lon_min, lon_max] x [lat_min, lat_max] bbox, shifted to the map period nearest the camera, or for a wide face over the period centred on the camera. the first 6 vertices form the quad; the next 6 a second copy of a narrow face's one period away on the far side of the camera, so a face cut by the window's edge at full zoom-out shows on both edges; the rest of the fan degenerates to a point
 fn flat_face_vertex(vi: u32, bbox: vec4<f32>, wide: bool, mode: u32, p: f32, center_lon: f32) -> vec3<f32> {
-    if vi >= 6u {
+    if vi >= 12u || (wide && vi >= 6u) {
         return vec3<f32>(center_lon, 0.0, 0.0);
     }
     let mid = 0.5 * (bbox.x + bbox.y);
-    let shift = round((center_lon - mid) / TAU) * TAU;
+    var shift = round((center_lon - mid) / TAU) * TAU;
+    if vi >= 6u {
+        shift = shift + select(TAU, -TAU, mid + shift > center_lon);
+    }
     let lon_min = select(bbox.x + shift, center_lon - PI, wide);
     let lon_max = select(bbox.y + shift, center_lon + PI, wide);
     let y_min = proxy_y(mode, bbox.z, p);
@@ -95,7 +98,7 @@ fn flat_face_vertex(vi: u32, bbox: vec4<f32>, wide: bool, mode: u32, p: f32, cen
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
     );
-    let c = corners[vi];
+    let c = corners[vi % 6u];
     let lon = select(lon_min, lon_max, c.x > 0.0);
     let y = select(y_min, y_max, c.y > 0.0);
     return vec3<f32>(lon, y, 0.0);
@@ -153,7 +156,7 @@ fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
     var best = EPS;
     for (var i = 0u; i < count; i = i + 1u) {
         if points[start + i].w != 0.0 {
-            continue; //filament edge (flag baked by Scene::bake_faces): both sides are interior, so its right-offset is not exterior
+            continue; //filament edge (flag baked by bake_faces in faces.rs): both sides are interior, so its right-offset is not exterior
         }
         let a = points[start + i].xyz;
         let b = points[start + (i + 1u) % count].xyz;

@@ -62,7 +62,7 @@ pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
         };
     }
     let centre = if bounds.outer { -bounds.cap_center } else { bounds.cap_center };
-    let reach = if bounds.outer { PI } else { bounds.cap_radius.min(PI) };
+    let reach = if bounds.outer { PI } else { bounds.cap_radius };
     let plane = Plane::new(centre);
     let at = |x: f64, y: f64| plane.to_sphere(DVec2::new(x, y));
     let sides: Vec<Side> = area_rings

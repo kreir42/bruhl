@@ -148,8 +148,7 @@ impl Rings {
     }
 
     fn ring_contains(&self, ring: usize, p: DVec3, offset: f64) -> bool {
-        let span = &self.spans[ring];
-        let filament = &self.filament[span.start as usize..span.end as usize];
+        let filament = self.ring_filament(ring);
         point_in_ring(p, self.ring_points(ring), |i| filament[i], offset)
     }
 }

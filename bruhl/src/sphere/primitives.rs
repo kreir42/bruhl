@@ -175,10 +175,9 @@ pub fn arc_lat_extremes(a: DVec3, b: DVec3) -> (f64, f64) {
     //p(t) = a*cos t + u*sin t traces the arc for t in [0, theta], u being the unit tangent at a pointing toward b
     let u = (cross / cross_len).cross(a);
     let theta = cross_len.atan2(a.dot(b)); //arc length in [0, PI]
-    //p(t).y = a.y*cos t + u.y*sin t is stationary at t = atan2(u.y, a.y) + k*PI; keep the stationary points lying on the arc
+    //p(t).y = a.y*cos t + u.y*sin t is stationary at t = atan2(u.y, a.y) + k*PI, of which only k = 0 and k = 1 can fall in [0, theta]; keep the stationary points lying on the arc
     let phi = u.y.atan2(a.y);
-    for k in -1..=2 {
-        let t = phi + k as f64 * std::f64::consts::PI;
+    for t in [phi, phi + std::f64::consts::PI] {
         if (0.0..=theta).contains(&t) {
             let l = lat(a.y * t.cos() + u.y * t.sin());
             lo = lo.min(l);
@@ -197,7 +196,7 @@ pub fn arc_lat_extremes(a: DVec3, b: DVec3) -> (f64, f64) {
 //the "on arc p->r" test uses a cross-product comparison rather than a dot/short-arc test, so it stays correct when p is near the antipode of r; TODO? remove given previous line?
 //behavior is unspecified if p lies exactly on the boundary
 //the offset must be large enough that f64 noise can't flip the side, yet smaller than the thinnest feature so it can't wrap to another part of the boundary
-//f32 version in src/render/faces.wgsl
+//f32 version in bruhl/src/render/faces.wgsl
 pub fn point_in_spherical_polygon_eps(p: DVec3, boundary: &[DVec3], offset: f64) -> bool {
     debug_assert!(
         boundary.iter().copied().all(is_unit),
@@ -289,7 +288,7 @@ pub fn azimuth_at_vertex(v: DVec3, neighbor: DVec3) -> f64 {
         "azimuth_at_vertex: {v:?} / {neighbor:?} is not a unit vector"
     );
     debug_assert!(arc_is_well_defined(v, neighbor), "azimuth_at_vertex: coincident or antipodal endpoints");
-    let north_axis = DVec3::new(0.0, 1.0, 0.0);
+    let north_axis = DVec3::Y;
     let east_dir = north_axis.cross(v); //tangent at v in the increasing-longitude direction; |east_dir| = sqrt(1 - v.y^2)
     let north_dir = north_axis - v.y * v; //tangent at v in the increasing-latitude direction; same magnitude as east_dir
     let tangent = neighbor - neighbor.dot(v) * v; //projection of neighbor onto the tangent plane at v

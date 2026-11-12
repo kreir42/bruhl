@@ -75,13 +75,13 @@ impl IconAtlas {
             self.pending.push(id);
             return Ok(id);
         }
-        let mut ids: Vec<IconId> = self.icons.keys().collect();
+        let ids: Vec<IconId> = self.icons.keys().collect();
         let mut sizes: Vec<(u32, u32)> = ids.iter().map(|&id| (self.icons[id].image.width, self.icons[id].image.height)).collect();
         sizes.push((image.width, image.height));
         let (packer, mut rects) = repack(&sizes, self.packer.side(), self.max_side).ok_or(AtlasFull)?;
         self.packer = packer;
         let new_rect = rects.pop();
-        for (id, rect) in ids.drain(..).zip(rects) {
+        for (id, rect) in ids.into_iter().zip(rects) {
             self.icons[id].rect = rect;
         }
         let id = self.icons.insert(Icon {

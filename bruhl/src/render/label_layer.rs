@@ -142,9 +142,10 @@ struct LaidOut {
 }
 
 impl LabelGlyphs {
-    //catch up on the set from the stamp last seen: an add or a removal, or a glyph atlas whose glyphs moved, lays every label out again, otherwise only the labels stamped since are rewritten, laid out again if their text or font changed or they are curved or follow a path. laying out may repack the atlas, which leaves every layer's rects stale: the view syncs its layers until the atlas holds still
+    //catch up on the set from the stamp last seen: an add or a removal, or a glyph atlas whose glyphs moved, lays every label out again, otherwise only the labels stamped since are rewritten, laid out again if their text or font changed or they are curved or follow a path. laying out may repack the atlas, which leaves every layer's rects stale, this one's too: it keeps the layout it began under, so the view syncs its layers until the atlas holds still
     pub(crate) fn sync(&mut self, labels: &Labels, glyphs: &mut GlyphAtlas) {
-        let incremental = self.seen.filter(|&s| self.atlas_layout == Some(glyphs.layout()) && labels.layout() <= s);
+        let layout = glyphs.layout();
+        let incremental = self.seen.filter(|&s| self.atlas_layout == Some(layout) && labels.layout() <= s);
         match incremental {
             Some(seen) if labels.stamp() <= seen => {}
             Some(seen) => {
@@ -154,7 +155,7 @@ impl LabelGlyphs {
             }
             None => self.rebuild(labels, glyphs),
         }
-        self.atlas_layout = Some(glyphs.layout());
+        self.atlas_layout = Some(layout);
         self.seen = Some(labels.stamp());
     }
 
@@ -1575,7 +1576,10 @@ mod tests {
         map::{Area, Edge, EdgeId, MapBuilder, Vertex, VertexId},
         pick::Rect,
         render::{
-            fonts::{FontId, tests::atlas_with_font},
+            fonts::{
+                FontId,
+                tests::{atlas_with_font, small_atlas_with_font},
+            },
             labels::AreaLabelStyle,
         },
         sphere::primitives::lat_lon_to_unit,
@@ -1650,6 +1654,32 @@ mod tests {
             glyphs[0].visible(low) && !glyphs[0].visible(high),
             "a new priority places on the next frame"
         );
+    }
+
+    //a repack of the glyph atlas while a set lays out moves the glyphs its earlier labels took their rects from, so the set lays out again and every glyph names the field the atlas holds
+    #[test]
+    fn a_repack_while_laying_out_lays_the_set_out_again() {
+        let (mut atlas, font) = small_atlas_with_font(64);
+        let mut set = Labels::new();
+        for (k, text) in ["abcdefgh", "ijklmnop", "qrstuvwxyz"].into_iter().enumerate() {
+            set.add(label(font, deg(10.0 * k as f64, 0.0), text, 0));
+        }
+        let mut glyphs = LabelGlyphs::default();
+        loop {
+            let before = atlas.layout();
+            glyphs.sync(&set, &mut atlas);
+            if atlas.layout() == before {
+                break;
+            }
+        }
+        assert!(atlas.layout() > 0, "the atlas repacked");
+        for s in set.slots() {
+            let slot = glyphs.slots[glyphs.index[s.id] as usize];
+            let quads = atlas.lay_out(font, &s.label.text).glyphs;
+            for (inst, q) in glyphs.instances[slot.start as usize..(slot.start + slot.len) as usize].iter().zip(&quads) {
+                assert_eq!(inst.atlas, [q.rect.x, q.rect.y, q.rect.w, q.rect.h].map(|v| v as u16), "{}", s.label.text);
+            }
+        }
     }
 
     //a label behind the globe or off screen is hidden (Screen::on_map also hides one past the Mercator map's edge)

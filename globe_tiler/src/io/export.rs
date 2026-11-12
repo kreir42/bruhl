@@ -8,7 +8,7 @@ use bruhl::geo::{arc_densify, point_in_spherical_polygon_eps, unit_to_lat_lon};
 use geojson::{Feature, FeatureCollection, GeoJson, Geometry, GeometryValue, JsonObject, JsonValue, Position};
 use glam::DVec3;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     path::Path,
 };
 
@@ -77,16 +77,7 @@ pub fn export_geojson(path: &Path, graph: &Graph, opts: &GeoJsonExportOptions) -
 
 //return FeatureCollection with one Feature per label that has faces, sorted by label name for deterministic output. when opts.include_unlabeled is set, each unlabeled face follows as its own Feature with a null label, in deterministic slot order
 fn build_feature_collection(graph: &Graph, opts: &GeoJsonExportOptions) -> FeatureCollection {
-    let mut by_label: HashMap<LabelId, Vec<FaceId>> = HashMap::new();
-    let mut unlabeled: Vec<FaceId> = Vec::new();
-    for (fid, face) in graph.faces.iter() {
-        match face.label {
-            Some(l) => by_label.entry(l).or_default().push(fid),
-            None => unlabeled.push(fid),
-        }
-    }
-    let mut labeled: Vec<(String, Vec<FaceId>)> = by_label.into_iter().map(|(l, faces)| (graph.labels[l].name.clone(), faces)).collect();
-    labeled.sort_by(|a, b| a.0.cmp(&b.0));
+    let (labeled, unlabeled) = faces_by_label(graph);
     let mut features: Vec<Feature> = labeled
         .into_iter()
         .filter_map(|(name, faces)| faces_feature(graph, &faces, Some(&name), opts))
@@ -99,6 +90,21 @@ fn build_feature_collection(graph: &Graph, opts: &GeoJsonExportOptions) -> Featu
         features,
         foreign_members: None,
     }
+}
+
+//return the graph's faces grouped for export: each label that has faces as (its name, its faces), sorted by name, labels sharing a name in id order; then the unlabeled faces. faces are in slot order throughout, so the output is deterministic
+pub(crate) fn faces_by_label(graph: &Graph) -> (Vec<(String, Vec<FaceId>)>, Vec<FaceId>) {
+    let mut by_label: BTreeMap<LabelId, Vec<FaceId>> = BTreeMap::new();
+    let mut unlabeled: Vec<FaceId> = Vec::new();
+    for (fid, face) in graph.faces.iter() {
+        match face.label {
+            Some(l) => by_label.entry(l).or_default().push(fid),
+            None => unlabeled.push(fid),
+        }
+    }
+    let mut labeled: Vec<(String, Vec<FaceId>)> = by_label.into_iter().map(|(l, faces)| (graph.labels[l].name.clone(), faces)).collect();
+    labeled.sort_by(|a, b| a.0.cmp(&b.0)); //stable, so labels sharing a name stay in id order
+    (labeled, unlabeled)
 }
 
 //build one Feature from faces sharing a label (Some(name)) or a single unlabeled face (None). returns None for faces that yield no geometry
@@ -485,6 +491,24 @@ mod tests {
 
     fn contains_position(ring: &[Position], lon: f64, lat: f64) -> bool {
         ring.iter().any(|p| p[0] == lon && p[1] == lat)
+    }
+
+    //labels sharing a name export in id order: here, the order they were created in
+    #[test]
+    fn same_named_labels_export_in_id_order() {
+        let mut g = Graph::new();
+        let mut want = Vec::new();
+        for i in 0..8 {
+            let lon = -1.4 + 0.4 * i as f64;
+            add_triangle(&mut g, 0.0, lon, 0.1);
+            let p = lat_lon_to_unit(0.0, lon);
+            label_face_at(&mut g, p, "same");
+            want.push(vec![g.face_at(p)]);
+        }
+        let (labeled, unlabeled) = faces_by_label(&g);
+        assert!(labeled.iter().all(|(name, _)| name == "same"));
+        assert_eq!(labeled.into_iter().map(|(_, faces)| faces).collect::<Vec<_>>(), want);
+        assert_eq!(unlabeled.len(), 1, "the face around the triangles");
     }
 
     #[test]
