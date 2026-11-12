@@ -70,7 +70,9 @@ pub(crate) fn may_show(screen: &Screen, (centre, radius): (DVec3, f64), least_px
         return false;
     }
     match screen.surface_kind() {
-        SurfaceKind::Globe { eye_dir, horizon, .. } => spherical_distance(centre, eye_dir) - radius < horizon.clamp(-1.0, 1.0).acos(),
+        SurfaceKind::Globe { eye_dir, horizon, .. } => {
+            spherical_distance(centre, eye_dir) - radius < (1.0 - horizon * horizon).max(0.0).sqrt().atan2(horizon)
+        }
         SurfaceKind::Flat { .. } => true,
     }
 }

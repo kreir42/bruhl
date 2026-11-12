@@ -247,7 +247,7 @@ pub(crate) struct SlotView<'a> {
     pub shape: u64,
 }
 
-//a set of retained point labels, owned by the embedder like Markers: no GPU state, so several can be held and each view draws the sets it is handed (city names on the main view, none on a minimap). every drawn change stamps the label, so any number of views catch up on what changed since they last looked: a moved or restyled label rewrites its own glyphs, and a new text lays out only cached glyphs (a glyph's distance field is made once per font, for every size), rewriting the label's glyphs in place while it has no more glyphs than its first text had. adding or removing a label re-uploads each view's glyphs for the set
+//a set of retained point and path labels, owned by the embedder like Markers: no GPU state, so several can be held and each view draws the sets it is handed (city names on the main view, none on a minimap). every drawn change stamps the label, so any number of views catch up on what changed since they last looked: a moved or restyled label rewrites its own glyphs, and a new text lays out only cached glyphs (a glyph's distance field is made once per font, for every size), rewriting the label's glyphs in place while it has no more glyphs than its first text had. adding or removing a label re-uploads each view's glyphs for the set
 pub struct Labels {
     id: u64,
     labels: SlotMap<LabelId, LabelSlot>,
