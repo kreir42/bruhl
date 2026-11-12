@@ -17,7 +17,7 @@ const POLE_SIN: f32 = 0.99999; //|sin(lat)| the Mercator ordinate is clamped to,
 struct Uniforms {
     view_proj: mat4x4<f32>,
     eye: vec3<f32>, //camera world position
-    reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; same as graph.probe_offset() (epsilon/4), so the fill uses the same reference as the CPU picking test
+    reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; a quarter of the epsilon set on the Bruhl, so the fill uses the same reference as a Map::area_at pick given that offset
     counts: vec4<u32>, //.x = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .y = bitcast f32 center longitude (flat mode)
     params: vec4<f32>, //.x = flat-mode projection tunable (see projection.wgsl flat_half_height); .y = pattern period in physical pixels
 };
@@ -37,45 +37,18 @@ struct VsOut {
     @location(4) @interpolate(flat) pattern: u32,
 };
 
-const SEGMENTS: u32 = 64u; //fan resolution, must match LIMB_SEGMENTS in globe.rs
-const SAFETY: f32 = 1.01;  //enlarge the silhouette disk so its straight edges still cover the limb circle, must match LIMB_SAFETY in globe.rs
-
-//a fan-disk vertex (triangle-list, SEGMENTS triangles) in the plane spanned by su,sv around hub, of the given in-plane radius. corner 0 is the hub
-fn fan_vertex(vi: u32, hub: vec3<f32>, su: vec3<f32>, sv: vec3<f32>, radius: f32) -> vec3<f32> {
-    let corner = vi % 3u;
-    if corner == 0u {
-        return hub;
-    }
-    let k = vi / 3u + corner - 1u; //corner 1 -> rim[tri], corner 2 -> rim[tri + 1]
-    let ang = f32(k) / f32(SEGMENTS) * TAU;
-    return hub + (su * cos(ang) + sv * sin(ang)) * radius;
-}
-
-//the full visible-silhouette disk (camera-facing), sized to the unit sphere's limb. used for whole-sphere / oversized faces
-fn silhouette_vertex(vi: u32) -> vec3<f32> {
-    let d = length(u.eye);
-    let dir = u.eye / d; //unit, center -> eye; the disk's normal
-    let center = dir * (1.0 / d);
-    let radius = sqrt(max(0.0, 1.0 - 1.0 / (d * d))) * SAFETY;
-    //orthonormal basis in the limb plane (swap the seed axis when dir is near +Y to avoid a degenerate cross product)
-    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9);
-    let su = normalize(cross(up, dir));
-    let sv = cross(dir, su);
-    return fan_vertex(vi, center, su, sv, radius);
-}
-
 //a fan tracing the spherical cap (centre cc, angular radius cr) directly on the unit sphere, so the rasterised triangles cover exactly the cap's screen footprint; fs_main ray-casts the analytic sphere per fragment
 fn cap_vertex(vi: u32, cc: vec3<f32>, cr: f32) -> vec3<f32> {
     let corner = vi % 3u;
     if corner == 0u {
         return cc;
     }
-    let r = cr * SAFETY + CAP_MARGIN;
+    let r = cr * LIMB_SAFETY + CAP_MARGIN;
     let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(cc.y) > 0.9);
     let su = normalize(cross(up, cc));
     let sv = cross(cc, su);
     let k = vi / 3u + corner - 1u;
-    let ang = f32(k) / f32(SEGMENTS) * TAU;
+    let ang = f32(k) / f32(LIMB_SEGMENTS) * TAU;
     let rim = su * cos(ang) + sv * sin(ang);
     return cc * cos(r) + rim * sin(r);
 }
@@ -136,7 +109,7 @@ fn vs_main(
     if u.counts.x != 0u {
         pos = flat_face_vertex(vi, bbox, (flags & FLAT_WIDE) != 0u, u.counts.x, u.params.x, bitcast<f32>(u.counts.y));
     } else if (flags & GLOBE_FULL) != 0u {
-        pos = silhouette_vertex(vi);
+        pos = silhouette_vertex(vi, u.eye); //the full silhouette disk, for whole-sphere / oversized faces
     } else {
         pos = cap_vertex(vi, cap.xyz, cap.w);
     }
