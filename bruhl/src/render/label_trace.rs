@@ -1201,18 +1201,17 @@ fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> Option<[f64; 3]> {
     Some(out)
 }
 
+//where d falls along a polyline of at least two points, given the ascending distance along it to each (along picks that out of a point): the segment from the kth point holding it and how far along that segment, held to the line's ends
+pub(crate) fn segment_at<T>(points: &[T], along: impl Fn(&T) -> f64, d: f64) -> (usize, f64) {
+    let k = points.partition_point(|p| along(p) <= d).clamp(1, points.len() - 1) - 1;
+    let (a, b) = (along(&points[k]), along(&points[k + 1]));
+    (k, if b > a { ((d - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 })
+}
+
 //the profile's value at x, straight between its samples and level past its ends
 fn interpolate(at: &[f64], values: &[f64], x: f64) -> f64 {
-    let k = at.partition_point(|&a| a <= x);
-    if k == 0 {
-        return values[0];
-    }
-    if k >= at.len() {
-        return values[at.len() - 1];
-    }
-    let span = at[k] - at[k - 1];
-    let t = if span > 0.0 { (x - at[k - 1]) / span } else { 0.0 };
-    values[k - 1] + (values[k] - values[k - 1]) * t
+    let (k, t) = segment_at(at, |&a| a, x);
+    values[k] + (values[k + 1] - values[k]) * t
 }
 
 //where along a profiled line a text sits: the stretch it fills (from and to, in the profile's distances), its em size (in the same units) and its extra letter spacing, em per gap between characters
