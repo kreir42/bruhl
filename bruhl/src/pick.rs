@@ -560,38 +560,31 @@ fn cursor_to_map(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D, proj: Pro
 
 //the map-plane point (lon, y) under the cursor, on or off the map; None for an empty rect
 fn cursor_map_point(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D) -> Option<DVec2> {
+    let (ndc, aspect) = cursor_ndc(cursor_in_rect, rect)?;
+    Some(DVec2::new(
+        camera.center_lon + ndc.x * camera.height * aspect / 2.0,
+        camera.center_y + ndc.y * camera.height / 2.0,
+    ))
+}
+
+//the cursor in normalized device coordinates (x right, y up, both in [-1, 1] over the rect) and the rect's aspect ratio; None for an empty rect
+fn cursor_ndc(cursor_in_rect: DVec2, rect: Rect) -> Option<(DVec2, f64)> {
     let width = rect.width() as f64;
     let height = rect.height() as f64;
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
-    let aspect = width / height;
     let cx = cursor_in_rect.x - rect.min.x as f64; //0 == left
     let cy = cursor_in_rect.y - rect.min.y as f64; //0 == top
-    let ndc_x = 2.0 * cx / width - 1.0; //[0, width] -> [-1, 1]
-    let ndc_y = 1.0 - 2.0 * cy / height; //[0, height] -> [1, -1]
-    Some(DVec2::new(
-        camera.center_lon + ndc_x * camera.height * aspect / 2.0,
-        camera.center_y + ndc_y * camera.height / 2.0,
-    ))
+    let ndc = DVec2::new(2.0 * cx / width - 1.0, 1.0 - 2.0 * cy / height);
+    Some((ndc, width / height))
 }
 
 //construct a ray from the cursor and intersect it with the sphere
 fn cursor_to_sphere(cursor_in_rect: DVec2, rect: Rect, camera: &Camera) -> Option<SphereHit> {
-    let width = rect.width() as f64;
-    let height = rect.height() as f64;
-    if width <= 0.0 || height <= 0.0 {
-        return None;
-    }
-    let aspect = width / height;
-    //cursor position inside rectangle
-    let cx = cursor_in_rect.x - rect.min.x as f64; //0 == left
-    let cy = cursor_in_rect.y - rect.min.y as f64; //0 == top
-    let ndc_x = 2.0 * cx / width - 1.0; //[0, width] -> [-1, 1]
-    let ndc_y = 1.0 - 2.0 * cy / height; //[0, height] -> [1, -1]
-
+    let (ndc, aspect) = cursor_ndc(cursor_in_rect, rect)?;
     let h = (camera.fov_y_rad / 2.0).tan(); //view frustum half-height
-    let dir_cam = DVec3::new(ndc_x * h * aspect, ndc_y * h, -1.0); //ray direction relative to the camera
+    let dir_cam = DVec3::new(ndc.x * h * aspect, ndc.y * h, -1.0); //ray direction relative to the camera
 
     let view = camera.view(); //world -> camera transformation matrix
     let view_rot = DMat3::from_cols(view.x_axis.truncate(), view.y_axis.truncate(), view.z_axis.truncate()); //extract only the rotation
