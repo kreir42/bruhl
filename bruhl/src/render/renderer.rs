@@ -134,7 +134,7 @@ pub(crate) struct CameraFrame {
     pub viewport: Vec2,  //physical pixels
     pub px_scale: f32,   //physical pixels per logical pixel
     pub px_per_rad: f32, //physical pixels per radian of arc at the view centre, from the shared zoom metric
-    pub light_dir: Vec3,
+    pub light_dir: Vec3, //unit length
     pub view: View,
 }
 

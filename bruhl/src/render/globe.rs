@@ -124,7 +124,7 @@ impl GlobeLayer {
     pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, base_color: [f32; 4]) {
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
-            light_dir: cam.light_dir.normalize().into(),
+            light_dir: cam.light_dir.into(),
             mode: cam.view.shader_mode(),
             eye: cam.eye.into(),
             center_lon: cam.center_lon,
