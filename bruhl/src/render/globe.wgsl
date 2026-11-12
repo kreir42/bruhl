@@ -72,7 +72,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let p = u.eye - rd * (b + sqrt(disc)); //nearest intersection: visible front-facing surface point, unit length
     let n = p; //analytic surface normal (p is unit length)
-    let l = normalize(u.light_dir); //direction of light
+    let l = u.light_dir; //unit direction towards the light
     let diff = dot(n, l); //near hemisphere only, light from the camera side, so this stays >0
     let shaded = base * (ambient + diff * 0.85);
     return vec4<f32>(shaded, 1.0);
