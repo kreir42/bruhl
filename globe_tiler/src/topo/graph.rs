@@ -406,10 +406,10 @@ impl Graph {
             .map(|he| he.edge)
     }
 
-    //return existing vertices lying within the snap radius of the interior of the short arc pa->pb, paired with their positions, ordered by distance from pa. such a near-collinear vertex is folded in as a pass-through (the arc is snapped through it). exclude_v names the arc's own endpoints
+    //return existing vertices lying within the snap radius of the interior of the short arc pa->pb, paired with their positions, in no particular order (arc_stops sorts them with the crossings). such a near-collinear vertex is folded in as a pass-through (the arc is snapped through it). exclude_v names the arc's own endpoints
     fn arc_vertices_on_at(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId]) -> Vec<(VertexId, DVec3)> {
         let r = self.snap_radius();
-        let mut hits: Vec<(VertexId, DVec3, f64)> = Vec::new();
+        let mut hits: Vec<(VertexId, DVec3)> = Vec::new();
         for v in self.vertex_index().candidates_near_arc(pa, pb, r) {
             if exclude_v.contains(&v) {
                 continue;
@@ -419,11 +419,10 @@ impl Graph {
                 continue; //snaps to an endpoint: a shared vertex, not an interior pass-through
             }
             if point_on_arc(p, pa, pb, r) {
-                hits.push((v, p, spherical_distance(pa, p)));
+                hits.push((v, p));
             }
         }
-        hits.sort_by(|l, r| l.2.total_cmp(&r.2));
-        hits.into_iter().map(|(v, p, _)| (v, p)).collect()
+        hits
     }
 
     //create the twin pair for an edge a-b without validation, crossing detection, or face recompute. caller guarantees a and b are distinct and not already connected, and that the short arc a->b is well-defined
@@ -2086,19 +2085,18 @@ mod tests {
                 continue;
             }
             let exclude = [verts[(rng.next_u64() as usize) % verts.len()]];
-            //arc_vertices_on_at: same hits in the same order as a scan over every vertex
-            let got = g.arc_vertices_on_at(pa, pb, &exclude);
-            let mut want: Vec<(VertexId, DVec3, f64)> = g
+            //arc_vertices_on_at: same hits as a scan over every vertex, compared as sets
+            let mut got = g.arc_vertices_on_at(pa, pb, &exclude);
+            got.sort_by_key(|&(v, _)| v);
+            let mut want: Vec<(VertexId, DVec3)> = g
                 .vertices
                 .keys()
                 .filter(|v| !exclude.contains(v))
                 .map(|v| (v, g.vertex_position(v)))
                 .filter(|&(_, p)| spherical_distance(p, pa) >= r && spherical_distance(p, pb) >= r)
                 .filter(|&(_, p)| point_on_arc(p, pa, pb, r))
-                .map(|(v, p)| (v, p, spherical_distance(pa, p)))
                 .collect();
-            want.sort_by(|l, r| l.2.total_cmp(&r.2));
-            let want: Vec<(VertexId, DVec3)> = want.into_iter().map(|(v, p, _)| (v, p)).collect();
+            want.sort_by_key(|&(v, _)| v);
             assert_eq!(got, want, "arc_vertices_on_at diverged from a brute-force scan");
             //any_vertex_on_arc_within_eps: same verdict as a scan over every vertex
             let excl: HashSet<VertexId> = exclude.iter().copied().collect();
