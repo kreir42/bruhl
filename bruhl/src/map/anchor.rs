@@ -1,5 +1,5 @@
-use super::{AreaBounds, AreaId, Map, Rings, bounds::OUTER_PROBE_OFFSET};
-use crate::sphere::primitives::{exp_map, local_east, nearest_point_on_arc, spherical_distance};
+use super::{AreaBounds, AreaId, Map, Rings, bounds::OUTER_PROBE_OFFSET, spatial::ArcIndex};
+use crate::sphere::primitives::{exp_map, local_east, spherical_distance};
 use glam::{DVec2, DVec3};
 use std::{
     cmp::Ordering,
@@ -206,21 +206,22 @@ impl Map {
                 }
             }
         }
+        let boundary = ArcIndex::build(
+            boundary
+                .iter()
+                .map(|&e| {
+                    let edge = &self.edges[e.index()];
+                    (self.vertices[edge.v0.index()].pos, self.vertices[edge.v1.index()].pos)
+                })
+                .collect(),
+        );
         let mut order: Vec<usize> = (0..areas.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(depth[i].unwrap_or(u32::MAX)));
         let mut best: Option<AreaAnchor> = None;
         for i in order {
             let p = self.area_anchor(areas[i]).pos;
             let floor = best.map_or(0.0, |b| b.clearance);
-            let mut d = f64::INFINITY;
-            for &e in &boundary {
-                let edge = &self.edges[e.index()];
-                let (u, v) = (self.vertices[edge.v0.index()].pos, self.vertices[edge.v1.index()].pos);
-                d = d.min(spherical_distance(p, nearest_point_on_arc(p, u, v)));
-                if d <= floor {
-                    break;
-                }
-            }
+            let d = boundary.nearest_distance(p, floor);
             if d > floor || best.is_none() {
                 best = Some(AreaAnchor { pos: p, clearance: d });
             }

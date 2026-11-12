@@ -1,5 +1,5 @@
 use super::*;
-use crate::sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, point_in_spherical_polygon_eps, unit_to_lat_lon};
+use crate::sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, point_in_spherical_polygon_eps, spherical_distance, unit_to_lat_lon};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -937,6 +937,40 @@ fn a_region_anchors_deep_in_its_areas() {
     let all: Vec<AreaId> = (0..m.areas().len() as u32).map(AreaId).collect();
     assert_eq!(m.region_anchor(&all).unwrap().clearance, PI);
     assert!(m.region_anchor(&[]).is_none());
+}
+
+//the arc index finds the same nearest arc, nearest distance and arcs within a radius as a scan over every arc, for arcs far longer and far shorter than its sample spacing, and the nearest distance stops at the floor
+#[test]
+fn arc_index_matches_a_scan() {
+    let mut arcs = vec![(deg(-60.0, 10.0), deg(70.0, 40.0)), (deg(0.0, -170.0), deg(5.0, 100.0))];
+    for i in 0..200 {
+        let (lat, lon) = (-80.0 + 0.8 * i as f64, -150.0 + 1.7 * i as f64);
+        arcs.push((deg(lat, lon), deg(lat + 0.05, lon + 0.1)));
+    }
+    let index = spatial::ArcIndex::build(arcs.clone());
+    let distances = |p: DVec3| -> Vec<f64> { arcs.iter().map(|&(u, v)| spherical_distance(p, nearest_point_on_arc(p, u, v))).collect() };
+    for i in 0..500 {
+        //a Fibonacci sphere: queries spread evenly over the whole sphere
+        let z = 1.0 - (2 * i + 1) as f64 / 500.0;
+        let lon = i as f64 * PI * (3.0 - 5f64.sqrt());
+        let p = DVec3::new((1.0 - z * z).sqrt() * lon.cos(), z, (1.0 - z * z).sqrt() * lon.sin());
+        let all = distances(p);
+        let want = all.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!((index.nearest_distance(p, 0.0) - want).abs() < 1e-12, "query {i}");
+        assert!(index.nearest_distance(p, want + 0.1) <= want + 0.1, "query {i} stops at the floor");
+        let (arc, on_arc, d) = index.nearest(p, PI).expect("every arc is within π");
+        assert!((d - want).abs() < 1e-12 && (all[arc as usize] - want).abs() < 1e-12, "query {i}");
+        assert!((spherical_distance(p, on_arc) - d).abs() < 1e-12, "query {i}");
+        assert!(index.nearest(p, want * 0.99).is_none(), "query {i}: nothing nearer than the nearest arc");
+        let radius = want + 0.05;
+        let mut found: Vec<u32> = index.within(p, radius).into_iter().map(|(arc, _, _)| arc).collect();
+        found.sort_unstable();
+        let expected: Vec<u32> = (0..arcs.len() as u32).filter(|&a| all[a as usize] <= radius).collect();
+        assert_eq!(found, expected, "query {i}");
+    }
+    let empty = spatial::ArcIndex::build(vec![]);
+    assert_eq!(empty.nearest_distance(DVec3::X, 0.0), f64::INFINITY);
+    assert!(empty.nearest(DVec3::X, PI).is_none() && empty.within(DVec3::X, PI).is_empty());
 }
 
 //a star of three spokes and a separate ring: each spoke runs from the hub to its tip, given in any order, and the ring closes on its first point
