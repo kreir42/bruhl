@@ -295,27 +295,26 @@ impl Labels {
 
     pub fn set_anchor(&mut self, id: LabelId, anchor: DVec3) {
         debug_assert!(is_unit(anchor), "Labels::set_anchor: the anchor is not a unit vector");
-        self.update(id, |l| l.anchor = anchor);
+        self.update(id, |l| &mut l.anchor, anchor);
     }
 
     //a new text lays out again; a counter that changes every tick stays cheap, since its glyphs are cached
     pub fn set_text(&mut self, id: LabelId, text: &str) {
         if self.labels.get(id).is_some_and(|slot| slot.label.text != text) {
-            self.update(id, |l| l.text = text.to_owned());
+            self.update(id, |l| &mut l.text, text.to_owned());
             self.labels[id].shape = self.stamp;
         }
     }
 
     pub fn set_style(&mut self, id: LabelId, style: LabelStyle) {
         let font_changes = self.labels.get(id).is_some_and(|slot| slot.label.style.font != style.font);
-        self.update(id, |l| l.style = style);
-        if font_changes {
+        if self.update(id, |l| &mut l.style, style) && font_changes {
             self.labels[id].shape = self.stamp;
         }
     }
 
     pub fn set_offset(&mut self, id: LabelId, offset: [f32; 2]) {
-        self.update(id, |l| l.offset = offset);
+        self.update(id, |l| &mut l.offset, offset);
     }
 
     //a label's path, making it a path label, or None to make it a point label at its anchor. a new path keeps the anchor, so the text sits at the new path's point nearest it
@@ -324,7 +323,7 @@ impl Labels {
             path.as_deref().is_none_or(path_is_valid),
             "Labels::set_path: the path needs two or more unit points joined by well-defined arcs"
         );
-        self.update(id, |l| l.path = path);
+        self.update(id, |l| &mut l.path, path);
     }
 
     pub fn set_priority(&mut self, id: LabelId, priority: i32) {
@@ -407,16 +406,17 @@ impl Labels {
         self.stamp
     }
 
-    fn update(&mut self, id: LabelId, change: impl FnOnce(&mut Label)) {
-        let Some(slot) = self.labels.get(id) else { return };
-        let mut label = slot.label.clone();
-        change(&mut label);
-        if label != slot.label {
-            let stamp = self.bump();
-            let slot = &mut self.labels[id];
-            slot.label = label;
-            slot.stamp = stamp;
+    //stamps the label when the field takes a new value, and returns whether it did
+    fn update<T: PartialEq>(&mut self, id: LabelId, field: impl FnOnce(&mut Label) -> &mut T, value: T) -> bool {
+        let Some(slot) = self.labels.get_mut(id) else { return false };
+        let field = field(&mut slot.label);
+        if *field == value {
+            return false;
         }
+        *field = value;
+        self.stamp += 1;
+        slot.stamp = self.stamp;
+        true
     }
 }
 
