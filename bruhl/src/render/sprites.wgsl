@@ -15,6 +15,7 @@ const ROTATION_BEARING: u32 = 1u;
 const ROTATION_SCREEN: u32 = 2u;
 const SIZE_SURFACE: u32 = 4u;
 const SIZE_DECAL: u32 = 8u;
+const HIDDEN: u32 = 16u;
 const DECAL_CELLS: u32 = 8u; //a decal's quad is cut into this many cells each way, mirrored in sprites.rs
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -60,6 +61,10 @@ fn vs_main(
     out.secondary = secondary;
     out.is_decal = 0u;
     out.surface = unit;
+    if ((flags & HIDDEN) != 0u) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 0.0, 1.0); //hidden by placement: collapse the quad
+        return out;
+    }
     if ((flags & SIZE_DECAL) != 0u) {
         return decal_vertex(vi, unit, pos_size.w, color, icon, angle, clamp_px.x, out);
     }

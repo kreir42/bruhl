@@ -269,6 +269,18 @@ impl LineLayer {
         self.draw_runs(render_pass, program, view, buffer, std::iter::once(0..count));
     }
 
+    //draw one range of line instances from buffer under this view's camera
+    pub(crate) fn draw_range(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        program: &LineProgram,
+        view: View,
+        buffer: &GrowableBuffer,
+        range: Range<u32>,
+    ) {
+        self.draw_runs(render_pass, program, view, buffer, std::iter::once(range));
+    }
+
     //one draw per instance range of buffer. the flat view draws every instance twice, the copy one period over (see lines.wgsl)
     fn draw_runs(
         &self,

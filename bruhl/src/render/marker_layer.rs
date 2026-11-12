@@ -4,10 +4,10 @@ use crate::render::{
     icons::IconAtlas,
     lines::{LineInstance, push_arc},
     markers::{MarkerId, Markers, PathId},
-    sprites::{SpriteInstance, SpriteRun, sprite_runs},
+    sprites::{HIDDEN, SpriteInstance, SpriteRun, sprite_runs},
 };
 use slotmap::SecondaryMap;
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range};
 
 const RUN_GAP: usize = 8; //two runs of changed sprites at most this many apart upload as one write, re-sending the unchanged ones between
 
@@ -19,13 +19,15 @@ pub(crate) enum Upload {
     Runs(Vec<Range<usize>>), //instance ranges to rewrite in place
 }
 
-//a set's sprites in draw order (z, then order of addition), with each marker's slot in it: the CPU side of one view's sprite buffer for one set
+//a set's sprites in draw order (z, then order of addition), with each marker's slot in it and whether the view's placement hides it (the HIDDEN flag, kept across rewrites): the CPU side of one view's sprite buffer for one set
 #[derive(Default)]
 pub(crate) struct SpriteOrder {
     pub(crate) instances: Vec<SpriteInstance>,
-    pub(crate) runs: Vec<SpriteRun>, //the instances' runs of flat sprites and decals, found again whenever an instance changes
-    slot: SecondaryMap<MarkerId, u32>,
-    atlas_layout: Option<u64>, //the icon atlas layout the instances' icon rects were taken from
+    pub(crate) runs: Vec<SpriteRun>, //the instances' runs of flat sprites and decals of each z, found again whenever an instance changes
+    zs: Vec<i32>,                    //each instance's z
+    pub(crate) slot: SecondaryMap<MarkerId, u32>,
+    atlas_layout: Option<u64>,  //the icon atlas layout the instances' icon rects were taken from
+    hidden_changed: Vec<usize>, //instances the placement hid or showed since the last upload
 }
 
 impl SpriteOrder {
@@ -33,7 +35,7 @@ impl SpriteOrder {
     pub(crate) fn sync(&mut self, markers: &Markers, seen: Option<u64>, atlas: &IconAtlas) -> Upload {
         let upload = self.sync_instances(markers, seen, atlas);
         if upload != Upload::Nothing {
-            self.runs = sprite_runs(&self.instances);
+            self.runs = sprite_runs(&self.instances, &self.zs);
         }
         upload
     }
@@ -42,13 +44,21 @@ impl SpriteOrder {
         let current = self.atlas_layout == Some(atlas.layout());
         let Some(seen) = seen.filter(|&s| current && markers.marker_layout() <= s) else {
             self.atlas_layout = Some(atlas.layout());
+            let hidden: HashSet<MarkerId> = self.slot.iter().filter(|&(_, &i)| self.is_hidden(i as usize)).map(|(id, _)| id).collect();
             let mut order: Vec<_> = markers.marker_slots().map(|(id, m, key, _)| (key, id, m)).collect();
             order.sort_unstable_by_key(|&(key, ..)| key);
             self.slot.clear();
             self.instances.clear();
-            for (i, (_, id, m)) in order.into_iter().enumerate() {
+            self.zs.clear();
+            self.hidden_changed.clear();
+            for (i, ((z, _), id, m)) in order.into_iter().enumerate() {
                 self.slot.insert(id, i as u32);
-                self.instances.push(SpriteInstance::new(m, atlas));
+                let mut inst = SpriteInstance::new(m, atlas);
+                if hidden.contains(&id) {
+                    inst.flags |= HIDDEN;
+                }
+                self.instances.push(inst);
+                self.zs.push(z);
             }
             return Upload::Whole;
         };
@@ -60,7 +70,9 @@ impl SpriteOrder {
             .filter(|&(.., stamp)| stamp > seen)
             .map(|(id, m, ..)| {
                 let i = self.slot[id] as usize;
+                let hidden = self.instances[i].flags & HIDDEN;
                 self.instances[i] = SpriteInstance::new(m, atlas);
+                self.instances[i].flags |= hidden;
                 i
             })
             .collect();
@@ -70,12 +82,30 @@ impl SpriteOrder {
         changed.sort_unstable();
         Upload::Runs(join_runs(changed.iter().map(|&i| i..i + 1), RUN_GAP))
     }
+
+    pub(crate) fn is_hidden(&self, i: usize) -> bool {
+        self.instances[i].flags & HIDDEN != 0
+    }
+
+    //the placement's verdict on the sprite at i, uploaded by MarkerLayer::flush_hidden
+    pub(crate) fn set_hidden(&mut self, i: usize, hidden: bool) {
+        if self.is_hidden(i) != hidden {
+            self.instances[i].flags ^= HIDDEN;
+            self.hidden_changed.push(i);
+        }
+    }
+
+    //whether the placement hides this marker in the view
+    pub(crate) fn hidden(&self, id: MarkerId) -> bool {
+        self.slot.get(id).is_some_and(|&i| self.is_hidden(i as usize))
+    }
 }
 
-//a set's paths tessellated for one view, concatenated, with each path's instance range, plus each path's own tessellation, so a reshape re-densifies only the paths whose points changed
+//a set's paths tessellated for one view, concatenated by z, with each path's instance range and each z's, plus each path's own tessellation, so a reshape re-densifies only the paths whose points changed
 #[derive(Default)]
 pub(crate) struct PathLines {
     pub(crate) lines: Vec<LineInstance>,
+    pub(crate) z_runs: Vec<(i32, Range<u32>)>,
     ranges: SecondaryMap<PathId, Range<u32>>,
     shapes: SecondaryMap<PathId, Vec<LineInstance>>, //per path, its instances as last tessellated; their style is rewritten when they are concatenated
     built_for: Option<(View, ProjectionParams)>,
@@ -90,7 +120,11 @@ impl PathLines {
             let mut shapes = SecondaryMap::new();
             self.lines.clear();
             self.ranges.clear();
-            for (id, points, style, _, shape) in markers.path_slots() {
+            self.z_runs.clear();
+            let zs: SecondaryMap<PathId, i32> = markers.path_zs().collect();
+            let mut paths: Vec<_> = markers.path_slots().collect();
+            paths.sort_by_key(|p| zs[p.0]);
+            for (id, points, style, _, shape) in paths {
                 let lines = match self.shapes.remove(id) {
                     Some(lines) if kept.is_some_and(|s| shape <= s) => lines,
                     _ => {
@@ -108,7 +142,12 @@ impl PathLines {
                     line.set_style(style);
                     line
                 }));
-                self.ranges.insert(id, start..self.lines.len() as u32);
+                let end = self.lines.len() as u32;
+                self.ranges.insert(id, start..end);
+                match self.z_runs.last_mut() {
+                    Some((z, run)) if *z == zs[id] => run.end = end,
+                    _ => self.z_runs.push((zs[id], start..end)),
+                }
                 shapes.insert(id, lines);
             }
             self.shapes = shapes;
@@ -190,12 +229,31 @@ impl MarkerLayer {
         self.seen = Some(markers.stamp());
     }
 
+    //upload the sprites the placement hid or showed since the last upload
+    pub(crate) fn flush_hidden(&mut self, queue: &wgpu::Queue) {
+        let mut changed = std::mem::take(&mut self.sprites.hidden_changed);
+        changed.sort_unstable();
+        changed.dedup();
+        for run in join_runs(changed.iter().map(|&i| i..i + 1), RUN_GAP) {
+            self.sprite_buffer.write(queue, run.start, &self.sprites.instances[run]);
+        }
+    }
+
+    pub(crate) fn sprites(&self) -> &SpriteOrder {
+        &self.sprites
+    }
+
+    pub(crate) fn sprites_mut(&mut self) -> &mut SpriteOrder {
+        &mut self.sprites
+    }
+
     pub(crate) fn sprite_runs(&self) -> &[SpriteRun] {
         &self.sprites.runs
     }
 
-    pub(crate) fn path_count(&self) -> u32 {
-        self.paths.lines.len() as u32
+    //the paths' runs of each z, ascending
+    pub(crate) fn path_runs(&self) -> &[(i32, Range<u32>)] {
+        &self.paths.z_runs
     }
 }
 

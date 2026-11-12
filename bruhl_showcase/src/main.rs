@@ -1,7 +1,7 @@
 use bruhl::{
     Area, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, FontId, HitTarget,
-    IconId, Label, LabelId, LabelStyle, Labels, LineStyle, Map, MapBuilder, MapMode, MapView, Marker, MarkerId, MarkerSize, MarkerStyle, Markers,
-    OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect, Rotation, Vertex, VertexId, View, Viewport,
+    IconId, Label, LabelId, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapBuilder, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize,
+    MarkerStyle, Markers, OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect, Rotation, Vertex, VertexId, View, Viewport,
     geo::{lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
@@ -189,13 +189,14 @@ const SURFACE_COLOR: [f32; 4] = [0.3, 0.85, 0.95, 1.0];
 const ZOOM_PERIOD: f64 = 12.0; //seconds per zoom in and out
 const NATION_NAME: [f32; 4] = [1.0, 1.0, 1.0, 0.95]; //Demo::PoliticalMap's nation names
 const NAME_HALO: [f32; 4] = [0.05, 0.04, 0.06, 0.75];
-//Demo::Labels: the countries map under a slow zoom, country names (group labels) giving way to province names (area labels) as it zooms in, over cities named in three scripts and placed by population, the capital's population label rewritten every frame
+//Demo::Labels: the countries map under a slow zoom, country names (group labels) giving way to province names (area labels) as it zooms in, over cities named in three scripts and placed by population, every name clear of every city's disc, the capital's population label rewritten every frame
 const LABEL_ZOOM_PERIOD: f64 = 16.0;
 const LABEL_CITIES: usize = 36;
 const LABEL_CITY_REACH: f64 = 0.8; //radians from the view's centre the cities are scattered over
 const CITY_NAME_OFFSET: [f32; 2] = [0.0, 12.0]; //below the city's disc
-const COUNTRY_PRIORITY: i32 = 200; //over every city name, which rank 100 + their population order
-const CITY_PRIORITY: i32 = 100;
+const COUNTRY_PRIORITY: i32 = 200; //over every city name and province name, all of them on the cities' z, so they keep clear of one another and of the city discs
+const CITY_PRIORITY: i32 = 100; //city names rank 100 + their population order, on the cities' z, each attached to its disc so it keeps clear of the other discs alone
+const ARMY_Z: i32 = MARKER_Z + 2; //armies and their routes over the cities (MARKER_Z) and capitals (one above)
 const CAPITAL_POPULATION: f64 = 1_204_331.0;
 const GROWTH_PER_SECOND: f64 = 0.01;
 const WAR_TICK: f64 = 0.4; //seconds between Demo::Patterns' moves
@@ -926,7 +927,7 @@ impl Armies {
                 max_px: CITY_MAX_PX,
             };
             cities.add(Marker {
-                z: capital as i32,
+                z: MARKER_Z + capital as i32,
                 tag: i as u64,
                 ..Marker::new(random_unit(rng), MarkerStyle::icon(icons.city, CITY_COLOR, 0.0).with_size(size))
             });
@@ -948,11 +949,12 @@ impl Armies {
                 };
                 let marker = set.add(Marker {
                     rotation,
-                    z: general as i32,
+                    z: ARMY_Z + general as i32,
                     tag: i as u64,
                     ..Marker::new(start, style)
                 });
                 let path = set.add_path(route.clone(), route_style(faction));
+                set.set_path_z(path, ARMY_Z);
                 armies.push(Army {
                     set: first_set + 1 + faction,
                     marker,
@@ -1028,12 +1030,12 @@ impl Picking {
             let pos = random_unit(rng);
             let capital = i < FACTION_COLORS.len();
             cities.add(Marker {
-                z: -1,
+                z: MARKER_Z - 1,
                 pickable: false,
                 ..Marker::new(pos, HALO)
             });
             cities.add(Marker {
-                z: capital as i32,
+                z: MARKER_Z + capital as i32,
                 tag: i as u64,
                 ..Marker::new(pos, MarkerStyle::disc(CITY_COLOR, if capital { CAPITAL_RADIUS } else { CITY_RADIUS }))
             });
@@ -1044,10 +1046,12 @@ impl Picking {
             let (route, _) = plan_route(random_unit(rng), std::f64::consts::TAU * rng.unit() as f64, rng);
             armies.add(Marker {
                 tag: i as u64,
+                z: ARMY_Z,
                 ..Marker::new(route[0], MarkerStyle::disc(FACTION_COLORS[faction], GENERAL_RADIUS))
             });
             let [r, g, b, _] = FACTION_COLORS[faction];
-            armies.add_path(route, LineStyle::dashed([r, g, b, 0.9], 2.5, ROUTE_DASH));
+            let path = armies.add_path(route, LineStyle::dashed([r, g, b, 0.9], 2.5, ROUTE_DASH));
+            armies.set_path_z(path, ARMY_Z);
         }
         sets.push(cities);
         sets.push(armies);
@@ -1235,11 +1239,13 @@ impl LabelsDemo {
             let script = [Script::Latin, Script::Cyrillic, Script::Greek][i % 3];
             let name = place_name(1000 + i as u64, script, 2 + i % 2);
             let large = i < 6;
-            cities.add(Marker::new(pos, MarkerStyle::disc(CITY_COLOR, if large { 5.0 } else { 3.5 })));
+            let disc = cities.add(Marker::new(pos, MarkerStyle::disc(CITY_COLOR, if large { 5.0 } else { 3.5 })));
             let style = LabelStyle::new(font, if large { 15.0 } else { 12.0 }, WHITE).with_halo(NAME_HALO, 2.0);
             let id = names.add(Label {
                 offset: CITY_NAME_OFFSET,
                 priority: CITY_PRIORITY + (LABEL_CITIES - i) as i32,
+                z: MARKER_Z,
+                attached: Some(MarkerRef::new(&cities, disc)),
                 ..Label::new(pos, name.clone(), style)
             });
             if i == 0 {
@@ -1367,7 +1373,7 @@ impl Political {
     }
 }
 
-//Demo::WarpedLettering: one map lettered two ways side by side. north of the equator everything is painted on the map: the countries' names (warped curved group labels, fitted once to each whole country on the surface), cities as tower decals named by warped labels, units as arrow decals facing their bearings, a river named along it on the surface; south of it the mirror image, the same names, towers, units and river, flat: names fitted to their room on screen, icons and names upright and pixel-sized. under a slow zoom and a turn round the globe, the painted lettering foreshortens toward the globe's limb (cut at it), stretches toward the Mercator pole and grows and shrinks with the zoom, while the flat stays put on screen. one painted city sits on the antimeridian, its name across it on the flat maps
+//Demo::WarpedLettering: one map lettered two ways side by side. north of the equator everything is painted on the map: the countries' names (warped curved group labels, fitted once to each whole country on the surface, on their own z under the rest), cities as tower decals named by warped labels, units as arrow decals facing their bearings, a river named along it on the surface; south of it the mirror image, the same names, towers, units and river, flat: names fitted to their room on screen, icons and names upright and pixel-sized. the cities' names are on the towers' and units' z, each attached to its tower, so they keep clear of every other tower and unit. under a slow zoom and a turn round the globe, the painted lettering foreshortens toward the globe's limb (cut at it), stretches toward the Mercator pole and grows and shrinks with the zoom, while the flat stays put on screen. one painted city sits on the antimeridian, its name across it on the flat maps
 struct WarpedDemo {
     set: usize,   //the towers', units' and rivers' marker set among the showcase's
     names: usize, //the cities' and rivers' label set among its label sets
@@ -1407,10 +1413,12 @@ impl WarpedDemo {
             let name = place_name(2000 + i as u64, Script::Latin, 2 + i % 2);
             let priority = CITY_PRIORITY + (WARPED_CITIES - i) as i32;
             let tower = MarkerStyle::icon(icons.city, CITY_COLOR, 0.0);
-            set.add(Marker::new(deg(lat, lon), tower.with_size(MarkerSize::decal(CITY_DECAL_RAD))));
+            let painted = set.add(Marker::new(deg(lat, lon), tower.with_size(MarkerSize::decal(CITY_DECAL_RAD))));
             names.add(Label {
                 offset: [0.0, 1.6], //em, under the tower
                 priority,
+                z: MARKER_Z,
+                attached: Some(MarkerRef::new(&set, painted)),
                 ..Label::new(deg(lat, lon), name.clone(), painted_city)
             });
             let size = MarkerSize::Surface {
@@ -1418,10 +1426,12 @@ impl WarpedDemo {
                 min_px: CITY_MIN_PX,
                 max_px: CITY_MAX_PX,
             };
-            set.add(Marker::new(deg(-lat, lon), tower.with_size(size)));
+            let flat = set.add(Marker::new(deg(-lat, lon), tower.with_size(size)));
             names.add(Label {
                 offset: CITY_NAME_OFFSET,
                 priority,
+                z: MARKER_Z,
+                attached: Some(MarkerRef::new(&set, flat)),
                 ..Label::new(deg(-lat, lon), name, flat_city)
             });
         }
@@ -1433,7 +1443,6 @@ impl WarpedDemo {
             for (lat, size) in [(lat, MarkerSize::decal(UNIT_DECAL_RAD)), (-lat, MarkerSize::Px(ARMY_ICON_RADIUS))] {
                 set.add(Marker {
                     rotation: Rotation::Bearing(bearing),
-                    z: 1,
                     ..Marker::new(deg(lat, lon), counter.with_size(size))
                 });
             }
@@ -1467,8 +1476,11 @@ fn style_labelled_countries(mode: &mut MapMode, map: &Map, countries: &CountrySt
     let country = AreaLabelStyle::new(font, NATION_NAME, 12.0, 44.0)
         .with_halo(NAME_HALO, 2.0)
         .with_priority(COUNTRY_PRIORITY)
+        .with_z(MARKER_Z)
         .hiding_above_max();
-    let province = AreaLabelStyle::new(font, [0.08, 0.06, 0.1, 0.9], 9.0, 13.0).with_halo([1.0, 1.0, 1.0, 0.45], 1.5);
+    let province = AreaLabelStyle::new(font, [0.08, 0.06, 0.1, 0.9], 9.0, 13.0)
+        .with_halo([1.0, 1.0, 1.0, 0.45], 1.5)
+        .with_z(MARKER_Z);
     let mut named = std::collections::HashSet::new();
     for a in 0..map.areas().len() as u32 {
         let group = countries.groups[a as usize];
