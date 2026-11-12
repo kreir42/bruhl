@@ -1,11 +1,11 @@
 use crate::{
     render::{
-        flat::{ProjectionParams, View},
-        lines::{LineInstance, LineStyle, push_polyline},
+        flat::{Projection, ProjectionParams, View},
+        lines::{LineInstance, LineStyle, push_arc, push_polyline},
     },
     sphere::primitives::lat_lon_to_unit,
 };
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const LAT_STEP_DEG: i32 = 15;
@@ -13,7 +13,7 @@ const LON_STEP_DEG: i32 = 15;
 const PARALLEL_SEGMENTS: u32 = 180;
 const MERIDIAN_SEGMENTS: u32 = 90;
 
-//the graticule as line instances for the view: unit-sphere parallels and meridians on the globe, or their map-plane images on a flat view (where the map's top/bottom edge replaces the poles)
+//the graticule as line instances for the view: unit-sphere parallels and meridians on the globe, or their map-plane images on a flat view (where a cylindrical map's top/bottom edge replaces the poles, and the azimuthal map's rim is drawn round it)
 pub(crate) fn graticule_lines(view: View, params: ProjectionParams, style: &LineStyle) -> Vec<LineInstance> {
     let mut out = Vec::new();
     match view {
@@ -28,6 +28,20 @@ pub(crate) fn graticule_lines(view: View, params: ProjectionParams, style: &Line
                     (lat_lon_to_unit(-FRAC_PI_2 + PI * t, lon), PI * t)
                 });
             }
+        }
+        View::Flat(Projection::AzimuthalEquidistant) => {
+            for lat in parallel_lats(FRAC_PI_2) {
+                push_sphere_curve(&mut out, view, params, style, PARALLEL_SEGMENTS, |t| lat_lon_to_unit(lat, -PI + TAU * t));
+            }
+            for lon in meridian_lons() {
+                push_sphere_curve(&mut out, view, params, style, MERIDIAN_SEGMENTS, |t| {
+                    lat_lon_to_unit(-FRAC_PI_2 + PI * t, lon)
+                });
+            }
+            let r = params.azimuthal_max_dist;
+            push_curve(&mut out, view, style, PARALLEL_SEGMENTS, |t| {
+                ((DVec2::from_angle(TAU * t) * r).extend(0.0), TAU * t * r.sin())
+            });
         }
         View::Flat(proj) => {
             let y_limit = proj.y_limit(params);
@@ -69,6 +83,24 @@ fn meridian_lons() -> impl Iterator<Item = f64> {
 fn push_curve(out: &mut Vec<LineInstance>, view: View, style: &LineStyle, segments: u32, point: impl Fn(f64) -> (DVec3, f64)) {
     let (points, s): (Vec<DVec3>, Vec<f64>) = (0..=segments).map(|i| point(i as f64 / segments as f64)).unzip();
     push_polyline(out, &points, &s, view, style);
+}
+
+//sample a curve on the sphere at segments + 1 evenly spaced t in [0, 1], joining each sample to the next by its great-circle arc, projected as an edge's is
+fn push_sphere_curve(
+    out: &mut Vec<LineInstance>,
+    view: View,
+    params: ProjectionParams,
+    style: &LineStyle,
+    segments: u32,
+    point: impl Fn(f64) -> DVec3,
+) {
+    let mut prev = point(0.0);
+    let mut s = 0.0;
+    for i in 1..=segments {
+        let p = point(i as f64 / segments as f64);
+        s = push_arc(out, prev, p, s, style, view, params);
+        prev = p;
+    }
 }
 
 #[cfg(test)]

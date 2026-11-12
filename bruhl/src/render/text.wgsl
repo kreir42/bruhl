@@ -4,9 +4,10 @@ struct Uniforms {
     horizon: f32,
     viewport: vec2<f32>, //render-target size in physical pixels
     center_lon: f32,     //flat mode: camera center longitude; labels wrap to the period nearest it
-    mode: u32,           //0 = globe, 1/2 = flat
+    mode: u32,           //View::shader_mode()
     px_scale: f32,       //physical pixels per logical pixel; sizes and offsets arrive in logical pixels
     proj_param: f32,     //the flat views' forward-projection parameter (see unit_to_flat)
+    proj_rot: vec4<f32>, //the azimuthal map's rotation (see projection.wgsl)
 };
 
 //GlyphInstance::flags, mirrored in text.rs
@@ -57,7 +58,7 @@ fn vs_main(
     @location(8) tangent: vec3<f32>,      //under TURNED, the unit tangent the glyph faces along; under WARPED, the x axis of the plane it is laid out in
 ) -> VsOut {
     var out: VsOut;
-    let f = ScreenFrame(u.view_proj, u.viewport, u.mode, u.proj_param);
+    let f = ScreenFrame(u.view_proj, u.viewport, u.mode, u.proj_param, u.proj_rot);
     let unit = anchor_size.xyz;
     //a fitted label's em size follows the surface at the smaller of the two local scales, so it shrinks where the projection foreshortens the area
     var em = anchor_size.w;
@@ -96,8 +97,8 @@ fn vs_main(
     }
     var pos = unit;
     if (u.mode != 0u) {
-        let m = unit_to_flat(u.mode, unit, u.proj_param);
-        var shift = round((m.x - u.center_lon) / TAU) * TAU;
+        let m = unit_to_flat(u.mode, unit, u.proj_param, u.proj_rot);
+        var shift = period_shift(u.mode, m.x, u.center_lon);
         if (vi >= 6u) {
             shift = shift + select(-TAU, TAU, m.x - shift > u.center_lon);
         }

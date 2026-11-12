@@ -16,7 +16,7 @@ pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), 
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     light_dir: [f32; 3],
-    mode: u32,            //0 = 3D globe, 1 = equirectangular, 2 = Mercator
+    mode: u32,            //0 = 3D globe, 1 = equirectangular, 2 = Mercator, 3 = azimuthal equidistant
     eye: [f32; 3],        //camera world position
     center_lon: f32,      //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
     proj_param: f32,      //flat mode: projection tunable (see projection.wgsl flat_half_height)

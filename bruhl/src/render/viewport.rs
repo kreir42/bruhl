@@ -1,4 +1,8 @@
-use crate::render::{Camera, Camera2D, Projection, View};
+use crate::{
+    pick::{Rect, cursor_map_point},
+    render::{Camera, Camera2D, Projection, View},
+};
+use glam::Vec2;
 
 //the central viewport's camera state: the 3D orbit camera, the flat-map camera, and which view is active. one camera is live at a time, selected by "view"
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -55,6 +59,19 @@ impl Viewport {
     pub fn clamp(&mut self, aspect: f64) {
         if let View::Flat(proj) = self.view {
             self.flat.clamp(proj, aspect);
+        }
+    }
+
+    //turn the azimuthal map as a trackball rolls, so the sphere point drawn under the cursor position from is drawn under to (logical points, as cursor_to_surface takes them); a no-op in the other views, which pan by moving the camera
+    pub fn roll_azimuthal(&mut self, from: Vec2, to: Vec2, rect: Rect) {
+        if self.view != View::Flat(Projection::AzimuthalEquidistant) {
+            return;
+        }
+        if let (Some(from), Some(to)) = (
+            cursor_map_point(from.as_dvec2(), rect, &self.flat),
+            cursor_map_point(to.as_dvec2(), rect, &self.flat),
+        ) {
+            self.flat.roll_azimuthal(from, to);
         }
     }
 

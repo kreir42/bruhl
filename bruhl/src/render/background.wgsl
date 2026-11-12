@@ -1,13 +1,14 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
     eye: vec3<f32>, //camera world position
-    mode: u32,       //0 = 3D globe, 1 = equirectangular, 2 = Mercator
+    mode: u32,       //0 = 3D globe, 1 = equirectangular, 2 = Mercator, 3 = azimuthal equidistant
     top_lat: f32,    //latitude of the image's top row in radians
     bottom_lat: f32, //latitude of the image's bottom row in radians
     lon_offset: f32, //central-meridian shift in radians
     center_lon: f32, //flat mode: the 2D camera's center longitude, so the map quad follows the wrapped pan
     image_mode: u32, //the source image's projection (1 = equirectangular, 2 = Mercator)
     proj_param: f32, //flat mode: view projection tunable (see projection.wgsl flat_half_height)
+    proj_rot: vec4<f32>, //the azimuthal map's rotation (see projection.wgsl)
 };
 
 //the per-view camera uniform (owned by each view's BackgroundLayer)
@@ -26,7 +27,7 @@ struct VsOut {
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     var pos: vec3<f32>;
     if u.mode != 0u {
-        pos = flat_map_vertex(vi, u.center_lon, flat_half_height(u.mode, u.proj_param));
+        pos = flat_map_vertex(vi, u.center_lon, flat_half_width(u.mode, u.proj_param), flat_half_height(u.mode, u.proj_param));
     } else {
         pos = silhouette_vertex(vi, u.eye);
     }
@@ -55,7 +56,14 @@ fn smaller(a: f32, b: f32) -> f32 {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var lat: f32;
     var lon: f32;
-    if u.mode != 0u {
+    if u.mode == AZIMUTHAL {
+        if !on_flat_map(u.mode, in.world_pos.xy, u.proj_param) {
+            discard; //past the disc's rim
+        }
+        let p = flat_to_unit(u.mode, in.world_pos.xy, u.proj_param, u.proj_rot);
+        lat = asin(clamp(p.y, -1.0, 1.0));
+        lon = atan2(-p.z, p.x);
+    } else if u.mode != 0u {
         //flat map: the fragment's map-plane position is (lon, y); recover latitude through the projection's inverse
         lon = in.world_pos.x;
         lat = flat_y_to_lat(u.mode, in.world_pos.y, u.proj_param);

@@ -16,7 +16,12 @@ const SIZE: u32 = 256;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const CLEAR: [u8; 4] = [0, 0, 0, 255];
 const SPAN: f64 = 1.2; //the angular span every test's viewport shows, centred on lat 0 / lon 0
-const VIEWS: [View; 3] = [View::Globe, View::Flat(Projection::Equirectangular), View::Flat(Projection::Mercator)];
+const VIEWS: [View; 4] = [
+    View::Globe,
+    View::Flat(Projection::Equirectangular),
+    View::Flat(Projection::Mercator),
+    View::Flat(Projection::AzimuthalEquidistant),
+];
 const FILL: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
 const OTHER_FILL: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
 

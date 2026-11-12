@@ -31,7 +31,7 @@ const POLE_PRECISION_PX: f64 = 0.5; //the pole search stops once no cell can bea
 const MAX_CELLS: usize = 2048; //and in any case after evaluating this many cells
 const FLATNESS_PX: f64 = 0.25; //a boundary arc is halved until each piece strays from its chord on screen by no more than this
 const MAX_HALVINGS: u32 = 10; //of one arc
-const DISC_PIECES: usize = 128; //sides of the polygon the globe's disc is traced as
+const DISC_PIECES: usize = 128; //sides of the polygon the globe's or the azimuthal map's disc is traced as
 const HIDDEN_RADIUS: f64 = 1.25; //the boundary behind the globe is routed round the disc at this many times its radius
 const MAX_HIDDEN_STEP: f64 = FRAC_PI_8; //radians of boundary behind the globe per piece of its route round the disc
 const MAX_HIDDEN_TURN: f64 = FRAC_PI_4; //radians that route turns per piece
@@ -77,8 +77,8 @@ pub(crate) fn may_show(screen: &Screen, (centre, radius): (DVec3, f64), least_px
         return false;
     }
     match screen.surface_kind() {
-        SurfaceKind::Globe { eye_dir, horizon, .. } => {
-            spherical_distance(centre, eye_dir) - radius < (1.0 - horizon * horizon).max(0.0).sqrt().atan2(horizon)
+        SurfaceKind::Disc { centre: facing, horizon, .. } => {
+            spherical_distance(centre, facing) - radius < (1.0 - horizon * horizon).max(0.0).sqrt().atan2(horizon)
         }
         SurfaceKind::Flat { .. } => true,
     }
@@ -377,7 +377,7 @@ fn intersect(a: &[(f64, f64)], b: &[(f64, f64)], out: &mut Vec<(f64, f64)>) {
     }
 }
 
-//a view's outline in the screen's surface plane (Screen::surface_near: logical pixels, y up), the same for every shape's room in it: the screen rect, of size logical pixels, cut to the globe's disc (DISC_PIECES sides of this circumradius) or the flat map's band, which leaves the box. None where the flat map's band misses the rect
+//a view's outline in the screen's surface plane (Screen::surface_near: logical pixels, y up), the same for every shape's room in it: the screen rect, of size logical pixels, cut to the globe's or the azimuthal map's disc (DISC_PIECES sides of this circumradius) or the cylindrical flat map's band, which leaves the box. None where the flat map's band misses the rect
 #[derive(Clone)]
 pub(crate) struct ViewRoom {
     rect: (DVec2, DVec2),
@@ -390,7 +390,7 @@ impl ViewRoom {
         let (a, b) = (screen.screen_to_surface(DVec2::ZERO), screen.screen_to_surface(size));
         let rect = (a.min(b), a.max(b));
         let (view, shape) = match screen.surface_kind() {
-            SurfaceKind::Globe { disc_radius, .. } => {
+            SurfaceKind::Disc { disc_radius, .. } => {
                 let disc: Vec<DVec2> = (0..DISC_PIECES)
                     .map(|i| DVec2::from_angle(TAU * i as f64 / DISC_PIECES as f64) * disc_radius)
                     .collect();
@@ -440,7 +440,7 @@ impl ViewRoom {
     }
 }
 
-//the room a shape has in a view, in the screen's surface plane: where both its outline and the view's (ViewRoom) hold. the shape's boundary is projected and clamped onto the rect (every point outside moved to the rect's nearest point, which leaves its winding round every point inside the rect as it was); on the globe its stretches behind the horizon are routed round the disc instead, turning as far round as they do behind it, and on the flat map it is laid in every copy along the rect, the copies' loose ends at either side joined over the top. a point inside is then in the shape when the reference point (on the globe the one facing away from the eye, on the flat map the south pole, both off all the routes) is or the winding says so
+//the room a shape has in a view, in the screen's surface plane: where both its outline and the view's (ViewRoom) hold. the shape's boundary is projected and clamped onto the rect (every point outside moved to the rect's nearest point, which leaves its winding round every point inside the rect as it was); on the globe its stretches behind the horizon are routed round the disc instead, turning as far round as they do behind it (on the azimuthal map likewise its stretches past the rim), and on the cylindrical flat map it is laid in every copy along the rect, the copies' loose ends at either side joined over the top. a point inside is then in the shape when the reference point (on the globe the one facing away from the eye, on the azimuthal map its centre's antipode, on the cylindrical flat map the south pole, all off the routes) is or the winding says so
 struct Room<'a> {
     shape: Outline,
     view: Cow<'a, ViewRoom>,
@@ -450,14 +450,11 @@ impl<'a> Room<'a> {
     fn new(screen: &Screen, view: &'a ViewRoom, boundary: &[(DVec3, DVec3)], contains: impl Fn(DVec3) -> bool) -> Self {
         let rect = view.rect;
         let (chain, reference) = match screen.surface_kind() {
-            SurfaceKind::Globe {
-                eye_dir,
+            SurfaceKind::Disc {
+                centre,
                 horizon,
                 disc_radius,
-            } => (
-                globe_chain(screen, boundary, eye_dir, horizon, disc_radius * HIDDEN_RADIUS, rect),
-                -eye_dir,
-            ),
+            } => (globe_chain(screen, boundary, centre, horizon, disc_radius * HIDDEN_RADIUS, rect), -centre),
             SurfaceKind::Flat { period, y_limit } => (flat_chain(screen, boundary, period, y_limit, rect), DVec3::NEG_Y),
         };
         Self {
@@ -1006,7 +1003,7 @@ fn subdivide(project: &impl Fn(DVec3, DVec2) -> DVec2, rect: (DVec2, DVec2), (u,
     halve(project, rect, (u, q0), (v, q1), 0, out);
 }
 
-//the shape's boundary on the globe as one closed chain (see Room): each arc cut where it crosses the horizon, its pieces in front projected, its pieces behind replaced by a route at radius round the disc turning as they turn about the eye, and a piece's end joined radially to the route where the point it ends at falls on the other side of the horizon from the piece
+//the shape's boundary on the globe, or on the azimuthal map with its centre for eye and the cosine of its radius for horizon, as one closed chain (see Room): each arc cut where it crosses the horizon, its pieces in front projected, its pieces behind replaced by a route at radius round the disc turning as they turn about the eye, and a piece's end joined radially to the route where the point it ends at falls on the other side of the horizon from the piece
 fn globe_chain(screen: &Screen, boundary: &[(DVec3, DVec3)], eye: DVec3, horizon: f64, radius: f64, rect: (DVec2, DVec2)) -> Vec<(DVec2, DVec2)> {
     let project = |p: DVec3, _: DVec2| screen.surface_near(p, None);
     let around = |p: DVec3| screen.surface_near(p, None).normalize_or(DVec2::X) * radius;

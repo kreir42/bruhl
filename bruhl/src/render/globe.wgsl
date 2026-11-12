@@ -1,7 +1,7 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
     light_dir: vec3<f32>,
-    mode: u32,       //0 = 3D globe, 1 = equirectangular, 2 = Mercator
+    mode: u32,       //0 = 3D globe, 1 = equirectangular, 2 = Mercator, 3 = azimuthal equidistant
     eye: vec3<f32>,  //camera world position
     center_lon: f32, //flat mode: the 2D camera's center longitude, so the map quad follows the wrapped pan
     proj_param: f32, //flat mode: projection tunable (see projection.wgsl flat_half_height)
@@ -15,12 +15,12 @@ struct VsOut {
     @location(0) world_pos: vec3<f32>,
 };
 
-//the camera-facing silhouette fan disk on the globe (see projection.wgsl silhouette_vertex), the one-period map quad on the flat map. no vertex buffer: positions come from the vertex index
+//the camera-facing silhouette fan disk on the globe (see projection.wgsl silhouette_vertex), the map quad on the flat map. no vertex buffer: positions come from the vertex index
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     var pos: vec3<f32>;
     if u.mode != 0u {
-        pos = flat_map_vertex(vi, u.center_lon, flat_half_height(u.mode, u.proj_param));
+        pos = flat_map_vertex(vi, u.center_lon, flat_half_width(u.mode, u.proj_param), flat_half_height(u.mode, u.proj_param));
     } else {
         pos = silhouette_vertex(vi, u.eye);
     }
@@ -37,6 +37,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ambient = 0.18;
     let base = u.base_color.rgb;
     if u.mode != 0u {
+        if !on_flat_map(u.mode, in.world_pos.xy, u.proj_param) {
+            discard; //past the azimuthal disc's rim
+        }
         //flat map: an even, fully lit tone
         return vec4<f32>(base * (ambient + 0.85), 1.0);
     }

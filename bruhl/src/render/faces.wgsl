@@ -1,11 +1,11 @@
 //per-fragment face fill: shade the real sphere surface, tinting fragments that lie inside a coloured polyarea, and drawing its pattern, if any, over the colour
 //membership uses point-in-spherical-polygon on the raw boundary vertices as great-circle arcs, so edges are exact and no densification is needed
-//one instance per area, at instance index = its AreaId: its proxy (a sphere-cap fan on the globe, a lon/lat quad on the flat map) bounds where the membership test runs, and an area with neither a visible colour nor a visible pattern collapses its proxy before any fragment runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
+//one instance per area, at instance index = its AreaId: its proxy (a sphere-cap fan on the globe, a lon/lat quad on the cylindrical flat maps, a box round its cap's image on the azimuthal map) bounds where the membership test runs, and an area with neither a visible colour nor a visible pattern collapses its proxy before any fragment runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
 
 const EPS: f32 = 1e-10;   //degeneracy guard: an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
 const CAP_MARGIN: f32 = 0.02; //angular slack on a cap's proxy so the fan's straight chords still cover the cap rim
 const FLAT_MARGIN: f32 = 1e-4; //slack in radians on each side of a flat proxy's bbox, so neighbouring areas' quads overlap along their shared edges and the membership test alone settles which of them a pixel on one falls in
-const GLOBE_FULL: u32 = 1u; //instance flag: cap too large (or whole-sphere face) -> use the full silhouette disk on the globe
+const GLOBE_FULL: u32 = 1u; //instance flag: cap too large (or whole-sphere face) -> use the full silhouette disk on the globe, the whole disc's square on the azimuthal map
 const FLAT_WIDE: u32 = 2u;  //instance flag: face spans over half the globe in longitude (around a pole, or whole-sphere) -> the flat proxy spans the map's width, between the face's latitudes
 //pattern ids, matching Pattern::shader_id in faces.rs; 0 is a plain fill
 const STRIPES: u32 = 1u;
@@ -21,8 +21,9 @@ struct Uniforms {
     inv_view_proj: mat4x4<f32>, //normalized device coordinates back to world, for rebuilding a pixel's surface point from its position on screen
     eye: vec3<f32>, //camera world position
     reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; a quarter of the epsilon set on the Bruhl, so the fill uses the same reference as a Map::area_at pick given that offset
-    counts: vec4<u32>, //.x = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .y = bitcast f32 center longitude (flat mode)
+    counts: vec4<u32>, //.x = view mode (View::shader_mode); .y = bitcast f32 center longitude (flat mode)
     params: vec4<f32>, //.x = flat-mode projection tunable (see projection.wgsl flat_half_height); .y = pattern period in physical pixels; .zw = viewport size in physical pixels
+    proj_rot: vec4<f32>, //the azimuthal map's rotation (see projection.wgsl)
 };
 
 //the per-view camera uniform, owned by each view's FacesLayer
@@ -81,6 +82,32 @@ fn flat_face_vertex(vi: u32, bbox: vec4<f32>, wide: bool, mode: u32, p: f32, cen
     return vec3<f32>(lon, y, 0.0);
 }
 
+//azimuthal-view quad round the image of the face's cap (centre cc, angular radius cr) in the disc of radius r_max: as far each way from the centre's image as the radius stretched by the most the map stretches over the cap (rho / sin(rho) at its farthest from the map's centre), cut to the disc's square, or the whole square for a full face or a cap reaching the antipode. the first 6 vertices form the quad; the rest degenerate to a point. mirrors Projection::azimuthal_cap_box in flat.rs
+fn azimuthal_face_vertex(vi: u32, cc: vec3<f32>, cr: f32, full: bool, r_max: f32) -> vec3<f32> {
+    if vi >= 6u {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    var lo = vec2<f32>(-r_max, -r_max);
+    var hi = vec2<f32>(r_max, r_max);
+    let c = azimuthal_forward(quat_rotate(u.proj_rot, cc));
+    let reach = length(c) + cr;
+    if !full && reach < PI - 1e-3 {
+        var stretch = 1.0;
+        if reach > 1e-3 {
+            stretch = reach / sin(reach);
+        }
+        let half = cr * stretch + FLAT_MARGIN;
+        lo = max(lo, c - half);
+        hi = min(hi, c + half);
+    }
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    let k = corners[vi];
+    return vec3<f32>(select(lo.x, hi.x, k.x > 0.0), select(lo.y, hi.y, k.y > 0.0), 0.0);
+}
+
 //a bound's map y; a face reaching a pole has a bound of ±PI/2, which the map's edge stands in for, as Mercator's y is unbounded there
 fn proxy_y(mode: u32, lat: f32, p: f32) -> f32 {
     if abs(lat) >= PI / 2.0 {
@@ -110,7 +137,9 @@ fn vs_main(
     }
     let flags = info.z;
     var pos: vec3<f32>;
-    if u.counts.x != 0u {
+    if u.counts.x == AZIMUTHAL {
+        pos = azimuthal_face_vertex(vi, cap.xyz, cap.w, (flags & GLOBE_FULL) != 0u, u.params.x);
+    } else if u.counts.x != 0u {
         pos = flat_face_vertex(vi, bbox, (flags & FLAT_WIDE) != 0u, u.counts.x, u.params.x, bitcast<f32>(u.counts.y));
     } else if (flags & GLOBE_FULL) != 0u {
         pos = silhouette_vertex(vi, u.eye); //the full silhouette disk, for whole-sphere / oversized faces
@@ -226,8 +255,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var p: vec3<f32>;
     var on_sphere = true;
     if u.counts.x != 0u {
-        //flat map: the pixel's map-plane position is (lon, y); rebuild the unit-sphere point the membership test runs on
-        p = lat_lon_to_unit(flat_y_to_lat(u.counts.x, world.y, u.params.x), world.x);
+        //flat map: rebuild the unit-sphere point drawn at the pixel's map-plane position, which the membership test runs on
+        p = flat_to_unit(u.counts.x, world.xy, u.params.x, u.proj_rot);
+        on_sphere = on_flat_map(u.counts.x, world.xy, u.params.x);
     } else {
         //ray-cast the analytic unit sphere along this pixel's view ray, so the fill boundary lands at radius 1 exactly
         let rd = normalize(world - u.eye);
@@ -239,19 +269,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     //the pattern coordinates and their change per pixel, taken before any fragment of the quad is discarded, which could leave the derivatives undefined, so whether or not the area has a pattern
     var lon = 0.0;
-    if u.counts.x != 0u {
+    if u.counts.x != 0u && flat_repeats(u.counts.x) {
         lon = world.x; //unwrapped across the map's period, so continuous
     } else if length(p.xz) > 0.0 {
         lon = atan2(-p.z, p.x);
     }
     let t = pattern_coords(p, lon);
-    //on the globe longitude jumps by a turn at the antimeridian, so each derivative is also taken with longitude in [0, TAU), whose jump is on the prime meridian instead, and the smaller of the two kept
+    //on the globe and the azimuthal map longitude jumps by a turn at the antimeridian, so each derivative is also taken with longitude in [0, TAU), whose jump is on the prime meridian instead, and the smaller of the two kept
     let t_alt = t + select(0.0, 1.0, lon < 0.0);
     let dx = min(abs(dpdx(t)), abs(dpdx(t_alt)));
     let dy = min(abs(dpdy(t)), abs(dpdy(t_alt)));
     let g = sqrt(dx * dx + dy * dy); //turns per pixel, across each coordinate's lines
     if !on_sphere {
-        discard; //ray misses the sphere
+        discard; //ray misses the sphere, or the pixel lies past the azimuthal disc's rim
     }
     //a point is inside the face iff inside every cycle; a whole-sphere face is always inside. every stored cycle encloses an area
     var inside = true;
