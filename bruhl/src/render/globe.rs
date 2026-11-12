@@ -3,10 +3,10 @@ use crate::render::renderer::CameraFrame;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
-//the globe and faces passes share a fragment-generating proxy: a camera-facing fan disk sized to the sphere's silhouette. both fragment shaders ray-cast the analytic sphere, so the disk only decides which pixels run
-pub(crate) const LIMB_SEGMENTS: u32 = 64; //fan resolution; must match SEGMENTS in globe.wgsl and faces.wgsl
+//the globe, background and faces passes share a fragment-generating proxy: a camera-facing fan disk sized to the sphere's silhouette. each fragment shader ray-casts the analytic sphere, so the disk only decides which pixels run. its vertices come from silhouette_vertex in projection.wgsl
+pub(crate) const LIMB_SEGMENTS: u32 = 64; //fan resolution; mirrored in projection.wgsl
 #[cfg(test)]
-const LIMB_SAFETY: f64 = 1.01; //disk enlargement so the fan's straight edges still cover the limb circle; must match SAFETY in the shaders (only the fan-geometry test reads it on the Rust side)
+const LIMB_SAFETY: f64 = 1.01; //disk enlargement so the fan's straight edges still cover the limb circle; mirrored in projection.wgsl (only the tests read it on the Rust side)
 pub(crate) const LIMB_VERTEX_COUNT: u32 = LIMB_SEGMENTS * 3; //triangle-list fan: one triangle per segment
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("globe.wgsl")); //shared projection math (render/projection.wgsl) prepended to this pass's own source
@@ -158,5 +158,16 @@ mod tests {
         //enlarging the disk by LIMB_SAFETY must keep that apothem at or beyond the true limb (radius 1 in limb-plane units), or the sphere's silhouette would be clipped
         let apothem = LIMB_SAFETY * (PI / LIMB_SEGMENTS as f64).cos();
         assert!(apothem >= 1.0, "fan edges dip inside the limb: apothem {apothem}");
+    }
+
+    #[test]
+    fn limb_constants_match_the_shader() {
+        let src = include_str!("projection.wgsl");
+        for line in [
+            format!("const LIMB_SEGMENTS: u32 = {LIMB_SEGMENTS}u;"),
+            format!("const LIMB_SAFETY: f32 = {LIMB_SAFETY};"),
+        ] {
+            assert!(src.contains(&line), "projection.wgsl lacks `{line}`");
+        }
     }
 }

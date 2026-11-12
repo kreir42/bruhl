@@ -125,7 +125,7 @@ pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceIn
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     eye: [f32; 3],         //camera world position
-    reference_offset: f32, //exterior-reference nudge off a boundary edge; equals graph.probe_offset() (epsilon/4)
+    reference_offset: f32, //exterior-reference nudge off a boundary edge, epsilon/4
     counts: [u32; 4],      //.0 = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .1 = bitcast f32 center longitude (flat mode)
     params: [f32; 4], //.0 = flat-mode projection tunable (see projection.wgsl flat_half_height); .1 = pattern period in physical pixels; .2-.3 padding
 }
@@ -392,7 +392,7 @@ impl FacesLayer {
         self.runs = visible_runs(&visible);
     }
 
-    //write the per-frame camera uniform. reference_offset is the exterior-reference nudge off a boundary edge (graph.probe_offset(), epsilon/4), matching CPU picking; pattern_period_px is the mode's, in logical pixels
+    //write the per-frame camera uniform. reference_offset is the exterior-reference nudge off a boundary edge (epsilon/4), matching a Map::area_at pick given the same offset; pattern_period_px is the mode's, in logical pixels
     pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, reference_offset: f32, pattern_period_px: f32) {
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),

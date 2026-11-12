@@ -1,4 +1,4 @@
-//shared flat-projection math, prepended to the three analytic-sphere shaders. "mode" is View::shader_mode(): 0 = 3D globe, 1 = equirectangular, 2 = Mercator.
+//shared flat-projection math and the globe's silhouette fan proxy, prepended to the three analytic-sphere shaders. "mode" is View::shader_mode(): 0 = 3D globe, 1 = equirectangular, 2 = Mercator.
 
 const TAU: f32 = 6.2831853;
 const PI: f32 = 3.14159265;
@@ -60,4 +60,32 @@ fn flat_map_vertex(vi: u32, center_lon: f32, half_h: f32) -> vec3<f32> {
     }
     let c = corners[vi];
     return vec3<f32>(center_lon + c.x * PI, c.y * half_h, 0.0);
+}
+
+const LIMB_SEGMENTS: u32 = 64u; //fan resolution; mirrors LIMB_SEGMENTS in globe.rs
+const LIMB_SAFETY: f32 = 1.01;  //enlarge the disk so its straight edges still cover the limb circle; mirrors LIMB_SAFETY in globe.rs
+
+//a fan-disk vertex (triangle-list, LIMB_SEGMENTS triangles) in the plane spanned by su,sv around hub, of the given in-plane radius. corner 0 is the hub
+fn fan_vertex(vi: u32, hub: vec3<f32>, su: vec3<f32>, sv: vec3<f32>, radius: f32) -> vec3<f32> {
+    let corner = vi % 3u;
+    if corner == 0u {
+        return hub;
+    }
+    let k = vi / 3u + corner - 1u; //corner 1 -> rim[tri], corner 2 -> rim[tri + 1]
+    let ang = f32(k) / f32(LIMB_SEGMENTS) * TAU;
+    return hub + (su * cos(ang) + sv * sin(ang)) * radius;
+}
+
+//a vertex of the camera-facing fan disk sized to the unit sphere's silhouette seen from eye, so the rasterizer generates fragments exactly over the sphere's screen footprint; the analytic-sphere passes ray-cast the sphere per fragment, so only the disk's screen coverage matters
+//the limb of a unit sphere seen from distance d lies in the plane at distance 1/d from the center with radius sqrt(1 - 1/d^2)
+fn silhouette_vertex(vi: u32, eye: vec3<f32>) -> vec3<f32> {
+    let d = length(eye);
+    let dir = eye / d; //unit, center -> eye; the disk's normal
+    let center = dir * (1.0 / d);
+    let radius = sqrt(max(0.0, 1.0 - 1.0 / (d * d))) * LIMB_SAFETY;
+    //orthonormal basis in the limb plane (swap the seed axis when dir is near +Y to avoid a degenerate cross product)
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9);
+    let su = normalize(cross(up, dir));
+    let sv = cross(dir, su);
+    return fan_vertex(vi, center, su, sv, radius);
 }

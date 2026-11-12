@@ -21,36 +21,15 @@ struct VsOut {
     @location(0) world_pos: vec3<f32>,
 };
 
-const SEGMENTS: u32 = 64u; //fan resolution; must match LIMB_SEGMENTS in globe.rs
-const SAFETY: f32 = 1.01;  //enlarge the disk so its straight edges still cover the limb circle; must match LIMB_SAFETY in globe.rs
-
-//emit the same camera-facing fan disk as the globe pass, so the rasterizer generates fragments exactly over the sphere's screen footprint (see globe.wgsl)
+//the same proxy as the globe pass, so the rasterizer generates fragments exactly over the sphere's or map's screen footprint (see globe.wgsl)
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    var pos: vec3<f32>;
     if u.mode != 0u {
-        var out: VsOut;
-        let pos = flat_map_vertex(vi, u.center_lon, flat_half_height(u.mode, u.proj_param));
-        out.clip_pos = u.view_proj * vec4<f32>(pos, 1.0);
-        out.world_pos = pos;
-        return out;
+        pos = flat_map_vertex(vi, u.center_lon, flat_half_height(u.mode, u.proj_param));
+    } else {
+        pos = silhouette_vertex(vi, u.eye);
     }
-    let d = length(u.eye);
-    let dir = u.eye / d; //unit, center -> eye; the disk's normal
-    let center = dir * (1.0 / d);
-    let radius = sqrt(max(0.0, 1.0 - 1.0 / (d * d))) * SAFETY;
-    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9);
-    let su = normalize(cross(up, dir));
-    let sv = cross(dir, su);
-
-    let tri = vi / 3u;
-    let corner = vi % 3u;
-    var pos = center; //corner 0 is the fan hub
-    if corner != 0u {
-        let k = tri + corner - 1u;
-        let ang = f32(k) / f32(SEGMENTS) * TAU;
-        pos = center + (su * cos(ang) + sv * sin(ang)) * radius;
-    }
-
     var out: VsOut;
     out.clip_pos = u.view_proj * vec4<f32>(pos, 1.0);
     out.world_pos = pos;

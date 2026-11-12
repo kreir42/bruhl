@@ -15,40 +15,19 @@ struct VsOut {
     @location(0) world_pos: vec3<f32>,
 };
 
-const SEGMENTS: u32 = 64u; //fan resolution; must match LIMB_SEGMENTS in globe.rs
-const SAFETY: f32 = 1.01;  //enlarge the disk so its straight edges still cover the limb circle; must match LIMB_SAFETY in globe.rs
-
-//emit a camera-facing fan disk sized to the unit sphere's silhouette, so the rasterizer generates fragments exactly over the sphere's screen footprint. no vertex buffer: positions come from the vertex index. the limb of a unit sphere seen from distance d lies in the plane at distance 1/d from the center with radius sqrt(1 - 1/d^2); fs_main ray-casts the analytic sphere, so only this disk's screen coverage matters
+//the camera-facing silhouette fan disk on the globe (see projection.wgsl silhouette_vertex), the one-period map quad on the flat map. no vertex buffer: positions come from the vertex index
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    var pos: vec3<f32>;
     if u.mode != 0u {
-        var out: VsOut;
-        let pos = flat_map_vertex(vi, u.center_lon, flat_half_height(u.mode, u.proj_param));
-        out.clip_pos = u.view_proj * vec4<f32>(pos, 1.0);
-        out.world_pos = pos;
-        return out;
-    }
-    let d = length(u.eye);
-    let dir = u.eye / d; //unit, center -> eye; the disk's normal
-    let center = dir * (1.0 / d);
-    let radius = sqrt(max(0.0, 1.0 - 1.0 / (d * d))) * SAFETY;
-    //orthonormal basis in the limb plane (swap the seed axis when dir is near +Y to avoid a degenerate cross product)
-    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9);
-    let su = normalize(cross(up, dir));
-    let sv = cross(dir, su);
-
-    let tri = vi / 3u;
-    let corner = vi % 3u;
-    var pos = center; //corner 0 is the fan hub
-    if corner != 0u {
-        let k = tri + corner - 1u; //corner 1 -> rim[tri], corner 2 -> rim[tri + 1]
-        let ang = f32(k) / f32(SEGMENTS) * TAU;
-        pos = center + (su * cos(ang) + sv * sin(ang)) * radius;
+        pos = flat_map_vertex(vi, u.center_lon, flat_half_height(u.mode, u.proj_param));
+    } else {
+        pos = silhouette_vertex(vi, u.eye);
     }
 
     var out: VsOut;
     out.clip_pos = u.view_proj * vec4<f32>(pos, 1.0);
-    out.world_pos = pos; //point on the proxy disk, used to recover this pixel's view ray
+    out.world_pos = pos; //point on the proxy, used to recover this pixel's view ray
     return out;
 }
 
