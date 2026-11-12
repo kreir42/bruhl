@@ -132,9 +132,12 @@ pub(crate) fn path_midpoint(path: &[DVec3]) -> DVec3 {
 pub(crate) fn nearest_on_path(path: &[DVec3], p: DVec3) -> (usize, DVec3) {
     path.windows(2)
         .enumerate()
-        .map(|(i, w)| (i, nearest_point_on_arc(p, w[0], w[1])))
-        .min_by(|a, b| spherical_distance(p, a.1).total_cmp(&spherical_distance(p, b.1)))
-        .unwrap_or((0, path.first().copied().unwrap_or(p)))
+        .map(|(i, w)| {
+            let foot = nearest_point_on_arc(p, w[0], w[1]);
+            (i, foot, spherical_distance(p, foot))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map_or((0, path.first().copied().unwrap_or(p)), |(i, foot, _)| (i, foot))
 }
 
 fn path_is_valid(path: &[DVec3]) -> bool {
