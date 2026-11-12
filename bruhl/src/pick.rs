@@ -4,7 +4,7 @@ use crate::{
         Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, View, Viewport,
         renderer::DEFAULT_EPSILON,
     },
-    sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, spherical_distance, unit_to_lat_lon},
+    sphere::primitives::{lat_lon_to_unit, local_east, nearest_point_on_arc, spherical_distance, unit_to_lat_lon},
 };
 use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, Vec2};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -402,8 +402,7 @@ impl Screen {
 
     //logical pixels per radian of surface around the unit point p, north-south and east-west. mirrors local_scales in sprite_screen.wgsl
     pub(crate) fn local_scales(&self, p: DVec3) -> (f64, f64) {
-        let e = DVec3::Y.cross(p);
-        let east = if e.length() < 1e-6 { DVec3::NEG_Z } else { e.normalize() };
+        let east = local_east(p);
         let north = p.cross(east);
         let (lon, at) = match self.proj {
             ScreenProjection::Globe { .. } => (0.0, self.surface_point(p, 0.0)),
@@ -476,8 +475,7 @@ impl Screen {
 
     //the unit tangent at p whose step_dir is the unit screen direction dir (y up), solving the local map from surface steps to screen steps, or None where it foreshortens to a line
     pub(crate) fn tangent_toward(&self, p: DVec3, dir: DVec2) -> Option<DVec3> {
-        let e = DVec3::Y.cross(p);
-        let east = if e.length() < 1e-6 { DVec3::NEG_Z } else { e.normalize() };
+        let east = local_east(p);
         let north = p.cross(east);
         let lon = match self.proj {
             ScreenProjection::Globe { .. } => 0.0,
@@ -624,8 +622,7 @@ pub fn pixel_radius_to_rad(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport
     for (dx, dy) in [(pixels, 0.0), (-pixels, 0.0), (0.0, pixels), (0.0, -pixels)] {
         let offset = Vec2::new(cursor_in_rect.x + dx as f32, cursor_in_rect.y + dy as f32);
         if let Some(hit) = cursor_to_surface(offset, rect, viewport) {
-            let ang = center.cross(hit.point).length().atan2(center.dot(hit.point)); //atan2 for precision near 0
-            max_ang = max_ang.max(ang);
+            max_ang = max_ang.max(spherical_distance(center, hit.point));
         }
     }
     (max_ang > 0.0).then_some(max_ang)

@@ -382,6 +382,13 @@ pub(crate) mod tests {
         (atlas, font)
     }
 
+    //an atlas starting at side texels, so a few glyphs overflow it and repack
+    pub(crate) fn small_atlas_with_font(side: u32) -> (GlyphAtlas, FontId) {
+        let (mut atlas, font) = atlas_with_font();
+        atlas.packer = ShelfPacker::new(side);
+        (atlas, font)
+    }
+
     #[test]
     fn junk_is_not_a_font() {
         assert_eq!(GlyphAtlas::new(1024).add_font(vec![0; 64]), Err(InvalidFont));

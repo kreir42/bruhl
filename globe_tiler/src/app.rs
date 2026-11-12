@@ -133,7 +133,7 @@ struct LabelDialog {
 //a loaded background reference image: the saved form (bytes + wrap config) plus the decoded pixels handed to the GPU pass
 struct BackgroundState {
     source: BackgroundImage, //bytes + config, what gets written to the savefile
-    rgba: Arc<DecodedImage>, //decoded once, re-uploaded only when bg_generation changes
+    rgba: Arc<DecodedImage>, //decoded once; bruhl re-uploads the texture only when this Arc changes
 }
 
 pub struct GlobeTilerApp {
@@ -210,7 +210,7 @@ impl GlobeTilerApp {
         }
     }
 
-    //decode picked/loaded image bytes into a BackgroundState and make it the current background, bumping the upload generation
+    //decode picked/loaded image bytes into a BackgroundState and make it the current background
     fn set_background(&mut self, source: BackgroundImage) {
         match decode_background(&source.data, self.max_texture_size) {
             Ok(rgba) => {
@@ -228,7 +228,6 @@ impl GlobeTilerApp {
         }
     }
 
-    //resolve the cursor's snap target for this frame, per tool and gesture phase
     //what the cursor targets this frame, per tool and gesture phase: what a placement snaps to (Add, a Move drag's destination), or what the cursor picks (Move hover, Remove). None off the globe, and for the Label tool, which picks its face with pick_area
     fn frame_snap(&self, tool: Tool, ctrl: bool, snap_radius: f64, cursor: Option<egui::Pos2>, rect: bruhl::Rect) -> Option<SnapTarget> {
         let picked = |options| cursor.and_then(|c| self.pick(c, rect, options, |hit, vertices| self.editor.snap_from_hit(hit, vertices)));

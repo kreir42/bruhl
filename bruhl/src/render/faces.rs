@@ -1,5 +1,5 @@
 use crate::{
-    map::Map,
+    map::{AreaId, Map},
     render::{
         buffer::{GrowableBuffer, join_runs},
         globe::LIMB_VERTEX_COUNT,
@@ -93,7 +93,7 @@ pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceIn
     let cycles = ring_spans.iter().map(|span| [span.start, span.end - span.start]).collect();
     let instances = (0..map.areas().len())
         .map(|a| {
-            let b = map.area_bounds(crate::map::AreaId(a as u32));
+            let b = map.area_bounds(AreaId(a as u32));
             let (mut flags, mut lat) = (0, [b.lat_min, b.lat_max]);
             if b.outer {
                 flags |= GLOBE_FULL | FLAT_WIDE; //its interior is not bounded by the proxies of its boundary

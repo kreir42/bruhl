@@ -229,9 +229,19 @@ fn map_edge(v0: u32, v1: u32, tag: u64) -> Edge {
 
 //a lat/lon square around (0, 0), area tag 1, and the rest of the sphere, area tag 2, sharing edges tagged 100..104
 fn square_on_a_sphere(half_deg: f64) -> Map {
-    let h = half_deg;
+    square_around_lon(0.0, half_deg)
+}
+
+//the same square around (0, lon_deg)
+fn square_around_lon(lon_deg: f64, half_deg: f64) -> Map {
+    let (h, l) = (half_deg, lon_deg);
     MapBuilder {
-        vertices: vec![map_vertex(-h, -h, 0), map_vertex(-h, h, 1), map_vertex(h, h, 2), map_vertex(h, -h, 3)],
+        vertices: vec![
+            map_vertex(-h, l - h, 0),
+            map_vertex(-h, l + h, 1),
+            map_vertex(h, l + h, 2),
+            map_vertex(h, l - h, 3),
+        ],
         edges: (0..4).map(|k| map_edge(k, (k + 1) % 4, 100 + k as u64)).collect(),
         areas: vec![
             Area {
@@ -785,6 +795,26 @@ fn a_marker_on_the_seam_shows_on_both_edges() {
     );
     let frame = rig.draw_at("marker_seam", whole, Overlays::default());
     assert!(frame.is(0, SIZE / 2, FILL) && frame.is(SIZE - 1, SIZE / 2, FILL), "on both edges");
+}
+
+//and so does an area the seam cuts
+#[test]
+fn an_area_on_the_seam_fills_both_edges() {
+    let Some(mut rig) = Rig::new("an_area_on_the_seam_fills_both_edges", square_around_lon(180.0, 8.0)) else {
+        return;
+    };
+    rig.mode.set_area_color(AreaId(0), FILL);
+    style_all_edges(&mut rig.mode, None);
+    let whole = Viewport::flat(
+        Camera2D {
+            height: 2.0 * MERCATOR_Y_MAX,
+            ..Camera2D::default()
+        },
+        Projection::Mercator,
+    );
+    let frame = rig.draw_at("area_seam", whole, Overlays::default());
+    assert!(frame.is(0, SIZE / 2, FILL) && frame.is(SIZE - 1, SIZE / 2, FILL), "on both edges");
+    assert!(!frame.is(SIZE / 2, SIZE / 2, FILL), "and nowhere near the middle");
 }
 
 //a wide icon, its left half opaque white and its right half transparent

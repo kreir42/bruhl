@@ -1,10 +1,7 @@
 use super::globe::LIMB_VERTEX_COUNT;
 use crate::render::renderer::CameraFrame;
 use bytemuck::{Pod, Zeroable};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("background.wgsl")); //shared projection math prepended to this pass's own source
 
@@ -53,8 +50,8 @@ pub(crate) struct BackgroundProgram {
     uniform_bgl: wgpu::BindGroupLayout, //group 0: per-view camera uniform
     tex_bgl: wgpu::BindGroupLayout,     //group 1: shared texture + sampler
     sampler: wgpu::Sampler,
-    image_format: wgpu::TextureFormat,        //sRGB-aware iff the render target is, so the image reproduces 1:1
-    pool: Mutex<HashMap<u32, TextureBundle>>, //background id -> uploaded texture; kept in sync with Bruhl's background pool
+    image_format: wgpu::TextureFormat, //sRGB-aware iff the render target is, so the image reproduces 1:1
+    pool: HashMap<u32, TextureBundle>, //background id -> uploaded texture; kept in sync with Bruhl's background pool
 }
 
 impl BackgroundProgram {
@@ -154,7 +151,7 @@ impl BackgroundProgram {
             tex_bgl,
             sampler,
             image_format: image_format(target_format),
-            pool: Mutex::new(HashMap::new()),
+            pool: HashMap::new(),
         }
     }
 
@@ -204,19 +201,19 @@ impl BackgroundProgram {
     }
 
     //reconcile the GPU texture pool with Bruhl's background pool: upload ids that are new or whose image Arc changed, drop ids no longer present. called once per frame by the core before any view draws
-    pub(crate) fn sync(&self, device: &wgpu::Device, queue: &wgpu::Queue, pool: &HashMap<u32, BackgroundFrame>) {
-        let mut current = self.pool.lock().unwrap();
-        current.retain(|id, _| pool.contains_key(id));
+    pub(crate) fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pool: &HashMap<u32, BackgroundFrame>) {
+        self.pool.retain(|id, _| pool.contains_key(id));
         for (id, frame) in pool {
-            let stale = current.get(id).is_none_or(|b| !Arc::ptr_eq(&b.image, &frame.image));
+            let stale = self.pool.get(id).is_none_or(|b| !Arc::ptr_eq(&b.image, &frame.image));
             if stale {
-                current.insert(*id, self.upload(device, queue, frame.image.clone()));
+                let bundle = self.upload(device, queue, frame.image.clone());
+                self.pool.insert(*id, bundle);
             }
         }
     }
 }
 
-//per-frame draw inputs. carries the decoded image every frame (cheap Arc clone). the texture is only re-uploaded when the Arc pointer changes the reference image and its placement. the camera uniforms come from the shared CameraFrame
+//a pooled reference image and its placement. the texture is re-uploaded only when the Arc pointer changes. the camera uniforms come from the shared CameraFrame
 pub struct BackgroundFrame {
     pub image: Arc<DecodedImage>,
     pub top_lat: f32,
@@ -271,8 +268,7 @@ impl BackgroundLayer {
     }
 
     pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &BackgroundProgram, id: u32) {
-        let current = program.pool.lock().unwrap();
-        let Some(bundle) = current.get(&id) else {
+        let Some(bundle) = program.pool.get(&id) else {
             return;
         };
         render_pass.set_pipeline(&program.pipeline);

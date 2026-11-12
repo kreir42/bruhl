@@ -60,7 +60,7 @@ pub(super) fn area_bounds(rings: &Rings, area: usize) -> AreaBounds {
     }
     //lon range: the minimal covering arc is the complement of the largest gap between sorted longitudes
     let mut lons: Vec<f64> = verts.iter().map(|d| (-d.z).atan2(d.x)).collect();
-    lons.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    lons.sort_by(f64::total_cmp);
     let n = lons.len();
     let mut gap = TAU - (lons[n - 1] - lons[0]); //wrap gap across the antimeridian
     let mut gap_at = n - 1;

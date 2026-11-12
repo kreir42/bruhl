@@ -2,8 +2,8 @@
 //arcs are built from the DCEL so a border between two faces is stored once and referenced (forward, or reversed via the one's-complement) by both sides. consecutive border edges separating the same face-pair are merged into one arc, cutting only at junctions (border-degree != 2). a border ring with no junction becomes a single closed arc
 //TODO antimeridian/pole cutting
 
-use super::export::{CommonExportOptions, project_deg, round_coord, shoelace};
-use crate::topo::graph::{FaceId, Graph, HalfEdgeId, LabelId, VertexId};
+use super::export::{CommonExportOptions, faces_by_label, project_deg, round_coord, shoelace};
+use crate::topo::graph::{FaceId, Graph, HalfEdgeId, VertexId};
 use anyhow::Context;
 use bruhl::geo::arc_densify;
 use serde::Serialize;
@@ -145,16 +145,7 @@ pub fn build_topology(graph: &Graph, opts: &TopoJsonExportOptions) -> Topology {
         arcs: Vec::new(),
         arc_keys: HashMap::new(),
     };
-    let mut by_label: HashMap<LabelId, Vec<FaceId>> = HashMap::new();
-    let mut unlabeled: Vec<FaceId> = Vec::new();
-    for (fid, face) in graph.faces.iter() {
-        match face.label {
-            Some(l) => by_label.entry(l).or_default().push(fid),
-            None => unlabeled.push(fid),
-        }
-    }
-    let mut labeled: Vec<(String, Vec<FaceId>)> = by_label.into_iter().map(|(l, faces)| (graph.labels[l].name.clone(), faces)).collect();
-    labeled.sort_by(|a, b| a.0.cmp(&b.0));
+    let (labeled, unlabeled) = faces_by_label(graph);
     let mut geometries: Vec<Geometry> = Vec::new();
     for (name, faces) in labeled {
         if let Some(g) = builder.label_geometry(&faces, Some(&name), &opts.common) {
@@ -432,6 +423,7 @@ fn border_junctions(graph: &Graph) -> HashSet<VertexId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topo::graph::LabelId;
     use bruhl::geo::lat_lon_to_unit;
     use glam::DVec3;
     use std::f64::consts::PI;

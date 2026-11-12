@@ -127,6 +127,9 @@ impl PathLines {
             self.built_for = key;
             return Upload::Whole;
         };
+        if markers.stamp() <= seen {
+            return Upload::Nothing;
+        }
         let mut out = Vec::new();
         for (id, _, style, stamp, _) in markers.path_slots() {
             if stamp > seen {

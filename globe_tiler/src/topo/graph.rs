@@ -264,7 +264,7 @@ impl Graph {
     //return the ordered stop list for an arc pa->pb, sorted by distance from pa. exclude_v/exclude_e keep the arc's own endpoints and edges out of the tests
     fn arc_stops(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId], exclude_e: &[EdgeId]) -> Vec<(f64, ArcStop)> {
         let mut stops: Vec<(f64, ArcStop)> = Vec::new();
-        for (e, xpos) in self.arc_crossings_at(pa, pb, exclude_v, exclude_e) {
+        for (e, xpos) in self.arc_crossing_candidates(pa, pb, exclude_v, exclude_e) {
             stops.push((spherical_distance(pa, xpos), ArcStop::Crossing(e, xpos)));
         }
         for (v, vpos) in self.arc_vertices_on_at(pa, pb, exclude_v) {
@@ -396,16 +396,6 @@ impl Graph {
     //return true if the short arc pa->pb has at least one interior crossing, under the same exclusions as arc_crossing_candidates
     fn arc_has_crossing(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId], exclude_e: &[EdgeId]) -> bool {
         self.arc_crossing_candidates(pa, pb, exclude_v, exclude_e).next().is_some()
-    }
-
-    //return arc_crossing_candidates ordered by distance from pa
-    fn arc_crossings_at(&self, pa: DVec3, pb: DVec3, exclude_v: &[VertexId], exclude_e: &[EdgeId]) -> Vec<(EdgeId, DVec3)> {
-        let mut hits: Vec<(EdgeId, DVec3, f64)> = self
-            .arc_crossing_candidates(pa, pb, exclude_v, exclude_e)
-            .map(|(e, x)| (e, x, spherical_distance(pa, x)))
-            .collect();
-        hits.sort_by(|l, r| l.2.total_cmp(&r.2));
-        hits.into_iter().map(|(e, x, _)| (e, x)).collect()
     }
 
     //return the edge directly connecting a and b, if one exists
@@ -544,7 +534,7 @@ impl Graph {
         let (c0, c1) = self.edge_vertices(e);
         let [h0, h1] = self.edges[e].half_edges; //h0: c0->c1 on fl; h1: c1->c0 on fr
         let fl = self.half_edges[h0].face; //left
-        let fr = self.half_edges[h1].face; //rigth
+        let fr = self.half_edges[h1].face; //right
         self.half_edges.remove(h0);
         self.half_edges.remove(h1);
         self.edges.remove(e);
@@ -848,7 +838,7 @@ impl Graph {
         outs.into_iter().map(|(_, id)| id).collect()
     }
 
-    //return true if the azimuth fan order at "at" changes when vertex "moved" is taken at new_pos instead of old_pos (faces would rewire)
+    //return true if the azimuth fan order at "at" is the same with vertex "moved" taken at new_pos as at old_pos (a change would rewire faces)
     fn fan_order_preserved(&self, at: VertexId, moved: VertexId, old_pos: DVec3, new_pos: DVec3) -> bool {
         cyclic_eq(&self.fan_order(at, moved, new_pos), &self.fan_order(at, moved, old_pos))
     }

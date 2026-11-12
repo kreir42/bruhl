@@ -2,7 +2,7 @@ use bruhl::{
     Area, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, FontId, HitTarget,
     IconId, Label, LabelId, LabelStyle, Labels, LineStyle, Map, MapBuilder, MapMode, MapView, Marker, MarkerId, MarkerSize, MarkerStyle, Markers,
     OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect, Rotation, Vertex, VertexId, View, Viewport,
-    geo::{lat_lon_to_unit, slerp, spherical_distance, unit_to_lat_lon},
+    geo::{lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -230,7 +230,7 @@ impl Rng {
 
     //return a float in [0, 1)
     fn unit(&mut self) -> f32 {
-        (self.next_u64() >> 11) as f32 / (1u64 << 53) as f32
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32 //24 bits: all an f32 holds exactly, so the quotient stays under 1
     }
 
     //an index in 0..n
@@ -420,6 +420,14 @@ fn country_styles(map: &Map) -> CountryStyles {
         })
         .collect();
     CountryStyles { groups, colors, front_line }
+}
+
+//the countries map's styling: every province in its country's group and colour, province borders thin and country borders thick
+fn style_countries(mode: &mut MapMode, countries: &CountryStyles) {
+    mode.set_area_groups(&countries.groups);
+    mode.set_area_colors(&countries.colors);
+    mode.set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
+    mode.set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
 }
 
 //showcase 5's world: which provinces are sea (a fixed pattern of continents), and who owns each land province. owner is the group, so the mode reclassifies the borders around a province when it changes hands
@@ -782,7 +790,7 @@ fn random_unit(rng: &mut Rng) -> DVec3 {
 
 //the point dist radians from p on the given bearing (0 = north, clockwise toward east)
 fn travel(p: DVec3, bearing: f64, dist: f64) -> DVec3 {
-    let east = DVec3::Y.cross(p).try_normalize().unwrap_or(DVec3::NEG_Z); //east is -Z at lon 0; a pole takes that one
+    let east = local_east(p);
     let north = p.cross(east);
     let dir = north * bearing.cos() + east * bearing.sin();
     (p * dist.cos() + dir * dist.sin()).normalize()
@@ -790,7 +798,7 @@ fn travel(p: DVec3, bearing: f64, dist: f64) -> DVec3 {
 
 //the bearing at p (0 = north, clockwise toward east) of the great circle toward q
 fn bearing_toward(p: DVec3, q: DVec3) -> f64 {
-    let east = DVec3::Y.cross(p).try_normalize().unwrap_or(DVec3::NEG_Z);
+    let east = local_east(p);
     let t = q - p * p.dot(q);
     t.dot(east).atan2(t.dot(p.cross(east)))
 }
@@ -1272,10 +1280,7 @@ struct WarpedDemo {
 impl WarpedDemo {
     fn new(map: &Map, mode: &mut MapMode, sets: &mut Vec<Markers>, labels: &mut Vec<Labels>, icons: Icons, font: FontId, rng: &mut Rng) -> Self {
         let countries = country_styles(map);
-        mode.set_area_groups(&countries.groups);
-        mode.set_area_colors(&countries.colors);
-        mode.set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
-        mode.set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
+        style_countries(mode, &countries);
         let flat_nation = AreaLabelStyle::new(font, NATION_NAME, 9.0, 72.0).with_halo(NAME_HALO, 2.0).curved();
         let painted_nation = AreaLabelStyle::new(font, PAINTED_NAME, 4.0, 72.0)
             .with_halo(PAINTED_HALO, 0.08)
@@ -1362,10 +1367,7 @@ impl WarpedDemo {
 
 //showcase 9's mode: the countries map, every country named by its group's label and every province by its own, the country names hiding once they would grow past their maximum, so the provinces' show when zoomed in
 fn style_labelled_countries(mode: &mut MapMode, map: &Map, countries: &CountryStyles, font: FontId) {
-    mode.set_area_groups(&countries.groups);
-    mode.set_area_colors(&countries.colors);
-    mode.set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
-    mode.set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
+    style_countries(mode, countries);
     let country = AreaLabelStyle::new(font, NATION_NAME, 12.0, 44.0)
         .with_halo(NAME_HALO, 2.0)
         .with_priority(COUNTRY_PRIORITY)
@@ -1483,7 +1485,11 @@ impl Bench {
             );
         }
         self.frames.sort_by(f32::total_cmp);
-        let ms = |q: f64| self.frames.get(((self.frames.len() - 1) as f64 * q) as usize).map_or(0.0, |t| t * 1e3);
+        let ms = |q: f64| {
+            self.frames
+                .get((self.frames.len().saturating_sub(1) as f64 * q) as usize)
+                .map_or(0.0, |t| t * 1e3)
+        };
         let mean = self.frames.iter().sum::<f32>() / self.frames.len().max(1) as f32;
         let cpu = self.cpu.iter().sum::<f32>() / self.cpu.len().max(1) as f32;
         println!(
@@ -1599,10 +1605,7 @@ impl ShowcaseApp {
         modes[0].set_graticule(Some(GRATICULE));
         modes[1].set_area_colors(&random_area_colors(poly_map.areas().len(), &mut rng));
         let countries = country_styles(&province_map);
-        modes[3].set_area_groups(&countries.groups);
-        modes[3].set_area_colors(&countries.colors);
-        modes[3].set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
-        modes[3].set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
+        style_countries(&mut modes[3], &countries);
         let mut core = Bruhl::new(&wgpu.device, wgpu.target_format);
         let font = core
             .add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
@@ -1610,10 +1613,7 @@ impl ShowcaseApp {
         let political = Political::new(&province_map, &mut rng);
         political.style(&province_map, &mut modes[4], nation_names(font));
         modes[5].set_background(Some(BG_ID));
-        modes[6].set_area_groups(&countries.groups);
-        modes[6].set_area_colors(&countries.colors);
-        modes[6].set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
-        modes[6].set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
+        style_countries(&mut modes[6], &countries);
         modes[7].set_background(Some(BG_ID));
         style_labelled_countries(&mut modes[8], &province_map, &countries, font);
         let war = War::new(&province_map, &mut modes[9], font, &mut rng);
