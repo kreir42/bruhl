@@ -57,6 +57,15 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     return out;
 }
 
+//latitude -> the source image's map-y. a Mercator image's y is infinite at the poles, so a band reaching one (top_lat or bottom_lat of ±PI/2) is clamped just short of it, its edge row standing in for the pole cap
+fn image_y(lat: f32) -> f32 {
+    var l = lat;
+    if u.image_mode == 2u {
+        l = clamp(lat, -MERCATOR_LAT_CAP, MERCATOR_LAT_CAP);
+    }
+    return flat_lat_to_y(u.image_mode, l, 1.0);
+}
+
 //ray-cast the analytic unit sphere, then map the surface point through the image's projection wrap and sample the reference image
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
@@ -85,9 +94,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let uu = fract((lon - u.lon_offset) / TAU + 0.5); //longitude wraps fully; sampler repeats in U
     //the image's rows are linear in its projection's map-y; for equirectangular this reduces to the plain latitude lerp. the source image is plain (no standard parallel), so scale = 1; any uniform scale cancels in the ratio below anyway
-    let v_top = flat_lat_to_y(u.image_mode, u.top_lat, 1.0);
-    let v_bot = flat_lat_to_y(u.image_mode, u.bottom_lat, 1.0);
-    let vv = (v_top - flat_lat_to_y(u.image_mode, lat, 1.0)) / (v_top - v_bot); //within the band by the test above, so vv is in [0,1]
+    let v_top = image_y(u.top_lat);
+    let v_bot = image_y(u.bottom_lat);
+    let vv = (v_top - image_y(lat)) / (v_top - v_bot); //within the band by the test above, so vv is in [0,1]
     let color = textureSample(bg_tex, bg_samp, vec2<f32>(uu, vv));
     return color; //unlit: show the reference image in true colors, honoring its alpha (blended over the globe)
 }
