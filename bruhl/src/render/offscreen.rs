@@ -1,8 +1,8 @@
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
-    AreaLabel, AreaLabelStyle, AreaPattern, Bruhl, Camera2D, Dash, DecodedImage, FontId, Label, LabelStyle, Labels, LineStyle, MapMode, MapView,
-    Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Pattern, Projection, Rotation, View, Viewport,
+    AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Dash, DecodedImage, FontId, Label, LabelStyle, Labels, LineStyle,
+    MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Pattern, Projection, Rotation, View, Viewport,
     map::{Area, AreaId, BorderClass, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
@@ -1462,4 +1462,38 @@ fn decals_draw_painted_on_the_map() {
         0,
         "wholly behind, nothing"
     );
+}
+
+//a minified background image draws its texels' average rather than aliasing, also along the column where its longitude wraps
+#[test]
+fn background_minifies_without_aliasing_or_seam() {
+    let Some(mut rig) = Rig::new("background_minifies_without_aliasing_or_seam", Map::default()) else {
+        return;
+    };
+    //the northern half a one-texel black/white checker, the southern plain white: dense enough to be minified about threefold at SPAN
+    let (w, h) = (4096, 2048);
+    let rgba = (0..h)
+        .flat_map(|y| (0..w).map(move |x| if y >= h / 2 || (x + y) % 2 == 0 { [255u8; 4] } else { [0, 0, 0, 255] }))
+        .flatten()
+        .collect();
+    let background = BackgroundFrame {
+        image: Arc::new(DecodedImage { width: w, height: h, rgba }),
+        top_lat: std::f32::consts::FRAC_PI_2,
+        bottom_lat: -std::f32::consts::FRAC_PI_2,
+        lon_offset: 0.003 - std::f32::consts::PI, //the image wraps just off lon 0, mid-frame and off the 2×2 pixel quads derivatives are taken over
+        projection: Projection::Equirectangular,
+    };
+    rig.core.set_background(0, background);
+    rig.mode.set_background(Some(0));
+    let mid = SIZE / 2;
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        let frame = rig.draw(&format!("background_minified_{i}"), view, Overlays::default());
+        for y in (mid - 60..mid - 8).chain(mid + 8..mid + 60) {
+            for x in mid - 60..mid + 60 {
+                let grey = frame.at(x, y)[0];
+                let (want, tolerance) = if y < mid { (128, 24) } else { (255, 8) };
+                assert!(grey.abs_diff(want) <= tolerance, "{view:?}: ({x}, {y}) is {grey}, not about {want}");
+            }
+        }
+    }
 }

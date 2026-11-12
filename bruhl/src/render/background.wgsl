@@ -45,6 +45,11 @@ fn image_y(lat: f32) -> f32 {
     return flat_lat_to_y(u.image_mode, l, 1.0);
 }
 
+//whichever of a and b has the smaller magnitude
+fn smaller(a: f32, b: f32) -> f32 {
+    return select(b, a, abs(a) <= abs(b));
+}
+
 //ray-cast the analytic unit sphere, then map the surface point through the image's projection wrap and sample the reference image
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
@@ -71,11 +76,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if lat > u.top_lat || lat < u.bottom_lat {
         discard; //outside the image's latitude band: show the globe drawn underneath instead
     }
-    let uu = fract((lon - u.lon_offset) / TAU + 0.5); //longitude wraps fully; sampler repeats in U
+    let turns = (lon - u.lon_offset) / TAU + 0.5;
+    let uu = fract(turns); //longitude wraps fully; sampler repeats in U
     //the image's rows are linear in its projection's map-y; for equirectangular this reduces to the plain latitude lerp. the source image is plain (no standard parallel), so scale = 1; any uniform scale cancels in the ratio below anyway
     let v_top = image_y(u.top_lat);
     let v_bot = image_y(u.bottom_lat);
     let vv = (v_top - image_y(lat)) / (v_top - v_bot); //within the band by the test above, so vv is in [0,1]
-    let color = textureSample(bg_tex, bg_samp, vec2<f32>(uu, vv));
+    //uu jumps by 1 where it wraps, which would pick the coarsest mip along that seam. uu_alt wraps half a turn away, so per axis the smaller of the two derivatives is the true one
+    let uu_alt = fract(turns + 0.5);
+    let dx = vec2<f32>(smaller(dpdx(uu), dpdx(uu_alt)), dpdx(vv));
+    let dy = vec2<f32>(smaller(dpdy(uu), dpdy(uu_alt)), dpdy(vv));
+    let color = textureSampleGrad(bg_tex, bg_samp, vec2<f32>(uu, vv), dx, dy);
     return color; //unlit: show the reference image in true colors, honoring its alpha (blended over the globe)
 }

@@ -5,6 +5,12 @@ use bytemuck::{Pod, Zeroable};
 use std::{collections::HashMap, sync::Arc};
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("background.wgsl")); //shared projection math prepended to this pass's own source
+pub(crate) const MIPMAP_SHADER_SOURCE: &str = include_str!("mipmap.wgsl");
+
+//levels in a full mip chain down to 1×1
+fn mip_level_count(width: u32, height: u32) -> u32 {
+    u32::BITS - width.max(height).max(1).leading_zeros()
+}
 
 //a decoded RGBA8 image (a background reference image, or an icon for Bruhl::add_icon), ready to upload. a background is shared (Arc) so the per-frame callback clones cheaply
 pub struct DecodedImage {
@@ -49,10 +55,11 @@ struct TextureBundle {
 pub(crate) struct BackgroundProgram {
     pipeline: wgpu::RenderPipeline,
     uniform_bgl: wgpu::BindGroupLayout, //group 0: per-view camera uniform
-    tex_bgl: wgpu::BindGroupLayout,     //group 1: shared texture + sampler
+    tex_bgl: wgpu::BindGroupLayout,     //group 1: shared texture + sampler; also the mip blit's only group
     sampler: wgpu::Sampler,
-    image_format: wgpu::TextureFormat, //sRGB-aware iff the render target is, so the image reproduces 1:1
-    pool: HashMap<u32, TextureBundle>, //background id -> uploaded texture; kept in sync with Bruhl's background pool
+    mip_pipeline: wgpu::RenderPipeline, //draws each mip level from the one above it at upload
+    image_format: wgpu::TextureFormat,  //sRGB-aware iff the render target is, so the image reproduces 1:1
+    pool: HashMap<u32, TextureBundle>,  //background id -> uploaded texture; kept in sync with Bruhl's background pool
 }
 
 impl BackgroundProgram {
@@ -100,6 +107,7 @@ impl BackgroundProgram {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
 
@@ -146,11 +154,47 @@ impl BackgroundProgram {
             cache: None,
         });
 
+        let mip_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("background.mip_shader"),
+            source: wgpu::ShaderSource::Wgsl(MIPMAP_SHADER_SOURCE.into()),
+        });
+        let mip_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("background.mip_pl"),
+            bind_group_layouts: &[Some(&tex_bgl)],
+            immediate_size: 0,
+        });
+        let mip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("background.mip_pipeline"),
+            layout: Some(&mip_layout),
+            vertex: wgpu::VertexState {
+                module: &mip_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &mip_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: image_format(target_format),
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         Self {
             pipeline,
             uniform_bgl,
             tex_bgl,
             sampler,
+            mip_pipeline,
             image_format: image_format(target_format),
             pool: HashMap::new(),
         }
@@ -165,11 +209,11 @@ impl BackgroundProgram {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("background.texture"),
             size,
-            mip_level_count: 1,
+            mip_level_count: mip_level_count(image.width, image.height),
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.image_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         //queue.write_texture takes tightly-packed rows
@@ -183,22 +227,62 @@ impl BackgroundProgram {
             },
             size,
         );
+        self.generate_mips(device, queue, &texture);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = self.tex_bind_group(device, &view);
+        TextureBundle { bind_group, image, texture }
+    }
+
+    fn tex_bind_group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("background.tex_bind_group"),
             layout: &self.tex_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: wgpu::BindingResource::TextureView(view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
+        })
+    }
+
+    //fill levels 1.. of a texture whose level 0 is written, each from the one above. the queue runs the level-0 write first, as it was queued before this submit
+    fn generate_mips(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) {
+        let level_view = |level| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("background.mips"),
         });
-        TextureBundle { bind_group, image, texture }
+        for level in 1..texture.mip_level_count() {
+            let src = self.tex_bind_group(device, &level_view(level - 1));
+            let dst = level_view(level);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("background.mip_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.mip_pipeline);
+            pass.set_bind_group(0, &src, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
     }
 
     //reconcile the GPU texture pool with Bruhl's background pool: upload ids that are new or whose image Arc changed, drop ids no longer present. called once per frame by the core before any view draws

@@ -72,6 +72,7 @@ mod shader_tests {
         validate("projection.wgsl", include_str!("projection.wgsl"));
         validate("globe.wgsl (+projection)", super::globe::SHADER_SOURCE);
         validate("background.wgsl (+projection)", super::background::SHADER_SOURCE);
+        validate("mipmap.wgsl", super::background::MIPMAP_SHADER_SOURCE);
         validate("faces.wgsl (+projection)", super::faces::SHADER_SOURCE);
         validate("lines.wgsl", include_str!("lines.wgsl"));
         validate("sprites.wgsl (+projection, sprite_screen)", super::sprites::SHADER_SOURCE);
