@@ -4,7 +4,9 @@ use crate::{
     render::{
         buffer::{GrowableBuffer, join_runs},
         fonts::{GlyphAtlas, SDF_EM, SDF_SPREAD, TextLayout},
-        label_trace::{CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, ViewRoom, fit_profile, may_show, place_name, place_on_sphere},
+        label_trace::{
+            CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, ViewRoom, fit_profile, may_show, place_name, place_on_sphere, segment_at,
+        },
         labels::{AreaLabel, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, SurfaceFit, TextSize, nearest_on_path},
         marker_layer::Upload,
         renderer::MapMode,
@@ -636,14 +638,8 @@ fn curved_boxes(
         return None;
     }
     let x_at = |d: f64| {
-        let k = lengths.partition_point(|&l| l <= d).clamp(1, n - 1);
-        let span = lengths[k] - lengths[k - 1];
-        let t = if span > 0.0 {
-            ((d - lengths[k - 1]) / span).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        points[k - 1].at.x + t * (points[k].at.x - points[k - 1].at.x)
+        let (k, t) = segment_at(&lengths, |&l| l, d);
+        points[k].at.x + t * (points[k + 1].at.x - points[k].at.x)
     };
     if x_at(stretch.to) < x_at(stretch.from) {
         let total = lengths[n - 1];
@@ -727,17 +723,8 @@ impl ScreenLine {
     }
 
     fn pos_at(&self, d: f64) -> LinePos {
-        let n = self.lengths.len();
-        let k = self.lengths.partition_point(|&l| l <= d).clamp(1, n - 1) - 1;
-        let span = self.lengths[k + 1] - self.lengths[k];
-        LinePos {
-            k,
-            t: if span > 0.0 {
-                ((d - self.lengths[k]) / span).clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
-        }
+        let (k, t) = segment_at(&self.lengths, |&l| l, d);
+        LinePos { k, t }
     }
 
     fn point_at(&self, p: LinePos) -> DVec2 {
@@ -903,14 +890,8 @@ fn path_boxes(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText
     }
     //the walk at a distance along it on screen, and where along the walk that falls
     let walk_at = |d: f64| {
-        let k = walk.partition_point(|s| s.along <= d).clamp(1, walk.len() - 1);
-        let (a, b) = (walk[k - 1], walk[k]);
-        let t = if b.along > a.along {
-            ((d - a.along) / (b.along - a.along)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        (a.at.lerp(b.at, t), LinePos { k: k - 1, t })
+        let (k, t) = segment_at(&walk, |s| s.along, d);
+        (walk[k].at.lerp(walk[k + 1].at, t), LinePos { k, t })
     };
     let middle = along.clamp(lo + width * 0.5, hi - width * 0.5);
     let backwards = walk_at(middle + width * 0.5).0.x < walk_at(middle - width * 0.5).0.x;
@@ -1019,13 +1000,8 @@ fn arc_lengths(points: &[DVec3]) -> Vec<f64> {
 
 //the point d radians along a polyline of the sphere with these arc lengths, held to its ends
 fn point_along(points: &[DVec3], lengths: &[f64], d: f64) -> DVec3 {
-    let n = points.len();
-    let k = lengths.partition_point(|&l| l <= d).clamp(1, n - 1);
-    let span = lengths[k] - lengths[k - 1];
-    if span <= 0.0 {
-        return points[k];
-    }
-    slerp(points[k - 1], points[k], ((d - lengths[k - 1]) / span).clamp(0.0, 1.0))
+    let (k, t) = segment_at(lengths, |&l| l, d);
+    slerp(points[k], points[k + 1], t)
 }
 
 //a warped curved or path label's glyphs laid along a polyline of the sphere (its points and the arc length to each) from `from` radians along it, at em_rad radians per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells; width em in all): each spans the great-circle chord between the points its share's ends fall on along the line, so neighbours meet on the line however it bends, its middle on the chord as on its share, and faces along it, shifted down_em off the line (to the right of the way it reads). the text reads left to right on screen, so where it would run leftward there it is laid along the line reversed instead, which a view finds afresh every frame. the glyphs' boxes are as drawn (warped_glyph_box)
