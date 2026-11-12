@@ -1,3 +1,4 @@
+use super::flat::{Projection, View};
 use super::globe::LIMB_VERTEX_COUNT;
 use crate::render::renderer::CameraFrame;
 use bytemuck::{Pod, Zeroable};
@@ -219,7 +220,7 @@ pub struct BackgroundFrame {
     pub top_lat: f32,
     pub bottom_lat: f32,
     pub lon_offset: f32,
-    pub image_mode: u32, //source image projection mode (View::Flat(proj).shader_mode())
+    pub projection: Projection, //the source image's own projection, independent of the view's
 }
 
 //one view's background-pass state: its camera uniform + the group-0 bind group. the shared texture lives in the BackgroundProgram
@@ -260,7 +261,7 @@ impl BackgroundLayer {
             bottom_lat: frame.bottom_lat,
             lon_offset: frame.lon_offset,
             center_lon: cam.center_lon,
-            image_mode: frame.image_mode,
+            image_mode: View::Flat(frame.projection).shader_mode(), //reuses the view mode numbering
             proj_param: cam.proj_param,
             _pad: [0; 2],
         };

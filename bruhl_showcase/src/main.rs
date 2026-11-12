@@ -1786,7 +1786,7 @@ impl ShowcaseApp {
             bottom_lat: -top_lat,
             lon_offset: 0.0,
             image: self.world_map.clone(),
-            image_mode: View::Flat(Projection::Equirectangular).shader_mode(),
+            projection: Projection::Equirectangular,
         }
     }
 
