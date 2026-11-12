@@ -2,7 +2,7 @@ use crate::{
     map::{AreaId, Map},
     pick::Screen,
     render::{
-        buffer::GrowableBuffer,
+        buffer::{GrowableBuffer, join_runs},
         fonts::{GlyphAtlas, SDF_EM, SDF_SPREAD, TextLayout},
         label_trace::{CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, ViewRoom, fit_profile, may_show, place_name, place_on_sphere},
         labels::{AreaLabel, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, TextSize, nearest_on_path},
@@ -23,7 +23,7 @@ use std::{
     time::Instant,
 };
 
-const RUN_GAP: usize = 16; //two runs of rewritten glyphs closer than this upload as one write, re-sending the unchanged ones between
+const RUN_GAP: usize = 16; //two runs of rewritten glyphs at most this many apart upload as one write, re-sending the unchanged ones between
 const CELL_PX: f64 = 64.0; //the placement grid's cell, logical pixels
 const PATH_STEP_RAD: f64 = 0.0087; //a path label's path is walked on screen in pieces no longer than this (about half a degree), so its glyphs sit on the arcs it draws
 const MAX_PATH_PIECES: usize = 256; //per arc of the path
@@ -319,29 +319,16 @@ impl LabelGlyphs {
         }
         dirty.sort_unstable();
         dirty.dedup();
-        let ranges: Vec<Range<usize>> = dirty
+        let ranges = dirty
             .iter()
-            .map(|&i| self.slots[i].start as usize..(self.slots[i].start + self.slots[i].capacity) as usize)
-            .collect();
-        let runs = merge(&ranges);
+            .map(|&i| self.slots[i].start as usize..(self.slots[i].start + self.slots[i].capacity) as usize);
+        let runs = join_runs(ranges, RUN_GAP);
         if runs.iter().map(|r| r.len()).sum::<usize>() * 2 > self.instances.len() {
             Upload::Whole
         } else {
             Upload::Runs(runs)
         }
     }
-}
-
-//sorted, disjoint ranges merged across gaps under RUN_GAP
-fn merge(sorted: &[Range<usize>]) -> Vec<Range<usize>> {
-    let mut out: Vec<Range<usize>> = Vec::new();
-    for r in sorted {
-        match out.last_mut() {
-            Some(run) if r.start < run.end + RUN_GAP => run.end = run.end.max(r.end),
-            _ => out.push(r.clone()),
-        }
-    }
-    out
 }
 
 //lay a label's text out and build its glyph instances: a curved or path label's each centred on its own middle, to be put on its line by the placement; any other's around its anchor
