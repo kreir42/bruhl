@@ -3,6 +3,16 @@ use eframe::egui;
 
 const TOOLS: [Tool; 4] = [Tool::Add, Tool::Remove, Tool::Move, Tool::Label];
 
+//the single key that switches to a tool, both bound in handle_tool_shortcuts and shown on its toolbar button
+fn shortcut(tool: Tool) -> egui::Key {
+    match tool {
+        Tool::Add => egui::Key::A,
+        Tool::Remove => egui::Key::R,
+        Tool::Move => egui::Key::M,
+        Tool::Label => egui::Key::L,
+    }
+}
+
 //a File-menu entry the user picked this frame, handled by the app
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
@@ -39,8 +49,7 @@ pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) -> Option<MenuAction
             });
             ui.separator();
             for tool in TOOLS {
-                let shortcut = tool.name().chars().next().unwrap_or(' ');
-                let label = format!("{} ({shortcut})", tool.name());
+                let label = format!("{} ({})", tool.name(), shortcut(tool).name());
                 if ui.selectable_label(editor.tool == tool, label).clicked() {
                     editor.set_tool(tool);
                 }
@@ -55,23 +64,16 @@ pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) -> Option<MenuAction
     action
 }
 
-//single-key mode switches A/R/M/L and Esc to end an Add chain or cancel a Move drag
+//single-key tool switches (see shortcut) and Esc to end an Add chain or cancel a Move drag
 pub fn handle_tool_shortcuts(ctx: &egui::Context, editor: &mut Editor) {
     if ctx.egui_wants_keyboard_input() {
         return;
     }
     ctx.input(|i| {
-        if i.key_pressed(egui::Key::A) {
-            editor.set_tool(Tool::Add);
-        }
-        if i.key_pressed(egui::Key::R) {
-            editor.set_tool(Tool::Remove);
-        }
-        if i.key_pressed(egui::Key::M) {
-            editor.set_tool(Tool::Move);
-        }
-        if i.key_pressed(egui::Key::L) {
-            editor.set_tool(Tool::Label);
+        for tool in TOOLS {
+            if i.key_pressed(shortcut(tool)) {
+                editor.set_tool(tool);
+            }
         }
         if i.key_pressed(egui::Key::Escape) {
             editor.escape();

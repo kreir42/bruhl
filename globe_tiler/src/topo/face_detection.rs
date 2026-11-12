@@ -99,7 +99,7 @@ impl Graph {
         self.faces[face].boundaries = cycles.into_iter().map(|c| c[0]).collect();
     }
 
-    //recompute "next" only for the half-edges whose target is an affected vertex: next(h) is fixed by the azimuth ordering of the outgoing fan at target(h), which is the only thing an edit at "affected" can change
+    //recompute "next" only for the half-edges whose target is an affected vertex: next(h) is fixed by the azimuth ordering of the outgoing fan at target(h), which is the only thing an edit at "affected" can change. it runs before "next" is linked at those vertices, so it gathers their fans by scanning every half-edge
     pub(crate) fn recompute_next_local(&mut self, affected: &HashSet<VertexId>) {
         let mut fans: HashMap<VertexId, Vec<(f64, HalfEdgeId)>> = HashMap::new();
         for (id, he) in self.half_edges.iter() {

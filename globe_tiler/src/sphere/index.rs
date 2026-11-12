@@ -64,6 +64,11 @@ impl VertexIndex {
         self.positions.is_empty()
     }
 
+    //the position a vertex was indexed at
+    pub fn position(&self, id: VertexId) -> Option<DVec3> {
+        self.positions.get(id).copied()
+    }
+
     fn rebuild(&mut self) {
         let points: Vec<[f64; 3]> = self.positions.values().map(|p| p.to_array()).collect();
         self.tree = ImmutableKdTree::new_from_slice(&points);
@@ -89,7 +94,7 @@ impl VertexIndex {
         self.rebuild_if_due();
     }
 
-    //drop a vertex from the index. pos must be the position the vertex was indexed at, which catches a vertex that moved without an index update: the graph reads it before mutating, for a derived vertex before any anchor moves
+    //drop a vertex from the index. pos must be the position the vertex was indexed at, which catches a regular vertex that moved without an index update: the graph reads it before mutating
     pub fn remove(&mut self, id: VertexId, pos: DVec3) {
         let indexed = self.positions.remove(id);
         debug_assert_eq!(

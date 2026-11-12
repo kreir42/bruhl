@@ -289,7 +289,7 @@ impl Editor {
             return;
         }
         self.apply_change();
-        self.selected_face = None; //face ids bordering the edit are regenerated
+        self.selected_face = None; //the edit may have split or removed the selected face
     }
 
     //remove a vertex: branch on its degree
@@ -306,7 +306,7 @@ impl Editor {
             self.add_prev = None;
         }
         self.apply_change(); //one batch covering the bridge, the removed edges, and the removed vertex
-        self.selected_face = None; //face ids bordering the edit are regenerated
+        self.selected_face = None; //the edit may have split or removed the selected face
     }
 
     //replace a degree-2 vertex and its two edges with a single edge between its neighbours, returning whether it did; on false the vertex and its edges are untouched. a clean dissolve keeps both bordering faces' labels
@@ -484,7 +484,7 @@ impl Editor {
             return;
         }
         self.apply_change();
-        self.selected_face = None; //face ids bordering the edit are regenerated
+        self.selected_face = None; //the edit may have split or removed the selected face
     }
 
     //detach the dragged vertex's real edges, collapse the crossings they leave behind, place/merge/split at the destination, and reconnect to the former real neighbors. an error leaves the graph partway through, for the caller to restore
@@ -555,14 +555,14 @@ impl Editor {
     fn connect(&mut self, a: VertexId, b: VertexId) -> Result<EdgeId, TopoError> {
         let e = self.graph.add_edge(a, b)?;
         self.apply_change(); //add_edge may have created derived vertices and split edges at crossings
-        self.selected_face = None; //face ids bordering the edit are regenerated
+        self.selected_face = None; //the edit may have split or removed the selected face
         Ok(e)
     }
 
     fn split_edge_at(&mut self, e: EdgeId, pos: DVec3) -> Result<VertexId, TopoError> {
         let v = self.graph.split_edge(e, pos)?;
         self.apply_change();
-        self.selected_face = None; //face ids bordering the edit are regenerated
+        self.selected_face = None; //the edit may have split or removed the selected face
         Ok(v)
     }
 }
