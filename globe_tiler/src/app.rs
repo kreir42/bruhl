@@ -767,7 +767,7 @@ impl eframe::App for GlobeTilerApp {
                         bottom_lat,
                         lon_offset: cfg.lon_offset_deg.to_radians() as f32,
                         image: bg.rgba.clone(),
-                        image_mode: View::Flat(cfg.projection).shader_mode(), //source image's projection; reuses the view mode numbering
+                        projection: cfg.projection,
                     })
                 }
                 _ => None,
