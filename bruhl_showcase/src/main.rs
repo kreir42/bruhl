@@ -245,7 +245,7 @@ const BG_ID: u32 = 0; //the world-map slot in the Bruhl background pool
 //per-frame callback for one panel
 struct ShowcaseShim {
     index: usize,
-    viewport_px: glam::Vec2,
+    rect: egui::Rect, //the panel, in points
 }
 
 impl CallbackTrait for ShowcaseShim {
@@ -253,10 +253,12 @@ impl CallbackTrait for ShowcaseShim {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _screen_descriptor: &ScreenDescriptor,
+        screen_descriptor: &ScreenDescriptor,
         _egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        //the viewport egui_wgpu sets for the callback, whole pixels, which the face fill relies on to rebuild each pixel's place
+        let px = egui::epaint::ViewportInPixels::from_points(&self.rect, screen_descriptor.pixels_per_point, screen_descriptor.size_in_pixels);
         if let Some(Showcase {
             core,
             modes,
@@ -281,7 +283,7 @@ impl CallbackTrait for ShowcaseShim {
                     &label_sets,
                     device,
                     queue,
-                    self.viewport_px,
+                    glam::Vec2::new(px.width_px as f32, px.height_px as f32),
                     overlays,
                 );
             }
@@ -2076,7 +2078,7 @@ impl eframe::App for ShowcaseApp {
                     sub,
                     ShowcaseShim {
                         index: i,
-                        viewport_px: glam::Vec2::new(sub.width() * ppp, sub.height() * ppp),
+                        rect: sub,
                     },
                 ));
                 painter.text(
