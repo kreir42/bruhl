@@ -1,5 +1,8 @@
 use crate::{
-    render::{fonts::FontId, label_trace::LabelLine},
+    render::{
+        fonts::FontId,
+        label_trace::{LINE_POINTS, LabelLine, Stretch},
+    },
     sphere::primitives::{arc_is_well_defined, is_unit, nearest_point_on_arc, slerp, spherical_distance},
 };
 use glam::DVec3;
@@ -226,10 +229,18 @@ pub(crate) enum Sizing {
     },
     Curve {
         line: Arc<LabelLine>,
+        surface: Option<Box<SurfaceFit>>, //a warped name's, None for a flat one
         min_px: f32,
         max_px: f32,
         hide_above: bool,
     },
+}
+
+//a warped curved name's text fitted to its line on the surface, which is view-independent, so it is found once when the name is placed: the arc length to each of the line's points, and the text's stretch along them (fit_profile), radians
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SurfaceFit {
+    pub(crate) lengths: [f64; LINE_POINTS],
+    pub(crate) stretch: Stretch,
 }
 
 struct LabelSlot {
@@ -490,6 +501,7 @@ mod tests {
                 across: [DVec3::Y; CURVE_SAMPLES],
                 clearance: [room; CURVE_SAMPLES],
             }),
+            surface: None,
             min_px: 6.0,
             max_px: 20.0,
             hide_above: false,
