@@ -183,10 +183,7 @@ impl TextProgram {
             return;
         }
         let per_copy = if warped { GLYPH_CELLS * GLYPH_CELLS * 6 } else { 6 };
-        let copies = match view {
-            View::Globe => 1,
-            View::Flat(_) => 2,
-        };
+        let copies = if view.repeats() { 2 } else { 1 };
         render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, camera, &[]);
         render_pass.set_bind_group(1, &self.texture.bind_group, &[]);

@@ -128,11 +128,12 @@ struct Uniforms {
     eye_dir: [f32; 3],
     horizon: f32,
     viewport: [f32; 2],
-    center_lon: f32, //flat mode: the camera's center longitude; the shader wraps each sprite to the period nearest it
-    mode: u32,       //View::shader_mode(): 0 = globe, 1 = equirectangular, 2 = Mercator
-    px_scale: f32,   //physical pixels per logical pixel; radii arrive in logical pixels
-    proj_param: f32, //ProjectionParams::shader_param for the flat views' forward projection
-    _pad: [f32; 2],
+    center_lon: f32,    //flat mode: the camera's center longitude; the shader wraps each sprite to the period nearest it
+    mode: u32,          //View::shader_mode()
+    px_scale: f32,      //physical pixels per logical pixel; radii arrive in logical pixels
+    proj_param: f32,    //ProjectionParams::shader_param for the flat views' forward projection
+    _pad: [f32; 2],     //aligns proj_rot to 16 bytes, as WGSL lays out a vec4
+    proj_rot: [f32; 4], //the azimuthal map's rotation (see projection.wgsl)
 }
 
 //shared GPU program for the sprite pass (markers and overlay points): the pipeline, its bind-group layouts, and the icon atlas and mask textures (group 1), reused by every view's SpriteLayer. sprites blend premultiplied, so the atlas's linear filtering never darkens an icon's edge
@@ -313,6 +314,7 @@ impl SpriteLayer {
             px_scale: cam.px_scale,
             proj_param: cam.proj_param,
             _pad: [0.0; 2],
+            proj_rot: cam.proj_rot,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         self.overlay_buffer.upload(device, queue, overlay)
@@ -349,10 +351,7 @@ impl SpriteLayer {
         if runs.iter().all(|r| r.instances.is_empty()) {
             return;
         }
-        let copies = match view {
-            View::Globe => 1,
-            View::Flat(_) => 2,
-        };
+        let copies = if view.repeats() { 2 } else { 1 };
         render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
         render_pass.set_bind_group(1, &program.atlas.bind_group, &[]);

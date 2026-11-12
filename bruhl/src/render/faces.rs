@@ -127,8 +127,9 @@ struct Uniforms {
     inv_view_proj: [[f32; 4]; 4],
     eye: [f32; 3],         //camera world position
     reference_offset: f32, //exterior-reference nudge off a boundary edge, epsilon/4
-    counts: [u32; 4],      //.0 = view mode (0 = globe, 1 = equirectangular, 2 = Mercator); .1 = bitcast f32 center longitude (flat mode)
+    counts: [u32; 4],      //.0 = view mode (View::shader_mode); .1 = bitcast f32 center longitude (flat mode)
     params: [f32; 4], //.0 = flat-mode projection tunable (see projection.wgsl flat_half_height); .1 = pattern period in physical pixels; .2-.3 = viewport size in physical pixels
+    proj_rot: [f32; 4], //the azimuthal map's rotation (see projection.wgsl)
 }
 
 //one area's proxy bounds + range into the shared cycles buffer, at instance index = its AreaId. its colour arrives from the view's colour buffer at the same instance index. matches the instance attributes in faces.wgsl
@@ -402,6 +403,7 @@ impl FacesLayer {
             reference_offset,
             counts: [cam.view.shader_mode(), cam.center_lon.to_bits(), 0, 0],
             params: [cam.proj_param, pattern_period_px * cam.px_scale, cam.viewport.x, cam.viewport.y],
+            proj_rot: cam.proj_rot,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }

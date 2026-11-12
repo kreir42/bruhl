@@ -9,23 +9,24 @@ struct ScreenFrame {
     viewport: vec2<f32>, //physical pixels
     mode: u32,           //View::shader_mode()
     proj_param: f32,
+    proj_rot: vec4<f32>, //the azimuthal map's rotation (see projection.wgsl)
 };
 
-//where the unit point p lands, in physical pixels from the viewport's centre, y up. in the flat views its longitude is unwrapped to the period nearest near_lon, so two nearby points never straddle the seam
+//where the unit point p lands, in physical pixels from the viewport's centre, y up. in the repeating flat views its longitude is unwrapped to the period nearest near_lon, so two nearby points never straddle the seam
 fn screen_point(f: ScreenFrame, p: vec3<f32>, near_lon: f32) -> vec2<f32> {
     var clip: vec4<f32>;
     if (f.mode == 0u) {
         clip = f.view_proj * vec4<f32>(p, 1.0);
     } else {
-        let m = unit_to_flat(f.mode, p, f.proj_param);
-        clip = f.view_proj * vec4<f32>(m.x - round((m.x - near_lon) / TAU) * TAU, m.y, 0.0, 1.0);
+        let m = unit_to_flat(f.mode, p, f.proj_param, f.proj_rot);
+        clip = f.view_proj * vec4<f32>(m.x - period_shift(f.mode, m.x, near_lon), m.y, 0.0, 1.0);
     }
     return clip.xy / clip.w * 0.5 * f.viewport;
 }
 
 //the on-screen displacement of a TANGENT_STEP step from p along the unit tangent t
 fn screen_step(f: ScreenFrame, p: vec3<f32>, t: vec3<f32>) -> vec2<f32> {
-    let lon = unit_to_flat(f.mode, p, f.proj_param).x;
+    let lon = unit_to_flat(f.mode, p, f.proj_param, f.proj_rot).x;
     return screen_point(f, normalize(p + t * TANGENT_STEP), lon) - screen_point(f, p, lon);
 }
 
@@ -84,25 +85,25 @@ fn warp(anchor: vec3<f32>, x_axis: vec3<f32>, plane: vec2<f32>) -> vec3<f32> {
     return normalize(anchor * cos(d) + dir * sin(d));
 }
 
-//the clip position of the unit point p of a shape warped around anchor. on the flat views p's longitude is unwrapped to the anchor's, so a shape straddling the seam stays whole, and the shape goes to the anchor's period nearest center_lon, or with copy to the next one past the camera, as the flat views draw every sprite and glyph twice
+//the clip position of the unit point p of a shape warped around anchor. on the repeating flat views p's longitude is unwrapped to the anchor's, so a shape straddling the seam stays whole, and the shape goes to the anchor's period nearest center_lon, or with copy to the next one past the camera, as those views draw every sprite and glyph twice
 fn warped_clip(f: ScreenFrame, center_lon: f32, anchor: vec3<f32>, p: vec3<f32>, copy: bool) -> vec4<f32> {
     if (f.mode == 0u) {
         return f.view_proj * vec4<f32>(p, 1.0);
     }
-    let a = unit_to_flat(f.mode, anchor, f.proj_param).x;
-    let m = unit_to_flat(f.mode, p, f.proj_param);
-    var shift = round((a - center_lon) / TAU) * TAU;
-    if (copy) {
+    let a = unit_to_flat(f.mode, anchor, f.proj_param, f.proj_rot).x;
+    let m = unit_to_flat(f.mode, p, f.proj_param, f.proj_rot);
+    var shift = period_shift(f.mode, a, center_lon);
+    if (copy && flat_repeats(f.mode)) {
         shift = shift + select(-TAU, TAU, a - shift > center_lon);
     }
-    let x = m.x - round((m.x - a) / TAU) * TAU - shift;
+    let x = m.x - period_shift(f.mode, m.x, a) - shift;
     return f.view_proj * vec4<f32>(x, m.y, 0.0, 1.0);
 }
 
-//whether the unit point p of a warped shape lies on the drawn map: in front of the globe's horizon (eye_dir and horizon as the uniforms give them), or within the flat map's band. a warped shape is cut here per fragment rather than culled whole, so one crossing the globe's limb or the Mercator map's edge draws up to it
+//whether the unit point p of a warped shape lies on the drawn map: in front of the globe's horizon, or within the azimuthal map's radius of its centre (eye_dir and horizon as the uniforms give them, see CameraFrame), or within the cylindrical flat map's band. a warped shape is cut here per fragment rather than culled whole, so one crossing the globe's limb or a flat map's edge draws up to it
 fn on_map(mode: u32, p: vec3<f32>, eye_dir: vec3<f32>, horizon: f32, proj_param: f32) -> bool {
-    if (mode == 0u) {
+    if (mode == 0u || mode == AZIMUTHAL) {
         return dot(p, eye_dir) >= horizon;
     }
-    return abs(unit_to_flat(mode, p, proj_param).y) <= flat_half_height(mode, proj_param);
+    return abs(unit_to_flat(mode, p, proj_param, vec4<f32>(0.0, 0.0, 0.0, 1.0)).y) <= flat_half_height(mode, proj_param);
 }

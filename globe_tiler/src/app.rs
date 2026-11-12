@@ -456,11 +456,13 @@ impl GlobeTilerApp {
                         View::Globe => "3D globe",
                         View::Flat(Projection::Equirectangular) => "Equirectangular",
                         View::Flat(Projection::Mercator) => "Mercator",
+                        View::Flat(Projection::AzimuthalEquidistant) => "Azimuthal equidistant",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut new_view, View::Globe, "3D globe")
                             .union(ui.selectable_value(&mut new_view, View::Flat(Projection::Equirectangular), "Equirectangular"))
                             .union(ui.selectable_value(&mut new_view, View::Flat(Projection::Mercator), "Mercator"))
+                            .union(ui.selectable_value(&mut new_view, View::Flat(Projection::AzimuthalEquidistant), "Azimuthal equidistant"))
                     });
                 if view_response.inner.is_some_and(|r| r.changed()) {
                     //carries the screen center and zoom across, and re-points the flat camera at the new projection. range-fixing happens via Camera2D::clamp at the top of the next viewport frame
@@ -494,6 +496,26 @@ impl GlobeTilerApp {
                             self.viewport.flat.params.equirect_std_parallel = std_parallel_deg.to_radians();
                         }
                     }
+                    View::Flat(Projection::AzimuthalEquidistant) => {
+                        //the centre and bearing are read back from the map's rotation, which dragging turns, and written back whole when any one changes. at a pole the longitude names no other centre
+                        let params = &mut self.viewport.flat.params;
+                        let (lat, lon, bearing) = params.azimuthal_frame();
+                        let (mut lat_deg, mut lon_deg, mut bearing_deg) = (lat.to_degrees(), lon.to_degrees(), bearing.to_degrees());
+                        let changed = ui.add(egui::Slider::new(&mut lat_deg, -90.0..=90.0).text("Centre latitude °")).changed()
+                            | ui.add(egui::Slider::new(&mut lon_deg, -180.0..=180.0).text("Centre longitude °"))
+                                .changed()
+                            | ui.add(egui::Slider::new(&mut bearing_deg, -180.0..=180.0).text("Rotation °")).changed();
+                        if changed {
+                            params.set_azimuthal_frame(lat_deg.to_radians(), lon_deg.to_radians(), bearing_deg.to_radians());
+                        }
+                        let mut max_dist_deg = params.azimuthal_max_dist.to_degrees();
+                        if ui
+                            .add(egui::Slider::new(&mut max_dist_deg, 10.0..=180.0).text("Max distance °"))
+                            .changed()
+                        {
+                            params.azimuthal_max_dist = max_dist_deg.to_radians();
+                        }
+                    }
                 }
                 ui.add_space(12.0);
                 ui.heading("Background");
@@ -509,7 +531,7 @@ impl GlobeTilerApp {
                         let cfg = &mut bg.source.config;
                         egui::ComboBox::from_label("Image projection")
                             .selected_text(match cfg.projection {
-                                Projection::Equirectangular => "Equirectangular",
+                                Projection::Equirectangular | Projection::AzimuthalEquidistant => "Equirectangular", //the image wrap reads an azimuthal source as equirectangular
                                 Projection::Mercator => "Mercator",
                             })
                             .show_ui(ui, |ui| {
@@ -518,7 +540,7 @@ impl GlobeTilerApp {
                             });
                         //Mercator pushes the poles to infinity: cap the latitude band so the shader's v stays finite
                         let lat_limit = match cfg.projection {
-                            Projection::Equirectangular => 90.0,
+                            Projection::Equirectangular | Projection::AzimuthalEquidistant => 90.0,
                             Projection::Mercator => mercator_max_lat().to_degrees(),
                         };
                         cfg.top_lat_deg = cfg.top_lat_deg.clamp(-lat_limit, lat_limit);
@@ -669,6 +691,13 @@ impl eframe::App for GlobeTilerApp {
                         globe.yaw += delta.x as f64 * rad_per_pixel;
                         globe.pitch += delta.y as f64 * rad_per_pixel;
                         globe.pitch = globe.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+                    }
+                    View::Flat(Projection::AzimuthalEquidistant) => {
+                        //the map rolls under the cursor like a trackball, keeping the grabbed point under it
+                        if let Some(to) = response.interact_pointer_pos() {
+                            let to = glam::Vec2::new(to.x, to.y);
+                            self.viewport.roll_azimuthal(to - glam::Vec2::new(delta.x, delta.y), to, brect);
+                        }
                     }
                     View::Flat(_) => {
                         //pan: the map follows the cursor, so the view center moves opposite the horizontal drag and with the vertical one (screen y points down). pan is uniform in map-y

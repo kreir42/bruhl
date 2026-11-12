@@ -2,9 +2,9 @@ use crate::{
     map::{AreaId, EdgeId, Map},
     render::{
         Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
-        renderer::DEFAULT_EPSILON,
+        flat::azimuthal_stretch, renderer::DEFAULT_EPSILON,
     },
-    sphere::primitives::{exp_map, lat_lon_to_unit, local_east, nearest_point_on_arc, spherical_distance, unit_to_lat_lon},
+    sphere::primitives::{exp_map, local_east, nearest_point_on_arc, spherical_distance, unit_to_lat_lon},
 };
 use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, Vec2};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -183,10 +183,10 @@ pub(crate) struct Screen {
     viewport: Viewport,
 }
 
-//the drawn map as it lies in surface_point's plane: the globe's disc of visible sphere (centred on the origin, the projection of the sphere's centre), or the flat map's band, |y| up to y_limit, repeating every period along x
+//the drawn map as it lies in surface_point's plane: a disc centred on the origin holding the cap of sphere whose points p have dot(p, centre) >= horizon (the globe's visible sphere about the point facing the eye, or the azimuthal map about its centre), or the cylindrical flat map's band, |y| up to y_limit, repeating every period along x
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SurfaceKind {
-    Globe { eye_dir: DVec3, horizon: f64, disc_radius: f64 },
+    Disc { centre: DVec3, horizon: f64, disc_radius: f64 },
     Flat { period: f64, y_limit: f64 },
 }
 
@@ -242,12 +242,22 @@ impl Screen {
         match self.proj {
             ScreenProjection::Globe { eye_dir, horizon, .. } => {
                 let limb = eye_dir * horizon + eye_dir.any_orthonormal_vector() * (1.0 - horizon * horizon).max(0.0).sqrt();
-                SurfaceKind::Globe {
-                    eye_dir,
+                SurfaceKind::Disc {
+                    centre: eye_dir,
                     horizon,
                     disc_radius: self.surface_point(limb, 0.0).length(),
                 }
             }
+            ScreenProjection::Flat {
+                proj: Projection::AzimuthalEquidistant,
+                params,
+                px_per_unit,
+                ..
+            } => SurfaceKind::Disc {
+                centre: params.azimuthal_centre(),
+                horizon: params.azimuthal_max_dist.cos(),
+                disc_radius: params.azimuthal_max_dist * px_per_unit,
+            },
             ScreenProjection::Flat {
                 proj, params, px_per_unit, ..
             } => SurfaceKind::Flat {
@@ -257,7 +267,7 @@ impl Screen {
         }
     }
 
-    //whether some of the cap of this centre and angular radius may draw within the view's rect, false only where it surely lies wholly off it: on the globe, the ball holding the cap is wholly outside one of the view frustum's sides; on a flat map, the cap's latitude band lies wholly above or below the rect, or its longitude span (all of them round a pole) misses every period's copy of the rect's
+    //whether some of the cap of this centre and angular radius may draw within the view's rect, false only where it surely lies wholly off it: on the globe, the ball holding the cap is wholly outside one of the view frustum's sides; on the azimuthal map, the cap lies wholly past the disc's rim, or the box holding its image (Projection::azimuthal_cap_box) misses the rect; on a cylindrical map, the cap's latitude band lies wholly above or below the rect, or its longitude span (all of them round a pole) misses every period's copy of the rect's
     pub(crate) fn cap_may_reach_rect(&self, centre: DVec3, radius: f64) -> bool {
         match self.proj {
             ScreenProjection::Globe { view_proj, .. } => {
@@ -278,6 +288,16 @@ impl Screen {
                 let slack = 1.0 / px_per_unit; //a logical pixel
                 let top_left = self.screen_to_surface(self.rect.min.as_dvec2()) / px_per_unit;
                 let bottom_right = self.screen_to_surface((self.rect.min + self.rect.size).as_dvec2()) / px_per_unit;
+                if proj == Projection::AzimuthalEquidistant {
+                    if spherical_distance(centre, params.azimuthal_centre()) - radius > params.azimuthal_max_dist {
+                        return false;
+                    }
+                    let (lo, hi) = Projection::azimuthal_cap_box(centre, radius, params);
+                    return lo.x <= bottom_right.x + slack
+                        && hi.x >= top_left.x - slack
+                        && lo.y <= top_left.y + slack
+                        && hi.y >= bottom_right.y - slack;
+                }
                 let (lat, lon) = unit_to_lat_lon(centre);
                 let (south, north) = ((lat - radius).max(-FRAC_PI_2), (lat + radius).min(FRAC_PI_2));
                 if proj.lat_to_y(north, params) < bottom_right.y - slack || proj.lat_to_y(south, params) > top_left.y + slack {
@@ -313,13 +333,13 @@ impl Screen {
         surface_hit(self.surface_to_screen(q), self.rect, &self.viewport).map(|hit| hit.point)
     }
 
-    //where the unit point p draws, as project, or None where it is off the drawn map: behind the globe's horizon, or past the flat map's top or bottom edge
+    //where the unit point p draws, as project, or None where it is off the drawn map: behind the globe's horizon, past the cylindrical flat map's top or bottom edge, or past the azimuthal disc's rim
     pub(crate) fn project_on_map(&self, p: DVec3) -> Option<DVec2> {
         match self.proj {
             ScreenProjection::Globe { .. } => self.project(p),
             ScreenProjection::Flat { proj, params, .. } => {
                 let m = proj.unit_to_map(p, params);
-                (m.y.abs() <= proj.y_limit(params)).then(|| self.flat_point(m))
+                proj.on_map(m, params).then(|| self.flat_point(m))
             }
         }
     }
@@ -348,13 +368,19 @@ impl Screen {
         }
     }
 
-    //where the flat map's point m draws, in the cursor's logical points: the copy of it nearest the cursor
+    //where the flat map's point m draws, in the cursor's logical points: on a repeating map, the copy of it nearest the cursor
     fn flat_point(&self, m: DVec2) -> DVec2 {
-        let ScreenProjection::Flat { cursor_map, px_per_unit, .. } = self.proj else {
+        let ScreenProjection::Flat {
+            proj,
+            cursor_map,
+            px_per_unit,
+            ..
+        } = self.proj
+        else {
             unreachable!("flat_point on the globe")
         };
         let dx = m.x - cursor_map.x;
-        let dx = dx - TAU * (dx / TAU).round();
+        let dx = if proj.repeats() { dx - TAU * (dx / TAU).round() } else { dx };
         self.cursor + DVec2::new(dx, cursor_map.y - m.y) * px_per_unit
     }
 
@@ -424,10 +450,16 @@ impl Screen {
         north.max(east)
     }
 
-    //logical pixels per radian of surface that the smaller of local_scales' two, which a fitted label sizes by, exceeds at no point of the drawn map, with a percent to spare for their finite differences: the globe's scales peak at the point facing the eye, the equirectangular map's north-south scale is the same everywhere, and the Mercator map's scales peak at its top and bottom edges
+    //logical pixels per radian of surface that the smaller of local_scales' two, which a fitted label sizes by, exceeds at no point of the drawn map, with a percent to spare for their finite differences: the globe's scales peak at the point facing the eye, the equirectangular map's north-south scale is the same everywhere, and the Mercator map's scales peak at its top and bottom edges. the azimuthal map scales by 1 along its radius and by azimuthal_stretch across it, growing to its rim; of two perpendicular directions' scales, whose squares sum to the two's, the smaller is at most their root mean square
     pub(crate) fn max_fit_px_per_rad(&self) -> f64 {
         let bound = match self.proj {
             ScreenProjection::Globe { eye_dir, .. } => self.local_px_per_rad(eye_dir),
+            ScreenProjection::Flat {
+                proj: Projection::AzimuthalEquidistant,
+                params,
+                px_per_unit,
+                ..
+            } => px_per_unit * ((1.0 + azimuthal_stretch(params.azimuthal_max_dist).powi(2)) / 2.0).sqrt(),
             ScreenProjection::Flat {
                 proj, params, px_per_unit, ..
             } => px_per_unit * proj.map_y_per_lat((params.mercator_max_lat + SURFACE_STEP_RAD).min(FRAC_PI_2), params),
@@ -435,10 +467,19 @@ impl Screen {
         bound * 1.01
     }
 
-    //logical pixels per radian of surface that neither of local_scales' two exceeds anywhere in the cap of this centre and angular radius, with a percent to spare: the globe's peak at the point facing the eye; the flat maps' east-west scale grows with the secant of the latitude, so it peaks at the cap's point farthest from the equator (on the Mercator map, which scales north-south alike, no farther than its cut-off), over the equirectangular map's north-south scale
+    //logical pixels per radian of surface that neither of local_scales' two exceeds anywhere in the cap of this centre and angular radius, with a percent to spare: the globe's peak at the point facing the eye; the cylindrical maps' east-west scale grows with the secant of the latitude, so it peaks at the cap's point farthest from the equator (on the Mercator map, which scales north-south alike, no farther than its cut-off), over the equirectangular map's north-south scale; the azimuthal map's stretch peaks at the cap's point farthest from its centre, no farther than its rim
     pub(crate) fn max_px_per_rad_in_cap(&self, centre: DVec3, radius: f64) -> f64 {
         let bound = match self.proj {
             ScreenProjection::Globe { eye_dir, .. } => self.local_px_per_rad(eye_dir),
+            ScreenProjection::Flat {
+                proj: Projection::AzimuthalEquidistant,
+                params,
+                px_per_unit,
+                ..
+            } => {
+                let reach = (spherical_distance(centre, params.azimuthal_centre()) + radius).min(params.azimuthal_max_dist);
+                px_per_unit * azimuthal_stretch(reach)
+            }
             ScreenProjection::Flat {
                 proj, params, px_per_unit, ..
             } => {
@@ -469,7 +510,7 @@ impl Screen {
         (step(north) / SURFACE_STEP_RAD, step(east) / SURFACE_STEP_RAD)
     }
 
-    //where the unit point p draws, in logical pixels from an origin fixed for this screen, on or behind the globe; in the flat view its longitude is unwrapped to the period nearest near_lon. mirrors screen_point in sprite_screen.wgsl
+    //where the unit point p draws, in logical pixels from an origin fixed for this screen (the map's origin in the flat views), on or behind the globe; in the repeating flat views its longitude is unwrapped to the period nearest near_lon. mirrors screen_point in sprite_screen.wgsl
     fn surface_point(&self, p: DVec3, near_lon: f64) -> DVec2 {
         match self.proj {
             ScreenProjection::Globe { view_proj, size, .. } => {
@@ -480,7 +521,12 @@ impl Screen {
                 proj, params, px_per_unit, ..
             } => {
                 let m = proj.unit_to_map(p, params);
-                DVec2::new(m.x - TAU * ((m.x - near_lon) / TAU).round(), m.y) * px_per_unit
+                let x = if proj.repeats() {
+                    m.x - TAU * ((m.x - near_lon) / TAU).round()
+                } else {
+                    m.x
+                };
+                DVec2::new(x, m.y) * px_per_unit
             }
         }
     }
@@ -598,20 +644,15 @@ fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport) -> Option
     }
 }
 
-//invert the orthographic map window: cursor -> map (lon, y) -> (lon, lat) -> unit vector
-//None above/below the map. longitude wraps, so any horizontal position is on the map
+//invert the orthographic map window: cursor -> map-plane point -> unit vector
+//None off the map: above/below the cylindrical maps (longitude wraps, so any horizontal position is on them), or past the azimuthal disc's rim
 fn cursor_to_map(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D, proj: Projection) -> Option<SphereHit> {
     let m = cursor_map_point(cursor_in_rect, rect, camera)?;
-    if m.y.abs() > proj.y_limit(camera.params) {
-        return None;
-    }
-    Some(SphereHit {
-        point: lat_lon_to_unit(proj.y_to_lat(m.y, camera.params), m.x),
-    })
+    proj.map_to_unit(m, camera.params).map(|point| SphereHit { point })
 }
 
-//the map-plane point (lon, y) under the cursor, on or off the map; None for an empty rect
-fn cursor_map_point(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D) -> Option<DVec2> {
+//the map-plane point (lon, y on the cylindrical maps) under the cursor, on or off the map; None for an empty rect
+pub(crate) fn cursor_map_point(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D) -> Option<DVec2> {
     let (ndc, aspect) = cursor_ndc(cursor_in_rect, rect)?;
     Some(DVec2::new(
         camera.center_lon + ndc.x * camera.height * aspect / 2.0,
@@ -681,7 +722,7 @@ pub fn pixel_radius_to_rad(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Area, Edge, MARKER_Z, MapBuilder, Marker, MarkerStyle, Vertex, VertexId};
+    use crate::{Area, Edge, MARKER_Z, MapBuilder, Marker, MarkerStyle, Vertex, VertexId, sphere::primitives::lat_lon_to_unit};
     use std::f64::consts::PI;
 
     fn rect_100() -> Rect {
@@ -896,6 +937,39 @@ mod tests {
         )
     }
 
+    //an azimuthal view centred on (lat, lon) degrees with the bearing (degrees) up, of the radius (radians) and height
+    fn azimuthal(lat: f64, lon: f64, bearing: f64, max_dist: f64, height: f64) -> Viewport {
+        let mut params = ProjectionParams {
+            azimuthal_max_dist: max_dist,
+            ..ProjectionParams::default()
+        };
+        params.set_azimuthal_frame(lat.to_radians(), lon.to_radians(), bearing.to_radians());
+        Viewport::flat(
+            Camera2D {
+                height,
+                params,
+                ..Camera2D::default()
+            },
+            Projection::AzimuthalEquidistant,
+        )
+    }
+
+    //the azimuthal view's middle is its centre, a pixel's distance from the middle is its point's great-circle distance from the centre, and past the rim nothing is hit
+    #[test]
+    fn the_azimuthal_cursor_measures_distance_from_its_centre() {
+        let view = azimuthal(48.0, 2.0, 30.0, 2.0, 5.0);
+        let centre = view.flat.params.azimuthal_centre();
+        let at = |x: f32, y: f32| cursor_to_surface(Vec2::new(x, y), rect_100(), &view).map(|hit| hit.point);
+        assert!(spherical_distance(at(50.0, 50.0).unwrap(), centre) < 1e-12);
+        let units_per_px = 5.0 / 100.0;
+        for (x, y) in [(70.0, 50.0), (50.0, 15.0), (30.0, 80.0)] {
+            let px = (x as f64 - 50.0).hypot(y as f64 - 50.0);
+            let d = spherical_distance(at(x, y).unwrap(), centre);
+            assert!((d - px * units_per_px).abs() < 1e-9, "({x}, {y}): {d}");
+        }
+        assert!(at(50.0, 5.0).is_none(), "45 px up is 2.25 rad out, past the 2 rad rim");
+    }
+
     //the CPU projection the pick measures with is the inverse of the cursor inversion, in every view, across the flat seam too
     #[test]
     fn the_screen_projection_inverts_cursor_to_surface() {
@@ -907,6 +981,7 @@ mod tests {
             }),
             flat(0.2, PI - 0.1, 1.5, Projection::Equirectangular),
             flat(0.6, -2.0, 0.8, Projection::Mercator),
+            azimuthal(-30.0, 170.0, -60.0, PI, 1.5),
         ];
         for viewport in &viewports {
             let (lat, lon) = viewport.center_lat_lon();
@@ -916,6 +991,40 @@ mod tests {
                 let back = cursor_to_surface(at, rect_400(), viewport).expect("on the surface").point;
                 assert!(spherical_distance(back, p) < 1e-5, "{:?}: {p:?} came back as {back:?}", viewport.view);
             }
+        }
+    }
+
+    //a cap is reported off the azimuthal view only where none of it is drawn in the rect: every sampled point of the cap drawn within the rect has its cap reported as maybe reaching it
+    #[test]
+    fn azimuthal_caps_off_the_rect_draw_nothing_in_it() {
+        let rect = rect_400();
+        for view in [azimuthal(30.0, -20.0, 15.0, 2.0, 1.5), azimuthal(-60.0, 100.0, 0.0, PI, 6.5)] {
+            let s = Screen::new(rect.min + rect.size * 0.5, rect, &view).unwrap();
+            let (lo, hi) = (rect.min.as_dvec2(), (rect.min + rect.size).as_dvec2());
+            let mut reported = 0;
+            for clat in (-80..=80).step_by(20) {
+                for clon in (-180..180).step_by(20) {
+                    let (centre, radius) = (deg(clat as f64, clon as f64), 0.3);
+                    if s.cap_may_reach_rect(centre, radius) {
+                        reported += 1;
+                        continue;
+                    }
+                    let east = local_east(centre);
+                    for k in 0..48 {
+                        for r in [0.0, 0.5, 1.0] {
+                            let p = exp_map(centre, east, DVec2::from_angle(k as f64 * TAU / 48.0) * radius * r);
+                            if let Some(q) = s.project_on_map(p) {
+                                assert!(
+                                    q.x < lo.x || q.y < lo.y || q.x > hi.x || q.y > hi.y,
+                                    "{:?}: the cap at ({clat}, {clon}) draws at {q:?} in the rect",
+                                    view.view
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(reported > 0, "{:?}: some caps are on screen", view.view);
         }
     }
 
@@ -1235,6 +1344,11 @@ mod tests {
                 viewports.push(flat(40.0, 10.0, height, proj));
             }
         }
+        for max_dist in [1.0, 2.5, PI] {
+            for height in [0.05, 1.0, 6.0] {
+                viewports.push(azimuthal(40.0, 10.0, 25.0, max_dist, height));
+            }
+        }
         for viewport in &viewports {
             let s = screen(viewport);
             let bound = s.max_fit_px_per_rad();
@@ -1271,6 +1385,11 @@ mod tests {
         for proj in [Projection::Equirectangular, Projection::Mercator] {
             for height in [0.05, 1.0, 6.0] {
                 viewports.push(flat(40.0, 10.0, height, proj));
+            }
+        }
+        for max_dist in [1.0, 2.5, PI] {
+            for height in [0.05, 1.0, 6.0] {
+                viewports.push(azimuthal(40.0, 10.0, 25.0, max_dist, height));
             }
         }
         let radius = 0.2;
@@ -1311,6 +1430,7 @@ mod tests {
             }),
             flat(20.0, 30.0, 2.0, Projection::Equirectangular),
             flat(20.0, 30.0, 2.0, Projection::Mercator),
+            azimuthal(20.0, 30.0, 40.0, PI, 2.0),
         ];
         for viewport in &viewports {
             let s = screen(viewport);

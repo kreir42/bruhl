@@ -4,9 +4,10 @@ struct Uniforms {
     horizon: f32,
     viewport: vec2<f32>, //render-target size in physical pixels
     center_lon: f32,     //flat mode: camera center longitude; sprites wrap to the period nearest it
-    mode: u32,           //0 = globe, 1/2 = flat
+    mode: u32,           //View::shader_mode()
     px_scale: f32,       //physical pixels per logical pixel; radii arrive in logical pixels
     proj_param: f32,     //the flat views' forward-projection parameter (see unit_to_flat)
+    proj_rot: vec4<f32>, //the azimuthal map's rotation (see projection.wgsl)
 };
 
 //SpriteInstance::flags, mirrored in sprites.rs
@@ -70,9 +71,9 @@ fn vs_main(
     }
     var pos = unit;
     if (u.mode != 0u) {
-        let m = unit_to_flat(u.mode, unit, u.proj_param);
+        let m = unit_to_flat(u.mode, unit, u.proj_param, u.proj_rot);
         //shift the sprite's longitude into the period nearest the camera, so a single stored copy serves any pan position
-        var shift = round((m.x - u.center_lon) / TAU) * TAU;
+        var shift = period_shift(u.mode, m.x, u.center_lon);
         if (vi >= 6u) {
             shift = shift + select(-TAU, TAU, m.x - shift > u.center_lon);
         }
@@ -80,7 +81,7 @@ fn vs_main(
     }
     let clip = u.view_proj * vec4<f32>(pos, 1.0);
     let c = corner(vi % 6u);
-    let frame = ScreenFrame(u.view_proj, u.viewport, u.mode, u.proj_param);
+    let frame = ScreenFrame(u.view_proj, u.viewport, u.mode, u.proj_param, u.proj_rot);
     var radius = pos_size.w;
     if ((flags & SIZE_SURFACE) != 0u) {
         radius = clamp(pos_size.w * local_px_per_rad(frame, unit) / u.px_scale, clamp_px.x, clamp_px.y);
@@ -119,7 +120,7 @@ fn vs_main(
 //a decal: its quad, DECAL_CELLS × DECAL_CELLS cells of 6 vertices (the second half of the vertices the flat view's copy one period over), laid out in the tangent plane at the marker in radians, its top along the bearing angle, and every vertex projected. hidden whole where it draws smaller than min_px, or lies wholly behind the globe
 fn decal_vertex(vi: u32, unit: vec3<f32>, radius: f32, color: vec4<f32>, icon: vec4<u32>, angle: f32, min_px: f32, base: VsOut) -> VsOut {
     var out = base;
-    let frame = ScreenFrame(u.view_proj, u.viewport, u.mode, u.proj_param);
+    let frame = ScreenFrame(u.view_proj, u.viewport, u.mode, u.proj_param, u.proj_rot);
     let per_copy = DECAL_CELLS * DECAL_CELLS * 6u;
     let k = vi % per_copy;
     let cell = k / 6u;

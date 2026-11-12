@@ -3,7 +3,7 @@ use crate::{
     pick::{Hit, PickOptions, Rect, Screen, pick},
     render::{
         BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer,
-        LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport,
+        LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, Projection, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport,
         buffer::join_runs,
         default_light_dir,
         faces::{AreaPattern, DEFAULT_PATTERN_PERIOD_PX, PatternInstance, bake_faces},
@@ -128,14 +128,15 @@ pub(crate) struct CameraFrame {
     pub view_proj: Mat4,
     pub inv_view_proj: Mat4,
     pub eye: Vec3,     //camera world position (origin in the flat view)
-    pub eye_dir: Vec3, //normalized view direction
-    pub horizon: f32,  //sphere visibility cutoff; -1 in the flat view keeps every position visible
+    pub eye_dir: Vec3, //normalized view direction; on the azimuthal map its centre
+    pub horizon: f32, //sphere visibility cutoff: a unit point p is drawn iff dot(p, eye_dir) >= horizon. -1 in the cylindrical flat views keeps every position visible; on the azimuthal map the cosine of its radius
     pub center_lon: f32,
-    pub proj_param: f32, //flat-mode projection tunable (see render::flat); 0 in the globe view
-    pub viewport: Vec2,  //physical pixels
-    pub px_scale: f32,   //physical pixels per logical pixel
-    pub px_per_rad: f32, //physical pixels per radian of arc at the view centre, from the shared zoom metric
-    pub light_dir: Vec3, //unit length
+    pub proj_param: f32,    //flat-mode projection tunable (see render::flat); 0 in the globe view
+    pub proj_rot: [f32; 4], //the azimuthal map's rotation (ProjectionParams::shader_rotation)
+    pub viewport: Vec2,     //physical pixels
+    pub px_scale: f32,      //physical pixels per logical pixel
+    pub px_per_rad: f32,    //physical pixels per radian of arc at the view centre, from the shared zoom metric
+    pub light_dir: Vec3,    //unit length
     pub view: View,
 }
 
@@ -146,7 +147,23 @@ impl CameraFrame {
                 let eye = vp.globe.eye_f32();
                 (vp.globe.view_proj_f32(aspect), eye, eye.normalize(), 1.0 / eye.length().max(1.001), 0.0)
             }
-            //in the flat view there is no far side: eye_dir = +Z against z = 0 map positions and horizon = -1 keep every visibility test positive
+            //the azimuthal map draws the cap of the sphere within its radius of its centre, the cap a globe's horizon would bound
+            View::Flat(Projection::AzimuthalEquidistant) => {
+                let params = vp.flat.params;
+                let horizon = if params.azimuthal_max_dist >= std::f64::consts::PI {
+                    -1.0
+                } else {
+                    params.azimuthal_max_dist.cos() as f32
+                };
+                (
+                    vp.flat.view_proj_f32(aspect),
+                    Vec3::ZERO,
+                    params.azimuthal_centre().as_vec3(),
+                    horizon,
+                    0.0,
+                )
+            }
+            //in the cylindrical flat views there is no far side: eye_dir = +Z against z = 0 map positions and horizon = -1 keep every visibility test positive
             View::Flat(_) => (vp.flat.view_proj_f32(aspect), Vec3::ZERO, Vec3::Z, -1.0, vp.flat.center_lon as f32),
         };
         let proj_param = match vp.view {
@@ -162,6 +179,7 @@ impl CameraFrame {
             horizon,
             center_lon,
             proj_param,
+            proj_rot: vp.flat.params.shader_rotation(),
             viewport: viewport_px,
             px_scale,
             px_per_rad: if span > 0.0 { (viewport_px.y as f64 / span) as f32 } else { 1.0 },

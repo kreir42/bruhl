@@ -4,7 +4,7 @@ struct Uniforms {
     horizon: f32,
     viewport: vec2<f32>, //render-target size in physical pixels
     center_lon: f32,     //flat mode: camera center longitude; segments wrap to the period nearest it
-    mode: u32,           //0 = globe, 1/2 = flat
+    mode: u32,           //View::shader_mode(): 0 = globe, 1/2 = the cylindrical flat maps, 3 = the azimuthal one
     px_scale: f32,       //physical pixels per logical pixel; widths and dash lengths arrive in logical pixels
     px_per_rad: f32,     //physical pixels per radian of arc at the view centre; converts arc length to dash phase
     _pad: vec2<f32>,
@@ -33,7 +33,7 @@ fn corner(i: u32) -> vec2<f32> {
     return corners[i];
 }
 
-//one instance per segment, expanded to a screen-aligned quad around the capsule of the line's width. the flat view draws each instance twice (vertex_index 6..12 is the second copy), the second one period away on the far side of the camera, so a segment cut by the window's edge at full zoom-out shows on both edges
+//one instance per segment, expanded to a screen-aligned quad around the capsule of the line's width. a cylindrical flat view draws each instance twice (vertex_index 6..12 is the second copy), the second one period away on the far side of the camera, so a segment cut by the window's edge at full zoom-out shows on both edges; the azimuthal map is drawn once, where it lies
 @vertex
 fn vs_main(
     @builtin(vertex_index) vi: u32,
@@ -46,7 +46,7 @@ fn vs_main(
     var a = a_s0.xyz;
     var b = b_s1.xyz;
     let vis = vec2<f32>(dot(a, u.eye_dir) - u.horizon, dot(b, u.eye_dir) - u.horizon); //a point on a unit sphere is visible iff dot(p, eye_dir) > 1 / |eye|
-    if (u.mode != 0u) {
+    if (u.mode == 1u || u.mode == 2u) {
         //shift the whole segment (anchored by a shared longitude) into the period nearest the camera, so a single stored copy serves any pan position
         let anchor = style.w;
         var shift = round((anchor - u.center_lon) / TAU) * TAU;

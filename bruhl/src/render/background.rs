@@ -33,14 +33,15 @@ pub(crate) fn image_format(target_format: wgpu::TextureFormat) -> wgpu::TextureF
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     eye: [f32; 3],
-    mode: u32, //0 = 3D globe, 1 = equirectangular, 2 = Mercator
+    mode: u32, //0 = 3D globe, 1 = equirectangular, 2 = Mercator, 3 = azimuthal equidistant
     top_lat: f32,
     bottom_lat: f32,
     lon_offset: f32,
-    center_lon: f32, //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
-    image_mode: u32, //source image projection: 1 = equirectangular, 2 = Mercator
-    proj_param: f32, //flat mode: view projection tunable (see projection.wgsl flat_half_height)
-    _pad: [u32; 2],  //pad to a 16-byte multiple, required for a uniform buffer
+    center_lon: f32,    //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
+    image_mode: u32,    //source image projection: 1 = equirectangular, 2 = Mercator
+    proj_param: f32,    //flat mode: view projection tunable (see projection.wgsl flat_half_height)
+    _pad: [u32; 2],     //aligns proj_rot to 16 bytes, as WGSL lays out a vec4
+    proj_rot: [f32; 4], //the azimuthal map's rotation (see projection.wgsl)
 }
 
 //a texture currently on the GPU; Arc identity tracks whether re-upload is needed. shared across views (the image is view-independent), so it lives in the BackgroundProgram's pool keyed by background id
@@ -348,6 +349,7 @@ impl BackgroundLayer {
             image_mode: View::Flat(frame.projection).shader_mode(), //reuses the view mode numbering
             proj_param: cam.proj_param,
             _pad: [0; 2],
+            proj_rot: cam.proj_rot,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }

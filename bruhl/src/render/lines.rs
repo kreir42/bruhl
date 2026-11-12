@@ -103,7 +103,7 @@ struct Uniforms {
     horizon: f32,
     viewport: [f32; 2],
     center_lon: f32, //flat mode: camera center longitude; segments wrap to the period nearest it
-    mode: u32,       //0 = globe, 1/2 = flat
+    mode: u32,       //View::shader_mode()
     px_scale: f32,
     px_per_rad: f32,
     _pad: [f32; 2],
@@ -232,10 +232,15 @@ impl LineLayer {
 
     //write the camera uniforms and upload the ephemeral overlay; returns the ephemeral instance count to draw
     pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: &CameraFrame, ephemeral: &[LineInstance]) -> u32 {
+        //flat line instances are map-plane points, all already on the map, so +Z against their z = 0 and a horizon of -1 keep every one visible
+        let (eye_dir, horizon) = match cam.view {
+            View::Globe => (cam.eye_dir.normalize(), cam.horizon),
+            View::Flat(_) => (glam::Vec3::Z, -1.0),
+        };
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
-            eye_dir: cam.eye_dir.normalize().into(),
-            horizon: cam.horizon,
+            eye_dir: eye_dir.into(),
+            horizon,
             viewport: [cam.viewport.x.max(1.0), cam.viewport.y.max(1.0)],
             center_lon: cam.center_lon,
             mode: cam.view.shader_mode(),
@@ -281,7 +286,7 @@ impl LineLayer {
         self.draw_runs(render_pass, program, view, buffer, std::iter::once(range));
     }
 
-    //one draw per instance range of buffer. the flat view draws every instance twice, the copy one period over (see lines.wgsl)
+    //one draw per instance range of buffer. a repeating flat view draws every instance twice, the copy one period over (see lines.wgsl)
     fn draw_runs(
         &self,
         render_pass: &mut wgpu::RenderPass<'static>,
@@ -294,10 +299,7 @@ impl LineLayer {
         if runs.peek().is_none() {
             return;
         }
-        let vertices = match view {
-            View::Globe => 0..6,
-            View::Flat(_) => 0..12,
-        };
+        let vertices = if view.repeats() { 0..12 } else { 0..6 };
         render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
         render_pass.set_vertex_buffer(0, buffer.buffer().slice(..));
@@ -347,6 +349,7 @@ pub(crate) fn push_arc(
         match view {
             View::Globe => out.push(LineInstance::new(unit_f32(seg[0]), unit_f32(seg[1]), s0, s1, 0.0, style)),
             View::Flat(proj) => match proj.split_chord(seg[0], seg[1], params) {
+                FlatChord::Off => {}
                 FlatChord::One(c) => out.push(flat_segment(c, s0, s1, style)),
                 FlatChord::Two(c0, c1) => {
                     //the seam point's arc length, by its share of the projected chord
