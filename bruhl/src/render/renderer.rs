@@ -139,7 +139,7 @@ pub(crate) struct CameraFrame {
 }
 
 impl CameraFrame {
-    pub fn build(vp: &Viewport, aspect: f64, viewport_px: Vec2, px_scale: f32) -> Self {
+    pub(crate) fn build(vp: &Viewport, aspect: f64, viewport_px: Vec2, px_scale: f32) -> Self {
         let (view_proj, eye, eye_dir, horizon, center_lon) = match vp.view {
             View::Globe => {
                 let eye = vp.globe.eye_f32();

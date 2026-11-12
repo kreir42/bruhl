@@ -217,7 +217,7 @@ impl Screen {
             View::Flat(proj) => ScreenProjection::Flat {
                 proj,
                 params: viewport.flat.params,
-                cursor_map: cursor_map_point(cursor, rect, &viewport.flat)?,
+                cursor_map: cursor_map_point(cursor.as_dvec2(), rect, &viewport.flat)?,
                 px_per_unit: rect.height() as f64 / viewport.flat.height,
             },
         };
@@ -301,7 +301,7 @@ impl Screen {
 
     //the unit point drawn at the surface_point position q, or None where q is off the drawn map
     pub(crate) fn surface_to_sphere(&self, q: DVec2) -> Option<DVec3> {
-        cursor_to_surface(self.surface_to_screen(q).as_vec2(), self.rect, &self.viewport).map(|hit| hit.point)
+        surface_hit(self.surface_to_screen(q), self.rect, &self.viewport).map(|hit| hit.point)
     }
 
     //where the unit point p draws, as project, or None where it is off the drawn map: behind the globe's horizon, or past the flat map's top or bottom edge
@@ -535,6 +535,11 @@ pub struct SphereHit {
 
 //map the cursor to a point on the unit sphere through the active view's projection
 pub fn cursor_to_surface(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport) -> Option<SphereHit> {
+    surface_hit(cursor_in_rect.as_dvec2(), rect, viewport)
+}
+
+//cursor_to_surface on an f64 cursor, so a point that is already f64 keeps its precision
+fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport) -> Option<SphereHit> {
     match viewport.view {
         View::Globe => cursor_to_sphere(cursor_in_rect, rect, &viewport.globe),
         View::Flat(proj) => cursor_to_map(cursor_in_rect, rect, &viewport.flat, proj),
@@ -543,7 +548,7 @@ pub fn cursor_to_surface(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport) 
 
 //invert the orthographic map window: cursor -> map (lon, y) -> (lon, lat) -> unit vector
 //None above/below the map. longitude wraps, so any horizontal position is on the map
-fn cursor_to_map(cursor_in_rect: Vec2, rect: Rect, camera: &Camera2D, proj: Projection) -> Option<SphereHit> {
+fn cursor_to_map(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D, proj: Projection) -> Option<SphereHit> {
     let m = cursor_map_point(cursor_in_rect, rect, camera)?;
     if m.y.abs() > proj.y_limit(camera.params) {
         return None;
@@ -554,15 +559,15 @@ fn cursor_to_map(cursor_in_rect: Vec2, rect: Rect, camera: &Camera2D, proj: Proj
 }
 
 //the map-plane point (lon, y) under the cursor, on or off the map; None for an empty rect
-fn cursor_map_point(cursor_in_rect: Vec2, rect: Rect, camera: &Camera2D) -> Option<DVec2> {
+fn cursor_map_point(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D) -> Option<DVec2> {
     let width = rect.width() as f64;
     let height = rect.height() as f64;
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
     let aspect = width / height;
-    let cx = (cursor_in_rect.x - rect.min.x) as f64; //0 == left
-    let cy = (cursor_in_rect.y - rect.min.y) as f64; //0 == top
+    let cx = cursor_in_rect.x - rect.min.x as f64; //0 == left
+    let cy = cursor_in_rect.y - rect.min.y as f64; //0 == top
     let ndc_x = 2.0 * cx / width - 1.0; //[0, width] -> [-1, 1]
     let ndc_y = 1.0 - 2.0 * cy / height; //[0, height] -> [1, -1]
     Some(DVec2::new(
@@ -572,7 +577,7 @@ fn cursor_map_point(cursor_in_rect: Vec2, rect: Rect, camera: &Camera2D) -> Opti
 }
 
 //construct a ray from the cursor and intersect it with the sphere
-fn cursor_to_sphere(cursor_in_rect: Vec2, rect: Rect, camera: &Camera) -> Option<SphereHit> {
+fn cursor_to_sphere(cursor_in_rect: DVec2, rect: Rect, camera: &Camera) -> Option<SphereHit> {
     let width = rect.width() as f64;
     let height = rect.height() as f64;
     if width <= 0.0 || height <= 0.0 {
@@ -580,8 +585,8 @@ fn cursor_to_sphere(cursor_in_rect: Vec2, rect: Rect, camera: &Camera) -> Option
     }
     let aspect = width / height;
     //cursor position inside rectangle
-    let cx = (cursor_in_rect.x - rect.min.x) as f64; //0 == left
-    let cy = (cursor_in_rect.y - rect.min.y) as f64; //0 == top
+    let cx = cursor_in_rect.x - rect.min.x as f64; //0 == left
+    let cy = cursor_in_rect.y - rect.min.y as f64; //0 == top
     let ndc_x = 2.0 * cx / width - 1.0; //[0, width] -> [-1, 1]
     let ndc_y = 1.0 - 2.0 * cy / height; //[0, height] -> [1, -1]
 

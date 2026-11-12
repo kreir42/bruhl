@@ -137,7 +137,8 @@ fn decal_vertex(vi: u32, unit: vec3<f32>, radius: f32, color: vec4<f32>, icon: v
     out.uv = c;
     out.is_decal = 1u;
     out.surface = p;
-    let behind = acos(clamp(dot(unit, u.eye_dir), -1.0, 1.0)) - radius > acos(clamp(u.horizon, -1.0, 1.0));
+    let horizon = clamp(u.horizon, -1.0, 1.0);
+    let behind = atan2(length(cross(unit, u.eye_dir)), dot(unit, u.eye_dir)) - radius > atan2(sqrt(1.0 - horizon * horizon), horizon);
     if (color.a <= 0.0 || radius <= 0.0 || radius * local_px_per_rad(frame, unit) / u.px_scale < min_px || (u.mode == 0u && behind)) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
     }
