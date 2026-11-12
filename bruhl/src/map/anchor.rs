@@ -1,5 +1,5 @@
 use super::{AreaBounds, AreaId, Map, Rings, bounds::OUTER_PROBE_OFFSET};
-use crate::sphere::primitives::{nearest_point_on_arc, spherical_distance};
+use crate::sphere::primitives::{exp_map, local_east, nearest_point_on_arc, spherical_distance};
 use glam::{DVec2, DVec3};
 use std::{
     cmp::Ordering,
@@ -63,8 +63,8 @@ pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
     }
     let centre = if bounds.outer { -bounds.cap_center } else { bounds.cap_center };
     let reach = if bounds.outer { PI } else { bounds.cap_radius };
-    let plane = Plane::new(centre);
-    let at = |x: f64, y: f64| plane.to_sphere(DVec2::new(x, y));
+    let east = local_east(centre);
+    let at = |x: f64, y: f64| exp_map(centre, east, DVec2::new(x, y));
     let sides: Vec<Side> = area_rings
         .clone()
         .flat_map(|ring| {
@@ -116,32 +116,6 @@ pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
     AreaAnchor {
         pos: at(best.x, best.y),
         clearance: best.d.max(0.0),
-    }
-}
-
-//the azimuthal-equidistant plane around a point of the sphere: x east, y north, distances from the centre true
-struct Plane {
-    centre: DVec3,
-    east: DVec3,
-    north: DVec3,
-}
-
-impl Plane {
-    fn new(centre: DVec3) -> Self {
-        let east = DVec3::Y.cross(centre).try_normalize().unwrap_or(DVec3::NEG_Z);
-        Self {
-            centre,
-            east,
-            north: centre.cross(east),
-        }
-    }
-
-    fn to_sphere(&self, q: DVec2) -> DVec3 {
-        let rho = q.length();
-        if rho < 1e-15 {
-            return self.centre;
-        }
-        (self.centre * rho.cos() + (self.east * q.x + self.north * q.y) * (rho.sin() / rho)).normalize()
     }
 }
 
