@@ -15,34 +15,113 @@ use std::{
 };
 
 const PANEL_COUNT: usize = 3;
-const SHOWCASE_NAMES: [&str; 12] = [
-    "World map",
-    "Regions",
-    "Provinces",
-    "Borders",
-    "Political map",
-    "Moving armies",
-    "Picking",
-    "Icons",
-    "Labels",
-    "Patterns",
-    "Curved names",
-    "Warped lettering",
-];
+
+//the showcases, in the order the controls step through them
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Demo {
+    WorldMap,
+    Regions,
+    Provinces,
+    Borders,
+    PoliticalMap,
+    MovingArmies,
+    Picking,
+    Icons,
+    Labels,
+    Patterns,
+    CurvedNames,
+    WarpedLettering,
+}
+
+impl Demo {
+    const ALL: [Demo; 12] = [
+        Demo::WorldMap,
+        Demo::Regions,
+        Demo::Provinces,
+        Demo::Borders,
+        Demo::PoliticalMap,
+        Demo::MovingArmies,
+        Demo::Picking,
+        Demo::Icons,
+        Demo::Labels,
+        Demo::Patterns,
+        Demo::CurvedNames,
+        Demo::WarpedLettering,
+    ];
+
+    //its place in ALL, which is also its MapMode's index on the Showcase
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn next(self) -> Option<Demo> {
+        Demo::ALL.get(self.index() + 1).copied()
+    }
+
+    fn previous(self) -> Option<Demo> {
+        self.index().checked_sub(1).map(|i| Demo::ALL[i])
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Demo::WorldMap => "World map",
+            Demo::Regions => "Regions",
+            Demo::Provinces => "Provinces",
+            Demo::Borders => "Borders",
+            Demo::PoliticalMap => "Political map",
+            Demo::MovingArmies => "Moving armies",
+            Demo::Picking => "Picking",
+            Demo::Icons => "Icons",
+            Demo::Labels => "Labels",
+            Demo::Patterns => "Patterns",
+            Demo::CurvedNames => "Curved names",
+            Demo::WarpedLettering => "Warped lettering",
+        }
+    }
+
+    //the shared screen-center anchor (lat, lon, span) at the given second of its animation
+    fn anchor(self, seconds: f64) -> (f64, f64, f64) {
+        match self {
+            Demo::WorldMap => (0.35, seconds * PAN_RATE, 1.6),
+            Demo::Borders => (0.2, std::f64::consts::PI, 1.8), //centred on the antimeridian
+            Demo::MovingArmies => (0.2, seconds * PAN_RATE * 0.5, 2.4),
+            Demo::Icons => {
+                let phase = seconds / ZOOM_PERIOD * std::f64::consts::TAU;
+                (0.47, -0.1, 1.9 + 0.7 * phase.sin())
+            }
+            Demo::Labels => labels_anchor(seconds),
+            Demo::Patterns => {
+                let phase = seconds / PATTERN_ZOOM_PERIOD * std::f64::consts::TAU;
+                (0.3, 0.6 + seconds * PAN_RATE * 0.2, 1.5 - 1.1 * phase.cos())
+            }
+            Demo::CurvedNames => {
+                let phase = seconds / CURVED_ZOOM_PERIOD * std::f64::consts::TAU;
+                (0.25, 0.3 + seconds * PAN_RATE * 0.2, 1.6 - 0.7 * phase.cos())
+            }
+            Demo::WarpedLettering => {
+                let phase = seconds / WARPED_ZOOM_PERIOD * std::f64::consts::TAU;
+                (0.0, seconds * WARPED_TURN_RATE, 1.7 - 0.9 * phase.cos())
+            }
+            Demo::Regions | Demo::Provinces | Demo::PoliticalMap | Demo::Picking => (0.0, 0.0, 2.8),
+        }
+    }
+}
+
 const TRANSPARENT: [f32; 4] = [0.0; 4];
-const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in showcase 2
-const PAN_RATE: f64 = 0.15; //showcase 1 orbit/pan speed, radians of longitude per second
+const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in Demo::Regions
+const PAN_RATE: f64 = 0.15; //Demo::WorldMap orbit/pan speed, radians of longitude per second
 const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(8, 10, 16); //dark fill behind each panel, shown where the globe silhouette doesn't cover
 const VIEWS: [View; PANEL_COUNT] = [View::Globe, View::Flat(Projection::Equirectangular), View::Flat(Projection::Mercator)];
 const VIEW_NAMES: [&str; PANEL_COUNT] = ["Globe", "Equirectangular", "Mercator"];
-const PROVINCE_STEP_DEG: u32 = 5; //showcase 3 cell size; the rows between ±(90 - step) plus a cap on each pole
+const PROVINCE_STEP_DEG: u32 = 5; //Demo::Provinces cell size; the rows between ±(90 - step) plus a cap on each pole
 const PROBE_OFFSET: f64 = 2.5e-4; //area_at's nudge off a boundary edge: a quarter of bruhl's default feature size
 const HOVERED_COLOR: [f32; 4] = [1.0, 0.8, 0.25, 0.9];
 const NEIGHBOR_COLOR: [f32; 4] = [0.3, 0.7, 0.9, 0.6];
 const HOVER_BORDER: LineStyle = LineStyle::solid([1.0, 0.45, 0.1, 1.0], 2.5);
 const GRATICULE: LineStyle = LineStyle::dashed([1.0, 1.0, 1.0, 0.45], 1.0, Dash { on_px: 4.0, off_px: 4.0 });
-//showcase 4: every province border thin, the 30-degree "country" borders thick, a dashed front line whose width pulses, and dashed great-circle routes drawn as overlays
+//Demo::Borders: every province border thin, the 30-degree "country" borders thick, a dashed front line whose width pulses, and dashed great-circle routes drawn as overlays
 const COUNTRY_DEG: u32 = 30;
+const POLAR_CAPS: [u32; 2] = [u32::MAX, u32::MAX - 1]; //the polar caps' countries, in the caps' area order
 const PROVINCE_BORDER: LineStyle = LineStyle::solid([0.05, 0.05, 0.08, 0.35], 0.75);
 const COUNTRY_BORDER: LineStyle = LineStyle::solid([0.08, 0.06, 0.1, 1.0], 2.5);
 const FRONT_COLOR: [f32; 4] = [0.85, 0.1, 0.1, 1.0];
@@ -54,15 +133,16 @@ const ROUTES_DEG: [((f64, f64), (f64, f64)); 3] = [
     ((-33.9, 151.2), (21.3, -157.9)),
     ((61.2, -149.9), (-36.8, 174.8)),
 ];
-//showcase 5: nations on the province grid trading border provinces every tick, over a sea that never changes hands
+//Demo::PoliticalMap: nations on the province grid trading border provinces every tick, over a sea that never changes hands
 const NATIONS: usize = 24;
 const POLITICAL_TICK: f64 = 1.0; //seconds between border shifts
 const FLIPS_PER_TICK: usize = 60; //frontier provinces that change hands each tick
 const WATER: u32 = u32::MAX; //the sea's group
+const UNOWNED: u32 = u32::MAX - 1; //land no nation has reached yet, only while the nations grow
 const WATER_COLOR: [f32; 4] = [0.12, 0.22, 0.42, 1.0];
 const NATION_BORDER: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 1.0], 2.0);
 const PROVINCE_LINE: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 0.25], 0.5);
-//showcase 6: armies of four factions marching along great-circle routes between scattered cities. each faction is its own Markers set, drawn over the cities' set; the Mercator panel is one faction's view, handed only the cities and that faction. every marker is an icon from the Bruhl's atlas: a tower per city, sized on the surface; an arrow per army, turned along its route, steel with a banner its mask recolours in the faction's colour; a star per general, white with a dark rim so its colour tints it
+//Demo::MovingArmies: armies of four factions marching along great-circle routes between scattered cities. each faction is its own Markers set, drawn over the cities' set; the Mercator panel is one faction's view, handed only the cities and that faction. every marker is an icon from the Bruhl's atlas: a tower per city, sized on the surface; an arrow per army, turned along its route, steel with a banner its mask recolours in the faction's colour; a star per general, white with a dark rim so its colour tints it
 const FACTION_COLORS: [[f32; 4]; 4] = [
     [0.9, 0.2, 0.15, 1.0],
     [0.2, 0.45, 0.95, 1.0],
@@ -91,7 +171,7 @@ const HALO: MarkerStyle = MarkerStyle::disc([1.0, 1.0, 1.0, 0.18], 16.0);
 const PICKED_MARKER: [f32; 4] = [1.0, 0.45, 0.1, 1.0];
 const PICKED_ROUTE: LineStyle = LineStyle::solid([1.0, 0.45, 0.1, 1.0], 4.0);
 const PICKED_AREA: [f32; 4] = [1.0, 0.9, 0.5, 1.0];
-//showcase 8: a compass ring of arrows at fixed bearings with a needle turned on screen, units sharing one icon and one mask in each faction's colour, and pixel-sized against surface-sized markers, under a slow zoom
+//Demo::Icons: a compass ring of arrows at fixed bearings with a needle turned on screen, units sharing one icon and one mask in each faction's colour, and pixel-sized against surface-sized markers, under a slow zoom
 const WHITE: [f32; 4] = [1.0; 4];
 const COMPASS_CENTRE_DEG: (f64, f64) = (35.0, -14.0);
 const COMPASS_RADIUS: f64 = 0.11;
@@ -107,9 +187,9 @@ const SIZES_LON_DEG: (f64, f64) = (2.0, 8.0); //the pixel-sized column, then the
 const PX_COLOR: [f32; 4] = [1.0, 0.55, 0.15, 1.0];
 const SURFACE_COLOR: [f32; 4] = [0.3, 0.85, 0.95, 1.0];
 const ZOOM_PERIOD: f64 = 12.0; //seconds per zoom in and out
-const NATION_NAME: [f32; 4] = [1.0, 1.0, 1.0, 0.95]; //showcase 5's nation names
+const NATION_NAME: [f32; 4] = [1.0, 1.0, 1.0, 0.95]; //Demo::PoliticalMap's nation names
 const NAME_HALO: [f32; 4] = [0.05, 0.04, 0.06, 0.75];
-//showcase 9: the countries map under a slow zoom, country names (group labels) giving way to province names (area labels) as it zooms in, over cities named in three scripts and placed by population, the capital's population label rewritten every frame
+//Demo::Labels: the countries map under a slow zoom, country names (group labels) giving way to province names (area labels) as it zooms in, over cities named in three scripts and placed by population, the capital's population label rewritten every frame
 const LABEL_ZOOM_PERIOD: f64 = 16.0;
 const LABEL_CITIES: usize = 36;
 const LABEL_CITY_REACH: f64 = 0.8; //radians from the view's centre the cities are scattered over
@@ -118,13 +198,13 @@ const COUNTRY_PRIORITY: i32 = 200; //over every city name, which rank 100 + thei
 const CITY_PRIORITY: i32 = 100;
 const CAPITAL_POPULATION: f64 = 1_204_331.0;
 const GROWTH_PER_SECOND: f64 = 0.01;
-const WAR_TICK: f64 = 0.4; //seconds between showcase 10's moves
+const WAR_TICK: f64 = 0.4; //seconds between Demo::Patterns' moves
 const MARKS_PER_TICK: usize = 8; //frontier provinces occupied, contested or claimed each tick
 const MAX_MARKED: usize = 240; //past this many, the longest-held marks are lifted
 const CONTESTED: [f32; 4] = [0.8, 0.1, 0.1, 0.9];
 const BLOCKADE: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
 const PATTERN_ZOOM_PERIOD: f64 = 24.0;
-const CURVED_TICK: f64 = 2.0; //seconds between showcase 11's border shifts
+const CURVED_TICK: f64 = 2.0; //seconds between Demo::CurvedNames' border shifts
 const CURVED_ZOOM_PERIOD: f64 = 20.0;
 const RIVERS: usize = 7;
 const RIVER_STEPS: usize = 16;
@@ -147,11 +227,11 @@ const CITY_DECAL_RAD: f64 = 0.018;
 const UNIT_DECAL_RAD: f64 = 0.025;
 const EQUATOR: LineStyle = LineStyle::dashed([1.0, 1.0, 1.0, 0.7], 1.0, Dash { on_px: 6.0, off_px: 4.0 });
 
-//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current]), one MapView per panel (the panels differ only in projection), the marker and label sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
+//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current.index()]), one MapView per panel (the panels differ only in projection), the marker and label sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
 struct Showcase {
     core: Bruhl,
     modes: Vec<MapMode>,
-    current: usize,
+    current: Demo,
     views: Vec<MapView>,
     markers: Vec<Markers>,
     shown: [Vec<usize>; PANEL_COUNT],
@@ -194,7 +274,16 @@ impl CallbackTrait for ShowcaseShim {
                 let overlays = Overlays { arcs: overlay, points: &[] };
                 let sets: Vec<&Markers> = shown[self.index].iter().map(|&i| &markers[i]).collect();
                 let label_sets: Vec<&Labels> = shown_labels[self.index].iter().map(|&i| &labels[i]).collect();
-                view.prepare(core, &modes[*current], &sets, &label_sets, device, queue, self.viewport_px, overlays);
+                view.prepare(
+                    core,
+                    &modes[current.index()],
+                    &sets,
+                    &label_sets,
+                    device,
+                    queue,
+                    self.viewport_px,
+                    overlays,
+                );
             }
         }
         Vec::new()
@@ -256,7 +345,7 @@ fn quad_corners(lat0: f64, lat1: f64, lon0: f64, lon1: f64) -> [glam::DVec3; 4] 
     ]
 }
 
-//build showcase 2's static map: a grid of disjoint lat/lon quads, each its own area. they don't share edges (faces bake per-area; adjacency is unused here), so each quad is four vertices + four edges + one cycle, and every edge is OneSided, with no area outside it
+//build Demo::Regions' static map: a grid of disjoint lat/lon quads, each its own area. they don't share edges (faces bake per-area; adjacency is unused here), so each quad is four vertices + four edges + one cycle, and every edge is OneSided, with no area outside it
 fn build_polyarea_map() -> Map {
     let lon_edges = [-120.0_f64, -60.0, 0.0, 60.0, 120.0]; //away from the antimeridian
     let lat_edges = [-60.0_f64, -20.0, 20.0, 60.0];
@@ -298,7 +387,7 @@ fn build_polyarea_map() -> Map {
     builder.build()
 }
 
-//build showcase 3's static map: a partition of the whole sphere into lat/lon provinces with shared edges, plus one cap around each pole, so every edge has a province on both sides. tags are the dense ids here, since nothing else names them
+//build Demo::Provinces' static map: a partition of the whole sphere into lat/lon provinces with shared edges, plus one cap around each pole, so every edge has a province on both sides. tags are the dense ids here, since nothing else names them
 fn build_province_map() -> Map {
     let step = PROVINCE_STEP_DEG;
     let rows = 180 / step - 2; //province rows between the polar caps
@@ -358,7 +447,7 @@ fn build_province_map() -> Map {
     builder.build()
 }
 
-//showcase 3's styling for a hovered province: it and its neighbours filled, the borders it shares picked out. every lookup is a table the Map derived at build time
+//Demo::Provinces' styling for a hovered province: it and its neighbours filled, the borders it shares picked out. every lookup is a table the Map derived at build time
 fn province_highlight(map: &Map, area: AreaId) -> (Vec<(AreaId, [f32; 4])>, Vec<EdgeId>) {
     let mut areas = vec![(area, HOVERED_COLOR)];
     let mut edges = Vec::new();
@@ -380,15 +469,19 @@ fn set_highlight(mode: &mut MapMode, map: &Map, area: AreaId, on: bool) {
     }
 }
 
-//showcase 4's "country" of a province: the COUNTRY_DEG block it sits in, with each polar cap a country of its own
+//Demo::Borders' "country" of a province: the COUNTRY_DEG block it sits in, with each polar cap a country of its own
 fn country_of(area: AreaId) -> u32 {
     let step = PROVINCE_STEP_DEG;
     let (rows, cols) = (180 / step - 2, 360 / step);
     if area.0 >= rows * cols {
-        return u32::MAX - (area.0 - rows * cols);
+        return POLAR_CAPS[(area.0 - rows * cols) as usize];
     }
     let (r, c) = (area.0 / cols, area.0 % cols);
     (r * step + step) / COUNTRY_DEG * 100 + c * step / COUNTRY_DEG
+}
+
+fn is_polar_cap(group: u32) -> bool {
+    POLAR_CAPS.contains(&group)
 }
 
 //a stable pseudo-random opaque colour for a group id
@@ -400,7 +493,7 @@ fn group_color(group: u32) -> [f32; 4] {
     [0.35 + 0.5 * rng.unit(), 0.35 + 0.5 * rng.unit(), 0.35 + 0.5 * rng.unit(), 1.0]
 }
 
-//showcase 4's static styling: each province in its country's group and colour, and the front line's edges, restyled every frame. the mode tells country borders from province borders itself, from the groups
+//Demo::Borders' static styling: each province in its country's group and colour, and the front line's edges, restyled every frame. the mode tells country borders from province borders itself, from the groups
 struct CountryStyles {
     groups: Vec<u32>,
     colors: Vec<[f32; 4]>,
@@ -430,7 +523,7 @@ fn style_countries(mode: &mut MapMode, countries: &CountryStyles) {
     mode.set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
 }
 
-//showcase 5's world: which provinces are sea (a fixed pattern of continents), and who owns each land province. owner is the group, so the mode reclassifies the borders around a province when it changes hands
+//Demo::PoliticalMap's world: which provinces are sea (a fixed pattern of continents), and who owns each land province. owner is the group, so the mode reclassifies the borders around a province when it changes hands
 struct Political {
     owner: Vec<u32>, //per AreaId; WATER for the sea
     nations: u32,    //the nations are groups 0..nations
@@ -450,14 +543,13 @@ impl Political {
     fn new(map: &Map, rng: &mut Rng) -> Self {
         let count = map.areas().len();
         let mut owner: Vec<u32> = (0..count)
-            .map(|a| if Self::is_water(map, AreaId(a as u32)) { WATER } else { u32::MAX - 1 })
+            .map(|a| if Self::is_water(map, AreaId(a as u32)) { WATER } else { UNOWNED })
             .collect();
-        let unowned = |owner: &[u32], a: usize| owner[a] == u32::MAX - 1;
         let mut queue = VecDeque::new();
         let mut nations: u32 = 0;
         for _ in 0..NATIONS * 20 {
             let a = rng.below(count);
-            if (nations as usize) < NATIONS && unowned(&owner, a) {
+            if (nations as usize) < NATIONS && owner[a] == UNOWNED {
                 owner[a] = nations;
                 queue.push_back(a);
                 nations += 1;
@@ -466,13 +558,15 @@ impl Political {
         loop {
             while let Some(a) = queue.pop_front() {
                 for &n in map.neighbors(AreaId(a as u32)) {
-                    if unowned(&owner, n.index()) {
+                    if owner[n.index()] == UNOWNED {
                         owner[n.index()] = owner[a];
                         queue.push_back(n.index());
                     }
                 }
             }
-            let Some(island) = (0..count).find(|&a| unowned(&owner, a)) else { break };
+            let Some(island) = (0..count).find(|&a| owner[a] == UNOWNED) else {
+                break;
+            };
             owner[island] = nations;
             queue.push_back(island);
             nations += 1;
@@ -541,7 +635,7 @@ impl Political {
     }
 }
 
-//showcase 10: a war on a political map of its own. each tick a few frontier provinces are occupied by the nation across their border (stripes in the occupier's colour), contested (crosshatch) or claimed by it (dots in its colour), and once too many are marked the longest-held marks are lifted, each a single set_area_pattern. the sea has no fill, so the globe shows through it, and the waters along the coast are blockaded: hatched over that nothing
+//Demo::Patterns: a war on a political map of its own. each tick a few frontier provinces are occupied by the nation across their border (stripes in the occupier's colour), contested (crosshatch) or claimed by it (dots in its colour), and once too many are marked the longest-held marks are lifted, each a single set_area_pattern. the sea has no fill, so the globe shows through it, and the waters along the coast are blockaded: hatched over that nothing
 struct War {
     world: Political,
     marks: Vec<Option<Pattern>>, //per AreaId, the land provinces' marks
@@ -738,13 +832,11 @@ fn in_tower(x: f32, y: f32) -> bool {
 
 //a five-pointed star, point up
 fn in_star(x: f32, y: f32) -> bool {
-    let corners: Vec<(f32, f32)> = (0..10)
-        .map(|k| {
-            let r = if k % 2 == 0 { 1.0 } else { 0.42 };
-            let a = std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
-            (r * a.cos(), r * a.sin() - 0.08)
-        })
-        .collect();
+    let corners: [(f32, f32); 10] = std::array::from_fn(|k| {
+        let r = if k % 2 == 0 { 1.0 } else { 0.42 };
+        let a = std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+        (r * a.cos(), r * a.sin() - 0.08)
+    });
     in_polygon(&corners, x, y)
 }
 
@@ -760,9 +852,9 @@ fn in_polygon(corners: &[(f32, f32)], x: f32, y: f32) -> bool {
     inside
 }
 
-//showcase 6's world: the cities' set and one set per faction, each army a marker following its route, which its set also draws as a path. on reaching the end of its route an army plans a new one from where it stands
+//Demo::MovingArmies' world: the cities' set and one set per faction, each army a marker following its route, which its set also draws as a path. on reaching the end of its route an army plans a new one from where it stands
 struct Armies {
-    sets: Vec<Markers>, //the cities, then one per faction
+    first_set: usize, //the cities' index among the showcase's marker sets; one set per faction follows it
     armies: Vec<Army>,
     last_step: Instant,
     replans: usize, //routes replanned on the last step
@@ -820,7 +912,9 @@ fn route_style(faction: usize) -> LineStyle {
 }
 
 impl Armies {
-    fn new(icons: Icons, rng: &mut Rng) -> Self {
+    //the cities' set and the factions', appended to sets
+    fn new(sets: &mut Vec<Markers>, icons: Icons, rng: &mut Rng) -> Self {
+        let first_set = sets.len();
         let mut cities = Markers::new();
         for i in 0..CITIES {
             let capital = i < FACTION_COLORS.len();
@@ -835,7 +929,7 @@ impl Armies {
                 ..Marker::new(random_unit(rng), MarkerStyle::icon(icons.city, CITY_COLOR, 0.0).with_size(size))
             });
         }
-        let mut sets = vec![cities];
+        sets.push(cities);
         let mut armies = Vec::new();
         for (faction, &color) in FACTION_COLORS.iter().enumerate() {
             let mut set = Markers::new();
@@ -858,7 +952,7 @@ impl Armies {
                 });
                 let path = set.add_path(route.clone(), route_style(faction));
                 armies.push(Army {
-                    set: faction + 1,
+                    set: first_set + 1 + faction,
                     marker,
                     path,
                     general,
@@ -872,7 +966,7 @@ impl Armies {
             sets.push(set);
         }
         Self {
-            sets,
+            first_set,
             armies,
             last_step: Instant::now(),
             replans: 0,
@@ -910,7 +1004,7 @@ impl Armies {
     }
 }
 
-//showcase 7's scene over the country map: cities, each drawn over a halo that is not pickable, so a pick on the halo falls through to the province under it, and armies standing on their routes. whatever the cursor picks is highlighted, and put back when the cursor moves on
+//Demo::Picking's scene over the country map: cities, each drawn over a halo that is not pickable, so a pick on the halo falls through to the province under it, and armies standing on their routes. whatever the cursor picks is highlighted, and put back when the cursor moves on
 struct Picking {
     first_set: usize,                            //the cities' index among the showcase's marker sets; the armies' set is the next one
     hovered: Option<(HitTarget, Option<Saved>)>, //the hit names its set as in [cities, armies], with the style its highlight replaced
@@ -1027,7 +1121,7 @@ impl Picking {
     }
 }
 
-//showcase 8's set: everything in one Markers set, the needle the only marker written per frame
+//Demo::Icons' set: everything in one Markers set, the needle the only marker written per frame
 struct IconsDemo {
     set: usize, //its index among the showcase's marker sets
     needle: MarkerId,
@@ -1115,7 +1209,7 @@ fn place_name(seed: u64, script: Script, syllables: usize) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-//showcase 9's point labels: a set of cities, each named below its disc in one of three scripts, ranked by population, the largest the capital, whose label carries its population, rewritten every frame. the countries' and provinces' names are labels on the showcase's mode
+//Demo::Labels' point labels: a set of cities, each named below its disc in one of three scripts, ranked by population, the largest the capital, whose label carries its population, rewritten every frame. the countries' and provinces' names are labels on the showcase's mode
 struct LabelsDemo {
     cities: usize, //the cities' index among the showcase's marker sets
     names: usize,  //their names' index among its label sets
@@ -1167,12 +1261,12 @@ impl LabelsDemo {
     }
 }
 
-//showcase 5's and 10's nation names
+//Demo::PoliticalMap's and Demo::Patterns' nation names
 fn nation_names(font: FontId) -> AreaLabelStyle {
     AreaLabelStyle::new(font, NATION_NAME, 10.0, 34.0).with_halo(NAME_HALO, 2.0)
 }
 
-//showcase 11: a political world of its own, each nation's name spaced out along a curve through it (a curved group label), traced again whenever the nation's borders shift; rivers and a road, drawn as marker paths, named along them by path labels; and the equator, a run of the map's own edges strung together by Map::edge_chains, named along it at the view's longitude
+//Demo::CurvedNames: a political world of its own, each nation's name spaced out along a curve through it (a curved group label), traced again whenever the nation's borders shift; rivers and a road, drawn as marker paths, named along them by path labels; and the equator, a run of the map's own edges strung together by Map::edge_chains, named along it at the view's longitude
 struct CurvedNames {
     world: Political,
     set: usize,   //the rivers' and the road's marker set among the showcase's
@@ -1271,7 +1365,7 @@ impl Political {
     }
 }
 
-//showcase 12: one map lettered two ways side by side. north of the equator everything is painted on the map: the countries' names (warped curved group labels, fitted once to each whole country on the surface), cities as tower decals named by warped labels, units as arrow decals facing their bearings, a river named along it on the surface; south of it the mirror image, the same names, towers, units and river, flat: names fitted to their room on screen, icons and names upright and pixel-sized. under a slow zoom and a turn round the globe, the painted lettering foreshortens toward the globe's limb (cut at it), stretches toward the Mercator pole and grows and shrinks with the zoom, while the flat stays put on screen. one painted city sits on the antimeridian, its name across it on the flat maps
+//Demo::WarpedLettering: one map lettered two ways side by side. north of the equator everything is painted on the map: the countries' names (warped curved group labels, fitted once to each whole country on the surface), cities as tower decals named by warped labels, units as arrow decals facing their bearings, a river named along it on the surface; south of it the mirror image, the same names, towers, units and river, flat: names fitted to their room on screen, icons and names upright and pixel-sized. under a slow zoom and a turn round the globe, the painted lettering foreshortens toward the globe's limb (cut at it), stretches toward the Mercator pole and grows and shrinks with the zoom, while the flat stays put on screen. one painted city sits on the antimeridian, its name across it on the flat maps
 struct WarpedDemo {
     set: usize,   //the towers', units' and rivers' marker set among the showcase's
     names: usize, //the cities' and rivers' label set among its label sets
@@ -1289,7 +1383,7 @@ impl WarpedDemo {
         let bands = 180 / COUNTRY_DEG; //country rows, south to north
         let mut named = std::collections::HashSet::new();
         for &group in &countries.groups {
-            if group >= u32::MAX - 1 || !named.insert(group) {
+            if is_polar_cap(group) || !named.insert(group) {
                 continue; //the polar caps, or named already
             }
             let (band, col) = (group / 100, group % 100);
@@ -1365,7 +1459,7 @@ impl WarpedDemo {
     }
 }
 
-//showcase 9's mode: the countries map, every country named by its group's label and every province by its own, the country names hiding once they would grow past their maximum, so the provinces' show when zoomed in
+//Demo::Labels' mode: the countries map, every country named by its group's label and every province by its own, the country names hiding once they would grow past their maximum, so the provinces' show when zoomed in
 fn style_labelled_countries(mode: &mut MapMode, map: &Map, countries: &CountryStyles, font: FontId) {
     style_countries(mode, countries);
     let country = AreaLabelStyle::new(font, NATION_NAME, 12.0, 44.0)
@@ -1376,7 +1470,7 @@ fn style_labelled_countries(mode: &mut MapMode, map: &Map, countries: &CountrySt
     let mut named = std::collections::HashSet::new();
     for a in 0..map.areas().len() as u32 {
         let group = countries.groups[a as usize];
-        if group >= u32::MAX - 1 {
+        if is_polar_cap(group) {
             continue; //the polar caps
         }
         mode.set_area_label(AreaId(a), Some(AreaLabel::new(place_name(a as u64, Script::Latin, 2), province)));
@@ -1386,7 +1480,7 @@ fn style_labelled_countries(mode: &mut MapMode, map: &Map, countries: &CountrySt
     }
 }
 
-//showcase 4's routes as overlay arcs: a great circle per pair, cut in two so neither half is antipodal-ambiguous
+//Demo::Borders' routes as overlay arcs: a great circle per pair, cut in two so neither half is antipodal-ambiguous
 fn route_arcs() -> Vec<OverlayArc> {
     let unit = |(lat, lon): (f64, f64)| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
     ROUTES_DEG
@@ -1399,7 +1493,7 @@ fn route_arcs() -> Vec<OverlayArc> {
         .collect()
 }
 
-//showcase 9's slow zoom at a given second: in to where province names show, out to where country names do
+//Demo::Labels' slow zoom at a given second: in to where province names show, out to where country names do
 fn labels_anchor(seconds: f64) -> (f64, f64, f64) {
     let phase = seconds / LABEL_ZOOM_PERIOD * std::f64::consts::TAU;
     (0.35, 0.4, 1.8 + 1.1 * phase.sin())
@@ -1420,25 +1514,25 @@ fn decode_world_map() -> DecodedImage {
 
 struct ShowcaseApp {
     render_state: egui_wgpu::RenderState, //handle to egui's renderer; reaches the Showcase (core + modes + views) each frame
-    current: usize,                       //active showcase, 0-based
+    current: Demo,                        //active showcase
     start: Instant,                       //animation clock
     last_recolor: Instant,
     rng: Rng,
     world_map: Arc<DecodedImage>,
-    empty_map: Arc<Map>,         //showcase 1: just the world-map background
-    poly_map: Arc<Map>,          //showcase 2: the coloured regions
-    province_map: Arc<Map>,      //showcases 3-5: the province grid
-    highlighted: Option<AreaId>, //showcase 3: the province whose highlight is written into its mode
-    front_line: Vec<EdgeId>,     //showcase 4: the edges restyled every frame
-    routes: Vec<OverlayArc>,     //showcase 4
-    political: Political,        //showcase 5
-    armies: Armies,              //showcase 6's simulation; its marker sets live on the Showcase from startup on
-    picking: Picking,            //showcase 7; its marker sets follow the armies' on the Showcase
-    icons: IconsDemo,            //showcase 8; its marker set follows the picking showcase's
-    labels: LabelsDemo,          //showcase 9; its marker set follows the icons showcase's
-    war: War,                    //showcase 10
-    curved: CurvedNames,         //showcase 11; its marker and label sets follow the labels showcase's
-    warped: WarpedDemo,          //showcase 12; its marker and label sets follow the curved names showcase's
+    empty_map: Arc<Map>,         //Demo::WorldMap: just the world-map background
+    poly_map: Arc<Map>,          //Demo::Regions: the coloured regions
+    province_map: Arc<Map>,      //the province grid, under most showcases
+    highlighted: Option<AreaId>, //Demo::Provinces: the province whose highlight is written into its mode
+    front_line: Vec<EdgeId>,     //Demo::Borders: the edges restyled every frame
+    routes: Vec<OverlayArc>,     //Demo::Borders
+    political: Political,        //Demo::PoliticalMap
+    armies: Armies,              //Demo::MovingArmies' simulation; its marker sets are the first on the Showcase
+    picking: Picking,            //Demo::Picking; its marker sets follow the armies' on the Showcase
+    icons: IconsDemo,            //Demo::Icons; its marker set follows the picking showcase's
+    labels: LabelsDemo,          //Demo::Labels; its marker set follows the icons showcase's
+    war: War,                    //Demo::Patterns
+    curved: CurvedNames,         //Demo::CurvedNames; its marker and label sets follow the labels showcase's
+    warped: WarpedDemo,          //Demo::WarpedLettering; its marker and label sets follow the curved names showcase's
     fps: Fps,
     next_frame: Instant, //when the capped frame loop paints next
     bench: Option<Bench>,
@@ -1447,10 +1541,10 @@ struct ShowcaseApp {
 //`--bench [seconds] [showcase]`: runs every showcase (or just the one numbered, from 1) uncapped for that long each (5 s by default), prints its frame-time statistics, then quits
 struct Bench {
     seconds: f64,
-    only: Option<usize>, //0-based
-    started: Instant,    //when the current showcase came up
-    frames: Vec<f32>,    //seconds between frames, past the warm-up
-    cpu: Vec<f32>,       //eframe's CPU time per frame: the app's ui and the paint, without the wait for the surface
+    only: Option<Demo>,
+    started: Instant, //when the current showcase came up
+    frames: Vec<f32>, //seconds between frames, past the warm-up
+    cpu: Vec<f32>,    //eframe's CPU time per frame: the app's ui and the paint, without the wait for the surface
 }
 
 impl Bench {
@@ -1461,7 +1555,7 @@ impl Bench {
             only: args
                 .next()
                 .and_then(|s| s.parse::<usize>().ok())
-                .map(|n| n.clamp(1, SHOWCASE_NAMES.len()) - 1),
+                .map(|n| Demo::ALL[n.clamp(1, Demo::ALL.len()) - 1]),
             started: Instant::now(),
             frames: Vec::new(),
             cpu: Vec::new(),
@@ -1469,7 +1563,7 @@ impl Bench {
     }
 
     //records one frame of the showcase on screen; true once its time is up, after printing its row
-    fn tick(&mut self, showcase: usize, dt: f32, cpu: Option<f32>) -> bool {
+    fn tick(&mut self, showcase: Demo, dt: f32, cpu: Option<f32>) -> bool {
         let elapsed = self.started.elapsed().as_secs_f64();
         if elapsed >= BENCH_WARMUP {
             self.frames.push(dt);
@@ -1478,7 +1572,7 @@ impl Bench {
         if elapsed < BENCH_WARMUP + self.seconds {
             return false;
         }
-        if showcase == self.only.unwrap_or(0) {
+        if showcase == self.only.unwrap_or(Demo::ALL[0]) {
             println!(
                 "{:<18} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8}",
                 "showcase", "fps", "mean ms", "p50 ms", "p99 ms", "max ms", "cpu ms"
@@ -1494,7 +1588,7 @@ impl Bench {
         let cpu = self.cpu.iter().sum::<f32>() / self.cpu.len().max(1) as f32;
         println!(
             "{:<18} {:>7.0} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}",
-            SHOWCASE_NAMES[showcase],
+            showcase.name(),
             1.0 / mean,
             mean * 1e3,
             ms(0.5),
@@ -1600,40 +1694,55 @@ impl ShowcaseApp {
         let province_map = build_province_map();
         let mut rng = Rng::from_time();
         //each showcase's mode carries its static styling from the start; the frame loop only writes what changes
-        let mut modes: Vec<MapMode> = SHOWCASE_NAMES.iter().map(|_| MapMode::new()).collect();
-        modes[0].set_background(Some(BG_ID));
-        modes[0].set_graticule(Some(GRATICULE));
-        modes[1].set_area_colors(&random_area_colors(poly_map.areas().len(), &mut rng));
+        let mut modes: Vec<MapMode> = Demo::ALL.iter().map(|_| MapMode::new()).collect();
+        modes[Demo::WorldMap.index()].set_background(Some(BG_ID));
+        modes[Demo::WorldMap.index()].set_graticule(Some(GRATICULE));
+        modes[Demo::Regions.index()].set_area_colors(&random_area_colors(poly_map.areas().len(), &mut rng));
         let countries = country_styles(&province_map);
-        style_countries(&mut modes[3], &countries);
+        style_countries(&mut modes[Demo::Borders.index()], &countries);
         let mut core = Bruhl::new(&wgpu.device, wgpu.target_format);
         let font = core
             .add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
             .expect("the embedded font parses");
         let political = Political::new(&province_map, &mut rng);
-        political.style(&province_map, &mut modes[4], nation_names(font));
-        modes[5].set_background(Some(BG_ID));
-        style_countries(&mut modes[6], &countries);
-        modes[7].set_background(Some(BG_ID));
-        style_labelled_countries(&mut modes[8], &province_map, &countries, font);
-        let war = War::new(&province_map, &mut modes[9], font, &mut rng);
+        political.style(&province_map, &mut modes[Demo::PoliticalMap.index()], nation_names(font));
+        modes[Demo::MovingArmies.index()].set_background(Some(BG_ID));
+        style_countries(&mut modes[Demo::Picking.index()], &countries);
+        modes[Demo::Icons.index()].set_background(Some(BG_ID));
+        style_labelled_countries(&mut modes[Demo::Labels.index()], &province_map, &countries, font);
+        let war = War::new(&province_map, &mut modes[Demo::Patterns.index()], font, &mut rng);
         let icon_ids = Icons::add(&mut core);
-        let mut armies = Armies::new(icon_ids, &mut rng);
-        let mut markers = std::mem::take(&mut armies.sets);
+        let mut markers = Vec::new();
+        let armies = Armies::new(&mut markers, icon_ids, &mut rng);
         let picking = Picking::new(&mut markers, &mut rng);
         let icons = IconsDemo::new(&mut markers, icon_ids);
         let mut label_sets = Vec::new();
         let (lat, lon, _) = labels_anchor(0.0);
         let labels = LabelsDemo::new(&mut markers, &mut label_sets, font, lat_lon_to_unit(lat, lon), &mut rng);
-        let curved = CurvedNames::new(&province_map, &mut modes[10], &mut markers, &mut label_sets, font, &mut rng);
-        let warped = WarpedDemo::new(&province_map, &mut modes[11], &mut markers, &mut label_sets, icon_ids, font, &mut rng);
+        let curved = CurvedNames::new(
+            &province_map,
+            &mut modes[Demo::CurvedNames.index()],
+            &mut markers,
+            &mut label_sets,
+            font,
+            &mut rng,
+        );
+        let warped = WarpedDemo::new(
+            &province_map,
+            &mut modes[Demo::WarpedLettering.index()],
+            &mut markers,
+            &mut label_sets,
+            icon_ids,
+            font,
+            &mut rng,
+        );
         {
             let mut renderer = wgpu.renderer.write();
             let views = (0..PANEL_COUNT).map(|_| MapView::new(&wgpu.device, &core)).collect();
             renderer.callback_resources.insert(Showcase {
                 core,
                 modes,
-                current: 0,
+                current: Demo::WorldMap,
                 views,
                 markers,
                 shown: Default::default(),
@@ -1644,7 +1753,7 @@ impl ShowcaseApp {
         }
         Self {
             render_state: wgpu,
-            current: bench.as_ref().and_then(|b| b.only).unwrap_or(0),
+            current: bench.as_ref().and_then(|b| b.only).unwrap_or(Demo::ALL[0]),
             start: Instant::now(),
             last_recolor: Instant::now(),
             rng,
@@ -1681,48 +1790,22 @@ impl ShowcaseApp {
         }
     }
 
-    //the shared screen-center anchor for this frame
-    fn anchor(&self) -> (f64, f64, f64) {
-        match self.current {
-            0 => (0.35, self.start.elapsed().as_secs_f64() * PAN_RATE, 1.6),
-            3 => (0.2, std::f64::consts::PI, 1.8), //centred on the antimeridian
-            5 => (0.2, self.start.elapsed().as_secs_f64() * PAN_RATE * 0.5, 2.4),
-            7 => {
-                let phase = self.start.elapsed().as_secs_f64() / ZOOM_PERIOD * std::f64::consts::TAU;
-                (0.47, -0.1, 1.9 + 0.7 * phase.sin())
-            }
-            8 => labels_anchor(self.start.elapsed().as_secs_f64()),
-            9 => {
-                let seconds = self.start.elapsed().as_secs_f64();
-                let phase = seconds / PATTERN_ZOOM_PERIOD * std::f64::consts::TAU;
-                (0.3, 0.6 + seconds * PAN_RATE * 0.2, 1.5 - 1.1 * phase.cos())
-            }
-            10 => {
-                let seconds = self.start.elapsed().as_secs_f64();
-                let phase = seconds / CURVED_ZOOM_PERIOD * std::f64::consts::TAU;
-                (0.25, 0.3 + seconds * PAN_RATE * 0.2, 1.6 - 0.7 * phase.cos())
-            }
-            11 => {
-                let seconds = self.start.elapsed().as_secs_f64();
-                let phase = seconds / WARPED_ZOOM_PERIOD * std::f64::consts::TAU;
-                (0.0, seconds * WARPED_TURN_RATE, 1.7 - 0.9 * phase.cos())
-            }
-            _ => (0.0, 0.0, 2.8),
-        }
-    }
-
     //the bottom control bar
     fn show_controls(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("controls").resizable(false).show_inside(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0)); //roughly centre the trio
-                if ui.button("◀").clicked() && self.current > 0 {
-                    self.current -= 1;
+                if ui.button("◀").clicked()
+                    && let Some(previous) = self.current.previous()
+                {
+                    self.current = previous;
                 }
-                ui.label(format!("{}/{}: {}", self.current + 1, SHOWCASE_NAMES.len(), SHOWCASE_NAMES[self.current]));
-                if ui.button("▶").clicked() && self.current + 1 < SHOWCASE_NAMES.len() {
-                    self.current += 1;
+                ui.label(format!("{}/{}: {}", self.current.index() + 1, Demo::ALL.len(), self.current.name()));
+                if ui.button("▶").clicked()
+                    && let Some(next) = self.current.next()
+                {
+                    self.current = next;
                 }
             });
             ui.add_space(4.0);
@@ -1744,8 +1827,10 @@ impl eframe::App for ShowcaseApp {
         if let Some(bench) = &mut self.bench
             && bench.tick(self.current, dt, frame.info().cpu_usage)
         {
-            if bench.only.is_none() && self.current + 1 < SHOWCASE_NAMES.len() {
-                self.current += 1;
+            if bench.only.is_none()
+                && let Some(next) = self.current.next()
+            {
+                self.current = next;
                 self.start = Instant::now(); //each showcase's animation runs from its start, so runs compare
             } else {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1764,7 +1849,7 @@ impl eframe::App for ShowcaseApp {
             let col_w = (rect.width() - gutter * (PANEL_COUNT as f32 - 1.0)) / PANEL_COUNT as f32;
             let height = rect.height();
             let aspect = if height > 0.0 { (col_w / height) as f64 } else { 1.0 };
-            let (lat, lon, span) = self.anchor();
+            let (lat, lon, span) = self.current.anchor(self.start.elapsed().as_secs_f64());
             let sub_rects: Vec<egui::Rect> = (0..PANEL_COUNT)
                 .map(|i| {
                     let x0 = rect.min.x + i as f32 * (col_w + gutter);
@@ -1810,14 +1895,14 @@ impl eframe::App for ShowcaseApp {
                 }
                 core.set_background(BG_ID, self.world_map_frame()); //the static world map; sync dedups by Arc identity, so this re-uploads nothing
                 *current = self.current; //binding a different mode re-syncs each view to it
-                let mode = &mut modes[self.current];
+                let mode = &mut modes[self.current.index()];
                 overlay.clear();
                 for panel in shown.iter_mut().chain(shown_labels.iter_mut()) {
                     panel.clear();
                 }
                 match self.current {
-                    0 => core.set_map(self.empty_map.clone()),
-                    1 => {
+                    Demo::WorldMap => core.set_map(self.empty_map.clone()),
+                    Demo::Regions => {
                         core.set_map(self.poly_map.clone());
                         //every RECOLOR_PERIOD seconds, fresh random area colours: one 16-byte write per area
                         if self.last_recolor.elapsed().as_secs_f64() >= RECOLOR_PERIOD {
@@ -1825,7 +1910,7 @@ impl eframe::App for ShowcaseApp {
                             self.last_recolor = Instant::now();
                         }
                     }
-                    2 => {
+                    Demo::Provinces => {
                         core.set_map(self.province_map.clone());
                         //the province under the cursor, in whichever panel it is over
                         let started = Instant::now();
@@ -1841,8 +1926,8 @@ impl eframe::App for ShowcaseApp {
                                 _ => None,
                             });
                         let query_time = started.elapsed();
-                        readout = hovered.map(|area| {
-                            format!(
+                        readout = Some(match hovered {
+                            Some(area) => format!(
                                 "province {}: {} neighbours, {} border edges, picked in {:.1} µs among {} provinces",
                                 self.province_map.area_tag(area),
                                 self.province_map.neighbors(area).len(),
@@ -1853,7 +1938,8 @@ impl eframe::App for ShowcaseApp {
                                     .sum::<usize>(),
                                 query_time.as_secs_f64() * 1e6,
                                 self.province_map.areas().len(),
-                            )
+                            ),
+                            None => "hover a province".to_owned(),
                         });
                         if hovered != self.highlighted {
                             if let Some(old) = self.highlighted {
@@ -1865,7 +1951,7 @@ impl eframe::App for ShowcaseApp {
                             self.highlighted = hovered;
                         }
                     }
-                    3 => {
+                    Demo::Borders => {
                         core.set_map(self.province_map.clone());
                         //restyling the front line every frame rewrites those edges' instances in place; nothing is re-tessellated
                         let pulse = 3.0 + 1.5 * (self.start.elapsed().as_secs_f32() * 3.0).sin();
@@ -1874,7 +1960,7 @@ impl eframe::App for ShowcaseApp {
                         }
                         overlay.extend_from_slice(&self.routes);
                     }
-                    4 => {
+                    Demo::PoliticalMap => {
                         core.set_map(self.province_map.clone());
                         if self.political.last_tick.elapsed().as_secs_f64() >= POLITICAL_TICK {
                             self.political.tick(&self.province_map, mode, &mut self.rng);
@@ -1885,21 +1971,22 @@ impl eframe::App for ShowcaseApp {
                             self.political.flips
                         ));
                     }
-                    5 => {
+                    Demo::MovingArmies => {
                         core.set_map(self.empty_map.clone());
                         self.armies.step(markers, &mut self.rng);
                         //every set on the globe and the equirectangular map; the Mercator panel is one faction's view: the cities and its own armies
-                        let all: Vec<usize> = (0..self.picking.first_set).collect(); //the armies' sets; the picking showcase's follow them
+                        let first = self.armies.first_set;
+                        let all: Vec<usize> = (first..first + 1 + FACTION_COLORS.len()).collect();
                         shown[0] = all.clone();
                         shown[1] = all;
-                        shown[2] = vec![0, 1 + SCOUTED_FACTION];
+                        shown[2] = vec![first, first + 1 + SCOUTED_FACTION];
                         readout = Some(format!(
                             "{} armies moved and turned along their routes this frame, {} replanned theirs; each banner is the arrow icon's mask in its faction's colour; the cities are sized on the surface; the Mercator panel draws only the cities and the red faction",
                             self.armies.armies.len(),
                             self.armies.replans
                         ));
                     }
-                    7 => {
+                    Demo::Icons => {
                         core.set_map(self.empty_map.clone());
                         self.icons.step(markers, self.start.elapsed().as_secs_f64());
                         for panel in shown.iter_mut() {
@@ -1910,7 +1997,7 @@ impl eframe::App for ShowcaseApp {
                                 .to_owned(),
                         );
                     }
-                    8 => {
+                    Demo::Labels => {
                         core.set_map(self.province_map.clone());
                         self.labels.step(labels, self.start.elapsed().as_secs_f64());
                         for (panel, label_panel) in shown.iter_mut().zip(shown_labels.iter_mut()) {
@@ -1922,7 +2009,7 @@ impl eframe::App for ShowcaseApp {
                                 .to_owned(),
                         );
                     }
-                    9 => {
+                    Demo::Patterns => {
                         core.set_map(self.province_map.clone());
                         if self.war.last_tick.elapsed().as_secs_f64() >= WAR_TICK {
                             self.war.tick(&self.province_map, mode, &mut self.rng);
@@ -1935,7 +2022,7 @@ impl eframe::App for ShowcaseApp {
                             self.war.count(Pattern::Dots),
                         ));
                     }
-                    10 => {
+                    Demo::CurvedNames => {
                         core.set_map(self.province_map.clone());
                         if self.curved.last_tick.elapsed().as_secs_f64() >= CURVED_TICK {
                             self.curved.world.tick(&self.province_map, mode, &mut self.rng);
@@ -1952,7 +2039,7 @@ impl eframe::App for ShowcaseApp {
                             self.curved.world.flips
                         ));
                     }
-                    11 => {
+                    Demo::WarpedLettering => {
                         core.set_map(self.province_map.clone());
                         for (panel, label_panel) in shown.iter_mut().zip(shown_labels.iter_mut()) {
                             *panel = vec![self.warped.set];
@@ -1963,7 +2050,7 @@ impl eframe::App for ShowcaseApp {
                                 .to_owned(),
                         );
                     }
-                    _ => {
+                    Demo::Picking => {
                         core.set_map(self.province_map.clone());
                         //one pick through the panel's view finds a marker (honouring z and skipping the unpickable halos), a route, a border or a province, in that order
                         let first = self.picking.first_set;
@@ -2000,11 +2087,11 @@ impl eframe::App for ShowcaseApp {
                     egui::Color32::from_white_alpha(200),
                 );
             }
-            if matches!(self.current, 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11) {
+            if let Some(readout) = &readout {
                 painter.text(
                     egui::pos2(rect.center().x, rect.max.y - 8.0),
                     egui::Align2::CENTER_BOTTOM,
-                    readout.as_deref().unwrap_or("hover a province"),
+                    readout,
                     egui::FontId::proportional(14.0),
                     egui::Color32::from_white_alpha(200),
                 );
@@ -2034,7 +2121,7 @@ mod tests {
     use super::*;
     use bruhl::geo::point_in_spherical_polygon_eps;
 
-    //the showcase-2 quads must be wound interior-on-the-left so bake_faces fills the small region, not the whole sphere. verify with the same predicate bruhl's outer-face detection uses: the quad's own centre is inside its ring, and its antipode (the far side) is outside
+    //the Demo::Regions quads must be wound interior-on-the-left so bake_faces fills the small region, not the whole sphere. verify with the same predicate bruhl's outer-face detection uses: the quad's own centre is inside its ring, and its antipode (the far side) is outside
     #[test]
     fn quads_are_wound_interior_on_the_left() {
         let eps = 1e-9;
@@ -2129,6 +2216,20 @@ mod tests {
         assert!(lat.abs() < 1e-12 && (lon - 0.1).abs() < 1e-12);
     }
 
+    //ALL lists the showcases in declaration order, so each one's index is its place there, and stepping through them visits every one
+    #[test]
+    fn demos_are_listed_in_order() {
+        for (i, demo) in Demo::ALL.into_iter().enumerate() {
+            assert_eq!(demo.index(), i);
+        }
+        let mut stepped = vec![Demo::ALL[0]];
+        while let Some(next) = stepped.last().unwrap().next() {
+            assert_eq!(next.previous(), stepped.last().copied());
+            stepped.push(next);
+        }
+        assert_eq!(stepped, Demo::ALL);
+    }
+
     //bearing_toward reads back the bearing travel set out on
     #[test]
     fn bearing_toward_inverts_travel() {
@@ -2184,8 +2285,8 @@ mod tests {
             general: none,
             unit: none,
         };
-        let mut armies = Armies::new(icons, &mut rng);
-        let mut sets = std::mem::take(&mut armies.sets);
+        let mut sets = Vec::new();
+        let mut armies = Armies::new(&mut sets, icons, &mut rng);
         assert_eq!(sets.len(), 1 + FACTION_COLORS.len());
         assert_eq!(sets[0].len(), CITIES);
         for set in &sets[1..] {
@@ -2218,7 +2319,7 @@ mod tests {
         let mut world = Political::new(&map, &mut rng);
         let water = world.owner.iter().filter(|&&o| o == WATER).count();
         assert!(water > 0 && water < map.areas().len() / 2, "{water} sea provinces");
-        assert!(world.owner.iter().all(|&o| o == WATER || o < u32::MAX - 1), "all land is owned");
+        assert!(world.owner.iter().all(|&o| o == WATER || o < UNOWNED), "all land is owned");
         for a in 0..map.areas().len() {
             assert_eq!(world.owner[a] == WATER, Political::is_water(&map, AreaId(a as u32)));
         }
