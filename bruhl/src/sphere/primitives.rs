@@ -300,14 +300,17 @@ pub fn azimuth_at_vertex(v: DVec3, neighbor: DVec3) -> f64 {
 //densify a shorter great-circle arc into a polyline whose every chord's deviation from the true arc is at most max_dev_rad
 //deviation is measured as the 3D sagitta (see https://en.wikipedia.org/wiki/Sagitta_(geometry)) = 1 - cos(d/2) of the chord (treated as a small-angle radian)
 //returns endpoints plus any interior vertices, in order
+//the bisection stops at ARC_DENSIFY_MAX_DEPTH levels, so a tolerance too small to reach (or a release-build zero, negative or NaN one) yields at most 2^ARC_DENSIFY_MAX_DEPTH segments instead of exhausting the stack
 pub fn arc_densify(a0: DVec3, a1: DVec3, max_dev_rad: f64) -> Vec<DVec3> {
     debug_assert!(is_unit(a0) && is_unit(a1), "arc_densify: {a0:?} / {a1:?} is not a unit vector");
+    debug_assert!(max_dev_rad > 0.0, "arc_densify: max_dev_rad {max_dev_rad} is not positive");
     let mut out = vec![a0];
-    densify_recurse(a0, a1, max_dev_rad, &mut out);
+    densify_recurse(a0, a1, max_dev_rad, ARC_DENSIFY_MAX_DEPTH, &mut out);
     out.push(a1);
     out
 }
-fn densify_recurse(a0: DVec3, a1: DVec3, max_dev_rad: f64, out: &mut Vec<DVec3>) {
+const ARC_DENSIFY_MAX_DEPTH: u32 = 20; //a half-circle cut into 2^20 segments has a sagitta near 1e-12, below any useful tolerance
+fn densify_recurse(a0: DVec3, a1: DVec3, max_dev_rad: f64, depth: u32, out: &mut Vec<DVec3>) {
     let sum = a0 + a1;
     let sum_len_sq = sum.length_squared();
     debug_assert!(
@@ -316,13 +319,13 @@ fn densify_recurse(a0: DVec3, a1: DVec3, max_dev_rad: f64, out: &mut Vec<DVec3>)
     );
     let d = spherical_distance(a0, a1);
     let sagitta = 1.0 - (d * 0.5).cos();
-    if sagitta <= max_dev_rad {
+    if depth == 0 || sagitta <= max_dev_rad {
         return;
     }
     let mid = sum / sum_len_sq.sqrt();
-    densify_recurse(a0, mid, max_dev_rad, out);
+    densify_recurse(a0, mid, max_dev_rad, depth - 1, out);
     out.push(mid);
-    densify_recurse(mid, a1, max_dev_rad, out);
+    densify_recurse(mid, a1, max_dev_rad, depth - 1, out);
 }
 
 #[cfg(test)]
@@ -822,6 +825,14 @@ mod tests {
         let loose = arc_densify(a0, a1, 1e-2).len();
         let tight = arc_densify(a0, a1, 1e-5).len();
         assert!(tight > loose, "tighter tolerance should add vertices: loose={loose} tight={tight}");
+    }
+
+    #[test]
+    fn arc_densify_unreachable_tolerance_stops_at_depth_cap() {
+        let a0 = DVec3::new(1.0, 0.0, 0.0);
+        let a1 = DVec3::new(0.0, 1.0, 0.0);
+        let polyline = arc_densify(a0, a1, f64::MIN_POSITIVE);
+        assert_eq!(polyline.len(), (1 << ARC_DENSIFY_MAX_DEPTH) + 1);
     }
 
     //point_in_spherical_polygon (pip)
