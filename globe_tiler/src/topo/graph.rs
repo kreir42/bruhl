@@ -644,7 +644,7 @@ impl Graph {
             .values()
             .filter_map(|f| {
                 let label = f.label?;
-                let set: HashSet<HalfEdgeId> = f.boundaries.iter().flat_map(|&start| self.collect_cycle(start)).collect();
+                let set: HashSet<HalfEdgeId> = f.boundaries.iter().flat_map(|&start| self.cycle(start)).collect();
                 Some((label, set))
             })
             .collect();
@@ -668,7 +668,7 @@ impl Graph {
             let pre: HashSet<HalfEdgeId> = self.faces[fid]
                 .boundaries
                 .iter()
-                .flat_map(|&start| self.collect_cycle(start))
+                .flat_map(|&start| self.cycle(start))
                 .filter(|h| snap.half_edges.contains(h))
                 .collect();
             if pre.is_empty() {

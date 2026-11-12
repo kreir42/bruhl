@@ -59,8 +59,7 @@ pub fn project(graph: &Graph) -> Projected {
                 .iter()
                 .map(|&start| {
                     graph
-                        .collect_cycle(start)
-                        .into_iter()
+                        .cycle(start)
                         .map(|h| {
                             let e = graph.half_edges[h].edge;
                             let reversed = graph.edges[e].half_edges[1] == h;
