@@ -5,7 +5,7 @@ use crate::{
         buffer::{GrowableBuffer, join_runs},
         fonts::{GlyphAtlas, SDF_EM, SDF_SPREAD, TextLayout},
         label_trace::{CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, ViewRoom, fit_profile, may_show, place_name, place_on_sphere},
-        labels::{AreaLabel, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, TextSize, nearest_on_path},
+        labels::{AreaLabel, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, SurfaceFit, TextSize, nearest_on_path},
         marker_layer::Upload,
         renderer::MapMode,
         text::{GlyphInstance, HIDDEN, SIZE_FIT, TURNED, WARPED},
@@ -59,9 +59,10 @@ struct Slot {
     warped: bool,
 }
 
-//a path label's path cut into pieces of at most PATH_STEP_RAD, with the point nearest its anchor among them
+//a path label's path cut into pieces of at most PATH_STEP_RAD, the arc length to each of their points, and the point nearest its anchor among them
 struct PathPoints {
     points: Vec<DVec3>,
+    lengths: Vec<f64>,
     anchor: usize,
 }
 
@@ -269,7 +270,8 @@ impl LabelGlyphs {
                 cut(&mut points, w[0], w[1]);
             }
         }
-        self.paths.insert(s.id, PathPoints { points, anchor });
+        let lengths = arc_lengths(&points);
+        self.paths.insert(s.id, PathPoints { points, lengths, anchor });
     }
 
     #[cfg(test)]
@@ -468,10 +470,11 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
             Kind::Curved => match s.sizing {
                 Sizing::Curve {
                     line,
+                    surface: Some(surface),
                     min_px,
                     max_px,
                     hide_above,
-                } => warped_curved(screen, line, (reveal_px(*min_px), *max_px, *hide_above), s.label, &text),
+                } => warped_curved(screen, line, surface, (reveal_px(*min_px), *max_px, *hide_above), s.label, &text),
                 _ => None,
             },
             Kind::Path => {
@@ -492,6 +495,7 @@ fn footprint(screen: &Screen, max_fit_px_per_rad: f64, s: &SlotView, glyphs: &La
                 min_px,
                 max_px,
                 hide_above,
+                ..
             } => curved_boxes(screen, line, (*min_px * reveal, *max_px, *hide_above), s.label, &text, size),
             _ => None,
         },
@@ -1075,17 +1079,15 @@ fn lay_warped(
     footprint
 }
 
-//a warped curved name's glyphs this frame, laid along its line on the surface: its em and letter spacing fitted once, view-independent, to the room along the line in radians (fit_profile), hidden below min_px or, with hide_above, past max_px at the larger local scale at the line's middle, and where the cap round the line holding the text cannot show
+//a warped curved name's glyphs this frame, laid along its line on the surface at the em and letter spacing fitted to it once (SurfaceFit), hidden below min_px or, with hide_above, past max_px at the larger local scale at the line's middle, and where the cap round the line holding the text cannot show
 fn warped_curved(
     screen: &Screen,
     line: &LabelLine,
+    &SurfaceFit { ref lengths, stretch }: &SurfaceFit,
     (min_px, max_px, hide_above): (f32, f32, bool),
     label: &Label,
     text: &LineText,
 ) -> Option<Footprint> {
-    let lengths = arc_lengths(&line.points);
-    let at: [f64; CURVE_SAMPLES] = std::array::from_fn(|i| lengths[2 * i]);
-    let stretch = fit_profile(&at, &line.clearance, text.box_em.as_dvec2(), text.gaps as usize, f64::INFINITY)?;
     let total = lengths[LINE_POINTS - 1];
     if !may_show(screen, (line.middle(), total * 0.5 + stretch.em * text.box_em.y as f64), 0.0) {
         return None;
@@ -1099,7 +1101,7 @@ fn warped_curved(
     Some(lay_warped(
         screen,
         &line.points,
-        &lengths,
+        lengths,
         from,
         (&middles, &bounds, width),
         stretch.em,
@@ -1124,7 +1126,7 @@ fn warped_path(screen: &Screen, path: &PathPoints, label: &Label, text: &LineTex
     if em_rad * screen.local_px_per_rad(anchor) < reveal_px(min_px) as f64 {
         return None;
     }
-    let lengths = arc_lengths(points);
+    let lengths = &path.lengths;
     let total = lengths[lengths.len() - 1];
     if total < width {
         return None;
@@ -1134,7 +1136,7 @@ fn warped_path(screen: &Screen, path: &PathPoints, label: &Label, text: &LineTex
     Some(lay_warped(
         screen,
         points,
-        &lengths,
+        lengths,
         middle - width * 0.5,
         (&middles, &bounds, w),
         em_rad,
@@ -1421,9 +1423,18 @@ impl ModeLabels {
                 };
                 let placement =
                     anchor.map(|a| place_on_sphere((a.pos, a.clearance), &name.boundary, |p| map.region_contains(members, p), style.curved));
+                //a curved name's text is fitted to its line here, once, as the line is; one whose line has no room for it leaves the store
+                let placement = placement.and_then(|placement| match &placement {
+                    Placement::Line(line) => {
+                        let layout = atlas.lay_out(style.font, &name.label.text);
+                        let fit = surface_fit(line, layout.size, layout.char_count.saturating_sub(1))?;
+                        Some((placement, Some(Box::new(fit))))
+                    }
+                    Placement::Point { .. } => Some((placement, None)),
+                });
                 name.placed = Some(generation);
                 match placement {
-                    Some(placement) => name.id = Some(upsert(&mut self.store, name.id, &name.label, placement)),
+                    Some((placement, surface)) => name.id = Some(upsert(&mut self.store, name.id, &name.label, placement, surface)),
                     None => {
                         if let Some(id) = name.id.take() {
                             self.store.remove(id);
@@ -1471,7 +1482,7 @@ impl ModeLabels {
                 });
             name.placed = Some(generation);
             match placement {
-                Some(placement) => name.id = Some(upsert(&mut self.store, name.id, &name.label, placement)),
+                Some(placement) => name.id = Some(upsert(&mut self.store, name.id, &name.label, placement, None)),
                 None => {
                     if let Some(id) = name.id.take() {
                         self.store.remove(id);
@@ -1500,8 +1511,16 @@ fn cap_of(map: &Map, members: &[AreaId]) -> (DVec3, f64) {
     (centre, radius.min(std::f64::consts::PI))
 }
 
-//write an area label into the store where it was placed, at a point or along a line: in place over the label it had, else as a new one
-fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, placement: Placement) -> LabelId {
+//a warped curved name's text, of this box (em) with gaps gaps between characters, fitted to its line on the surface; None where the line has no room for it
+fn surface_fit(line: &LabelLine, box_em: Vec2, gaps: u32) -> Option<SurfaceFit> {
+    let lengths: [f64; LINE_POINTS] = arc_lengths(&line.points).try_into().unwrap();
+    let at: [f64; CURVE_SAMPLES] = std::array::from_fn(|i| lengths[2 * i]);
+    let stretch = fit_profile(&at, &line.clearance, box_em.as_dvec2(), gaps as usize, f64::INFINITY)?;
+    Some(SurfaceFit { lengths, stretch })
+}
+
+//write an area label into the store where it was placed, at a point or along a line (with a warped curved name's fit on the surface): in place over the label it had, else as a new one
+fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, placement: Placement, surface: Option<Box<SurfaceFit>>) -> LabelId {
     let s = &label.style;
     //a name's size comes from its sizing, which fits it to its room; the style only says whether it is warped
     let size = if s.warped {
@@ -1532,6 +1551,7 @@ fn upsert(store: &mut Labels, id: Option<LabelId>, label: &AreaLabel, placement:
             line.middle(),
             Sizing::Curve {
                 line: Arc::from(line),
+                surface,
                 min_px: s.min_px,
                 max_px: s.max_px,
                 hide_above: s.hide_above_max,
