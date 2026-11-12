@@ -141,19 +141,25 @@ impl GlyphAtlas {
                 })
             })
             .collect();
-        let mut pen = 0.0;
-        let mut placed = Vec::new();
-        let mut chars = Vec::new();
-        for (i, &id) in ids.iter().enumerate() {
-            if i > 0 {
-                pen += kerns[i - 1];
+        let (mut pen, mut placed, mut chars);
+        //a glyph that repacks the atlas moves those placed before it, so the text starts again from cached glyphs; it ends since a placed glyph stays placed
+        loop {
+            let stamp = self.layout;
+            (pen, placed, chars) = (0.0, Vec::new(), Vec::new());
+            for (i, &id) in ids.iter().enumerate() {
+                if i > 0 {
+                    pen += kerns[i - 1];
+                }
+                let (advance, quad) = self.glyph(font, id);
+                if let Some(quad) = quad {
+                    placed.push((pen, quad));
+                    chars.push(i as u32);
+                }
+                pen += advance;
             }
-            let (advance, quad) = self.glyph(font, id);
-            if let Some(quad) = quad {
-                placed.push((pen, quad));
-                chars.push(i as u32);
+            if self.layout == stamp {
+                break;
             }
-            pen += advance;
         }
         let centre = Vec2::new(pen * 0.5, (ascent + descent) * 0.5);
         TextLayout {
@@ -518,7 +524,7 @@ pub(crate) mod tests {
         crate::render::atlas::tests::assert_disjoint_and_inside(&rects, atlas.side());
     }
 
-    //glyphs that overflow the atlas repack it larger, which moves them, so the layout stamp changes and the pending uploads give way to a whole one
+    //glyphs that overflow the atlas repack it larger, which moves them, so the layout stamp changes, the text that overflowed is laid out under the new rects, and the pending uploads give way to a whole one
     #[test]
     fn a_full_glyph_atlas_grows_and_repacks() {
         let mut atlas = GlyphAtlas::new(4096);
@@ -528,6 +534,7 @@ pub(crate) mod tests {
         let layout = atlas.lay_out(font, text);
         assert_eq!(layout.glyphs.len(), 26);
         assert!(atlas.side() > 64 && atlas.layout() > 0);
+        assert_eq!(layout, atlas.lay_out(font, text), "the text that repacked holds the rects after it");
         let rects: Vec<AtlasRect> = atlas.fields().map(|(r, _)| r).collect();
         crate::render::atlas::tests::assert_disjoint_and_inside(&rects, atlas.side());
         assert_eq!(atlas.lay_out(font, text), atlas.lay_out(font, text), "a repack is final");
