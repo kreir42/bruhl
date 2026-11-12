@@ -35,23 +35,40 @@ pub struct BackgroundImage {
 }
 
 //the native project file. only the graph and background are saved
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 pub struct ProjectFile {
     pub version: u32,
     pub graph: Graph,
     pub background: Option<BackgroundImage>,
 }
 
-//serialize the graph and background to a .ron file at path
+//ProjectFile's borrowing twin, so saving serializes the graph and image bytes in place; its fields must match ProjectFile's
+#[derive(Serialize)]
+#[serde(rename = "ProjectFile")]
+struct ProjectFileRef<'a> {
+    version: u32,
+    graph: &'a Graph,
+    background: Option<&'a BackgroundImage>,
+}
+
+//serialize the graph and background to a .ron file at path. it is written to a sibling temp file and renamed over path, so a failed write leaves the previous save intact
 pub fn save(path: &Path, graph: &Graph, background: Option<&BackgroundImage>) -> Result<()> {
-    let project = ProjectFile {
+    let project = ProjectFileRef {
         version: SCHEMA_VERSION,
-        graph: graph.clone(),
-        background: background.cloned(),
+        graph,
+        background,
     };
     let ron = ron::ser::to_string_pretty(&project, ron::ser::PrettyConfig::default()).context("serializing project")?;
-    fs::write(path, ron).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    let mut tmp_name = path.file_name().with_context(|| format!("{} names no file", path.display()))?.to_owned();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let written = fs::write(&tmp, ron)
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display())));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 //read and parse a .ron project file, rejecting an unrecognized schema version

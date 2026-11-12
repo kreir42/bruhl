@@ -324,31 +324,25 @@ impl GlobeTilerApp {
                 .set_can_create_directories(true)
                 .save_file();
                 if let Some(path) = picked {
+                    let common = CommonExportOptions {
+                        densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
+                        emit_labels: dialog.emit_labels,
+                        label_property: dialog.label_property.trim().to_string(),
+                        coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
+                        pretty: dialog.pretty,
+                        include_unlabeled: dialog.include_unlabeled,
+                    };
                     let result = match dialog.format {
                         ui::ExportFormat::GeoJson => {
                             let opts = GeoJsonExportOptions {
-                                common: CommonExportOptions {
-                                    densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
-                                    emit_labels: dialog.emit_labels,
-                                    label_property: dialog.label_property.trim().to_string(),
-                                    coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
-                                    pretty: dialog.pretty,
-                                    include_unlabeled: dialog.include_unlabeled,
-                                },
+                                common,
                                 cut_antimeridian: dialog.cut_antimeridian,
                             };
                             export_geojson(&path, &self.editor.graph, &opts)
                         }
                         ui::ExportFormat::TopoJson => {
                             let opts = TopoJsonExportOptions {
-                                common: CommonExportOptions {
-                                    densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
-                                    emit_labels: dialog.emit_labels,
-                                    label_property: dialog.label_property.trim().to_string(),
-                                    coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
-                                    pretty: dialog.pretty,
-                                    include_unlabeled: dialog.include_unlabeled,
-                                },
+                                common,
                                 quantize: dialog.quantize.then_some(dialog.quantize_steps),
                             };
                             export_topojson(&path, &self.editor.graph, &opts)

@@ -21,7 +21,7 @@ pub struct ExportDialog {
     pub densify: bool,           //subdivide exported arcs so 2D viewers approximate the great circles
     pub max_dev_deg: f64,        //max angular deviation when densifying, in degrees
     pub emit_labels: bool,       //carry each feature's label name in a property; off omits the label property entirely
-    pub label_property: String,  //the GeoJSON property key carrying the label
+    pub label_property: String,  //the feature property key carrying the label
     pub limit_precision: bool,   //round exported coordinates to a fixed number of decimal places
     pub precision_digits: u8,    //decimal places kept when limit_precision is set
     pub quantize: bool,          //encode arcs as integer deltas with a top-level transform (TopoJSON only; mutually exclusive with limit_precision)

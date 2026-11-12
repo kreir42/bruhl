@@ -8,6 +8,7 @@ use bruhl::geo::{arc_densify, point_in_spherical_polygon_eps, unit_to_lat_lon};
 use geojson::{Feature, FeatureCollection, GeoJson, Geometry, GeometryValue, JsonObject, JsonValue, Position};
 use glam::DVec3;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     path::Path,
 };
@@ -147,9 +148,9 @@ fn polygons_for_label(graph: &Graph, faces: &[FaceId], densify: Option<f64>, cut
     let mut polygons: Vec<(Ring2, Vec<Ring2>)> = Vec::new();
     for &f in faces {
         let sphere_rings = face_border_rings(graph, f);
-        let densified_rings: Vec<Vec<DVec3>> = match densify {
-            Some(max_dev) => sphere_rings.iter().map(|r| densify_ring(r, max_dev)).collect(),
-            None => sphere_rings.clone(),
+        let densified_rings: Cow<[Vec<DVec3>]> = match densify {
+            Some(max_dev) => Cow::Owned(sphere_rings.iter().map(|r| densify_ring(r, max_dev)).collect()),
+            None => Cow::Borrowed(&sphere_rings),
         };
         if !cut {
             //no antimeridian/pole handling: emit the face's rings as one polygon, projected as-is. orientation is normalized so coordinates survive even for rings that wrap in planar space (RFC 7946 compliance is the caller's responsibility when cutting is off)
@@ -161,7 +162,7 @@ fn polygons_for_label(graph: &Graph, faces: &[FaceId], densify: Option<f64>, cut
         //cut every ring of the face at its antimeridian crossings
         let mut closed: Vec<Ring2> = Vec::new();
         let mut chains: Vec<Ring2> = Vec::new();
-        for ring in &densified_rings {
+        for ring in densified_rings.iter() {
             cut_ring(ring, &mut closed, &mut chains);
         }
         //a crossing-free face never separates the poles, so it contains both or neither. with both inside, the planar exterior is the full-world rectangle and the actual borders are its holes: the representation for an "ocean" face or the whole sphere according to RFC 7946
@@ -189,8 +190,8 @@ fn polygons_for_label(graph: &Graph, faces: &[FaceId], densify: Option<f64>, cut
     polygons
 }
 
-//extract a face's boundary rings on the sphere, interior on the left: its half-edges whose twin belongs to a different face, chained into closed rings. half-edges with the same face on both sides are spurs (dangling filaments) or bridges (an edge joining a hole to the outer ring, which fuses the two into one keyhole next-cycle) and fail that test and are hopped by the successor rotation around the end vertex, so a spur never reaches the output and a bridged hole still comes out as its own clean ring rather than a keyhole
-fn face_border_rings(graph: &Graph, f: FaceId) -> Vec<Vec<DVec3>> {
+//extract a face's boundary rings as ordered border half-edges, interior on the left: its half-edges whose twin belongs to a different face, chained into closed rings. half-edges with the same face on both sides are spurs (dangling filaments) or bridges (an edge joining a hole to the outer ring, which fuses the two into one keyhole next-cycle) and fail that test and are hopped by the successor rotation around the end vertex, so a spur never reaches the output and a bridged hole still comes out as its own clean ring rather than a keyhole
+pub(crate) fn face_border_he_rings(graph: &Graph, f: FaceId) -> Vec<Vec<HalfEdgeId>> {
     let is_border = |h: HalfEdgeId| {
         let he = &graph.half_edges[h];
         he.face == f && graph.half_edges[he.twin].face != f
@@ -206,7 +207,7 @@ fn face_border_rings(graph: &Graph, f: FaceId) -> Vec<Vec<DVec3>> {
             let mut h = start;
             loop {
                 visited.insert(h);
-                ring.push(graph.vertex_position(graph.half_edges[h].origin));
+                ring.push(h);
                 //every rotation candidate stays on this face, and twin(h) is never a candidate, so this terminates at a border half-edge within the end vertex's degree
                 let mut c = graph.half_edges[h].next;
                 let mut steps = 0;
@@ -224,6 +225,14 @@ fn face_border_rings(graph: &Graph, f: FaceId) -> Vec<Vec<DVec3>> {
         }
     }
     rings
+}
+
+//a face's boundary rings on the sphere (see face_border_he_rings), each half-edge contributing its origin
+fn face_border_rings(graph: &Graph, f: FaceId) -> Vec<Vec<DVec3>> {
+    face_border_he_rings(graph, f)
+        .into_iter()
+        .map(|ring| ring.into_iter().map(|h| graph.vertex_position(graph.half_edges[h].origin)).collect())
+        .collect()
 }
 
 //return true iff both poles lie inside every ring of the face. each ring is a region boundary with the face's interior on the left, so the face is the intersection of the rings' left regions

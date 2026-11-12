@@ -183,23 +183,24 @@ impl Graph {
         change
     }
 
-    //return a vertex's unit-vector position
+    //return a vertex's unit-vector position. a derived vertex's is read from the vertex index, which stored it on insertion: its anchors stay put while it is derived, so the stored crossing is the one its anchors give now, and reading it saves recomputing every anchor's position recursively. a vertex not yet indexed, during its own insertion or before rebuild_vertex_index, is computed from its anchors
     pub fn vertex_position(&self, v: VertexId) -> DVec3 {
         match self.vertices[v].kind {
             VertexKind::Regular(p) => p,
-            VertexKind::Derived { parents } => {
-                let [a0, a1] = parents[0];
-                let [b0, b1] = parents[1];
-                let crossing = arc_arc_intersect(
-                    self.vertex_position(a0),
-                    self.vertex_position(a1),
-                    self.vertex_position(b0),
-                    self.vertex_position(b1),
-                );
-                debug_assert!(crossing.is_some(), "derived vertex anchors no longer cross"); //try_move_vertex is the only edit that moves a vertex in place and it promotes the vertex's dependents first, so anchors keep the positions they crossed at
-                crossing.unwrap_or(DVec3::ZERO) //arbitrary placeholder
-            }
+            VertexKind::Derived { parents } => self.vertex_index.position(v).unwrap_or_else(|| self.anchor_crossing(parents)),
         }
+    }
+
+    //the crossing of a derived vertex's two anchor arcs
+    fn anchor_crossing(&self, [[a0, a1], [b0, b1]]: [[VertexId; 2]; 2]) -> DVec3 {
+        let crossing = arc_arc_intersect(
+            self.vertex_position(a0),
+            self.vertex_position(a1),
+            self.vertex_position(b0),
+            self.vertex_position(b1),
+        );
+        debug_assert!(crossing.is_some(), "derived vertex anchors no longer cross"); //try_move_vertex is the only edit that moves a vertex in place and it promotes the vertex's dependents first, so anchors keep the positions they crossed at
+        crossing.unwrap_or(DVec3::ZERO) //arbitrary placeholder
     }
 
     //freeze a derived vertex into a regular one at its current position. no-op for a regular or missing vertex. returns whether anything changed
@@ -250,7 +251,7 @@ impl Graph {
         if !self.vertices.contains_key(v) {
             return Err(TopoError::VertexNotFound);
         }
-        if self.half_edges.values().any(|he| he.origin == v) {
+        if self.vertices[v].outgoing_he.is_some() {
             return Err(TopoError::VertexHasEdges);
         }
         self.promote_dependents(v); //any derived vertex pinned by v must be frozen before v disappears
@@ -324,7 +325,7 @@ impl Graph {
         if antipodal(self.vertex_position(a), self.vertex_position(b), ANTIPODAL_EPS) {
             return Err(TopoError::AntipodalEdge);
         }
-        if self.half_edges.values().any(|he| he.origin == a && self.half_edges[he.twin].origin == b) {
+        if self.edge_between(a, b).is_some() {
             return Err(TopoError::MultiEdge);
         }
         //list every point the arc a->b must stop at, ordered from a, then validate minimum feature size before mutating
@@ -400,10 +401,9 @@ impl Graph {
 
     //return the edge directly connecting a and b, if one exists
     fn edge_between(&self, a: VertexId, b: VertexId) -> Option<EdgeId> {
-        self.half_edges
-            .values()
-            .find(|he| he.origin == a && self.half_edges[he.twin].origin == b)
-            .map(|he| he.edge)
+        self.outgoing(a)
+            .find(|&h| self.half_edges[self.half_edges[h].twin].origin == b)
+            .map(|h| self.half_edges[h].edge)
     }
 
     //return existing vertices lying within the snap radius of the interior of the short arc pa->pb, paired with their positions, in no particular order (arc_stops sorts them with the crossings). such a near-collinear vertex is folded in as a pass-through (the arc is snapped through it). exclude_v names the arc's own endpoints
@@ -514,10 +514,13 @@ impl Graph {
     fn wedge_face(&self, at: VertexId, toward: VertexId) -> Option<FaceId> {
         let at_pos = self.vertex_position(at);
         let mut outs: Vec<(f64, HalfEdgeId)> = self
-            .half_edges
-            .iter()
-            .filter(|(_, he)| he.origin == at)
-            .map(|(id, he)| (azimuth_at_vertex(at_pos, self.vertex_position(self.half_edges[he.twin].origin)), id))
+            .outgoing(at)
+            .map(|h| {
+                (
+                    azimuth_at_vertex(at_pos, self.vertex_position(self.half_edges[self.half_edges[h].twin].origin)),
+                    h,
+                )
+            })
             .collect();
         if outs.is_empty() {
             return None;
@@ -610,7 +613,7 @@ impl Graph {
         Ok(())
     }
 
-    //repoint a vertex's outgoing_he at any surviving outgoing half-edge, or None if it became isolated
+    //repoint a vertex's outgoing_he at any surviving outgoing half-edge, or None if it became isolated. it runs mid-edit, before "next" is relinked at v, so it scans every half-edge rather than walk the fan
     fn refresh_outgoing(&mut self, v: VertexId) {
         let surviving = self.half_edges.iter().find(|(_, he)| he.origin == v).map(|(id, _)| id);
         if let Some(vertex) = self.vertices.get_mut(v) {
@@ -679,14 +682,27 @@ impl Graph {
         }
     }
 
+    //the half-edges leaving v, walking its fan from outgoing_he: twin(h).next is the half-edge after h around h's origin. it needs "next" linked at v, which holds between edits but not inside one before recompute_next_local relinks it
+    pub(crate) fn outgoing(&self, v: VertexId) -> impl Iterator<Item = HalfEdgeId> + '_ {
+        let start = self.vertices[v].outgoing_he;
+        let mut current = start;
+        std::iter::from_fn(move || {
+            let h = current?;
+            debug_assert_eq!(self.half_edges[h].origin, v, "fan walk left its vertex (\"next\" not linked at it?)");
+            let after = self.half_edges[self.half_edges[h].twin].next;
+            current = (Some(after) != start).then_some(after);
+            Some(h)
+        })
+    }
+
     //return number of edges incident to a vertex
     pub fn vertex_degree(&self, v: VertexId) -> usize {
-        self.half_edges.values().filter(|he| he.origin == v).count()
+        self.outgoing(v).count()
     }
 
     //return edges incident to a vertex, in arbitrary but deterministic order
     pub fn incident_edges(&self, v: VertexId) -> Vec<EdgeId> {
-        let mut edges: Vec<EdgeId> = self.half_edges.values().filter(|he| he.origin == v).map(|he| he.edge).collect();
+        let mut edges: Vec<EdgeId> = self.outgoing(v).map(|h| self.half_edges[h].edge).collect();
         edges.sort_unstable();
         edges
     }
@@ -828,10 +844,8 @@ impl Graph {
         let pos_of = |x: VertexId| if x == moved { moved_pos } else { self.vertex_position(x) };
         let at_pos = pos_of(at);
         let mut outs: Vec<(f64, HalfEdgeId)> = self
-            .half_edges
-            .iter()
-            .filter(|(_, he)| he.origin == at)
-            .map(|(id, he)| (azimuth_at_vertex(at_pos, pos_of(self.half_edges[he.twin].origin)), id))
+            .outgoing(at)
+            .map(|h| (azimuth_at_vertex(at_pos, pos_of(self.half_edges[self.half_edges[h].twin].origin)), h))
             .collect();
         outs.sort_by(|l, r| l.0.total_cmp(&r.0));
         outs.into_iter().map(|(_, id)| id).collect()

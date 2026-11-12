@@ -2,7 +2,7 @@
 //arcs are built from the DCEL so a border between two faces is stored once and referenced (forward, or reversed via the one's-complement) by both sides. consecutive border edges separating the same face-pair are merged into one arc, cutting only at junctions (border-degree != 2). a border ring with no junction becomes a single closed arc
 //TODO antimeridian/pole cutting
 
-use super::export::{CommonExportOptions, faces_by_label, project_deg, round_coord, shoelace};
+use super::export::{CommonExportOptions, face_border_he_rings, faces_by_label, project_deg, round_coord, shoelace};
 use crate::topo::graph::{FaceId, Graph, HalfEdgeId, VertexId};
 use anyhow::Context;
 use bruhl::geo::arc_densify;
@@ -369,42 +369,6 @@ fn ring_positions(ring: &[i32], arcs: &[Vec<[f64; 2]>]) -> Vec<[f64; 2]> {
         pts.pop();
     }
     pts
-}
-
-//extract a face's boundary rings as ordered border half-edges (interior on the left), mirroring export::face_border_rings: a half-edge is a border iff its twin belongs to a different face. spurs and bridges (same face on both sides) are hopped by rotating around the end vertex, so they never enter a ring
-fn face_border_he_rings(graph: &Graph, f: FaceId) -> Vec<Vec<HalfEdgeId>> {
-    let is_border = |h: HalfEdgeId| {
-        let he = &graph.half_edges[h];
-        he.face == f && graph.half_edges[he.twin].face != f
-    };
-    let mut visited: HashSet<HalfEdgeId> = HashSet::new();
-    let mut rings = Vec::new();
-    for &seed in &graph.faces[f].boundaries {
-        for start in graph.cycle(seed) {
-            if !is_border(start) || visited.contains(&start) {
-                continue;
-            }
-            let mut ring = Vec::new();
-            let mut h = start;
-            loop {
-                visited.insert(h);
-                ring.push(h);
-                let mut c = graph.half_edges[h].next;
-                let mut steps = 0;
-                while !is_border(c) {
-                    c = graph.half_edges[graph.half_edges[c].twin].next;
-                    steps += 1;
-                    debug_assert!(steps <= graph.half_edges.len(), "border successor rotation did not terminate");
-                }
-                h = c;
-                if h == start {
-                    break;
-                }
-            }
-            rings.push(ring);
-        }
-    }
-    rings
 }
 
 //vertices where the border subgraph is not 2-regular: arc endpoints. a degree-2 border vertex always separates the same face-pair on both incident edges, so it is interior to an arc and never a junction
