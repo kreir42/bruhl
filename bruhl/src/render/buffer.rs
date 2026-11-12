@@ -1,5 +1,5 @@
 use bytemuck::Pod;
-use std::ops::Range;
+use std::ops::{Range, Sub};
 
 const MIN_BYTES: u64 = 256; //a floor so a buffer is never zero-sized and tiny maps don't churn the allocator
 pub(crate) const DYNAMIC_BUFFER_GROWTH_FACTOR: f64 = 1.5; //headroom for per-frame data whose size jitters
@@ -55,10 +55,10 @@ impl GrowableBuffer {
     }
 }
 
-//the instance ranges to draw over the visible ones given in ascending order, joining two across at most gap invisible instances: each instance spanned costs a vertex shader run that collapses it, each separate range a draw call
-pub(crate) fn join_runs(visible: impl IntoIterator<Item = Range<u32>>, gap: u32) -> Vec<Range<u32>> {
-    let mut runs: Vec<Range<u32>> = Vec::new();
-    for next in visible.into_iter().filter(|r| !r.is_empty()) {
+//ascending, disjoint ranges joined across gaps of at most gap: each instance spanned costs a vertex shader run (to draw) or a re-sent instance (to write), each separate range a draw call or a write
+pub(crate) fn join_runs<T: Copy + Ord + Sub<Output = T>>(ranges: impl IntoIterator<Item = Range<T>>, gap: T) -> Vec<Range<T>> {
+    let mut runs: Vec<Range<T>> = Vec::new();
+    for next in ranges.into_iter().filter(|r| !r.is_empty()) {
         match runs.last_mut() {
             Some(run) if next.start - run.end <= gap => run.end = next.end,
             _ => runs.push(next),

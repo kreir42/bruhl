@@ -1,5 +1,5 @@
 use crate::render::{
-    buffer::GrowableBuffer,
+    buffer::{GrowableBuffer, join_runs},
     flat::{ProjectionParams, View},
     icons::IconAtlas,
     lines::{LineInstance, push_arc},
@@ -9,7 +9,7 @@ use crate::render::{
 use slotmap::SecondaryMap;
 use std::ops::Range;
 
-const RUN_GAP: usize = 8; //two runs of changed sprites closer than this upload as one write, re-sending the unchanged ones between
+const RUN_GAP: usize = 8; //two runs of changed sprites at most this many apart upload as one write, re-sending the unchanged ones between
 
 //what a sync asks the GPU buffer for
 #[derive(Debug, PartialEq)]
@@ -68,20 +68,8 @@ impl SpriteOrder {
             return Upload::Whole;
         }
         changed.sort_unstable();
-        Upload::Runs(runs(&changed))
+        Upload::Runs(join_runs(changed.iter().map(|&i| i..i + 1), RUN_GAP))
     }
-}
-
-//sorted indices merged into ranges, bridging gaps under RUN_GAP
-fn runs(sorted: &[usize]) -> Vec<Range<usize>> {
-    let mut out: Vec<Range<usize>> = Vec::new();
-    for &i in sorted {
-        match out.last_mut() {
-            Some(run) if i < run.end + RUN_GAP => run.end = i + 1,
-            _ => out.push(i..i + 1),
-        }
-    }
-    out
 }
 
 //a set's paths tessellated for one view, concatenated, with each path's instance range, plus each path's own tessellation, so a reshape re-densifies only the paths whose points changed
@@ -381,11 +369,5 @@ mod tests {
         assert_eq!(paths.shapes[b][0].s1, -1.0, "b kept its tessellation");
         let ra = paths.ranges[a].clone();
         assert!((paths.lines[ra.end as usize - 1].s1 - 0.5).abs() < 1e-3, "a was re-tessellated");
-    }
-
-    #[test]
-    fn runs_merge_across_small_gaps() {
-        assert_eq!(runs(&[0, 1, 2, 9, 30]), vec![0..10, 30..31]);
-        assert!(runs(&[]).is_empty());
     }
 }
