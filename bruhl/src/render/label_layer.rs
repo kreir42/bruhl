@@ -441,7 +441,7 @@ fn point_at(label: &Label, sizing: &Sizing, candidate: usize) -> (DVec3, Option<
     }
 }
 
-//how many places a label can show at, tried in turn by the placement: a fitted point label's own and then its alternates; a flat curved label's line, then its text fitted to each later one of the line's WINDOWS; a warped curved one's stretch, then its alternates (SurfaceFit); any other label its one
+//how many places a label can show at, tried in turn by the placement (a warped label's only while the one before shows but is covered): a fitted point label's own and then its alternates; a flat curved label's line, then its text fitted to each later one of the line's WINDOWS; a warped curved one's stretch, then its alternates (SurfaceFit); any other label its one
 fn candidates(s: &SlotView, slot: &Slot) -> usize {
     match (slot.kind, s.sizing) {
         (Kind::Point, Sizing::Fit { alternates, .. }) => 1 + alternates.len(),
@@ -1425,17 +1425,21 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                 let placed = if s.label.attached.is_some_and(|a| hidden_markers.contains(&a)) {
                     None
                 } else {
-                    (0..candidates(&s, &slot)).find_map(|k| {
-                        let footprint = footprint(screen, max_fit_px_per_rad, &s, layer, &slot, size, k)?;
-                        let margin = if slot.visible && slot.candidate as usize == k {
-                            0.0
-                        } else {
-                            REVEAL_MARGIN_PX
-                        };
-                        let fits = !hides || grid.as_ref().is_none_or(|g| g.fits(&footprint.boxes, margin, owner));
-                        blocked |= k == 0 && !fits;
-                        fits.then_some((k, footprint))
-                    })
+                    //warped text is painted on the map, so where one of its places does not show (off the view, behind the globe, outside its size bounds) it is hidden there rather than moved to the next: only a label covering it moves it
+                    (0..candidates(&s, &slot))
+                        .map(|k| (k, footprint(screen, max_fit_px_per_rad, &s, layer, &slot, size, k)))
+                        .take_while(|(_, footprint)| footprint.is_some() || !slot.warped)
+                        .find_map(|(k, footprint)| {
+                            let footprint = footprint?;
+                            let margin = if slot.visible && slot.candidate as usize == k {
+                                0.0
+                            } else {
+                                REVEAL_MARGIN_PX
+                            };
+                            let fits = !hides || grid.as_ref().is_none_or(|g| g.fits(&footprint.boxes, margin, owner));
+                            blocked |= k == 0 && !fits;
+                            fits.then_some((k, footprint))
+                        })
                 };
                 labels[l].0.slots[i].blocked = blocked;
                 let Some((k, footprint)) = placed else { continue };
@@ -3361,5 +3365,44 @@ mod tests {
             total.blinks,
             mean
         );
+    }
+
+    //a warped name is painted on the map: a label covering its own place moves it to a fallback place, but its own place leaving the view (behind the globe here) hides it, though a fallback place still shows
+    #[test]
+    fn a_warped_name_falls_back_only_when_covered() {
+        let (mut atlas, font) = atlas_with_font();
+        let map = strip();
+        let mut mode = MapMode::new();
+        let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0).curved().warped();
+        mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
+        let facing = centred(crate::View::Globe, 2.0);
+        let mirror = mirrored(&map, &mode, &[0], &facing);
+        let mut towns = Labels::new();
+        let town = towns.add(Label {
+            priority: 9,
+            z: AREA_NAME_Z,
+            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 20.0, [1.0; 4]))
+        });
+        let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
+        place_all(&[&mirror.store, &towns], &mut glyphs, &mut atlas, &facing);
+        let slot = glyphs[0].slots[0];
+        assert!(glyphs[1].visible(town) && slot.blocked);
+        assert!(glyphs[0].visible(slot.id) && slot.candidate > 0, "covered, so at a fallback place");
+        towns.remove(town);
+        let mut limb = Viewport {
+            view: crate::View::Globe,
+            ..Viewport::default()
+        };
+        limb.set_anchor(0.0, -90f64.to_radians(), 2.0);
+        limb.clamp(SIZE.x / SIZE.y);
+        let s = screen(&limb);
+        let view = mirror.store.slot(slot.id).unwrap();
+        let shows = |k: usize| footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs[0], &glyphs[0].slots[0], SIZE, k).is_some();
+        assert!(
+            !shows(0) && (1..candidates(&view, &slot)).any(shows),
+            "its own place behind the globe, a fallback place in sight"
+        );
+        place_all(&[&mirror.store, &towns], &mut glyphs, &mut atlas, &limb);
+        assert!(!glyphs[0].visible(slot.id), "hidden with its own place");
     }
 }
