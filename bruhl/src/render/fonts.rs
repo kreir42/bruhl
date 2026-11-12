@@ -36,7 +36,7 @@ struct Font {
     kerns: HashMap<(GlyphId, GlyphId), f32>, //every adjacent pair laid out so far, em; a lookup walks the GPOS subtables, far dearer than the cache
 }
 
-//one cached glyph: its distance field's place in the atlas and its quad in em around the pen position on the baseline, y up. a glyph without an outline (a space) has no quad
+//one cached glyph: its distance field's place in the atlas and its quad in em around the pen position on the baseline, y up. a glyph without an outline (a space), or whose field fits no atlas, has no quad
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GlyphQuad {
     pub rect: AtlasRect,
@@ -183,41 +183,32 @@ impl GlyphAtlas {
         }
         let f = &self.fonts[font];
         let advance = f.font.h_advance_unscaled(id) / f.units_per_em;
-        let Some((min, w, h, field)) = distance_field(f, id) else {
-            self.glyphs.insert(
-                (font, id),
-                CachedGlyph {
-                    advance,
-                    quad: None,
-                    field: Vec::new(),
-                },
-            );
-            return (advance, None);
-        };
-        let rect = match self.packer.place(w, h) {
-            Some(rect) => {
-                self.pending.push((font, id));
-                rect
+        let (quad, field) = match distance_field(f, id) {
+            Some((min, w, h, field)) => {
+                let rect = match self.packer.place(w, h) {
+                    Some(rect) => {
+                        self.pending.push((font, id));
+                        Some(rect)
+                    }
+                    None => self.repack_with(w, h),
+                };
+                //a glyph that fits no atlas is cached without a quad like a space, since the atlas only fills up and so would refuse its field every time again
+                match rect {
+                    Some(rect) => (
+                        Some(GlyphQuad {
+                            rect,
+                            min,
+                            size: Vec2::new(w as f32, h as f32) / SDF_EM,
+                        }),
+                        field,
+                    ),
+                    None => (None, Vec::new()),
+                }
             }
-            None => match self.repack_with(w, h) {
-                Some(rect) => rect,
-                None => return (advance, None),
-            },
+            None => (None, Vec::new()),
         };
-        let quad = GlyphQuad {
-            rect,
-            min,
-            size: Vec2::new(w as f32, h as f32) / SDF_EM,
-        };
-        self.glyphs.insert(
-            (font, id),
-            CachedGlyph {
-                advance,
-                quad: Some(quad),
-                field,
-            },
-        );
-        (advance, Some(quad))
+        self.glyphs.insert((font, id), CachedGlyph { advance, quad, field });
+        (advance, quad)
     }
 
     //repack every placed glyph and a new w × h one into the smallest atlas that holds them all, returning the new one's rect; None, changing nothing, when they fit no atlas up to the device's largest
@@ -539,6 +530,19 @@ pub(crate) mod tests {
         crate::render::atlas::tests::assert_disjoint_and_inside(&rects, atlas.side());
         assert_eq!(atlas.lay_out(font, text), atlas.lay_out(font, text), "a repack is final");
         assert_eq!(atlas.lay_out(font, "z").glyphs[0].rect, atlas.lay_out(font, text).glyphs[25].rect);
+    }
+
+    //a glyph that fits no atlas lays out without a quad but keeps its advance, and is cached, so laying it out again makes no field and moves nothing
+    #[test]
+    fn a_glyph_that_fits_no_atlas_is_cached_without_a_quad() {
+        let mut atlas = GlyphAtlas::new(8);
+        let font = atlas.add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec()).unwrap();
+        let layout = atlas.lay_out(font, "W");
+        assert!(layout.glyphs.is_empty() && layout.size.x > 0.0);
+        let id = atlas.fonts[font].font.glyph_id('W');
+        assert!(atlas.glyphs.get(&(font, id)).is_some_and(|g| g.quad.is_none()));
+        assert_eq!((atlas.side(), atlas.layout(), atlas.pending.len()), (8, 0, 0));
+        assert_eq!(atlas.lay_out(font, "W"), layout);
     }
 
     //each drawn glyph knows its char's place in the text, which letter spacing counts gaps by; a space draws nothing but is counted
