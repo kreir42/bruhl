@@ -211,6 +211,7 @@ impl Screen {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return None;
         }
+        let viewport = &viewport.clamped((rect.width() / rect.height()) as f64);
         let proj = match viewport.view {
             View::Globe => {
                 let camera = &viewport.globe;
@@ -636,8 +637,12 @@ pub fn cursor_to_surface(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport) 
     surface_hit(cursor_in_rect.as_dvec2(), rect, viewport)
 }
 
-//cursor_to_surface on an f64 cursor, so a point that is already f64 keeps its precision
-fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport) -> Option<SphereHit> {
+//cursor_to_surface on an f64 cursor, so a point that is already f64 keeps its precision. like drawing, it sees the viewport kept in range at the rect's aspect
+pub(crate) fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport) -> Option<SphereHit> {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let viewport = &viewport.clamped((rect.width() / rect.height()) as f64);
     match viewport.view {
         View::Globe => cursor_to_sphere(cursor_in_rect, rect, &viewport.globe),
         View::Flat(proj) => cursor_to_map(cursor_in_rect, rect, &viewport.flat, proj),
@@ -791,12 +796,12 @@ mod tests {
         let expected = lat_lon_to_unit(0.5, 0.4);
         assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
         //above the Mercator map edge there is no surface
-        let off = Camera2D {
-            center_y: Projection::Mercator.y_limit(ProjectionParams::default()) + 0.05,
+        let edge = Camera2D {
+            center_y: Projection::Mercator.y_limit(ProjectionParams::default()),
             height: 0.01,
             ..camera
         };
-        assert!(cursor_to_surface(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(off, Projection::Mercator)).is_none());
+        assert!(cursor_to_surface(Vec2::new(50.0, 10.0), rect_100(), &Viewport::flat(edge, Projection::Mercator)).is_none());
     }
 
     #[test]
@@ -957,17 +962,17 @@ mod tests {
     //the azimuthal view's middle is its centre, a pixel's distance from the middle is its point's great-circle distance from the centre, and past the rim nothing is hit
     #[test]
     fn the_azimuthal_cursor_measures_distance_from_its_centre() {
-        let view = azimuthal(48.0, 2.0, 30.0, 2.0, 5.0);
+        let view = azimuthal(48.0, 2.0, 30.0, 2.0, 4.0);
         let centre = view.flat.params.azimuthal_centre();
         let at = |x: f32, y: f32| cursor_to_surface(Vec2::new(x, y), rect_100(), &view).map(|hit| hit.point);
         assert!(spherical_distance(at(50.0, 50.0).unwrap(), centre) < 1e-12);
-        let units_per_px = 5.0 / 100.0;
+        let units_per_px = 4.0 / 100.0;
         for (x, y) in [(70.0, 50.0), (50.0, 15.0), (30.0, 80.0)] {
             let px = (x as f64 - 50.0).hypot(y as f64 - 50.0);
             let d = spherical_distance(at(x, y).unwrap(), centre);
             assert!((d - px * units_per_px).abs() < 1e-9, "({x}, {y}): {d}");
         }
-        assert!(at(50.0, 5.0).is_none(), "45 px up is 2.25 rad out, past the 2 rad rim");
+        assert!(at(2.0, 2.0).is_none(), "the corner is past the rim");
     }
 
     //the CPU projection the pick measures with is the inverse of the cursor inversion, in every view, across the flat seam too

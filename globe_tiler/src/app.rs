@@ -11,8 +11,8 @@ use crate::{
     ui::MenuAction,
 };
 use bruhl::{
-    AreaId, BackgroundFrame, BorderClass, Bruhl, DecodedImage, Hit, HitTarget, MAX_DISTANCE, MIN_DISTANCE, MapMode, MapView, Markers, OverlayArc,
-    OverlayPoint, Overlays, PITCH_LIMIT, PickOptions, Projection, View, geo::unit_to_lat_lon, mercator_max_lat,
+    AreaId, BackgroundFrame, BorderClass, Bruhl, DecodedImage, Hit, HitTarget, MapMode, MapView, Markers, OverlayArc, OverlayPoint, Overlays,
+    PickOptions, Projection, View, geo::unit_to_lat_lon, mercator_max_lat,
 };
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -635,13 +635,6 @@ impl eframe::App for GlobeTilerApp {
             let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
             let rect = response.rect;
             painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(8, 10, 16)); //dark background
-            let aspect = if rect.height() > 0.0 {
-                (rect.width() / rect.height()) as f64
-            } else {
-                1.0
-            };
-            //re-clamp every frame: a viewport resize must not widen the 2D window past one map period; TODO remove this limitation. no-op outside the flat view
-            self.viewport.clamp(aspect);
             let cursor = response.hover_pos();
             //the active view's cursor mapping
             let view_ref = &self.viewport;
@@ -680,47 +673,19 @@ impl eframe::App for GlobeTilerApp {
                 self.editor.escape();
                 self.drag = DragKind::Cancelled;
             }
-            //left-drag rotates the 3D camera or pans the 2D map. scale so the surface point under the cursor roughly tracks it
-            if self.drag == DragKind::Orbit && response.dragged_by(egui::PointerButton::Primary) {
-                let delta = response.drag_delta();
-                match self.viewport.view {
-                    View::Globe => {
-                        let globe = &mut self.viewport.globe;
-                        let surface_dist = (globe.distance - 1.0).max(0.0);
-                        let rad_per_pixel = 2.0 * surface_dist * (globe.fov_y_rad * 0.5).tan() / rect.height() as f64;
-                        globe.yaw += delta.x as f64 * rad_per_pixel;
-                        globe.pitch += delta.y as f64 * rad_per_pixel;
-                        globe.pitch = globe.pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
-                    }
-                    View::Flat(Projection::AzimuthalEquidistant) => {
-                        //the map rolls under the cursor like a trackball, keeping the grabbed point under it
-                        if let Some(to) = response.interact_pointer_pos() {
-                            let to = glam::Vec2::new(to.x, to.y);
-                            self.viewport.roll_azimuthal(to - glam::Vec2::new(delta.x, delta.y), to, brect);
-                        }
-                    }
-                    View::Flat(_) => {
-                        //pan: the map follows the cursor, so the view center moves opposite the horizontal drag and with the vertical one (screen y points down). pan is uniform in map-y
-                        let flat = &mut self.viewport.flat;
-                        let units_per_pixel = flat.height / rect.height() as f64;
-                        flat.center_lon -= delta.x as f64 * units_per_pixel;
-                        flat.center_y += delta.y as f64 * units_per_pixel;
-                        self.viewport.clamp(aspect);
-                    }
-                }
+            //left-drag moves the map under the cursor: orbits the globe, pans a cylindrical map, rolls the azimuthal one
+            if self.drag == DragKind::Orbit
+                && response.dragged_by(egui::PointerButton::Primary)
+                && let Some(to) = response.interact_pointer_pos()
+            {
+                let (to, delta) = (glam::Vec2::new(to.x, to.y), response.drag_delta());
+                self.viewport.drag(to - glam::Vec2::new(delta.x, delta.y), to, brect);
             }
-            //scroll zooms, including mid-drag so the user can zoom while moving a vertex
+            //scroll zooms about the view's middle, including mid-drag so the user can zoom while moving a vertex
             if response.hovered() || self.drag != DragKind::None {
                 let scroll_y = ui.input(|i| i.smooth_scroll_delta.y) as f64;
                 if scroll_y != 0.0 {
-                    let factor = (-scroll_y * ZOOM_SENSITIVITY).exp();
-                    match self.viewport.view {
-                        View::Globe => self.viewport.globe.distance = (self.viewport.globe.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE),
-                        View::Flat(_) => {
-                            self.viewport.flat.height *= factor;
-                            self.viewport.clamp(aspect);
-                        }
-                    }
+                    self.viewport.zoom((-scroll_y * ZOOM_SENSITIVITY).exp(), None, brect);
                 }
             }
             //resolve what the cursor is snapped to this frame, per tool and gesture phase

@@ -500,7 +500,7 @@ impl MapView {
         };
         let params = self.viewport.flat.params;
         let view = self.viewport.view;
-        let cam = CameraFrame::build(&self.viewport, aspect, viewport_px, self.pixels_per_point);
+        let cam = CameraFrame::build(&self.viewport.clamped(aspect), aspect, viewport_px, self.pixels_per_point);
         let map = &core.map;
         let key = (map.id(), view, params);
         let tessellate = self.tessellated != Some(key);

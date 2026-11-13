@@ -1862,7 +1862,6 @@ impl eframe::App for ShowcaseApp {
             let gutter = 2.0;
             let col_w = (rect.width() - gutter * (PANEL_COUNT as f32 - 1.0)) / PANEL_COUNT as f32;
             let height = rect.height();
-            let aspect = if height > 0.0 { (col_w / height) as f64 } else { 1.0 };
             let (lat, lon, span) = self.current.anchor(self.start.elapsed().as_secs_f64());
             let sub_rects: Vec<egui::Rect> = (0..PANEL_COUNT)
                 .map(|i| {
@@ -1876,7 +1875,6 @@ impl eframe::App for ShowcaseApp {
                     ..Viewport::default()
                 };
                 vp.set_anchor(lat, lon, span);
-                vp.clamp(aspect);
                 vp
             });
             //the panel under the cursor, with the cursor and the panel's rect in bruhl's terms; a pick goes through that panel's view, so it matches what the panel draws
