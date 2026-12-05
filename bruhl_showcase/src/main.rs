@@ -1816,13 +1816,14 @@ impl ShowcaseApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0)); //roughly center the trio
-                if ui.button("◀").clicked()
+                let (left, right) = ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight))); //the arrow keys step like the buttons
+                if (ui.button("◀").clicked() || left)
                     && let Some(previous) = self.current.previous()
                 {
                     self.current = previous;
                 }
                 ui.label(format!("{}/{}: {}", self.current.index() + 1, Demo::ALL.len(), self.current.name()));
-                if ui.button("▶").clicked()
+                if (ui.button("▶").clicked() || right)
                     && let Some(next) = self.current.next()
                 {
                     self.current = next;

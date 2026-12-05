@@ -725,7 +725,9 @@ impl<'a> Room<'a> {
         if self.shape.segments.iter().any(|&(a, b)| inside(a) || inside(b)) {
             return false;
         }
-        !self.shape.inside(self.fit.room_point((self.view.outline.min + self.view.outline.max) * 0.5))
+        !self
+            .shape
+            .inside(self.fit.room_point((self.view.outline.min + self.view.outline.max) * 0.5))
     }
 
     //the point farthest inside the room (in its squeezed plane) and that distance, by polylabel's search over the view (or, for a bounded shape, over its outline's bounds within the view): square cells, refined best potential first (the room's signed clearance is 1-Lipschitz by its measure, so no point of a cell is farther inside than its center's clearance plus the reach of its corner, Fit::corner) until none can beat the best by POLE_PRECISION_PX, none can reach enough (the best found is then returned, short of it), or MAX_CELLS are spent
