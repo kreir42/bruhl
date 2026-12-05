@@ -22,7 +22,7 @@ use slotmap::SecondaryMap;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
-    f64::consts::{FRAC_PI_2, PI, TAU},
+    f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU},
     ops::Range,
     sync::Arc,
     time::Instant,
@@ -41,6 +41,21 @@ const REVEAL_SIZE: f32 = 1.1; //and only once a fitted or curved label is this m
 const ANCHOR_SLACK: f64 = 1.1; //an area's anchor clearance is searched for to within a small share of its reach, so the true one is taken to be at most this much more
 const KEEP_BELOW: f64 = 1.25; //a placed straight name keeps its place, hidden, until its room is this many times smaller than its text needs at its least size, so one dipping under that size comes back where it was
 const CAP_SLACK: f64 = 1e-6; //radians past a name's cap a point is still looked up in its areas, far above the map's own probe offset
+const SLIDE_BASE: usize = 128; //a fitted name's slides are its places from this index on, past any fallback place's
+//how far a straight fitted name covered at its own place slides within its circle, nearest and largest first, each tried along every SLIDE_DIRS: its em as a share of its own place's (no less than its least size), and its move as a share of the way to the circle's edge
+const SLIDE_STEPS: [(f64, f64); 3] = [(1.0, 0.5), (1.0, 1.0), (0.8, 1.0)];
+const SLIDE_DIRS: [DVec2; 9] = [
+    DVec2::ZERO, //shrunk in place; unmoved at its own size it is its own place, so skipped
+    DVec2::new(0.0, -1.0),
+    DVec2::new(0.0, 1.0),
+    DVec2::new(-1.0, 0.0),
+    DVec2::new(1.0, 0.0),
+    DVec2::new(-FRAC_1_SQRT_2, -FRAC_1_SQRT_2),
+    DVec2::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2),
+    DVec2::new(-FRAC_1_SQRT_2, FRAC_1_SQRT_2),
+    DVec2::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2),
+];
+const SLIDES: usize = SLIDE_STEPS.len() * SLIDE_DIRS.len();
 const SEARCH_EVERY: u64 = 4; //a placed name looks for a better place afresh once every this many moves of the view, the names taking turns, and otherwise only keeps its own place fitted to the view
 
 //how a label's glyphs are placed: around its anchor on screen, or along its label line or its path, laid on screen by the placement every frame
@@ -61,7 +76,7 @@ struct Slot {
     box_em: Vec2, //the text box, em
     gaps: u32,    //between the text's chars, which a curved label's letter spacing widens
     visible: bool,
-    candidate: u8, //which of its places (see candidates) the view last showed it at
+    candidate: u8, //which of its places (see candidates, or SLIDE_BASE on for a slide) the view last showed it at
     blocked: bool, //whether its own place would have shown there but for a label placed before it
     kind: Kind,
     warped: bool,
@@ -443,7 +458,7 @@ fn point_at(label: &Label, sizing: &Sizing, candidate: usize) -> (DVec3, Option<
     }
 }
 
-//how many places a label can show at, tried in turn by the placement (a warped label's only while the one before shows but is covered): a fitted point label's own and then its alternates; a flat curved label's line, then its text fitted to each later one of the line's WINDOWS; a warped curved one's stretch, then its alternates (SurfaceFit); any other label its one
+//how many places a label can show at, tried in turn by the placement (a warped label's only while the one before shows but is covered): a fitted point label's own and then its alternates (a flat one tries its slides, from SLIDE_BASE on, between the two; see place); a flat curved label's line, then its text fitted to each later one of the line's WINDOWS; a warped curved one's stretch, then its alternates (SurfaceFit); any other label its one
 fn candidates(s: &SlotView, slot: &Slot) -> usize {
     match (slot.kind, s.sizing) {
         (Kind::Point, Sizing::Fit { alternates, .. }) => 1 + alternates.len(),
@@ -648,6 +663,69 @@ fn label_rect(
         Some(_) => within(c, text, size),
     };
     shown.then_some([c.x - half.x, c.y - half.y, c.x + half.x, c.y + half.y])
+}
+
+//a straight fitted label's own place as its slides see it: where its anchor draws (with the label's offset), its em size there and its circle's radius on screen, logical pixels, and its least size
+struct Slide {
+    center: DVec2,
+    em: f64,
+    radius: f64,
+    min_px: f32,
+}
+
+impl Slide {
+    //None for a label not fitted, off the map, or hidden past its size bounds (hide_above)
+    fn new(screen: &Screen, label: &Label, sizing: &Sizing, box_em: Vec2) -> Option<Self> {
+        let (clearance, min_px, max_px, hide_above) = fitting(sizing)?;
+        let center = screen.project_on_map(label.anchor)? + DVec2::from(label.offset.map(|v| v as f64));
+        let (north, east) = screen.local_scales(label.anchor);
+        let radius = clearance * north.min(east);
+        let em = fit_em_rad(clearance, box_em) * north.min(east);
+        if hide_above && em > max_px as f64 {
+            return None;
+        }
+        Some(Self {
+            center,
+            em: em.min(max_px as f64),
+            radius,
+            min_px,
+        })
+    }
+
+    //where slide j draws, its center and em size: its text box shrunk by its step but no smaller than reveal times its least size, then moved along its direction its step's share of the way until a corner meets the circle. None where the label is too small to show even unshrunk, or the slide is its own place or has no room to move a pixel
+    fn at(&self, j: usize, box_em: Vec2, reveal: f32) -> Option<(DVec2, f64)> {
+        let ((scale, share), dir) = (SLIDE_STEPS[j / SLIDE_DIRS.len()], SLIDE_DIRS[j % SLIDE_DIRS.len()]);
+        let least = (self.min_px * reveal) as f64;
+        let em = (self.em * scale).max(least);
+        if self.em < least || em >= self.em && dir == DVec2::ZERO {
+            return None;
+        }
+        //the farthest t with the box's far corner, half + t * |dir|, on the circle
+        let half = box_em.as_dvec2() * em * 0.5;
+        let along = dir.abs().dot(half);
+        let room = along * along + self.radius * self.radius - half.length_squared();
+        let t = (room.max(0.0).sqrt() - along) * share;
+        (dir == DVec2::ZERO || t >= 1.0).then(|| (self.center + dir * t, em))
+    }
+
+    //slide j's box, as label_rect's, None where it is not on screen whole
+    fn footprint(&self, j: usize, style: &LabelStyle, box_em: Vec2, size: DVec2, reveal: f32) -> Option<Footprint> {
+        let (c, em) = self.at(j, box_em, reveal)?;
+        let text = box_em.as_dvec2() * em * 0.5;
+        let half = text + halo_px(style, em);
+        within(c, text, size).then(|| Footprint {
+            boxes: vec![[c.x - half.x, c.y - half.y, c.x + half.x, c.y + half.y]],
+            glyphs: Vec::new(),
+        })
+    }
+
+    //slide j's anchor on the sphere and the clearance there that fits the text to its em, or None where it draws off the map
+    fn anchor(&self, screen: &Screen, label: &Label, j: usize, box_em: Vec2, reveal: f32) -> Option<(DVec3, f64)> {
+        let (c, em) = self.at(j, box_em, reveal)?;
+        let anchor = screen.surface_to_sphere(screen.screen_to_surface(c - DVec2::from(label.offset.map(|v| v as f64))))?;
+        let (north, east) = screen.local_scales(anchor);
+        Some((anchor, em * 0.5 * box_em.length() as f64 / north.min(east).max(1e-12)))
+    }
 }
 
 //whether the box of these half extents around c reaches the screen
@@ -1338,7 +1416,7 @@ enum Item {
 //the order the hiding items are placed in: higher priority first; ties to markers, then to the later set, then to the earlier added. a label attached to a hiding marker comes straight after it, by its own set and order
 type PlaceKey = (Reverse<i32>, u8, Reverse<usize>, u64, u8, Reverse<usize>, u64);
 
-//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realizes, in the order they were handed in (see Collision): each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, and hidden while that marker, hiding, is. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
+//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realizes, in the order they were handed in (see Collision): each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates, a flat fitted point label trying its slides within its own circle, see Slide, after its own place; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, and hidden while that marker, hiding, is. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it, and that no slide clears, is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
 pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(&mut SpriteOrder, &Markers)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
     let mut contested: HashSet<i32> = HashSet::new();
@@ -1424,39 +1502,68 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                 let owner = Owner::Label(s.label.attached);
                 let collision = s.label.collision;
                 let mut blocked = false;
-                let placed = if s.label.attached.is_some_and(|a| hidden_markers.contains(&a)) {
-                    None
-                } else {
-                    //warped text is painted on the map, so where one of its places does not show (off the view, behind the globe, outside its size bounds) it is hidden there rather than moved to the next: only a label covering it moves it
-                    (0..candidates(&s, &slot))
-                        .map(|k| (k, footprint(screen, max_fit_px_per_rad, &s, layer, &slot, size, k)))
-                        .take_while(|(_, footprint)| footprint.is_some() || !slot.warped)
-                        .find_map(|(k, footprint)| {
-                            let footprint = footprint?;
-                            let margin = if slot.visible && slot.candidate as usize == k {
-                                0.0
-                            } else {
-                                REVEAL_MARGIN_PX
-                            };
-                            let fits = !hides || grid.as_ref().is_none_or(|g| g.fits(&footprint.boxes, margin, owner));
-                            blocked |= k == 0 && !fits;
-                            fits.then_some((k, footprint))
-                        })
-                };
+                //the place it shows at, its footprint there and, a point label's, its anchor and fitted clearance
+                let mut placed = None;
+                if !s.label.attached.is_some_and(|a| hidden_markers.contains(&a)) {
+                    let slides = if hides && slot.kind == Kind::Point && !slot.warped && fitting(s.sizing).is_some() {
+                        SLIDES
+                    } else {
+                        0
+                    };
+                    let mut own: Option<Option<Slide>> = None; //its own place as its slides see it, found at the first
+                    for k in (0..1).chain(SLIDE_BASE..SLIDE_BASE + slides).chain(1..candidates(&s, &slot)) {
+                        let here = slot.visible && slot.candidate as usize == k;
+                        let reveal = if here { 1.0 } else { REVEAL_SIZE };
+                        let slide = (k >= SLIDE_BASE)
+                            .then(|| own.get_or_insert_with(|| Slide::new(screen, s.label, s.sizing, slot.box_em)).as_ref())
+                            .flatten();
+                        let found = match slide {
+                            Some(b) => b.footprint(k - SLIDE_BASE, &s.label.style, slot.box_em, size, reveal),
+                            None if k >= SLIDE_BASE => None,
+                            None => footprint(screen, max_fit_px_per_rad, &s, layer, &slot, size, k),
+                        };
+                        //warped text is painted on the map, so where one of its places does not show (off the view, behind the globe, outside its size bounds) it is hidden there rather than moved to the next: only a label covering it moves it
+                        let Some(found) = found else {
+                            if slot.warped {
+                                break;
+                            }
+                            continue;
+                        };
+                        let margin = if here { 0.0 } else { REVEAL_MARGIN_PX };
+                        let fits = !hides || grid.as_ref().is_none_or(|g| g.fits(&found.boxes, margin, owner));
+                        blocked |= k == 0 && !fits;
+                        if !fits {
+                            continue;
+                        }
+                        let point = match slide {
+                            Some(b) => match b.anchor(screen, s.label, k - SLIDE_BASE, slot.box_em, reveal) {
+                                Some(point) => Some(point),
+                                None => continue,
+                            },
+                            None => match point_at(s.label, s.sizing, k) {
+                                (anchor, Some((clearance, ..))) if slot.kind == Kind::Point => Some((anchor, clearance)),
+                                _ => None,
+                            },
+                        };
+                        //a name slid clear of its cover needs no fallback places
+                        blocked &= slide.is_none();
+                        placed = Some((k, found, point));
+                        break;
+                    }
+                }
                 labels[l].0.slots[i].blocked = blocked;
-                let Some((k, footprint)) = placed else { continue };
+                let Some((k, footprint, point)) = placed else { continue };
                 if let Some(grid) = grid
                     && collision != Collision::Ignore
                 {
                     grid.insert(&footprint.boxes, owner);
                 }
-                let point = (slot.kind == Kind::Point).then(|| point_at(s.label, s.sizing, k));
                 shown[l][i] = Some(k as u8);
                 let layer = &mut labels[l].0;
                 if !footprint.glyphs.is_empty() {
                     layer.set_line_glyphs(i, &footprint.glyphs);
                 }
-                if let Some((anchor, Some((clearance, ..)))) = point {
+                if let Some((anchor, clearance)) = point {
                     layer.set_point_glyphs(i, anchor, clearance);
                 }
             }
@@ -2332,6 +2439,132 @@ mod tests {
         let (candidate, at) = anchor(&glyphs[0]);
         assert_eq!(candidate, 0);
         assert!(spherical_distance(at, own) < 1e-6, "back at its own place");
+    }
+
+    //a fitted name "Atlantis" at the equator with this clearance (radians) and size bounds, and one fallback place far off; its slot's index in its layer is its id's
+    fn atlantis(font: FontId, clearance: f64, max_px: f32) -> (Labels, LabelId) {
+        let mut names = Labels::new();
+        let name = names.add_sized(
+            Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, max_px, [1.0; 4])),
+            Sizing::Fit {
+                clearance,
+                min_px: 4.0,
+                max_px,
+                hide_above: false,
+                alternates: Arc::new([(deg(0.0, -20.0), clearance * 0.5)]),
+            },
+        );
+        (names, name)
+    }
+
+    //where a shown fitted label draws: its anchor's place on screen, its box and its em size, logical pixels
+    fn drawn_fit(s: &Screen, glyphs: &LabelGlyphs, label: &Label, id: LabelId) -> (DVec2, [f64; 4], f64) {
+        let slot = glyphs.slots[glyphs.index[id] as usize];
+        let inst = glyphs.instances[slot.start as usize];
+        let at = DVec3::from(inst.anchor.map(|v| v as f64)).normalize();
+        let [min_px, max_px] = inst.clamp_px;
+        let em = fitted_em(s, at, inst.size as f64, min_px, max_px, false).unwrap();
+        let clearance = em * 0.5 * slot.box_em.length() as f64 / {
+            let (north, east) = s.local_scales(at);
+            north.min(east)
+        };
+        let rect = label_rect(
+            s,
+            s.max_fit_px_per_rad(),
+            label,
+            (at, Some((clearance, 0.0, f32::MAX, false))),
+            slot.box_em,
+            SIZE,
+            1.0,
+        )
+        .unwrap();
+        (s.project(at).unwrap(), rect, em)
+    }
+
+    fn overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+        a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+    }
+
+    //a fitted name clamped below the room its circle has, covered at its own place, slides within the circle at its own size rather than falling back or hiding, and returns once clear
+    #[test]
+    fn a_covered_fitted_name_slides_within_its_circle() {
+        let (mut atlas, font) = atlas_with_font();
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let s = screen(&viewport);
+        let (names, name) = atlantis(font, 0.15, 12.0);
+        let mut towns = Labels::new();
+        let town = towns.add(Label {
+            priority: 9,
+            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 10.0, [1.0; 4]))
+        });
+        let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
+        place_all(&[&names, &towns], &mut glyphs, &mut atlas, &viewport);
+        assert!(glyphs[1].visible(town) && glyphs[0].visible(name));
+        assert!(glyphs[0].slots[0].candidate as usize >= SLIDE_BASE, "slid, not fallen back");
+        let (c, rect, em) = drawn_fit(&s, &glyphs[0], names.get(name).unwrap(), name);
+        let (own, scale) = (s.project(deg(0.0, 0.0)).unwrap(), s.local_scales(deg(0.0, 0.0)));
+        assert!((em - 12.0).abs() < 1e-3, "at its own size: {em}");
+        let radius = 0.15 * scale.0.min(scale.1);
+        assert!(c.distance(own) > 1.0, "moved");
+        let corners = [(rect[0], rect[1]), (rect[2], rect[1]), (rect[0], rect[3]), (rect[2], rect[3])];
+        assert!(
+            corners.iter().all(|&(x, y)| DVec2::new(x, y).distance(own) <= radius + 1e-6),
+            "its box within its circle"
+        );
+        let town_rect = label_rect(
+            &s,
+            s.max_fit_px_per_rad(),
+            towns.get(town).unwrap(),
+            (deg(0.0, 0.0), None),
+            glyphs[1].slots[0].box_em,
+            SIZE,
+            1.0,
+        )
+        .unwrap();
+        assert!(!overlap(rect, town_rect), "clear of its cover");
+        towns.remove(town);
+        place_all(&[&names, &towns], &mut glyphs, &mut atlas, &viewport);
+        assert_eq!(glyphs[0].slots[0].candidate, 0, "back at its own place");
+    }
+
+    //a fitted name that fills its circle, a label placed before it just over its edge, shrinks clear of that label rather than falling back or hiding
+    #[test]
+    fn a_fitted_name_filling_its_circle_shrinks_clear_of_its_cover() {
+        let (mut atlas, font) = atlas_with_font();
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let s = screen(&viewport);
+        let (names, name) = atlantis(font, 0.1, 100.0);
+        let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
+        place_all(&[&names], &mut glyphs[..1], &mut atlas, &viewport);
+        let (_, own_rect, own_em) = drawn_fit(&s, &glyphs[0], names.get(name).unwrap(), name);
+        assert!(own_em < 100.0, "fills its circle: {own_em}");
+        //a town whose left edge reaches a pixel into the name's right end
+        let mut towns = Labels::new();
+        let style = LabelStyle::new(font, 10.0, [1.0; 4]);
+        let half = atlas.lay_out(font, "T").size.x as f64 * 10.0 * 0.5;
+        let at = s
+            .surface_to_sphere(s.screen_to_surface(DVec2::new(own_rect[2] - 1.0 + half, 0.5 * (own_rect[1] + own_rect[3]))))
+            .unwrap();
+        let town = towns.add(Label {
+            priority: 9,
+            ..Label::new(at, "T", style)
+        });
+        place_all(&[&names, &towns], &mut glyphs, &mut atlas, &viewport);
+        assert!(glyphs[1].visible(town) && glyphs[0].visible(name));
+        assert!(glyphs[0].slots[0].candidate as usize >= SLIDE_BASE, "slid, not fallen back");
+        let (_, rect, em) = drawn_fit(&s, &glyphs[0], names.get(name).unwrap(), name);
+        assert!(em < own_em * 0.99 && em >= 4.0, "smaller: {em} of {own_em}");
+        let town_rect = label_rect(
+            &s,
+            s.max_fit_px_per_rad(),
+            towns.get(town).unwrap(),
+            (at, None),
+            glyphs[1].slots[0].box_em,
+            SIZE,
+            1.0,
+        )
+        .unwrap();
+        assert!(!overlap(rect, town_rect), "clear of its cover");
     }
 
     //a curved name whose middle a label placed before it covers shows along a window of its line clear of that label, smaller, and keeps its place there while it fits
