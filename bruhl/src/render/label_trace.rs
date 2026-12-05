@@ -1,6 +1,6 @@
 use crate::{
     pick::{Screen, SurfaceKind},
-    sphere::primitives::{exp_map, local_east, log_map, slerp, spherical_distance},
+    sphere::primitives::{exp_map, local_east, log_map, spherical_distance},
 };
 use glam::{DVec2, DVec3};
 use std::{
@@ -15,6 +15,7 @@ pub(crate) const LINE_POINTS: usize = 2 * (CURVE_SAMPLES - 1) + 1; //the line's 
 const DIRECTIONS: usize = 12; //candidate axes tried through the pole, evenly spread over a half turn
 const MAX_STATIONS: usize = 64; //cross-sections marched each way along an axis
 const MAX_GRID: usize = 64; //cells along each side of the grid an outline's segments are bucketed in
+const SMALL_OUTLINE: usize = 48; //segments an outline's clearance reads all of, as the grid's rings would read most of them anyway
 const NECK: f64 = 0.2; //the march stops where the shape narrows below this fraction of the pole's clearance, so a curve does not wander through a thin neck into another lobe
 const WIDE: f64 = 2.0; //and where a cross-section is wider than this many times the pole's clearance, which no section across the shape can be: it runs along the shape, which has turned away from the axis
 const MAX_SLOPE: f64 = 1.0; //and where the shape's middle runs steeper than this to the axis
@@ -123,7 +124,12 @@ pub(crate) fn place_name(
     if !search && let Some((kept, _)) = kept {
         return Some((kept, None));
     }
-    let fresh = fresh_place(&room, screen, curved, least_px);
+    //a straight name's fresh place wins only with KEEP times the kept point's nominal em, which for a point is its clearance's share of NOMINAL_BOX, so the pole search gives up on any room short of that
+    let beat = match &kept {
+        Some((Placement::Point { .. }, em)) if !curved => KEEP * em * 0.5 * NOMINAL_BOX.length(),
+        _ => 0.0,
+    };
+    let fresh = fresh_place(&room, screen, curved, least_px, beat);
     let placement = match (kept, fresh) {
         (Some((kept, em)), Some(fresh)) if em * KEEP >= nominal_em(screen, &fresh).unwrap_or(0.0) => kept,
         (Some((kept, _)), None) => kept,
@@ -145,10 +151,10 @@ pub(crate) fn place_name(
     Some((placement, alternates))
 }
 
-//where a name goes on screen in this view, found afresh: the shape (the boundary's left side, its arcs directed so) as it draws within the view (ViewRoom). its room is found where both the shape and the view hold: the pole of that room (the point farthest inside it, by polylabel's search), and, for a curved name, a circular arc through it along the room's long axis: for each of DIRECTIONS axes through the pole, the room's middle is marched out along cross-sections both ways (each following the stretch that overlaps the last, until the room ends, narrows to a neck or turns away from the axis), a parabola is fitted through the middles weighted by width, and the arc through three of its points is bent to it, held to MAX_BEND; the axis whose arc fits a nominal name largest wins, a steep one only by HORIZONTAL_BIAS, ties to the first axis. the arcs are profiled for clearance longest first, and only while one could still win. None where the room is less than least_px across
-fn fresh_place(room: &Room, screen: &Screen, curved: bool, least_px: f32) -> Option<Placement> {
+//where a name goes on screen in this view, found afresh: the shape (the boundary's left side, its arcs directed so) as it draws within the view (ViewRoom). its room is found where both the shape and the view hold: the pole of that room (the point farthest inside it, by polylabel's search), and, for a curved name, a circular arc through it along the room's long axis: for each of DIRECTIONS axes through the pole, the room's middle is marched out along cross-sections both ways (each following the stretch that overlaps the last, until the room ends, narrows to a neck or turns away from the axis), a parabola is fitted through the middles weighted by width, and the arc through three of its points is bent to it, held to MAX_BEND; the axis whose arc fits a nominal name largest wins, a steep one only by HORIZONTAL_BIAS, ties to the first axis. the arcs are profiled for clearance longest first, and only while one could still win. None where the room is less than least_px across. a straight name's search gives up on cells that can't beat clearance beat (the kept place's, which a fresh one must outdo anyway), so it may then return a place short of it
+fn fresh_place(room: &Room, screen: &Screen, curved: bool, least_px: f32, beat: f64) -> Option<Placement> {
     let least = (least_px as f64).max(1.0);
-    let (pole, clearance) = room.pole(0.5 * least);
+    let (pole, clearance) = room.pole((0.5 * least).max(beat));
     if 2.0 * clearance < least {
         return None;
     }
@@ -193,7 +199,7 @@ fn nominal_em(screen: &Screen, placement: &Placement) -> Option<f64> {
     }
 }
 
-//a shape's boundary traced in a plane: directed segments with the shape on their left, so the shape is where base plus the winding number is positive (base 1 for a shape holding the plane's far reaches), and their bounds (min, max). they are bucketed in a grid of square cells, each listing the segments whose bounds overlap it, about one segment per cell, so a point's winding and clearance read only the cells near it
+//a shape's boundary traced in a plane: directed segments with the shape on their left, so the shape is where base plus the winding number is positive (base 1 for a shape holding the plane's far reaches), and their bounds (min, max). they are bucketed in a grid of square cells, each listing the segments whose bounds overlap it, about one segment per cell, so a point's winding and clearance read only the cells near it; an outline of at most SMALL_OUTLINE segments takes one cell, as scanning them all is cheaper than walking the grid
 #[derive(Clone)]
 struct Outline {
     segments: Vec<(DVec2, DVec2)>,
@@ -203,7 +209,8 @@ struct Outline {
     cell: f64,
     cols: usize,
     rows: usize,
-    cells: Vec<Vec<u32>>, //row by row
+    starts: Vec<u32>, //where each cell's run of listed segments starts, row by row, and where the last one ends
+    listed: Vec<u32>,
 }
 
 impl Outline {
@@ -216,9 +223,11 @@ impl Outline {
         } else {
             (min, (max - min).max(DVec2::splat(1e-12)))
         };
-        let cell = (size.x * size.y / segments.len().max(1) as f64)
-            .sqrt()
-            .max(size.max_element() / MAX_GRID as f64);
+        let cell = if segments.len() <= SMALL_OUTLINE {
+            size.max_element() //one cell
+        } else {
+            (size.x * size.y / segments.len() as f64).sqrt().max(size.max_element() / MAX_GRID as f64)
+        };
         let cols = ((size.x / cell).ceil() as usize).clamp(1, MAX_GRID);
         let rows = ((size.y / cell).ceil() as usize).clamp(1, MAX_GRID);
         let mut outline = Self {
@@ -229,17 +238,37 @@ impl Outline {
             cell,
             cols,
             rows,
-            cells: vec![Vec::new(); cols * rows],
+            starts: vec![0; cols * rows + 1],
+            listed: Vec::new(),
         };
-        for (i, &(a, b)) in outline.segments.iter().enumerate() {
-            let ((c0, r0), (c1, r1)) = (outline.cell_of(a.min(b)), outline.cell_of(a.max(b)));
-            for r in r0..=r1 {
-                for c in c0..=c1 {
-                    outline.cells[r * cols + c].push(i as u32);
-                }
+        //each cell's segments counted, the counts summed into where each cell's run starts, then the segments listed in order
+        let spans: Vec<_> = outline
+            .segments
+            .iter()
+            .map(|&(a, b)| (outline.cell_of(a.min(b)), outline.cell_of(a.max(b))))
+            .collect();
+        let cells = |&((c0, r0), (c1, r1)): &((usize, usize), (usize, usize))| (r0..=r1).flat_map(move |r| (c0..=c1).map(move |c| r * cols + c));
+        for k in spans.iter().flat_map(cells) {
+            outline.starts[k + 1] += 1;
+        }
+        for k in 1..outline.starts.len() {
+            outline.starts[k] += outline.starts[k - 1];
+        }
+        let mut next = outline.starts.clone();
+        outline.listed = vec![0; outline.starts[cols * rows] as usize];
+        for (i, span) in spans.iter().enumerate() {
+            for k in cells(span) {
+                outline.listed[next[k] as usize] = i as u32;
+                next[k] += 1;
             }
         }
         outline
+    }
+
+    //the segments listed in the cell of this column and row
+    fn cell_segments(&self, c: usize, r: usize) -> &[u32] {
+        let k = r * self.cols + c;
+        &self.listed[self.starts[k] as usize..self.starts[k + 1] as usize]
     }
 
     //the cell holding p, clamped into the grid (the clamp to non-negatives first, so the conversion's truncation floors)
@@ -261,7 +290,7 @@ impl Outline {
         let (c0, _) = self.cell_of(p);
         let mut w = 0;
         for c in c0..self.cols {
-            for &i in &self.cells[r * self.cols + c] {
+            for &i in self.cell_segments(c, r) {
                 let (a, b) = self.segments[i as usize];
                 let (up, down) = (a.y <= p.y && b.y > p.y, a.y > p.y && b.y <= p.y);
                 if !(up || down) {
@@ -282,12 +311,20 @@ impl Outline {
         w
     }
 
+    //no segment reaches past the bounds, so the winding round a point beyond them is 0
     fn inside(&self, p: DVec2) -> bool {
-        self.base + self.winding(p) > 0
+        let within = p.cmpge(self.min).all() && p.cmple(self.max).all();
+        self.base + if within { self.winding(p) } else { 0 } > 0
     }
 
-    //the distance to the nearest segment, negative outside the shape: the grid is searched in rings of cells out from p's until no farther ring can hold a nearer segment, the next ring lying as far beyond the last as p lies from its own cell's edge; a point off the grid reads every segment
+    #[cfg(test)]
     fn signed_clearance(&self, p: DVec2) -> f64 {
+        self.clearance_above(p, f64::NEG_INFINITY)
+    }
+
+    //the distance to the nearest segment, negative outside the shape, where that exceeds floor; otherwise some value no more than floor. the grid is searched in rings of cells out from p's until no farther ring can hold a nearer segment, the next ring lying as far beyond the last as p lies from its own cell's edge, or, for a positive floor, until a segment lies within it, which leaves p's winding unread; a point off the grid reads every segment
+    fn clearance_above(&self, p: DVec2, floor: f64) -> f64 {
+        let settled = if floor > 0.0 { floor * floor } else { -1.0 };
         let distance_squared = |&(a, b): &(DVec2, DVec2)| {
             let ab = b - a;
             let t = if ab.length_squared() > 0.0 {
@@ -297,6 +334,17 @@ impl Outline {
             };
             (p - (a + ab * t)).length_squared()
         };
+        if self.segments.len() <= SMALL_OUTLINE {
+            let mut d2 = f64::INFINITY;
+            for s in &self.segments {
+                d2 = d2.min(distance_squared(s));
+                if d2 <= settled {
+                    return d2.sqrt();
+                }
+            }
+            let d = d2.sqrt();
+            return if self.inside(p) { d } else { -d };
+        }
         let (pc, pr) = self.cell_of(p);
         let within = (p - self.min) / self.cell - DVec2::new(pc as f64, pr as f64);
         let margin = if within.cmpge(DVec2::ZERO).all() && within.cmple(DVec2::ONE).all() {
@@ -312,8 +360,11 @@ impl Outline {
                 let mut c = pc - ring;
                 while c <= pc + ring {
                     if (0..self.cols as i64).contains(&c) {
-                        for &i in &self.cells[r as usize * self.cols + c as usize] {
+                        for &i in self.cell_segments(c as usize, r as usize) {
                             d2 = d2.min(distance_squared(&self.segments[i as usize]));
+                        }
+                        if d2 <= settled {
+                            return d2.sqrt();
                         }
                     }
                     c += step;
@@ -382,6 +433,7 @@ fn intersect(a: &[(f64, f64)], b: &[(f64, f64)], out: &mut Vec<(f64, f64)>) {
 pub(crate) struct ViewRoom {
     rect: (DVec2, DVec2),
     shape: ((DVec2, DVec2), Option<f64>), //the box and the disk's radius
+    sides: Vec<DVec2>,                    //the disk's sides' outward normals, in turn from the +x axis
     outline: Outline,
 }
 
@@ -410,9 +462,15 @@ impl ViewRoom {
                 (closed(&band), ((band[0], band[2]), None))
             }
         };
+        let piece = TAU / DISK_PIECES as f64;
+        let sides = match shape.1 {
+            Some(_) => (0..DISK_PIECES).map(|i| DVec2::from_angle((i as f64 + 0.5) * piece)).collect(),
+            None => Vec::new(),
+        };
         Some(Self {
             rect,
             shape,
+            sides,
             outline: Outline::new(clamp_to(rect, &view), 0),
         })
     }
@@ -423,6 +481,7 @@ impl ViewRoom {
         Self {
             rect: (min, max),
             shape: ((min, max), None),
+            sides: Vec::new(),
             outline: Outline::new(closed(&square), 0),
         }
     }
@@ -435,8 +494,8 @@ impl ViewRoom {
         let in_box = -(q.max(DVec2::ZERO).length() + q.max_element().min(0.0));
         let Some(radius) = disk else { return in_box };
         let piece = TAU / DISK_PIECES as f64;
-        let side = ((p.y.atan2(p.x).rem_euclid(TAU) / piece).floor() + 0.5) * piece;
-        in_box.min(radius * (0.5 * piece).cos() - p.dot(DVec2::from_angle(side)))
+        let side = (p.y.atan2(p.x).rem_euclid(TAU) / piece) as usize % DISK_PIECES;
+        in_box.min(radius * (0.5 * piece).cos() - p.dot(self.sides[side]))
     }
 }
 
@@ -464,7 +523,16 @@ impl<'a> Room<'a> {
     }
 
     fn signed_clearance(&self, p: DVec2) -> f64 {
-        self.shape.signed_clearance(p).min(self.view.signed_clearance(p))
+        self.clearance_above(p, f64::NEG_INFINITY)
+    }
+
+    //the signed clearance where it exceeds floor; otherwise some value no more than floor, found sooner: the view's side read first, and the shape's (Outline::clearance_above) only past it
+    fn clearance_above(&self, p: DVec2, floor: f64) -> f64 {
+        let view = self.view.signed_clearance(p);
+        if view <= floor {
+            return view;
+        }
+        self.shape.clearance_above(p, floor).min(view)
     }
 
     //a placement made for an earlier view, measured in this room, with the em size of the nominal name it fits (nominal_em): a point moved uphill first (climb), a line's clearance profiled again along it; None where it is off the drawn map or its room is less than least_px across
@@ -523,12 +591,13 @@ impl<'a> Room<'a> {
     fn climb(&self, mut p: DVec2) -> (DVec2, f64) {
         let mut d = self.signed_clearance(p);
         let mut step = (d.abs() * 0.25).max(2.0 * CLIMB_PX);
+        let compass: [DVec2; 8] = std::array::from_fn(|k| DVec2::from_angle(FRAC_PI_4 * k as f64));
         let mut tries = 0;
         while step >= CLIMB_PX && tries < CLIMB_TRIES {
             let mut best = (p, d + CLIMB_GAIN * step);
-            for k in 0..8 {
-                let q = p + DVec2::from_angle(FRAC_PI_4 * k as f64) * step;
-                let dq = self.signed_clearance(q);
+            for dir in compass {
+                let q = p + dir * step;
+                let dq = self.clearance_above(q, best.1);
                 if dq > best.1 {
                     best = (q, dq);
                 }
@@ -552,29 +621,46 @@ impl<'a> Room<'a> {
         !self.shape.inside((self.view.outline.min + self.view.outline.max) * 0.5)
     }
 
-    //the point farthest inside the room and that distance, by polylabel's search over the view: square cells, refined best potential first (the room's signed clearance is 1-Lipschitz, so no point of a cell is farther inside than its center's clearance plus half its diagonal) until none can beat the best by POLE_PRECISION_PX, none can reach enough (the best found is then returned, short of it), or MAX_CELLS are spent
+    //the point farthest inside the room and that distance, by polylabel's search over the view (or, for a bounded shape, over its outline's bounds within the view): square cells, refined best potential first (the room's signed clearance is 1-Lipschitz, so no point of a cell is farther inside than its center's clearance plus half its diagonal) until none can beat the best by POLE_PRECISION_PX, none can reach enough (the best found is then returned, short of it), or MAX_CELLS are spent
     fn pole(&self, enough: f64) -> (DVec2, f64) {
         self.pole_apart(enough, &[], (POLE_PRECISION_PX, MAX_CELLS))
     }
 
     //the pole of the room with these holes (center, radius) cut out of it, to within this precision and cell budget: the clearance searched is the least of the room's and the distance to each hole's rim, which is 1-Lipschitz too
     fn pole_apart(&self, enough: f64, holes: &[(DVec2, f64)], (precision, max_cells): (f64, usize)) -> (DVec2, f64) {
-        let (min, max) = (self.view.outline.min, self.view.outline.max);
+        let (mut min, mut max) = (self.view.outline.min, self.view.outline.max);
+        if self.shape.base <= 0 && !self.shape.segments.is_empty() {
+            min = min.max(self.shape.min);
+            max = max.min(self.shape.max).max(min);
+        }
         let side = (max - min).min_element().max(1e-9);
-        let cell = |c: DVec2, half: f64| Cell {
-            c,
-            half,
-            d: holes.iter().fold(self.signed_clearance(c), |d, &(h, r)| d.min((c - h).length() - r)),
+        //the clearance at c, exact above floor (clearance_above)
+        let clearance = |c: DVec2, floor: f64| {
+            let d = holes.iter().fold(f64::INFINITY, |d, &(h, r)| d.min((c - h).length() - r));
+            if d <= floor { d } else { self.clearance_above(c, floor).min(d) }
         };
-        let mut best = cell((min + max) * 0.5, 0.0);
+        //a cell is queued only if it could still be taken or refined: one that would stop the search when reached (no potential past best by more than precision, nor up to enough) and could not become the best is dropped as it is measured, which leaves the search as it was
+        let push = |queue: &mut BinaryHeap<Cell>, best: f64, c: DVec2, half: f64| {
+            let floor = ((best + precision).max(enough) - half * SQRT_2).min(best);
+            let d = clearance(c, floor);
+            if d > floor {
+                queue.push(Cell { c, half, d });
+            }
+        };
+        let center = (min + max) * 0.5;
+        let mut best = Cell {
+            c: center,
+            half: 0.0,
+            d: clearance(center, f64::NEG_INFINITY),
+        };
         let mut queue = BinaryHeap::new();
         let (cols, rows) = (((max.x - min.x) / side).ceil() as usize, ((max.y - min.y) / side).ceil() as usize);
         for i in 0..cols.max(1) {
             for j in 0..rows.max(1) {
-                queue.push(cell(min + DVec2::new(i as f64 + 0.5, j as f64 + 0.5) * side, side * 0.5));
+                push(&mut queue, best.d, min + DVec2::new(i as f64 + 0.5, j as f64 + 0.5) * side, side * 0.5);
             }
         }
-        let mut evaluated = queue.len() + 1;
+        let mut evaluated = cols.max(1) * rows.max(1) + 1;
         while let Some(c) = queue.pop() {
             if c.d > best.d {
                 best = Cell { half: 0.0, ..c };
@@ -584,7 +670,7 @@ impl<'a> Room<'a> {
             }
             let half = c.half / 2.0;
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                queue.push(cell(c.c + DVec2::new(dx, dy) * half, half));
+                push(&mut queue, best.d, c.c + DVec2::new(dx, dy) * half, half);
             }
             evaluated += 4;
         }
@@ -931,8 +1017,12 @@ impl PartialOrd for Cell {
 }
 
 impl Ord for Cell {
+    //ties by position, so the search doesn't hang on the order cells were pushed in
     fn cmp(&self, other: &Self) -> Ordering {
-        self.potential().total_cmp(&other.potential())
+        self.potential()
+            .total_cmp(&other.potential())
+            .then(self.c.x.total_cmp(&other.c.x))
+            .then(self.c.y.total_cmp(&other.c.y))
     }
 }
 
@@ -984,7 +1074,7 @@ fn subdivide(project: &impl Fn(DVec3, DVec2) -> DVec2, rect: (DVec2, DVec2), (u,
         depth: u32,
         out: &mut Vec<DVec2>,
     ) {
-        let m = slerp(u, v, 0.5);
+        let m = (u + v).normalize(); //the arc's middle, as it is under a half turn
         let qm = project(m, q0);
         let margin = (q1 - q0).length() + FLATNESS_PX;
         let beyond = |f: &dyn Fn(DVec2) -> bool| f(q0) && f(q1) && f(qm);
@@ -1090,7 +1180,7 @@ fn route_behind(around: &impl Fn(DVec3) -> DVec2, (t0, p0): (f64, DVec3), (t1, p
     step(around, at, (t0, a), (t1, around(p1)), 0, out);
 }
 
-//the shape's boundary on the flat map as one closed chain (see Room): each arc projected from its start's copy nearest the rect's middle, unwrapped along it and held within a pixel past the map's top and bottom, then laid in every copy from one period left of the rect to one right of it. an arc crossing the copies' seam ends in the next copy along from where the arc after it starts, so the chain runs on through the copies, and its loose ends past the rect's sides are joined over the top
+//the shape's boundary on the flat map as one closed chain (see Room): each arc projected from its start's copy nearest the rect's middle, unwrapped along it and held within a pixel past the map's top and bottom, then laid in every copy that reaches the rect (with one more on either side where the chain crosses the copies' seam). an arc crossing the copies' seam ends in the next copy along from where the arc after it starts, so the chain runs on through the copies, and its loose ends past the rect's sides are joined over the top
 fn flat_chain(screen: &Screen, boundary: &[(DVec3, DVec3)], period: f64, y_limit: f64, rect: (DVec2, DVec2)) -> Vec<(DVec2, DVec2)> {
     let hold = |q: DVec2| DVec2::new(q.x, q.y.clamp(-y_limit - 1.0, y_limit + 1.0));
     let project = |p: DVec3, prev: DVec2| hold(screen.surface_near(p, Some(prev)));
@@ -1098,20 +1188,26 @@ fn flat_chain(screen: &Screen, boundary: &[(DVec3, DVec3)], period: f64, y_limit
     let mut base = Vec::new();
     let mut seams: Vec<(DVec2, i64)> = Vec::new();
     let mut path = Vec::new();
+    let mut last = None; //the arc before's end and its copy nearest the middle, which an arc going on from it starts at
     for &(u, v) in boundary {
         if spherical_distance(u, v) <= 0.0 {
             continue;
         }
-        let q0 = project(u, middle);
+        let q0 = match last {
+            Some((end, q)) if end == u => q,
+            _ => project(u, middle),
+        };
         path.clear();
         path.push(q0);
         subdivide(&project, rect, (u, q0), v, &mut path);
         base.extend(path.windows(2).map(|w| (w[0], w[1])));
         let end = *path.last().unwrap();
-        let shift = ((end.x - project(v, middle).x) / period).round() as i64;
+        let q1 = project(v, middle);
+        let shift = ((end.x - q1.x) / period).round() as i64;
         if shift != 0 {
             seams.push((end, shift));
         }
+        last = Some((v, q1));
     }
     let Some((lo, hi)) = base
         .iter()
@@ -1120,9 +1216,11 @@ fn flat_chain(screen: &Screen, boundary: &[(DVec3, DVec3)], period: f64, y_limit
     else {
         return Vec::new();
     };
+    //a closed chain needs only the copies that reach the rect, as one clamped onto a side of it winds round no point in it; one running on through the copies its neighbors on either side too
+    let reach = if seams.is_empty() { 0 } else { 1 };
     let (k0, k1) = (
-        ((rect.0.x - hi) / period).ceil() as i64 - 1,
-        ((rect.1.x - lo) / period).floor() as i64 + 1,
+        ((rect.0.x - hi) / period).ceil() as i64 - reach,
+        ((rect.1.x - lo) / period).floor() as i64 + reach,
     );
     let mut chain = Vec::with_capacity(base.len() * (k1 - k0 + 1).max(0) as usize);
     for k in k0..=k1 {
@@ -1384,7 +1482,7 @@ mod tests {
         Projection, View, Viewport,
         map::{Area, AreaId, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
         pick::Rect,
-        sphere::primitives::lat_lon_to_unit,
+        sphere::primitives::{lat_lon_to_unit, slerp},
     };
 
     const SIZE: DVec2 = DVec2::new(400.0, 300.0);
@@ -1435,13 +1533,18 @@ mod tests {
 
     //an arch: a band bent over the north, its feet down at the equator, thicker at the top than at its feet, as a list of corners around it
     fn arch() -> Vec<(f64, f64)> {
+        arch_of(12)
+    }
+
+    //the arch with pieces corners along each of its sides, end to end
+    fn arch_of(pieces: usize) -> Vec<(f64, f64)> {
         let mut ring = Vec::new();
-        for k in 0..=12 {
-            let a = PI * k as f64 / 12.0;
+        for k in 0..=pieces {
+            let a = PI * k as f64 / pieces as f64;
             ring.push((30.0 * a.sin(), -36.0 * a.cos()));
         }
-        for k in (0..=12).rev() {
-            let a = PI * k as f64 / 12.0;
+        for k in (0..=pieces).rev() {
+            let a = PI * k as f64 / pieces as f64;
             ring.push((24.0 * a.sin(), -32.0 * a.cos()));
         }
         ring.reverse();
@@ -1553,13 +1656,20 @@ mod tests {
         }
     }
 
-    //an outline's grid gives every point the winding and clearance a scan over all its segments does
+    //an outline gives every point the winding and clearance a scan over all its segments does: one of many segments through its grid, a small one in its single cell
     #[test]
     fn the_outline_grid_answers_as_every_segment_would() {
-        let map = map_of(&[arch()]);
         let s = screen(View::Flat(Projection::Equirectangular), 15.0, 0.0, 1.2);
-        let outline = room(&s, &map, &[AreaId(0)]).shape;
-        assert!(outline.cols > 4 && outline.rows > 4);
+        let fine = room(&s, &map_of(&[arch_of(60)]), &[AreaId(0)]).shape;
+        assert!(fine.segments.len() > SMALL_OUTLINE && fine.cols > 4 && fine.rows > 4);
+        let small = room(&s, &map_of(&[arch()]), &[AreaId(0)]).shape;
+        assert!(small.segments.len() <= SMALL_OUTLINE && small.cols == 1 && small.rows == 1);
+        for outline in [fine, small] {
+            answers_as_every_segment_would(&s, &outline);
+        }
+    }
+
+    fn answers_as_every_segment_would(s: &Screen, outline: &Outline) {
         let winding = |p: DVec2| {
             let mut w = 0;
             for &(a, b) in &outline.segments {

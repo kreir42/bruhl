@@ -181,6 +181,8 @@ pub(crate) struct Screen {
     proj: ScreenProjection,
     rect: Rect,
     viewport: Viewport,
+    kind: SurfaceKind, //surface_kind and max_fit_px_per_rad, found once, as labels read them for every name
+    max_fit_px_per_rad: f64,
 }
 
 //the drawn map as it lies in surface_point's plane: a disk centered on the origin holding the cap of sphere whose points p have dot(p, center) >= horizon (the globe's visible sphere about the point facing the eye, or the azimuthal map about its center), or the cylindrical flat map's band, |y| up to y_limit, repeating every period along x
@@ -231,15 +233,24 @@ impl Screen {
                 px_per_unit: rect.height() as f64 / viewport.flat.height,
             },
         };
-        Some(Self {
+        let mut screen = Self {
             cursor: cursor.as_dvec2(),
             proj,
             rect,
             viewport: *viewport,
-        })
+            kind: SurfaceKind::Flat { period: 0.0, y_limit: 0.0 },
+            max_fit_px_per_rad: 0.0,
+        };
+        screen.kind = screen.find_surface_kind();
+        screen.max_fit_px_per_rad = screen.find_max_fit_px_per_rad();
+        Some(screen)
     }
 
     pub(crate) fn surface_kind(&self) -> SurfaceKind {
+        self.kind
+    }
+
+    fn find_surface_kind(&self) -> SurfaceKind {
         match self.proj {
             ScreenProjection::Globe { eye_dir, horizon, .. } => {
                 let limb = eye_dir * horizon + eye_dir.any_orthonormal_vector() * (1.0 - horizon * horizon).max(0.0).sqrt();
@@ -266,6 +277,36 @@ impl Screen {
                 y_limit: proj.y_limit(params) * px_per_unit,
             },
         }
+    }
+
+    //logical pixels across that no circle drawn within the view's rect over the box of these longitudes (lo to hi, radians, unwrapped; infinite for all of them) and latitudes can exceed, on a cylindrical map: the box's drawn copy cut to the rect, its smaller side, none of it giving a negative one. across longitudes only while the box and the rect each span less than half the period, so the rect meets at most one copy; infinite on the globe and the azimuthal map
+    pub(crate) fn box_room_px(&self, ((lon_lo, lon_hi), (lat_lo, lat_hi)): ((f64, f64), (f64, f64))) -> f64 {
+        let ScreenProjection::Flat {
+            proj, params, px_per_unit, ..
+        } = self.proj
+        else {
+            return f64::INFINITY;
+        };
+        if proj == Projection::AzimuthalEquidistant {
+            return f64::INFINITY;
+        }
+        let (a, b) = (
+            self.screen_to_surface(self.rect.min.as_dvec2()),
+            self.screen_to_surface((self.rect.min + self.rect.size).as_dvec2()),
+        );
+        let (min, max) = (a.min(b), a.max(b));
+        let (lo, hi, period) = (lon_lo * px_per_unit, lon_hi * px_per_unit, TAU * px_per_unit);
+        let wide = if hi - lo >= 0.5 * period || max.x - min.x >= 0.5 * period {
+            f64::INFINITY
+        } else {
+            let shift = period * ((0.5 * (min.x + max.x - lo - hi)) / period).round();
+            (hi + shift).min(max.x) - (lo + shift).max(min.x)
+        };
+        if wide <= 0.0 {
+            return wide; //off to one side, its latitudes unprojected
+        }
+        let tall = (proj.lat_to_y(lat_hi, params) * px_per_unit).min(max.y) - (proj.lat_to_y(lat_lo, params) * px_per_unit).max(min.y);
+        tall.min(wide)
     }
 
     //whether some of the cap of this center and angular radius may draw within the view's rect, false only where it surely lies wholly off it: on the globe, the ball holding the cap is wholly outside one of the view frustum's sides; on the azimuthal map, the cap lies wholly past the disk's rim, or the box holding its image (Projection::azimuthal_cap_box) misses the rect; on a cylindrical map, the cap's latitude band lies wholly above or below the rect, or its longitude span (all of them round a pole) misses every period's copy of the rect's
@@ -453,6 +494,10 @@ impl Screen {
 
     //logical pixels per radian of surface that the smaller of local_scales' two, which a fitted label sizes by, exceeds at no point of the drawn map, with a percent to spare for their finite differences: the globe's scales peak at the point facing the eye, the equirectangular map's north-south scale is the same everywhere, and the Mercator map's scales peak at its top and bottom edges. the azimuthal map scales by 1 along its radius and by azimuthal_stretch across it, growing to its rim; of two perpendicular directions' scales, whose squares sum to the two's, the smaller is at most their root mean square
     pub(crate) fn max_fit_px_per_rad(&self) -> f64 {
+        self.max_fit_px_per_rad
+    }
+
+    fn find_max_fit_px_per_rad(&self) -> f64 {
         let bound = match self.proj {
             ScreenProjection::Globe { eye_dir, .. } => self.local_px_per_rad(eye_dir),
             ScreenProjection::Flat {
@@ -471,7 +516,7 @@ impl Screen {
     //logical pixels per radian of surface that neither of local_scales' two exceeds anywhere in the cap of this center and angular radius, with a percent to spare: the globe's peak at the point facing the eye; the cylindrical maps' east-west scale grows with the secant of the latitude, so it peaks at the cap's point farthest from the equator (on the Mercator map, which scales north-south alike, no farther than its cut-off), over the equirectangular map's north-south scale; the azimuthal map's stretch peaks at the cap's point farthest from its center, no farther than its rim
     pub(crate) fn max_px_per_rad_in_cap(&self, center: DVec3, radius: f64) -> f64 {
         let bound = match self.proj {
-            ScreenProjection::Globe { eye_dir, .. } => self.local_px_per_rad(eye_dir),
+            ScreenProjection::Globe { .. } => return self.max_fit_px_per_rad, //the same peak, with the same percent
             ScreenProjection::Flat {
                 proj: Projection::AzimuthalEquidistant,
                 params,

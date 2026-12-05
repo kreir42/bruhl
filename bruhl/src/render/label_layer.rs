@@ -21,7 +21,8 @@ use glam::{DVec2, DVec3, Vec2};
 use slotmap::SecondaryMap;
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    f64::consts::{FRAC_PI_2, PI, TAU},
     ops::Range,
     sync::Arc,
     time::Instant,
@@ -39,6 +40,7 @@ const REVEAL_MARGIN_PX: f64 = 3.0; //a label hidden last frame shows again only 
 const REVEAL_SIZE: f32 = 1.1; //and only once a fitted or curved label is this many times its least size
 const ANCHOR_SLACK: f64 = 1.1; //an area's anchor clearance is searched for to within a small share of its reach, so the true one is taken to be at most this much more
 const KEEP_BELOW: f64 = 1.25; //a placed straight name keeps its place, hidden, until its room is this many times smaller than its text needs at its least size, so one dipping under that size comes back where it was
+const CAP_SLACK: f64 = 1e-6; //radians past a name's cap a point is still looked up in its areas, far above the map's own probe offset
 const SEARCH_EVERY: u64 = 4; //a placed name looks for a better place afresh once every this many moves of the view, the names taking turns, and otherwise only keeps its own place fitted to the view
 
 //how a label's glyphs are placed: around its anchor on screen, or along its label line or its path, laid on screen by the placement every frame
@@ -1493,23 +1495,37 @@ impl Named {
     }
 }
 
-//one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary and a cap (center, angular radius) holding them, its label in the store while it shows somewhere, the view generation it was last placed at, whether its fallback places were found, and its text box's diagonal (em) once measured
+//one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary, a cap (center, angular radius) and longitudes and latitudes (lon_lat_of) holding them, its label in the store while it shows somewhere, the view generation it was last placed at, whether its fallback places were found, and its text box's diagonal (em) once measured
 struct Name {
     label: AreaLabel,
     members: Vec<AreaId>,
     boundary: Vec<(DVec3, DVec3)>,
     cap: (DVec3, f64),
+    lon_lat: ((f64, f64), (f64, f64)),
     id: Option<LabelId>,
     placed: Option<u64>,
     fallbacks: bool, //whether its fallback places were found since it was last placed anew
     box_diagonal: Option<f64>,
 }
 
+impl Name {
+    //whether p lies in the name's areas, read off the map only within its cap (CAP_SLACK past it): one under a hemisphere holds its areas' arcs as well as their corners
+    fn contains<'a>(&'a self, map: &'a Map) -> impl Fn(DVec3) -> bool + 'a {
+        let (center, radius) = self.cap;
+        let least_dot = if radius + CAP_SLACK < FRAC_PI_2 {
+            (radius + CAP_SLACK).cos()
+        } else {
+            -1.0
+        };
+        move |p| p.dot(center) >= least_dot && map.region_contains(&self.members, p)
+    }
+}
+
 //one view's realization of a mode's area and group labels: a private Labels set the view keeps in step with the mode, each name placed where its area (or its group's areas, under the view's groups) lies on screen, which the view draws through a layer of its own. the view's generation counts its camera's moves; a name placed under an older one is placed again, a few each frame (see place_names), keeping its last place on the map until then
 #[derive(Default)]
 pub(crate) struct ModeLabels {
     pub(crate) store: Labels,
-    names: HashMap<Named, Name>,
+    names: BTreeMap<Named, Name>, //in key order, which place_names sorts by last
     generation: u64,
 }
 
@@ -1596,6 +1612,7 @@ impl ModeLabels {
             Some(name) => {
                 name.boundary = map.region_boundary(&members);
                 name.cap = cap_of(map, &members);
+                name.lon_lat = lon_lat_of(map, &members);
                 name.members = members;
                 name.label = label.clone();
                 name.placed = None;
@@ -1609,6 +1626,7 @@ impl ModeLabels {
                         label: label.clone(),
                         boundary: map.region_boundary(&members),
                         cap: cap_of(map, &members),
+                        lon_lat: lon_lat_of(map, &members),
                         members,
                         id: None,
                         placed: None,
@@ -1644,23 +1662,24 @@ impl ModeLabels {
         let generation = self.generation;
         let view = ViewRoom::new(screen, size);
         let wants_fallbacks = |n: &Name| !n.label.style.warped && !n.fallbacks && n.id.is_some_and(&blocked);
-        let mut due: Vec<(bool, Reverse<i32>, u64, Named)> = self
+        let store = &mut self.store;
+        let mut due: Vec<_> = self
             .names
-            .iter()
+            .iter_mut()
             .filter(|(_, n)| (n.placed != Some(generation) && !(n.label.style.warped && n.placed.is_some())) || wants_fallbacks(n))
-            .map(|(&k, n)| (n.placed.is_some(), Reverse(n.label.style.priority), n.placed.unwrap_or(0), k))
+            .map(|(&k, n)| ((n.placed.is_some(), Reverse(n.label.style.priority), n.placed.unwrap_or(0), k), n))
             .collect();
-        due.sort_unstable();
-        for (i, (.., key)) in due.into_iter().enumerate() {
+        due.sort_by_key(|&((placed, priority, generation, _), _)| (placed, priority, generation)); //stable, so by key within each
+        for (i, ((.., key), name)) in due.into_iter().enumerate() {
             if i > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
             }
-            let Some(name) = self.names.get_mut(&key) else { continue };
-            let had: Arc<[(DVec3, f64)]> = match name.id.and_then(|id| self.store.slot(id)).map(|s| s.sizing) {
-                Some(Sizing::Fit { alternates, .. }) if name.fallbacks => alternates.clone(),
-                _ => Arc::new([]),
+            let is_blocked = name.id.is_some_and(&blocked);
+            let had: Option<Arc<[(DVec3, f64)]>> = match name.id.and_then(|id| store.slot(id)).map(|s| s.sizing) {
+                Some(Sizing::Fit { alternates, .. }) if name.fallbacks && is_blocked => Some(alternates.clone()),
+                _ => None,
             };
-            let fallbacks = name.id.is_some_and(&blocked).then_some(&*had);
+            let fallbacks = is_blocked.then(|| had.as_deref().unwrap_or(&[]));
             let search = (generation + key.turn()).is_multiple_of(SEARCH_EVERY) || wants_fallbacks(name);
             let members = &name.members;
             let style = &name.label.style;
@@ -1669,8 +1688,7 @@ impl ModeLabels {
                     &[a] => Some(map.area_anchor(a)),
                     _ => map.region_anchor(members),
                 };
-                let placement =
-                    anchor.map(|a| place_on_sphere((a.pos, a.clearance), &name.boundary, |p| map.region_contains(members, p), style.curved));
+                let placement = anchor.map(|a| place_on_sphere((a.pos, a.clearance), &name.boundary, name.contains(map), style.curved));
                 //a curved name's text is fitted to its line here, once, as the line is; one whose line has no room for it leaves the store
                 let placement = placement.and_then(|(placement, alternates)| match &placement {
                     Placement::Line(line) => {
@@ -1683,17 +1701,17 @@ impl ModeLabels {
                 name.placed = Some(generation);
                 match placement {
                     Some((placement, surface, alternates)) => {
-                        name.id = Some(upsert(&mut self.store, name.id, &name.label, placement, surface, Some(alternates)))
+                        name.id = Some(upsert(store, name.id, &name.label, placement, surface, Some(alternates)))
                     }
                     None => {
                         if let Some(id) = name.id.take() {
-                            self.store.remove(id);
+                            store.remove(id);
                         }
                     }
                 }
                 continue;
             }
-            let previous = name.id.and_then(|id| self.store.slot(id)).and_then(|s| match s.sizing {
+            let previous = name.id.and_then(|id| store.slot(id)).and_then(|s| match s.sizing {
                 Sizing::Fit { clearance, .. } if !style.curved => Some(Placement::Point {
                     anchor: s.label.anchor,
                     clearance: *clearance,
@@ -1718,13 +1736,13 @@ impl ModeLabels {
             };
             let placement = view
                 .as_ref()
-                .filter(|_| may_show(screen, name.cap, least_px) && room_may_fit())
+                .filter(|_| screen.box_room_px(name.lon_lat) >= least_px as f64 && may_show(screen, name.cap, least_px) && room_may_fit())
                 .and_then(|view| {
                     place_name(
                         screen,
                         view,
                         &name.boundary,
-                        |p| map.region_contains(members, p),
+                        name.contains(map),
                         style.curved,
                         least_px,
                         previous.map(|p| (p, search)),
@@ -1737,11 +1755,11 @@ impl ModeLabels {
                     //a name placed anew drops the fallback places it had, found for its old text or areas
                     let alternates = alternates.or_else(|| (!name.fallbacks).then(Vec::new));
                     name.fallbacks |= fallbacks.is_some() && alternates.is_some();
-                    name.id = Some(upsert(&mut self.store, name.id, &name.label, placement, None, alternates))
+                    name.id = Some(upsert(store, name.id, &name.label, placement, None, alternates))
                 }
                 None => {
                     if let Some(id) = name.id.take() {
-                        self.store.remove(id);
+                        store.remove(id);
                     }
                 }
             }
@@ -1764,7 +1782,29 @@ fn cap_of(map: &Map, members: &[AreaId]) -> (DVec3, f64) {
         .collect();
     let center = caps.iter().map(|c| c.0).sum::<DVec3>().try_normalize().unwrap_or(caps[0].0);
     let radius = caps.iter().map(|&(c, r)| spherical_distance(center, c) + r).fold(0.0, f64::max);
-    (center, radius.min(std::f64::consts::PI))
+    if members.iter().any(|&a| map.area_bounds(a).outer) {
+        return (center, PI); //an area reaching its own cap's antipode is held by no smaller cap
+    }
+    (center, radius.min(PI))
+}
+
+//the longitudes (lo to hi, radians, unwrapped) and latitudes holding these areas, as their AreaBounds do: each member's longitudes unwrapped to lie nearest the first's, and all of them where a member's may not hold its interior (it reaches its own cap's antipode, spans over a half turn or reaches a pole)
+fn lon_lat_of(map: &Map, members: &[AreaId]) -> ((f64, f64), (f64, f64)) {
+    let (mut lon, mut lat) = ((f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NEG_INFINITY));
+    let mut around = false;
+    let mut first = None;
+    for &a in members {
+        let b = map.area_bounds(a);
+        lat = (lat.0.min(b.lat_min), lat.1.max(b.lat_max));
+        around |= b.outer || b.lon_max - b.lon_min > PI || b.lat_min <= -FRAC_PI_2 || b.lat_max >= FRAC_PI_2;
+        let middle = 0.5 * (b.lon_min + b.lon_max);
+        let shift = TAU * ((*first.get_or_insert(middle) - middle) / TAU).round();
+        lon = (lon.0.min(b.lon_min + shift), lon.1.max(b.lon_max + shift));
+    }
+    if around || lon.1 - lon.0 >= TAU {
+        lon = (f64::NEG_INFINITY, f64::INFINITY);
+    }
+    (lon, lat)
 }
 
 //a warped curved name's text, of this box (em) with gaps gaps between characters, fitted to its line on the surface, and as fallbacks to each later one of the line's WINDOWS, those that differ from the fits before them; None where the line has no room for it
