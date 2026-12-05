@@ -1,6 +1,7 @@
 use crate::{
     map::{AreaId, Map},
     render::{
+        Projection, View,
         buffer::{GrowableBuffer, join_runs},
         globe::LIMB_VERTEX_COUNT,
         renderer::CameraFrame,
@@ -322,6 +323,7 @@ pub(crate) struct FacesLayer {
     filled: Vec<bool>,            //per AreaId, whether its color has any alpha
     patterned: Vec<bool>,         //per AreaId, whether it has a pattern whose color has any alpha
     runs: Vec<Range<u32>>, //the instance ranges drawn: visible_runs over filled or patterned, rebuilt only when an area turns visible or transparent
+    vertex_count: u32, //vertices per proxy in the last prepare's view: the globe's cap fan, the flat maps' quad and its copy a period on, the azimuthal map's quad
 }
 
 impl FacesLayer {
@@ -349,6 +351,7 @@ impl FacesLayer {
             filled: Vec::new(),
             patterned: Vec::new(),
             runs: Vec::new(),
+            vertex_count: LIMB_VERTEX_COUNT,
         }
     }
 
@@ -395,7 +398,13 @@ impl FacesLayer {
     }
 
     //write the per-frame camera uniform. reference_offset is the exterior-reference nudge off a boundary edge (epsilon/4), matching a Map::area_at pick given the same offset; pattern_period_px is the mode's, in logical pixels
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, reference_offset: f32, pattern_period_px: f32) {
+    pub(crate) fn prepare(&mut self, queue: &wgpu::Queue, cam: &CameraFrame, reference_offset: f32, pattern_period_px: f32) {
+        //the vertex shader degenerates every vertex past these, so drawing them would only cost vertex work
+        self.vertex_count = match cam.view {
+            View::Globe => LIMB_VERTEX_COUNT,
+            View::Flat(Projection::AzimuthalEquidistant) => 6,
+            View::Flat(_) => 12,
+        };
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             inv_view_proj: cam.inv_view_proj.to_cols_array_2d(),
@@ -422,7 +431,7 @@ impl FacesLayer {
         for run in &self.runs {
             let run = run.start.min(program.instance_count)..run.end.min(program.instance_count);
             if !run.is_empty() {
-                render_pass.draw(0..LIMB_VERTEX_COUNT, run);
+                render_pass.draw(0..self.vertex_count, run);
             }
         }
     }

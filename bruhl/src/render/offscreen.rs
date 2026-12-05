@@ -406,6 +406,78 @@ fn no_seam_shows_between_neighboring_fills() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+//a partition of the whole sphere into step_deg lat/lon cells between ±(90 - step_deg), with a cap round each pole, every edge shared by two areas
+fn lat_lon_grid(step_deg: u32) -> Map {
+    let (rows, cols) = (180 / step_deg - 2, 360 / step_deg);
+    let vertex = |r: u32, c: u32| r * cols + c % cols;
+    let vertices = (0..=rows)
+        .flat_map(|r| (0..cols).map(move |c| (r, c)))
+        .map(|(r, c)| map_vertex(((r + 1) * step_deg) as f64 - 90.0, (c * step_deg) as f64 - 180.0, vertex(r, c) as u64))
+        .collect();
+    let eastward = |r: u32, c: u32| EdgeId(r * 2 * cols + c % cols); //along row r's line, leaving column c
+    let northward = |r: u32, c: u32| EdgeId(r * 2 * cols + cols + c % cols); //up column c's line, leaving row r
+    let mut edges = Vec::new();
+    for r in 0..=rows {
+        edges.extend((0..cols).map(|c| map_edge(vertex(r, c), vertex(r, c + 1), eastward(r, c).0 as u64)));
+        if r < rows {
+            edges.extend((0..cols).map(|c| map_edge(vertex(r, c), vertex(r + 1, c), northward(r, c).0 as u64)));
+        }
+    }
+    let areas = (0..rows)
+        .flat_map(|r| (0..cols).map(move |c| (r, c)))
+        .map(|(r, c)| {
+            vec![vec![
+                (eastward(r, c), false),
+                (northward(r, c + 1), false),
+                (eastward(r + 1, c), true),
+                (northward(r, c), true),
+            ]]
+        })
+        .chain([
+            vec![(0..cols).rev().map(|c| (eastward(0, c), true)).collect()],
+            vec![(0..cols).map(|c| (eastward(rows, c), false)).collect()],
+        ])
+        .zip(0..)
+        .map(|(cycles, tag)| Area { cycles, tag })
+        .collect();
+    MapBuilder { vertices, edges, areas }.build()
+}
+
+//on the globe every pixel of the sphere falls in one of a grid's cells, out to the limb: the cells' proxies, the culling of those past the horizon and the bounding-cap test before the membership test leave no gap
+#[test]
+fn a_filled_partition_covers_the_whole_globe() {
+    let mut failures = Vec::new();
+    for step_deg in [10, 5] {
+        let map = lat_lon_grid(step_deg);
+        let areas = map.areas().len();
+        let Some(mut rig) = Rig::new("a_filled_partition_covers_the_whole_globe", map) else {
+            return;
+        };
+        style_all_edges(&mut rig.mode, None);
+        for (k, (lat, lon, span)) in [(0.0, 0.0, 2.5), (1.0, 0.3, 2.5), (-0.4, 2.0, 1.2), (1.4, -1.0, 0.6)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut viewport = Viewport::default();
+            viewport.set_anchor(lat, lon, span);
+            rig.mode.set_area_colors(&vec![[0.0; 4]; areas]);
+            let sphere = rig.draw_at(&format!("partition_{step_deg}_bare_{k}"), viewport, Overlays::default());
+            rig.mode.set_area_colors(&vec![FILL; areas]);
+            let filled = rig.draw_at(&format!("partition_{step_deg}_filled_{k}"), viewport, Overlays::default());
+            let gaps = (0..SIZE)
+                .flat_map(|y| (0..SIZE).map(move |x| (x, y)))
+                .filter(|&(x, y)| sphere.at(x, y) != CLEAR && !filled.is(x, y, FILL))
+                .count();
+            if gaps > 0 {
+                failures.push(format!(
+                    "{step_deg} degree cells anchored at ({lat}, {lon}, span {span}): {gaps} pixels of the sphere unfilled"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 //a new Map has a new id, so everything baked from the old one is replaced with no further prompting
 #[test]
 fn set_map_rebakes_fills_and_edges() {
