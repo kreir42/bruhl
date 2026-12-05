@@ -309,7 +309,7 @@ impl Editor {
         self.selected_face = None; //the edit may have split or removed the selected face
     }
 
-    //replace a degree-2 vertex and its two edges with a single edge between its neighbours, returning whether it did; on false the vertex and its edges are untouched. a clean dissolve keeps both bordering faces' labels
+    //replace a degree-2 vertex and its two edges with a single edge between its neighbors, returning whether it did; on false the vertex and its edges are untouched. a clean dissolve keeps both bordering faces' labels
     fn bridge_and_remove_degree2(&mut self, v: VertexId) -> bool {
         self.graph.try_dissolve_vertex(v) || self.graph.try_bridge_vertex(v)
     }
@@ -1071,7 +1071,7 @@ mod tests {
         ed.escape();
     }
 
-    //the square's NE corner sits on an edge crossing the chain; dragging it empties that crossing, whose neighbours along the chain are the other crossing and the chain's far end. anchors differ with draw order, so both are covered
+    //the square's NE corner sits on an edge crossing the chain; dragging it empties that crossing, whose neighbors along the chain are the other crossing and the chain's far end. anchors differ with draw order, so both are covered
     #[test]
     fn move_collapsing_a_crossing_beside_another_keeps_the_crossed_edge() {
         let deg = |lat: f64, lon: f64| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
@@ -1171,7 +1171,7 @@ mod tests {
         let nw = lat_lon_to_unit(0.1, -0.1);
         let ne = lat_lon_to_unit(0.1, 0.1);
         let se = lat_lon_to_unit(-0.1, 0.1);
-        draw_path(&mut ed, &[nw, ne, se, nw]); //nw-se already joins ne's two neighbours, so bridging would duplicate it
+        draw_path(&mut ed, &[nw, ne, se, nw]); //nw-se already joins ne's two neighbors, so bridging would duplicate it
         let ne_id = ed.graph.vertex_index().nearest(ne).unwrap().0;
         ed.set_tool(Tool::Remove);
         ed.on_click(SnapTarget::Vertex(ne_id));

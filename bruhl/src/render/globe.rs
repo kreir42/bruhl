@@ -21,7 +21,7 @@ struct Uniforms {
     center_lon: f32,      //flat mode: 2D camera center longitude (the map quad follows the wrapped pan)
     proj_param: f32,      //flat mode: projection tunable (see projection.wgsl flat_half_height)
     _pad: [f32; 3],       //pad to a 16-byte multiple, required for a uniform buffer
-    base_color: [f32; 4], //the unlit globe/map surface colour (rgb used; a ignored)
+    base_color: [f32; 4], //the unlit globe/map surface color (rgb used; a ignored)
 }
 
 //shared GPU program for the globe pass: the pipeline + its bind-group layout, created once and reused by every view's GlobeLayer
@@ -120,7 +120,7 @@ impl GlobeLayer {
         Self { uniform_buffer, bind_group }
     }
 
-    //write the shared camera uniforms (view_proj, light_dir, eye, mode) plus the surface colour into the buffer
+    //write the shared camera uniforms (view_proj, light_dir, eye, mode) plus the surface color into the buffer
     pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, base_color: [f32; 4]) {
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),

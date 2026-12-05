@@ -22,7 +22,7 @@ const DECAL_CELLS: u32 = 8u; //a decal's quad is cut into this many cells each w
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(1) @binding(0) var atlas: texture_2d<f32>; //premultiplied
 @group(1) @binding(1) var atlas_sampler: sampler;
-@group(1) @binding(2) var mask: texture_2d<f32>; //each icon's recolour weight, at its atlas rect
+@group(1) @binding(2) var mask: texture_2d<f32>; //each icon's recolor weight, at its atlas rect
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -51,7 +51,7 @@ fn vs_main(
     @location(0) pos_size: vec4<f32>, //xyz the unit point; w the radius, in logical pixels or (SIZE_SURFACE, SIZE_DECAL) radians
     @location(1) color: vec4<f32>,
     @location(2) secondary: vec4<f32>,
-    @location(3) icon: vec4<u32>,     //atlas rect in texels (x, y, w, h); zero width draws a disc
+    @location(3) icon: vec4<u32>,     //atlas rect in texels (x, y, w, h); zero width draws a disk
     @location(4) angle: f32,          //radians clockwise, from north (ROTATION_BEARING) or from screen up (ROTATION_SCREEN)
     @location(5) flags: u32,
     @location(6) clamp_px: vec2<f32>, //SIZE_SURFACE: the radius's bounds in logical pixels; SIZE_DECAL: x the least radius drawn
@@ -151,7 +151,7 @@ fn decal_vertex(vi: u32, unit: vec3<f32>, radius: f32, color: vec4<f32>, icon: v
     return out;
 }
 
-//premultiplied output, blended with PREMULTIPLIED_ALPHA_BLENDING. a decal's fragments off the drawn map are cut, and its disc's edge is antialiased over a pixel, as its size on screen varies
+//premultiplied output, blended with PREMULTIPLIED_ALPHA_BLENDING. a decal's fragments off the drawn map are cut, and its disk's edge is antialiased over a pixel, as its size on screen varies
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let r = length(in.uv);

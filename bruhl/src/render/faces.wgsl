@@ -1,11 +1,11 @@
-//per-fragment face fill: shade the real sphere surface, tinting fragments that lie inside a coloured polyarea, and drawing its pattern, if any, over the colour
+//per-fragment face fill: shade the real sphere surface, tinting fragments that lie inside a colored polyarea, and drawing its pattern, if any, over the color
 //membership uses point-in-spherical-polygon on the raw boundary vertices as great-circle arcs, so edges are exact and no densification is needed
-//one instance per area, at instance index = its AreaId: its proxy (a sphere-cap fan on the globe, a lon/lat quad on the cylindrical flat maps, a box round its cap's image on the azimuthal map) bounds where the membership test runs, and an area with neither a visible colour nor a visible pattern collapses its proxy before any fragment runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
+//one instance per area, at instance index = its AreaId: its proxy (a sphere-cap fan on the globe, a lon/lat quad on the cylindrical flat maps, a box round its cap's image on the azimuthal map) bounds where the membership test runs, and an area with neither a visible color nor a visible pattern collapses its proxy before any fragment runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
 
 const EPS: f32 = 1e-10;   //degeneracy guard: an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
 const CAP_MARGIN: f32 = 0.02; //angular slack on a cap's proxy so the fan's straight chords still cover the cap rim
-const FLAT_MARGIN: f32 = 1e-4; //slack in radians on each side of a flat proxy's bbox, so neighbouring areas' quads overlap along their shared edges and the membership test alone settles which of them a pixel on one falls in
-const GLOBE_FULL: u32 = 1u; //instance flag: cap too large (or whole-sphere face) -> use the full silhouette disk on the globe, the whole disc's square on the azimuthal map
+const FLAT_MARGIN: f32 = 1e-4; //slack in radians on each side of a flat proxy's bbox, so neighboring areas' quads overlap along their shared edges and the membership test alone settles which of them a pixel on one falls in
+const GLOBE_FULL: u32 = 1u; //instance flag: cap too large (or whole-sphere face) -> use the full silhouette disk on the globe, the whole disk's square on the azimuthal map
 const FLAT_WIDE: u32 = 2u;  //instance flag: face spans over half the globe in longitude (around a pole, or whole-sphere) -> the flat proxy spans the map's width, between the face's latitudes
 //pattern ids, matching Pattern::shader_id in faces.rs; 0 is a plain fill
 const STRIPES: u32 = 1u;
@@ -13,7 +13,7 @@ const BACK_STRIPES: u32 = 2u;
 const CROSSHATCH: u32 = 3u;
 const DOTS: u32 = 4u;
 const DOT_RADIUS: f32 = 0.25; //in periods
-const POLE_SIN: f32 = 0.99999; //|sin(lat)| the Mercator ordinate is clamped to, ~89.7 degrees: the marks have faded to their mean colour well before
+const POLE_SIN: f32 = 0.99999; //|sin(lat)| the Mercator ordinate is clamped to, ~89.7 degrees: the marks have faded to their mean color well before
 const TIE: vec3<f32> = vec3<f32>(0.5257, 0.3249, 0.7864); //the direction a point on the boundary is nudged along to settle which side it falls on: off every plane a map's edges are likely to lie in (the equator's, a meridian's)
 
 struct Uniforms {
@@ -42,7 +42,7 @@ struct VsOut {
     @location(4) @interpolate(flat) pattern: u32,
 };
 
-//a fan tracing the spherical cap (centre cc, angular radius cr) directly on the unit sphere, so the rasterised triangles cover exactly the cap's screen footprint; fs_main ray-casts the analytic sphere per fragment
+//a fan tracing the spherical cap (center cc, angular radius cr) directly on the unit sphere, so the rasterized triangles cover exactly the cap's screen footprint; fs_main ray-casts the analytic sphere per fragment
 fn cap_vertex(vi: u32, cc: vec3<f32>, cr: f32) -> vec3<f32> {
     let corner = vi % 3u;
     if corner == 0u {
@@ -58,7 +58,7 @@ fn cap_vertex(vi: u32, cc: vec3<f32>, cr: f32) -> vec3<f32> {
     return cc * cos(r) + rim * sin(r);
 }
 
-//flat-view quad over a face's [lon_min, lon_max] x [lat_min, lat_max] bbox, shifted to the map period nearest the camera, or for a wide face over the period centred on the camera. the first 6 vertices form the quad; the next 6 a second copy of a narrow face's one period away on the far side of the camera, so a face cut by the window's edge at full zoom-out shows on both edges; the rest of the fan degenerates to a point
+//flat-view quad over a face's [lon_min, lon_max] x [lat_min, lat_max] bbox, shifted to the map period nearest the camera, or for a wide face over the period centered on the camera. the first 6 vertices form the quad; the next 6 a second copy of a narrow face's one period away on the far side of the camera, so a face cut by the window's edge at full zoom-out shows on both edges; the rest of the fan degenerates to a point
 fn flat_face_vertex(vi: u32, bbox: vec4<f32>, wide: bool, mode: u32, p: f32, center_lon: f32) -> vec3<f32> {
     if vi >= 12u || (wide && vi >= 6u) {
         return vec3<f32>(center_lon, 0.0, 0.0);
@@ -82,7 +82,7 @@ fn flat_face_vertex(vi: u32, bbox: vec4<f32>, wide: bool, mode: u32, p: f32, cen
     return vec3<f32>(lon, y, 0.0);
 }
 
-//azimuthal-view quad round the image of the face's cap (centre cc, angular radius cr) in the disc of radius r_max: as far each way from the centre's image as the radius stretched by the most the map stretches over the cap (rho / sin(rho) at its farthest from the map's centre), cut to the disc's square, or the whole square for a full face or a cap reaching the antipode. the first 6 vertices form the quad; the rest degenerate to a point. mirrors Projection::azimuthal_cap_box in flat.rs
+//azimuthal-view quad round the image of the face's cap (center cc, angular radius cr) in the disk of radius r_max: as far each way from the center's image as the radius stretched by the most the map stretches over the cap (rho / sin(rho) at its farthest from the map's center), cut to the disk's square, or the whole square for a full face or a cap reaching the antipode. the first 6 vertices form the quad; the rest degenerate to a point. mirrors Projection::azimuthal_cap_box in flat.rs
 fn azimuthal_face_vertex(vi: u32, cc: vec3<f32>, cr: f32, full: bool, r_max: f32) -> vec3<f32> {
     if vi >= 6u {
         return vec3<f32>(0.0, 0.0, 0.0);
@@ -119,10 +119,10 @@ fn proxy_y(mode: u32, lat: f32, p: f32) -> f32 {
 @vertex
 fn vs_main(
     @builtin(vertex_index) vi: u32,
-    @location(0) cap: vec4<f32>,  //.xyz = cap centre (unit), .w = cap angular radius (globe)
+    @location(0) cap: vec4<f32>,  //.xyz = cap center (unit), .w = cap angular radius (globe)
     @location(1) bbox: vec4<f32>, //lon_min, lon_max, lat_min, lat_max (flat)
     @location(2) info: vec4<u32>, //.x = first cycle index, .y = cycle count, .z = flags
-    @location(3) color: vec4<f32>, //from the view's colour buffer
+    @location(3) color: vec4<f32>, //from the view's color buffer
     @location(4) pattern_color: vec4<f32>, //from the view's pattern buffer
     @location(5) pattern: u32,
 ) -> VsOut {
@@ -177,7 +177,7 @@ fn edge_side(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> f32 {
 
 //test whether p lies inside the cycle of count boundary vertices starting at start
 //f32 version of sphere::primitives::point_in_spherical_polygon (parity ray-casting on great circles with half-open side rule), see rust code for more explanations
-//on top of it, a p on the boundary is settled as if nudged along TIE, so of the areas meeting there exactly one holds it: a pixel centre on a shared edge (on the flat map, every pixel centre on a meridian or the equator) fills one side or the other, never neither
+//on top of it, a p on the boundary is settled as if nudged along TIE, so of the areas meeting there exactly one holds it: a pixel center on a shared edge (on the flat map, every pixel center on a meridian or the equator) fills one side or the other, never neither
 fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
     if count < 3u {
         return false;
@@ -250,7 +250,7 @@ fn ray_side(v: vec3<f32>, p: vec3<f32>, n_ray: vec3<f32>) -> bool {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    //this pixel's place on the map, rebuilt from its position on screen so that every area's proxy covering the pixel tests the same point to the last bit; one interpolated over each proxy differs in the last bits from proxy to proxy, enough that on a pixel centre on a shared edge neighbouring areas could each see the point on the other's side
+    //this pixel's place on the map, rebuilt from its position on screen so that every area's proxy covering the pixel tests the same point to the last bit; one interpolated over each proxy differs in the last bits from proxy to proxy, enough that on a pixel center on a shared edge neighboring areas could each see the point on the other's side
     let world = pixel_world(in.clip.xy, in.ndc);
     var p: vec3<f32>;
     var on_sphere = true;
@@ -281,7 +281,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dy = min(abs(dpdy(t)), abs(dpdy(t_alt)));
     let g = sqrt(dx * dx + dy * dy); //turns per pixel, across each coordinate's lines
     if !on_sphere {
-        discard; //ray misses the sphere, or the pixel lies past the azimuthal disc's rim
+        discard; //ray misses the sphere, or the pixel lies past the azimuthal disk's rim
     }
     //a point is inside the face iff inside every cycle; a whole-sphere face is always inside. every stored cycle encloses an area
     var inside = true;
@@ -311,13 +311,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         default: {}
     }
-    //premultiplied, so where the fill is transparent a mark's antialiased edge fades in its own colour
+    //premultiplied, so where the fill is transparent a mark's antialiased edge fades in its own color
     let fill = vec4<f32>(in.color.rgb * in.color.a, in.color.a);
     let mark = vec4<f32>(in.pattern_color.rgb * in.pattern_color.a, in.pattern_color.a);
     return mix(fill, mark, cover);
 }
 
-//the world point under the pixel at framebuffer position frag (a pixel centre), given its interpolated normalized device coordinates ndc: on the map plane in the flat view, on the far plane on the globe, so the view ray from the eye through it is well conditioned. the viewport's origin in the framebuffer is a whole pixel, which ndc pins down despite its rounding, so the pixel's own coordinates, and with them the result, are the same whichever proxy covers it
+//the world point under the pixel at framebuffer position frag (a pixel center), given its interpolated normalized device coordinates ndc: on the map plane in the flat view, on the far plane on the globe, so the view ray from the eye through it is well conditioned. the viewport's origin in the framebuffer is a whole pixel, which ndc pins down despite its rounding, so the pixel's own coordinates, and with them the result, are the same whichever proxy covers it
 fn pixel_world(frag: vec2<f32>, ndc: vec2<f32>) -> vec3<f32> {
     let half = 0.5 * u.params.zw;
     let origin = round(frag - vec2<f32>(ndc.x + 1.0, 1.0 - ndc.y) * half);
@@ -360,8 +360,8 @@ fn stripes(t: f32, g: f32, duty: f32) -> f32 {
     return band_cover(x, w, 0.0, half * (1.0 + o.y)) + band_cover(x, w, 0.5, half * (1.0 - o.y));
 }
 
-//the share of a pixel w periods wide covered by a disc of radius r (in periods) at every grid point offset by at from x's grid, antialiased over one pixel and thinning out as it shrinks under one
-fn disc_cover(x: vec2<f32>, at: vec2<f32>, r: f32, w: f32) -> f32 {
+//the share of a pixel w periods wide covered by a disk of radius r (in periods) at every grid point offset by at from x's grid, antialiased over one pixel and thinning out as it shrinks under one
+fn disk_cover(x: vec2<f32>, at: vec2<f32>, r: f32, w: f32) -> f32 {
     let d = length(fract(x - at + 0.5) - 0.5);
     return clamp((r - d) / w + 0.5, 0.0, 1.0) * clamp(2.0 * r / w, 0.0, 1.0);
 }
@@ -372,9 +372,9 @@ fn dots(t: vec2<f32>, g: f32) -> f32 {
     let x = t / o.x;
     let w = max(g / o.x, 1e-4);
     let small = 0.5 * DOT_RADIUS; //a dot of the half-period grid, in periods of this one
-    let grown = disc_cover(x, vec2<f32>(0.0), small * sqrt(1.0 + 3.0 * o.y), w);
+    let grown = disk_cover(x, vec2<f32>(0.0), small * sqrt(1.0 + 3.0 * o.y), w);
     let shrinking = small * sqrt(1.0 - o.y);
-    let between = disc_cover(x, vec2<f32>(0.5, 0.0), shrinking, w) + disc_cover(x, vec2<f32>(0.0, 0.5), shrinking, w)
-        + disc_cover(x, vec2<f32>(0.5, 0.5), shrinking, w);
+    let between = disk_cover(x, vec2<f32>(0.5, 0.0), shrinking, w) + disk_cover(x, vec2<f32>(0.0, 0.5), shrinking, w)
+        + disk_cover(x, vec2<f32>(0.5, 0.5), shrinking, w);
     return mix(grown + between, PI * DOT_RADIUS * DOT_RADIUS, clamp(4.0 * w - 0.5, 0.0, 1.0));
 }

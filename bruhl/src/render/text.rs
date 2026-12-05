@@ -21,7 +21,7 @@ pub(crate) const SIZE_FIT: u32 = 1;
 pub(crate) const HIDDEN: u32 = 2;
 pub(crate) const WARPED: u32 = 8; //the glyph is painted on the map: its quad laid out in the tangent plane at its anchor (x along its tangent) at size radians per em, shifted by its offset in em, cut into GLYPH_CELLS × GLYPH_CELLS cells and projected vertex by vertex
 pub(crate) const GLYPH_CELLS: u32 = 4; //mirrored in text.wgsl
-pub(crate) const TURNED: u32 = 4; //the glyph is centred on its anchor (shifted along and across itself by the offset) and turned to the screen direction of its tangent there, as the placement lays a curved or path label's glyphs along their line
+pub(crate) const TURNED: u32 = 4; //the glyph is centered on its anchor (shifted along and across itself by the offset) and turned to the screen direction of its tangent there, as the placement lays a curved or path label's glyphs along their line
 
 //one glyph of one label, expanded to a quad around the label's projected anchor in the vertex shader: screen-aligned, or under TURNED turned to its tangent's direction on screen, or under WARPED painted on the map around its anchor. the instance is view-independent like a sprite's, so a label culled or shown rewrites only its own glyphs' flags
 #[repr(C)]
@@ -29,7 +29,7 @@ pub(crate) const TURNED: u32 = 4; //the glyph is centred on its anchor (shifted 
 pub(crate) struct GlyphInstance {
     pub anchor: [f32; 3],
     pub size: f32, //em: logical pixels, or under SIZE_FIT radians of surface, scaled at the anchor's smaller local scale, or under WARPED radians of surface
-    pub min: [f32; 2], //the quad's lower-left corner, em, from the text box's centre, y up
+    pub min: [f32; 2], //the quad's lower-left corner, em, from the text box's center, y up
     pub extent: [f32; 2], //the quad's size, em
     pub offset: [f32; 2], //the label's shift off its anchor, logical pixels, y up; under WARPED em, along and across the tangent
     pub clamp_px: [f32; 2], //under SIZE_FIT, the em size's bounds in logical pixels

@@ -1,6 +1,6 @@
 //the texture-atlas machinery shared by the icon atlas and the glyph atlas: a shelf packer, the repack into the smallest square that holds every image, edge-copied padding and the texture writes
 
-pub(crate) const PAD: u32 = 1; //texels around each image, copied from its edge, so bilinear filtering at the image's border never reads a neighbour
+pub(crate) const PAD: u32 = 1; //texels around each image, copied from its edge, so bilinear filtering at the image's border never reads a neighbor
 
 //an image's texels in an atlas, padding excluded
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

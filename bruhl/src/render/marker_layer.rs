@@ -171,7 +171,7 @@ impl PathLines {
     }
 }
 
-//one view's GPU realisation of one Markers set: its sprites and its paths, each a buffer patched in place from what changed
+//one view's GPU realization of one Markers set: its sprites and its paths, each a buffer patched in place from what changed
 pub(crate) struct MarkerLayer {
     pub(crate) id: u64, //the Markers set's id
     seen: Option<u64>,  //the set's stamp at the last sync
@@ -272,7 +272,7 @@ mod tests {
     fn marker(lon: f64, z: i32) -> Marker {
         Marker {
             z,
-            ..Marker::new(lat_lon_to_unit(0.0, lon), MarkerStyle::disc([1.0; 4], 4.0))
+            ..Marker::new(lat_lon_to_unit(0.0, lon), MarkerStyle::disk([1.0; 4], 4.0))
         }
     }
 
@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(order.sync(&set, Some(seen), &atlas), Upload::Nothing);
         atlas.remove(icon);
         assert_eq!(order.sync(&set, Some(seen), &atlas), Upload::Whole);
-        assert_eq!(order.instances[order.slot[id] as usize].icon, [0; 4], "a removed icon draws a disc");
+        assert_eq!(order.instances[order.slot[id] as usize].icon, [0; 4], "a removed icon draws a disk");
         assert_eq!(order.sync(&set, Some(seen), &atlas), Upload::Nothing);
     }
 

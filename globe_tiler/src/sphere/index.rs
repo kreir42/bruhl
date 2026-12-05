@@ -6,7 +6,7 @@ use slotmap::SecondaryMap;
 use std::{collections::HashSet, f64::consts::PI, num::NonZero};
 
 //3D k-d tree over vertex positions, kept in sync with the graph's set of vertices
-//euclidean distance on unit vectors is monotonic with angular distance, so nearest-neighbour and radius queries correspond to the spherical ones
+//euclidean distance on unit vectors is monotonic with angular distance, so nearest-neighbor and radius queries correspond to the spherical ones
 //the tree is immutable because kiddo's mutable tree panics when a full bucket shares one coordinate, which any lat/lon-aligned data does. edits since the last build sit beside it: stale marks the tree's outdated entries and recent lists the vertices queries scan directly, until enough edits accumulate to rebuild
 #[derive(Clone, Debug)]
 pub struct VertexIndex {
@@ -122,7 +122,7 @@ impl VertexIndex {
     //return nearest indexed vertex to p, with its angular distance in radians
     pub fn nearest(&self, p: DVec3) -> Option<(VertexId, f64)> {
         let closer = |a: &(VertexId, f64), b: &(VertexId, f64)| a.1.total_cmp(&b.1);
-        //one more neighbour than there are stale entries guarantees a live one, if the tree holds any
+        //one more neighbor than there are stale entries guarantees a live one, if the tree holds any
         let k = NonZero::new(self.stale.len() + 1).unwrap();
         let in_tree = self
             .tree
@@ -454,7 +454,7 @@ mod tests {
                 g.remove_vertex(id).unwrap();
             }
             assert_eq!(index.len(), live.len()); //no entry leaked or double-counted
-            //every 10% of steps, cross-check the nearest-neighbour answer against a brute-force scan
+            //every 10% of steps, cross-check the nearest-neighbor answer against a brute-force scan
             if !live.is_empty() && rng.unit_f64() < 0.1 {
                 let q = lat_lon_to_unit(
                     (rng.unit_f64() - 0.5) * std::f64::consts::PI,

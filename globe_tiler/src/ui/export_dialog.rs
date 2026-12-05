@@ -102,7 +102,7 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
             ui.add_enabled(dialog.limit_precision, egui::DragValue::new(&mut dialog.precision_digits).range(0..=15));
             ui.label("Decimal places");
         });
-        //quantization; TopoJSON only (integer-delta arc encoding has no GeoJSON analogue)
+        //quantization; TopoJSON only (integer-delta arc encoding has no GeoJSON analog)
         let quantize_enabled = dialog.format == ExportFormat::TopoJson;
         let quantize_resp = ui
             .add_enabled(quantize_enabled, egui::Checkbox::new(&mut dialog.quantize, "Quantize coordinates"))

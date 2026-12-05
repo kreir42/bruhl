@@ -50,7 +50,7 @@ struct CachedGlyph {
     field: Vec<u8>, //rect.w × rect.h distance texels, kept to re-upload on a repack
 }
 
-//a laid-out line of text in em: one quad per drawn glyph, centred on the text box, which spans the advance width and the font's ascent to descent
+//a laid-out line of text in em: one quad per drawn glyph, centered on the text box, which spans the advance width and the font's ascent to descent
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TextLayout {
     pub glyphs: Vec<GlyphQuad>,
@@ -161,12 +161,12 @@ impl GlyphAtlas {
                 break;
             }
         }
-        let centre = Vec2::new(pen * 0.5, (ascent + descent) * 0.5);
+        let center = Vec2::new(pen * 0.5, (ascent + descent) * 0.5);
         TextLayout {
             glyphs: placed
                 .into_iter()
                 .map(|(pen, quad)| GlyphQuad {
-                    min: quad.min + Vec2::new(pen, 0.0) - centre,
+                    min: quad.min + Vec2::new(pen, 0.0) - center,
                     ..quad
                 })
                 .collect(),
@@ -280,7 +280,7 @@ fn distance_field(font: &Font, id: GlyphId) -> Option<(Vec2, u32, u32, Vec<u8>)>
     let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
     //each texel's distance to the nearest segment within SDF_SPREAD of it: a texel farther from every segment clamps to 0 or 1 whatever its distance, so each segment measures only the texels in its bounding box grown by the spread
     let mut distance = vec![f32::INFINITY; (w * h) as usize];
-    let texel = |v: Vec2| (v.x - x0 - 0.5, y1 - 0.5 - v.y); //(col, row) of the texel centred on v
+    let texel = |v: Vec2| (v.x - x0 - 0.5, y1 - 0.5 - v.y); //(col, row) of the texel centered on v
     for &(a, b) in &segments {
         let (lo, hi) = (a.min(b) - SDF_SPREAD, a.max(b) + SDF_SPREAD);
         let ((c0, r1), (c1, r0)) = (texel(lo), texel(hi));
@@ -471,9 +471,9 @@ pub(crate) mod tests {
         );
     }
 
-    //the text box is centred on the anchor: as wide as the advances and as tall as the font's ascent to descent
+    //the text box is centered on the anchor: as wide as the advances and as tall as the font's ascent to descent
     #[test]
-    fn a_layout_is_centred_on_its_box() {
+    fn a_layout_is_centered_on_its_box() {
         let (mut atlas, font) = atlas_with_font();
         let layout = atlas.lay_out(font, "Hello");
         let f = &atlas.fonts[font];

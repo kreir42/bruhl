@@ -24,11 +24,11 @@ impl std::error::Error for AtlasFull {}
 
 struct Icon {
     image: DecodedImage, //kept to re-upload on a repack
-    mask: Vec<u8>, //one recolour weight per texel, row-major like the image; empty for an icon without a mask, whose slot in the mask texture is zeroed
+    mask: Vec<u8>, //one recolor weight per texel, row-major like the image; empty for an icon without a mask, whose slot in the mask texture is zeroed
     rect: AtlasRect,
 }
 
-//the CPU side of a Bruhl's icon atlas: every icon's pixels, its recolour mask and its place in the textures (the colour atlas and the mask atlas share every rect). an icon placed in free space just queues its upload; one that does not fit repacks every live icon into the smallest square that holds them all (reclaiming removed icons' space), which moves icons and so re-uploads the whole texture. layout() stamps every change that moves or drops an icon, so the views rebuild the sprite instances that name icons by their rects
+//the CPU side of a Bruhl's icon atlas: every icon's pixels, its recolor mask and its place in the textures (the color atlas and the mask atlas share every rect). an icon placed in free space just queues its upload; one that does not fit repacks every live icon into the smallest square that holds them all (reclaiming removed icons' space), which moves icons and so re-uploads the whole texture. layout() stamps every change that moves or drops an icon, so the views rebuild the sprite instances that name icons by their rects
 pub(crate) struct IconAtlas {
     icons: SlotMap<IconId, Icon>,
     packer: ShelfPacker,
@@ -116,7 +116,7 @@ impl IconAtlas {
     }
 }
 
-//a mask image's recolour weight per texel: its red channel times its alpha, so a grey-scale mask and a white-on-transparent one both work
+//a mask image's recolor weight per texel: its red channel times its alpha, so a gray-scale mask and a white-on-transparent one both work
 fn mask_weights(mask: &DecodedImage) -> Vec<u8> {
     mask.rgba
         .chunks_exact(4)
@@ -124,7 +124,7 @@ fn mask_weights(mask: &DecodedImage) -> Vec<u8> {
         .collect()
 }
 
-//the GPU side of the atlas, on the sprite program: the colour texture every sprite samples its icon from (premultiplied, so linear filtering never bleeds a transparent texel's colour into an edge), the R8 mask texture at the same rects, and the group-1 bind group that binds both. a repack that grows the atlas recreates all three
+//the GPU side of the atlas, on the sprite program: the color texture every sprite samples its icon from (premultiplied, so linear filtering never bleeds a transparent texel's color into an edge), the R8 mask texture at the same rects, and the group-1 bind group that binds both. a repack that grows the atlas recreates all three
 pub(crate) struct AtlasTexture {
     texture: wgpu::Texture,
     mask: wgpu::Texture,
@@ -306,7 +306,7 @@ mod tests {
         assert_disjoint_and_inside(&atlas);
     }
 
-    //a removed icon's space comes back at the next repack, at the same size; a removal moves the layout, so markers drawing it fall back to discs
+    //a removed icon's space comes back at the next repack, at the same size; a removal moves the layout, so markers drawing it fall back to disks
     #[test]
     fn removals_free_their_space_at_the_next_repack() {
         let mut atlas = IconAtlas::new(4096);
@@ -353,9 +353,9 @@ mod tests {
         IconAtlas::new(1024).add(image(4, 4), Some(image(4, 2))).ok();
     }
 
-    //premultiplying scales colour by alpha, in linear light for an sRGB texture, and leaves opaque and fully transparent texels exact
+    //premultiplying scales color by alpha, in linear light for an sRGB texture, and leaves opaque and fully transparent texels exact
     #[test]
-    fn premultiplying_scales_colour_by_alpha() {
+    fn premultiplying_scales_color_by_alpha() {
         let texels = [200, 100, 0, 255, 255, 255, 255, 0, 255, 128, 0, 128];
         let mut unorm = texels;
         premultiply(&mut unorm, false);

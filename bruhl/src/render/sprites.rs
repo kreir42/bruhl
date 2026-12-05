@@ -26,7 +26,7 @@ pub(crate) const SIZE_DECAL: u32 = 8;
 pub(crate) const HIDDEN: u32 = 16;
 pub(crate) const DECAL_CELLS: u32 = 8; //a decal's quad is cut into this many cells each way, so it bends over the sphere; mirrored in sprites.wgsl
 
-//one sprite, a disc or an icon, expanded to a screen-space quad in the vertex shader. the position is the unit-sphere point in every view: the shader projects it, turns it and sizes it, so the instance is view-independent and a moved or turned marker rewrites only its own 72 bytes
+//one sprite, a disk or an icon, expanded to a screen-space quad in the vertex shader. the position is the unit-sphere point in every view: the shader projects it, turns it and sizes it, so the instance is view-independent and a moved or turned marker rewrites only its own 72 bytes
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct SpriteInstance {
@@ -34,14 +34,14 @@ pub(crate) struct SpriteInstance {
     pub radius: f32, //logical pixels, or radians on the surface under SIZE_SURFACE and SIZE_DECAL
     pub color: [f32; 4],
     pub secondary: [f32; 4],
-    pub icon: [u16; 4], //the icon's atlas rect in texels (x, y, w, h); zero width draws a disc
+    pub icon: [u16; 4], //the icon's atlas rect in texels (x, y, w, h); zero width draws a disk
     pub angle: f32,     //radians clockwise, from north under ROTATION_BEARING, from screen up under ROTATION_SCREEN
     pub flags: u32,
     pub clamp_px: [f32; 2], //under SIZE_SURFACE, the radius's bounds in logical pixels; under SIZE_DECAL, the least radius drawn first
 }
 
 impl SpriteInstance {
-    //a marker's sprite; an icon the atlas no longer has draws as a disc
+    //a marker's sprite; an icon the atlas no longer has draws as a disk
     pub(crate) fn new(marker: &Marker, atlas: &IconAtlas) -> Self {
         let style = &marker.style;
         let icon = style
@@ -66,7 +66,7 @@ impl SpriteInstance {
             angle,
             flags: rotation | size,
             clamp_px,
-            ..Self::disc(marker.pos, style.color, 0.0)
+            ..Self::disk(marker.pos, style.color, 0.0)
         }
     }
 
@@ -74,7 +74,7 @@ impl SpriteInstance {
         self.flags & SIZE_DECAL != 0
     }
 
-    pub(crate) fn disc(pos: DVec3, color: [f32; 4], radius_px: f32) -> Self {
+    pub(crate) fn disk(pos: DVec3, color: [f32; 4], radius_px: f32) -> Self {
         Self {
             pos: pos.as_vec3().into(),
             radius: radius_px,
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn an_instance_keeps_the_unit_position_and_the_style() {
         let p = lat_lon_to_unit(0.3, -1.2);
-        let style = MarkerStyle::disc([0.1, 0.2, 0.3, 0.4], 5.0);
+        let style = MarkerStyle::disk([0.1, 0.2, 0.3, 0.4], 5.0);
         let inst = SpriteInstance::new(&Marker::new(p, style), &IconAtlas::new(1024));
         assert_eq!((inst.color, inst.radius, inst.icon, inst.flags), (style.color, 5.0, [0; 4], 0));
         assert_eq!(inst.secondary, [1.0; 4], "white by default");
@@ -386,7 +386,7 @@ mod tests {
     //the rotation and the size mode ride in the flags, with their angle, radius and bounds beside them
     #[test]
     fn an_instance_carries_the_rotation_and_the_size_mode() {
-        let style = MarkerStyle::disc([1.0; 4], 0.0)
+        let style = MarkerStyle::disk([1.0; 4], 0.0)
             .with_size(MarkerSize::Surface {
                 radius_rad: 0.02,
                 min_px: 3.0,
@@ -411,7 +411,7 @@ mod tests {
     //a decal carries its radius in radians and its least size, its angle a bearing whatever its rotation (screen up reading as north up), and draws in runs apart from the flat sprites around it, as each z does
     #[test]
     fn a_decal_instance_reads_its_rotation_as_a_bearing() {
-        let style = MarkerStyle::disc([1.0; 4], 0.0).with_size(MarkerSize::Decal {
+        let style = MarkerStyle::disk([1.0; 4], 0.0).with_size(MarkerSize::Decal {
             radius_rad: 0.05,
             min_px: 2.0,
         });
@@ -428,7 +428,7 @@ mod tests {
         let inst = decal(Rotation::Screen(0.7));
         assert_eq!((inst.flags, inst.angle, inst.radius, inst.clamp_px[0]), (SIZE_DECAL, 0.7, 0.05, 2.0));
         assert_eq!((decal(Rotation::ScreenUp).angle, decal(Rotation::Bearing(-1.0)).angle), (0.0, -1.0));
-        let flat = SpriteInstance::disc(DVec3::X, [1.0; 4], 4.0);
+        let flat = SpriteInstance::disk(DVec3::X, [1.0; 4], 4.0);
         let runs = sprite_runs(&[flat, flat, inst, inst, flat, flat], &[0, 0, 0, 0, 0, 1]);
         let run = |instances, decal, z| SpriteRun { instances, decal, z };
         assert_eq!(
@@ -455,7 +455,7 @@ mod tests {
         }
     }
 
-    //an icon's sprite carries its atlas rect, and falls back to a disc once the icon is gone
+    //an icon's sprite carries its atlas rect, and falls back to a disk once the icon is gone
     #[test]
     fn an_icon_instance_names_its_atlas_rect() {
         let mut atlas = IconAtlas::new(1024);

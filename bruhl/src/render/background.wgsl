@@ -58,7 +58,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var lon: f32;
     if u.mode == AZIMUTHAL {
         if !on_flat_map(u.mode, in.world_pos.xy, u.proj_param) {
-            discard; //past the disc's rim
+            discard; //past the disk's rim
         }
         let p = flat_to_unit(u.mode, in.world_pos.xy, u.proj_param, u.proj_rot);
         lat = asin(clamp(p.y, -1.0, 1.0));

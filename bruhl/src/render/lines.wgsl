@@ -6,7 +6,7 @@ struct Uniforms {
     center_lon: f32,     //flat mode: camera center longitude; segments wrap to the period nearest it
     mode: u32,           //View::shader_mode(): 0 = globe, 1/2 = the cylindrical flat maps, 3 = the azimuthal one
     px_scale: f32,       //physical pixels per logical pixel; widths and dash lengths arrive in logical pixels
-    px_per_rad: f32,     //physical pixels per radian of arc at the view centre; converts arc length to dash phase
+    px_per_rad: f32,     //physical pixels per radian of arc at the view center; converts arc length to dash phase
     _pad: vec2<f32>,
 };
 

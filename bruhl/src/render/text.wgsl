@@ -43,12 +43,12 @@ fn corner(i: u32) -> vec2<f32> {
     return corners[i];
 }
 
-//one instance per glyph: a rigid quad placed around its label's anchor, which is projected here like a sprite's position: screen-aligned, or under TURNED centred on its anchor and turned to the screen direction of its tangent there. under WARPED the glyph is painted on the map instead: its quad, GLYPH_CELLS × GLYPH_CELLS cells of 6 vertices, laid out in the tangent plane at its anchor (x along tangent) and every vertex projected. the flat view draws each instance twice (the second half of the vertices is the copy one period away), as the sprite pass does
+//one instance per glyph: a rigid quad placed around its label's anchor, which is projected here like a sprite's position: screen-aligned, or under TURNED centered on its anchor and turned to the screen direction of its tangent there. under WARPED the glyph is painted on the map instead: its quad, GLYPH_CELLS × GLYPH_CELLS cells of 6 vertices, laid out in the tangent plane at its anchor (x along tangent) and every vertex projected. the flat view draws each instance twice (the second half of the vertices is the copy one period away), as the sprite pass does
 @vertex
 fn vs_main(
     @builtin(vertex_index) vi: u32,
     @location(0) anchor_size: vec4<f32>,  //xyz the anchor's unit point; w the em size, logical pixels or (SIZE_FIT, WARPED) radians of surface
-    @location(1) min_extent: vec4<f32>,   //the glyph quad's lower-left corner and size, em, from the text box's centre, y up
+    @location(1) min_extent: vec4<f32>,   //the glyph quad's lower-left corner and size, em, from the text box's center, y up
     @location(2) offset_clamp: vec4<f32>, //xy the label's shift off its anchor, logical pixels, y up (under TURNED along and across the glyph; under WARPED em, along and across tangent); zw (SIZE_FIT) the em size's bounds
     @location(3) color: vec4<f32>,
     @location(4) halo: vec4<f32>,
@@ -87,7 +87,7 @@ fn vs_main(
     }
     out.surface = unit;
     let c = corner(vi % 6u);
-    var glyph = (min_extent.xy + c * min_extent.zw) * em; //logical pixels from the text box's centre, y up
+    var glyph = (min_extent.xy + c * min_extent.zw) * em; //logical pixels from the text box's center, y up
     var offset = offset_clamp.xy;
     if ((flags & TURNED) != 0u) {
         let dir = step_dir(f, unit, tangent);

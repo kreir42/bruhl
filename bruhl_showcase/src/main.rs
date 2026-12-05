@@ -83,7 +83,7 @@ impl Demo {
     fn anchor(self, seconds: f64) -> (f64, f64, f64) {
         match self {
             Demo::WorldMap => (0.35, seconds * PAN_RATE, 1.6),
-            Demo::Borders => (0.2, std::f64::consts::PI, 1.8), //centred on the antimeridian
+            Demo::Borders => (0.2, std::f64::consts::PI, 1.8), //centered on the antimeridian
             Demo::MovingArmies => (0.2, seconds * PAN_RATE * 0.5, 2.4),
             Demo::Icons => {
                 let phase = seconds / ZOOM_PERIOD * std::f64::consts::TAU;
@@ -108,7 +108,7 @@ impl Demo {
 }
 
 const TRANSPARENT: [f32; 4] = [0.0; 4];
-const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolours in Demo::Regions
+const RECOLOR_PERIOD: f64 = 3.0; //seconds between random face recolors in Demo::Regions
 const PAN_RATE: f64 = 0.15; //Demo::WorldMap orbit/pan speed, radians of longitude per second
 const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(8, 10, 16); //dark fill behind each panel, shown where the globe silhouette doesn't cover
 const VIEWS: [View; PANEL_COUNT] = [View::Globe, View::Flat(Projection::Equirectangular), View::Flat(Projection::Mercator)];
@@ -142,7 +142,7 @@ const UNOWNED: u32 = u32::MAX - 1; //land no nation has reached yet, only while 
 const WATER_COLOR: [f32; 4] = [0.12, 0.22, 0.42, 1.0];
 const NATION_BORDER: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 1.0], 2.0);
 const PROVINCE_LINE: LineStyle = LineStyle::solid([0.05, 0.04, 0.06, 0.25], 0.5);
-//Demo::MovingArmies: armies of four factions marching along great-circle routes between scattered cities. each faction is its own Markers set, drawn over the cities' set; the Mercator panel is one faction's view, handed only the cities and that faction. every marker is an icon from the Bruhl's atlas: a tower per city, sized on the surface; an arrow per army, turned along its route, steel with a banner its mask recolours in the faction's colour; a star per general, white with a dark rim so its colour tints it
+//Demo::MovingArmies: armies of four factions marching along great-circle routes between scattered cities. each faction is its own Markers set, drawn over the cities' set; the Mercator panel is one faction's view, handed only the cities and that faction. every marker is an icon from the Bruhl's atlas: a tower per city, sized on the surface; an arrow per army, turned along its route, steel with a banner its mask recolors in the faction's color; a star per general, white with a dark rim so its color tints it
 const FACTION_COLORS: [[f32; 4]; 4] = [
     [0.9, 0.2, 0.15, 1.0],
     [0.2, 0.45, 0.95, 1.0],
@@ -167,13 +167,13 @@ const ROUTE_DASH: Dash = Dash { on_px: 4.0, off_px: 3.0 };
 const SCOUTED_FACTION: usize = 0; //the faction whose view the Mercator panel shows
 const PICK_CITIES: usize = 30;
 const PICK_ARMIES: usize = 24;
-const HALO: MarkerStyle = MarkerStyle::disc([1.0, 1.0, 1.0, 0.18], 16.0);
+const HALO: MarkerStyle = MarkerStyle::disk([1.0, 1.0, 1.0, 0.18], 16.0);
 const PICKED_MARKER: [f32; 4] = [1.0, 0.45, 0.1, 1.0];
 const PICKED_ROUTE: LineStyle = LineStyle::solid([1.0, 0.45, 0.1, 1.0], 4.0);
 const PICKED_AREA: [f32; 4] = [1.0, 0.9, 0.5, 1.0];
-//Demo::Icons: a compass ring of arrows at fixed bearings with a needle turned on screen, units sharing one icon and one mask in each faction's colour, and pixel-sized against surface-sized markers, under a slow zoom
+//Demo::Icons: a compass ring of arrows at fixed bearings with a needle turned on screen, units sharing one icon and one mask in each faction's color, and pixel-sized against surface-sized markers, under a slow zoom
 const WHITE: [f32; 4] = [1.0; 4];
-const COMPASS_CENTRE_DEG: (f64, f64) = (35.0, -14.0);
+const COMPASS_CENTER_DEG: (f64, f64) = (35.0, -14.0);
 const COMPASS_RADIUS: f64 = 0.11;
 const COMPASS_ARROWS: usize = 12;
 const COMPASS_COLOR: [f32; 4] = [1.0, 0.85, 0.3, 1.0];
@@ -189,13 +189,13 @@ const SURFACE_COLOR: [f32; 4] = [0.3, 0.85, 0.95, 1.0];
 const ZOOM_PERIOD: f64 = 12.0; //seconds per zoom in and out
 const NATION_NAME: [f32; 4] = [1.0, 1.0, 1.0, 0.95]; //Demo::PoliticalMap's nation names
 const NAME_HALO: [f32; 4] = [0.05, 0.04, 0.06, 0.75];
-//Demo::Labels: the countries map under a slow zoom, country names (group labels) giving way to province names (area labels) as it zooms in, over cities named in three scripts and placed by population, every name clear of every city's disc, the capital's population label rewritten every frame
+//Demo::Labels: the countries map under a slow zoom, country names (group labels) giving way to province names (area labels) as it zooms in, over cities named in three scripts and placed by population, every name clear of every city's disk, the capital's population label rewritten every frame
 const LABEL_ZOOM_PERIOD: f64 = 16.0;
 const LABEL_CITIES: usize = 36;
-const LABEL_CITY_REACH: f64 = 0.8; //radians from the view's centre the cities are scattered over
-const CITY_NAME_OFFSET: [f32; 2] = [0.0, 12.0]; //below the city's disc
-const COUNTRY_PRIORITY: i32 = 200; //over every city name and province name, all of them on the cities' z, so they keep clear of one another and of the city discs
-const CITY_PRIORITY: i32 = 100; //city names rank 100 + their population order, on the cities' z, each attached to its disc so it keeps clear of the other discs alone
+const LABEL_CITY_REACH: f64 = 0.8; //radians from the view's center the cities are scattered over
+const CITY_NAME_OFFSET: [f32; 2] = [0.0, 12.0]; //below the city's disk
+const COUNTRY_PRIORITY: i32 = 200; //over every city name and province name, all of them on the cities' z, so they keep clear of one another and of the city disks
+const CITY_PRIORITY: i32 = 100; //city names rank 100 + their population order, on the cities' z, each attached to its disk so it keeps clear of the other disks alone
 const ARMY_Z: i32 = MARKER_Z + 2; //armies and their routes over the cities (MARKER_Z) and capitals (one above)
 const CAPITAL_POPULATION: f64 = 1_204_331.0;
 const GROWTH_PER_SECOND: f64 = 0.01;
@@ -331,7 +331,7 @@ impl Rng {
     }
 }
 
-//a random opaque colour per area, indexed by AreaId, biased away from black so every region stays visible
+//a random opaque color per area, indexed by AreaId, biased away from black so every region stays visible
 fn random_area_colors(count: usize, rng: &mut Rng) -> Vec<[f32; 4]> {
     (0..count)
         .map(|_| [0.25 + 0.7 * rng.unit(), 0.25 + 0.7 * rng.unit(), 0.25 + 0.7 * rng.unit(), 1.0])
@@ -450,7 +450,7 @@ fn build_province_map() -> Map {
     builder.build()
 }
 
-//Demo::Provinces' styling for a hovered province: it and its neighbours filled, the borders it shares picked out. every lookup is a table the Map derived at build time
+//Demo::Provinces' styling for a hovered province: it and its neighbors filled, the borders it shares picked out. every lookup is a table the Map derived at build time
 fn province_highlight(map: &Map, area: AreaId) -> (Vec<(AreaId, [f32; 4])>, Vec<EdgeId>) {
     let mut areas = vec![(area, HOVERED_COLOR)];
     let mut edges = Vec::new();
@@ -487,16 +487,16 @@ fn is_polar_cap(group: u32) -> bool {
     POLAR_CAPS.contains(&group)
 }
 
-//a stable pseudo-random opaque colour for a group id
+//a stable pseudo-random opaque color for a group id
 fn group_color(group: u32) -> [f32; 4] {
     let mut rng = Rng((group as u64).wrapping_mul(0x9e3779b97f4a7c15) | 1);
     for _ in 0..2 {
-        rng.next_u64(); //decorrelate neighbouring seeds
+        rng.next_u64(); //decorrelate neighboring seeds
     }
     [0.35 + 0.5 * rng.unit(), 0.35 + 0.5 * rng.unit(), 0.35 + 0.5 * rng.unit(), 1.0]
 }
 
-//Demo::Borders' static styling: each province in its country's group and colour, and the front line's edges, restyled every frame. the mode tells country borders from province borders itself, from the groups
+//Demo::Borders' static styling: each province in its country's group and color, and the front line's edges, restyled every frame. the mode tells country borders from province borders itself, from the groups
 struct CountryStyles {
     groups: Vec<u32>,
     colors: Vec<[f32; 4]>,
@@ -518,7 +518,7 @@ fn country_styles(map: &Map) -> CountryStyles {
     CountryStyles { groups, colors, front_line }
 }
 
-//the countries map's styling: every province in its country's group and colour, province borders thin and country borders thick
+//the countries map's styling: every province in its country's group and color, province borders thin and country borders thick
 fn style_countries(mode: &mut MapMode, countries: &CountryStyles) {
     mode.set_area_groups(&countries.groups);
     mode.set_area_colors(&countries.colors);
@@ -582,7 +582,7 @@ impl Political {
         }
     }
 
-    //every land province with a land neighbour of another nation, paired with that neighbour's owner
+    //every land province with a land neighbor of another nation, paired with that neighbor's owner
     fn frontier(&self, map: &Map) -> Vec<(AreaId, u32)> {
         (0..self.owner.len() as u32)
             .map(AreaId)
@@ -598,7 +598,7 @@ impl Political {
             .collect()
     }
 
-    //hand FLIPS_PER_TICK random frontier provinces to the neighbour across their border, writing just those into the mode
+    //hand FLIPS_PER_TICK random frontier provinces to the neighbor across their border, writing just those into the mode
     fn tick(&mut self, map: &Map, mode: &mut MapMode, rng: &mut Rng) {
         let mut frontier = self.frontier(map);
         self.flips = 0;
@@ -611,7 +611,7 @@ impl Political {
         }
     }
 
-    //the mode's whole state for this world, written once: groups, colours, the border styles, the sea's own province lines hidden per edge, and each nation's name as its group's label in the given style, which every view moves to follow the nation's borders as provinces change hands
+    //the mode's whole state for this world, written once: groups, colors, the border styles, the sea's own province lines hidden per edge, and each nation's name as its group's label in the given style, which every view moves to follow the nation's borders as provinces change hands
     fn style(&self, map: &Map, mode: &mut MapMode, name: AreaLabelStyle) {
         for nation in 0..self.nations {
             mode.set_group_label(nation, Some(AreaLabel::new(place_name(nation as u64, Script::Latin, 3), name)));
@@ -638,7 +638,7 @@ impl Political {
     }
 }
 
-//Demo::Patterns: a war on a political map of its own. each tick a few frontier provinces are occupied by the nation across their border (stripes in the occupier's colour), contested (crosshatch) or claimed by it (dots in its colour), and once too many are marked the longest-held marks are lifted, each a single set_area_pattern. the sea has no fill, so the globe shows through it, and the waters along the coast are blockaded: hatched over that nothing
+//Demo::Patterns: a war on a political map of its own. each tick a few frontier provinces are occupied by the nation across their border (stripes in the occupier's color), contested (crosshatch) or claimed by it (dots in its color), and once too many are marked the longest-held marks are lifted, each a single set_area_pattern. the sea has no fill, so the globe shows through it, and the waters along the coast are blockaded: hatched over that nothing
 struct War {
     world: Political,
     marks: Vec<Option<Pattern>>, //per AreaId, the land provinces' marks
@@ -717,7 +717,7 @@ impl Icons {
 const RIM: f32 = 0.13; //an icon's dark rim, in the shape's units
 const RIM_SHADE: [f32; 3] = [0.15; 3];
 
-//one point of a painted icon: its colour and how much of it the marker's secondary colour recolours
+//one point of a painted icon: its color and how much of it the marker's secondary color recolors
 #[derive(Clone, Copy)]
 struct Paint {
     rgb: [f32; 3],
@@ -728,7 +728,7 @@ const fn plain(rgb: [f32; 3]) -> Paint {
     Paint { rgb, mask: 0.0 }
 }
 
-//an ICON_SIDE-square icon and its recolour mask, painted by a function over [-1, 1]² (y up) giving the paint at a point, None outside the shape, anti-aliased by 4 × 4 supersampling
+//an ICON_SIDE-square icon and its recolor mask, painted by a function over [-1, 1]² (y up) giving the paint at a point, None outside the shape, anti-aliased by 4 × 4 supersampling
 fn paint_icon(paint: impl Fn(f32, f32) -> Option<Paint>) -> (DecodedImage, DecodedImage) {
     const SAMPLES: u32 = 4;
     let n = ICON_SIDE;
@@ -775,12 +775,12 @@ fn on_rim(inside: impl Fn(f32, f32) -> bool, x: f32, y: f32) -> bool {
     })
 }
 
-//a shape given by its inside test, white with a dark rim, so a marker's colour tints the shape and nothing around it
+//a shape given by its inside test, white with a dark rim, so a marker's color tints the shape and nothing around it
 fn icon_image(inside: fn(f32, f32) -> bool) -> DecodedImage {
     paint_icon(|x, y| inside(x, y).then(|| plain(if on_rim(inside, x, y) { RIM_SHADE } else { [1.0; 3] }))).0
 }
 
-//an arrow pointing up: a steel head over a banner shaft the mask recolours
+//an arrow pointing up: a steel head over a banner shaft the mask recolors
 fn paint_army(x: f32, y: f32) -> Option<Paint> {
     const ARROW: [(f32, f32); 7] = [
         (0.0, 0.95),
@@ -804,7 +804,7 @@ fn paint_army(x: f32, y: f32) -> Option<Paint> {
     })
 }
 
-//a soldier: a steel helmet over a face, a tabard the mask recolours, with an unmasked gold stripe and a brown belt
+//a soldier: a steel helmet over a face, a tabard the mask recolors, with an unmasked gold stripe and a brown belt
 fn paint_unit(x: f32, y: f32) -> Option<Paint> {
     let in_head = |x: f32, y: f32| x * x + (y - 0.45) * (y - 0.45) <= 0.3 * 0.3;
     let in_tabard = |x: f32, y: f32| (-0.92..=0.12).contains(&y) && x.abs() <= 0.36 + 0.22 * (0.12 - y) / 1.04;
@@ -1037,7 +1037,7 @@ impl Picking {
             cities.add(Marker {
                 z: MARKER_Z + capital as i32,
                 tag: i as u64,
-                ..Marker::new(pos, MarkerStyle::disc(CITY_COLOR, if capital { CAPITAL_RADIUS } else { CITY_RADIUS }))
+                ..Marker::new(pos, MarkerStyle::disk(CITY_COLOR, if capital { CAPITAL_RADIUS } else { CITY_RADIUS }))
             });
         }
         let mut armies = Markers::new();
@@ -1047,7 +1047,7 @@ impl Picking {
             armies.add(Marker {
                 tag: i as u64,
                 z: ARMY_Z,
-                ..Marker::new(route[0], MarkerStyle::disc(FACTION_COLORS[faction], GENERAL_RADIUS))
+                ..Marker::new(route[0], MarkerStyle::disk(FACTION_COLORS[faction], GENERAL_RADIUS))
             });
             let [r, g, b, _] = FACTION_COLORS[faction];
             let path = armies.add_path(route, LineStyle::dashed([r, g, b, 0.9], 2.5, ROUTE_DASH));
@@ -1139,17 +1139,17 @@ impl IconsDemo {
         let deg = |lat: f64, lon: f64| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
         let mut set = Markers::new();
         let arrow = |color| MarkerStyle::icon(icons.army, WHITE, 11.0).with_secondary(color);
-        //each ring arrow faces straight out from the centre, a fixed bearing on the surface that every projection turns its own way
-        let centre = deg(COMPASS_CENTRE_DEG.0, COMPASS_CENTRE_DEG.1);
+        //each ring arrow faces straight out from the center, a fixed bearing on the surface that every projection turns its own way
+        let center = deg(COMPASS_CENTER_DEG.0, COMPASS_CENTER_DEG.1);
         for k in 0..COMPASS_ARROWS {
-            let pos = travel(centre, std::f64::consts::TAU * k as f64 / COMPASS_ARROWS as f64, COMPASS_RADIUS);
-            let outward = bearing_toward(pos, centre) + std::f64::consts::PI;
+            let pos = travel(center, std::f64::consts::TAU * k as f64 / COMPASS_ARROWS as f64, COMPASS_RADIUS);
+            let outward = bearing_toward(pos, center) + std::f64::consts::PI;
             set.add(Marker {
                 rotation: Rotation::Bearing(outward as f32),
                 ..Marker::new(pos, arrow(COMPASS_COLOR))
             });
         }
-        let needle = set.add(Marker::new(centre, MarkerStyle::icon(icons.army, NEEDLE_COLOR, 12.0)));
+        let needle = set.add(Marker::new(center, MarkerStyle::icon(icons.army, NEEDLE_COLOR, 12.0)));
         for k in 0..5 {
             set.add(Marker {
                 rotation: Rotation::Bearing(0.0),
@@ -1165,7 +1165,7 @@ impl IconsDemo {
         }
         for k in 0..7 {
             let lat = 12.0 + 6.0 * k as f64;
-            set.add(Marker::new(deg(lat, SIZES_LON_DEG.0), MarkerStyle::disc(PX_COLOR, 7.0)));
+            set.add(Marker::new(deg(lat, SIZES_LON_DEG.0), MarkerStyle::disk(PX_COLOR, 7.0)));
             let size = MarkerSize::Surface {
                 radius_rad: 0.03,
                 min_px: 0.0,
@@ -1173,7 +1173,7 @@ impl IconsDemo {
             };
             set.add(Marker::new(
                 deg(lat, SIZES_LON_DEG.1),
-                MarkerStyle::disc(SURFACE_COLOR, 0.0).with_size(size),
+                MarkerStyle::disk(SURFACE_COLOR, 0.0).with_size(size),
             ));
         }
         sets.push(set);
@@ -1208,14 +1208,14 @@ fn place_name(seed: u64, script: Script, syllables: usize) -> String {
     };
     let mut rng = Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1);
     for _ in 0..3 {
-        rng.next_u64(); //decorrelate neighbouring seeds
+        rng.next_u64(); //decorrelate neighboring seeds
     }
     let name: String = (0..syllables).map(|_| table[rng.below(table.len())]).collect();
     let mut chars = name.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-//Demo::Labels' point labels: a set of cities, each named below its disc in one of three scripts, ranked by population, the largest the capital, whose label carries its population, rewritten every frame. the countries' and provinces' names are labels on the showcase's mode
+//Demo::Labels' point labels: a set of cities, each named below its disk in one of three scripts, ranked by population, the largest the capital, whose label carries its population, rewritten every frame. the countries' and provinces' names are labels on the showcase's mode
 struct LabelsDemo {
     cities: usize, //the cities' index among the showcase's marker sets
     names: usize,  //their names' index among its label sets
@@ -1224,28 +1224,28 @@ struct LabelsDemo {
 }
 
 impl LabelsDemo {
-    //the cities and their names, appended to sets and labels, scattered around centre
-    fn new(sets: &mut Vec<Markers>, labels: &mut Vec<Labels>, font: FontId, centre: DVec3, rng: &mut Rng) -> Self {
+    //the cities and their names, appended to sets and labels, scattered around center
+    fn new(sets: &mut Vec<Markers>, labels: &mut Vec<Labels>, font: FontId, center: DVec3, rng: &mut Rng) -> Self {
         let mut cities = Markers::new();
         let mut names = Labels::new();
         let mut capital = None;
         let mut capital_name = String::new();
         for i in 0..LABEL_CITIES {
             let pos = travel(
-                centre,
+                center,
                 std::f64::consts::TAU * rng.unit() as f64,
                 LABEL_CITY_REACH * (rng.unit() as f64).sqrt(),
             );
             let script = [Script::Latin, Script::Cyrillic, Script::Greek][i % 3];
             let name = place_name(1000 + i as u64, script, 2 + i % 2);
             let large = i < 6;
-            let disc = cities.add(Marker::new(pos, MarkerStyle::disc(CITY_COLOR, if large { 5.0 } else { 3.5 })));
+            let disk = cities.add(Marker::new(pos, MarkerStyle::disk(CITY_COLOR, if large { 5.0 } else { 3.5 })));
             let style = LabelStyle::new(font, if large { 15.0 } else { 12.0 }, WHITE).with_halo(NAME_HALO, 2.0);
             let id = names.add(Label {
                 offset: CITY_NAME_OFFSET,
                 priority: CITY_PRIORITY + (LABEL_CITIES - i) as i32,
                 z: MARKER_Z,
-                attached: Some(MarkerRef::new(&cities, disc)),
+                attached: Some(MarkerRef::new(&cities, disk)),
                 ..Label::new(pos, name.clone(), style)
             });
             if i == 0 {
@@ -1471,7 +1471,7 @@ impl WarpedDemo {
 }
 
 //Demo::Labels' mode: the countries map, every country named by its group's label and every province by its own, the country names hiding once they would grow past their maximum, so the provinces' show when zoomed in
-fn style_labelled_countries(mode: &mut MapMode, map: &Map, countries: &CountryStyles, font: FontId) {
+fn style_labeled_countries(mode: &mut MapMode, map: &Map, countries: &CountryStyles, font: FontId) {
     style_countries(mode, countries);
     let country = AreaLabelStyle::new(font, NATION_NAME, 12.0, 44.0)
         .with_halo(NAME_HALO, 2.0)
@@ -1534,7 +1534,7 @@ struct ShowcaseApp {
     rng: Rng,
     world_map: Arc<DecodedImage>,
     empty_map: Arc<Map>,         //Demo::WorldMap: just the world-map background
-    poly_map: Arc<Map>,          //Demo::Regions: the coloured regions
+    poly_map: Arc<Map>,          //Demo::Regions: the colored regions
     province_map: Arc<Map>,      //the province grid, under most showcases
     highlighted: Option<AreaId>, //Demo::Provinces: the province whose highlight is written into its mode
     front_line: Vec<EdgeId>,     //Demo::Borders: the edges restyled every frame
@@ -1723,7 +1723,7 @@ impl ShowcaseApp {
         modes[Demo::MovingArmies.index()].set_background(Some(BG_ID));
         style_countries(&mut modes[Demo::Picking.index()], &countries);
         modes[Demo::Icons.index()].set_background(Some(BG_ID));
-        style_labelled_countries(&mut modes[Demo::Labels.index()], &province_map, &countries, font);
+        style_labeled_countries(&mut modes[Demo::Labels.index()], &province_map, &countries, font);
         let war = War::new(&province_map, &mut modes[Demo::Patterns.index()], font, &mut rng);
         let icon_ids = Icons::add(&mut core);
         let mut markers = Vec::new();
@@ -1809,7 +1809,7 @@ impl ShowcaseApp {
         egui::Panel::bottom("controls").resizable(false).show_inside(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0)); //roughly centre the trio
+                ui.add_space(((ui.available_width() - 220.0) * 0.5).max(0.0)); //roughly center the trio
                 if ui.button("◀").clicked()
                     && let Some(previous) = self.current.previous()
                 {
@@ -1916,7 +1916,7 @@ impl eframe::App for ShowcaseApp {
                     Demo::WorldMap => core.set_map(self.empty_map.clone()),
                     Demo::Regions => {
                         core.set_map(self.poly_map.clone());
-                        //every RECOLOR_PERIOD seconds, fresh random area colours: one 16-byte write per area
+                        //every RECOLOR_PERIOD seconds, fresh random area colors: one 16-byte write per area
                         if self.last_recolor.elapsed().as_secs_f64() >= RECOLOR_PERIOD {
                             mode.set_area_colors(&random_area_colors(self.poly_map.areas().len(), &mut self.rng));
                             self.last_recolor = Instant::now();
@@ -1940,7 +1940,7 @@ impl eframe::App for ShowcaseApp {
                         let query_time = started.elapsed();
                         readout = Some(match hovered {
                             Some(area) => format!(
-                                "province {}: {} neighbours, {} border edges, picked in {:.1} µs among {} provinces",
+                                "province {}: {} neighbors, {} border edges, picked in {:.1} µs among {} provinces",
                                 self.province_map.area_tag(area),
                                 self.province_map.neighbors(area).len(),
                                 self.province_map
@@ -1993,7 +1993,7 @@ impl eframe::App for ShowcaseApp {
                         shown[1] = all;
                         shown[2] = vec![first, first + 1 + SCOUTED_FACTION];
                         readout = Some(format!(
-                            "{} armies moved and turned along their routes this frame, {} replanned theirs; each banner is the arrow icon's mask in its faction's colour; the cities are sized on the surface; the Mercator panel draws only the cities and the red faction",
+                            "{} armies moved and turned along their routes this frame, {} replanned theirs; each banner is the arrow icon's mask in its faction's color; the cities are sized on the surface; the Mercator panel draws only the cities and the red faction",
                             self.armies.armies.len(),
                             self.armies.replans
                         ));
@@ -2005,7 +2005,7 @@ impl eframe::App for ShowcaseApp {
                             *panel = vec![self.icons.set];
                         }
                         readout = Some(
-                            "the ring's arrows face outward by Rotation::Bearing in every projection, the red needle turns by Rotation::Screen; the units share one icon and one mask in each faction's colour; orange discs are MarkerSize::Px, cyan ones MarkerSize::Surface"
+                            "the ring's arrows face outward by Rotation::Bearing in every projection, the red needle turns by Rotation::Screen; the units share one icon and one mask in each faction's color; orange disks are MarkerSize::Px, cyan ones MarkerSize::Surface"
                                 .to_owned(),
                         );
                     }
@@ -2028,7 +2028,7 @@ impl eframe::App for ShowcaseApp {
                             self.war.last_tick = Instant::now();
                         }
                         readout = Some(format!(
-                            "{} provinces occupied (stripes, the occupier's colour), {} contested (crosshatch), {} claimed (dots), the coast blockaded (hatching, no fill); a tick writes only what it marks or frees",
+                            "{} provinces occupied (stripes, the occupier's color), {} contested (crosshatch), {} claimed (dots), the coast blockaded (hatching, no fill); a tick writes only what it marks or frees",
                             self.war.count(Pattern::Stripes),
                             self.war.count(Pattern::Crosshatch),
                             self.war.count(Pattern::Dots),
@@ -2064,7 +2064,7 @@ impl eframe::App for ShowcaseApp {
                     }
                     Demo::Picking => {
                         core.set_map(self.province_map.clone());
-                        //one pick through the panel's view finds a marker (honouring z and skipping the unpickable halos), a route, a border or a province, in that order
+                        //one pick through the panel's view finds a marker (honoring z and skipping the unpickable halos), a route, a border or a province, in that order
                         let first = self.picking.first_set;
                         let sets = &mut markers[first..first + 2];
                         let target = under_cursor.and_then(|(panel, cursor, rect)| {
@@ -2133,7 +2133,7 @@ mod tests {
     use super::*;
     use bruhl::geo::point_in_spherical_polygon_eps;
 
-    //the Demo::Regions quads must be wound interior-on-the-left so bake_faces fills the small region, not the whole sphere. verify with the same predicate bruhl's outer-face detection uses: the quad's own centre is inside its ring, and its antipode (the far side) is outside
+    //the Demo::Regions quads must be wound interior-on-the-left so bake_faces fills the small region, not the whole sphere. verify with the same predicate bruhl's outer-face detection uses: the quad's own center is inside its ring, and its antipode (the far side) is outside
     #[test]
     fn quads_are_wound_interior_on_the_left() {
         let eps = 1e-9;
@@ -2146,7 +2146,7 @@ mod tests {
                 let center = lat_lon_to_unit((lat0 + lat1) * 0.5, (lon0 + lon1) * 0.5);
                 assert!(
                     point_in_spherical_polygon_eps(center, &ring, eps),
-                    "centre of quad {lat0d}..{lat1d}, {lon0d}..{lon1d} must be inside"
+                    "center of quad {lat0d}..{lat1d}, {lon0d}..{lon1d} must be inside"
                 );
                 assert!(
                     !point_in_spherical_polygon_eps(-center, &ring, eps),
@@ -2164,7 +2164,7 @@ mod tests {
         assert!(map.areas().iter().all(|a| a.cycles.len() == 1 && a.cycles[0].len() == 4));
     }
 
-    //the provinces partition the sphere: every edge has a province on each side, and a province off the poles touches exactly its four grid neighbours
+    //the provinces partition the sphere: every edge has a province on each side, and a province off the poles touches exactly its four grid neighbors
     #[test]
     fn province_map_partitions_the_sphere() {
         let map = build_province_map();
@@ -2182,9 +2182,9 @@ mod tests {
         assert_eq!(map.area_at(glam::DVec3::Y, PROBE_OFFSET), Some(north_cap));
     }
 
-    //hovering highlights the province, its neighbours and only the borders the province itself has
+    //hovering highlights the province, its neighbors and only the borders the province itself has
     #[test]
-    fn province_highlight_covers_the_hovered_neighbourhood() {
+    fn province_highlight_covers_the_hovered_neighborhood() {
         let map = build_province_map();
         let area = map
             .area_at(lat_lon_to_unit(0.02, 0.02), PROBE_OFFSET)
@@ -2252,7 +2252,7 @@ mod tests {
         }
     }
 
-    //each tinted icon is white inside, dark on its rim and clear in its corners, so a marker's colour tints the shape and nothing around it
+    //each tinted icon is white inside, dark on its rim and clear in its corners, so a marker's color tints the shape and nothing around it
     #[test]
     fn icons_are_white_shapes_with_a_dark_rim() {
         for inside in [in_tower, in_star] {
@@ -2267,9 +2267,9 @@ mod tests {
         }
     }
 
-    //a masked icon is opaque where painted, its mask set exactly on the recoloured part: the army arrow's banner below its head, the unit's tabard but not its stripe
+    //a masked icon is opaque where painted, its mask set exactly on the recolored part: the army arrow's banner below its head, the unit's tabard but not its stripe
     #[test]
-    fn masked_icons_mark_their_recoloured_part() {
+    fn masked_icons_mark_their_recolored_part() {
         let n = ICON_SIDE;
         let texel = |image: &DecodedImage, x: f32, y: f32| {
             let (px, py) = (((x + 1.0) * 0.5 * n as f32) as u32, ((1.0 - y) * 0.5 * n as f32) as u32);
@@ -2348,7 +2348,7 @@ mod tests {
             let new = world.owner[a];
             assert!(
                 map.neighbors(AreaId(a as u32)).iter().any(|n| before[n.index()] == new),
-                "a province goes to a neighbour"
+                "a province goes to a neighbor"
             );
         }
     }
@@ -2382,7 +2382,7 @@ mod tests {
 
     //a name is the same for the same seed, starts with a capital in every script, and differs between seeds
     #[test]
-    fn place_names_are_stable_and_capitalised() {
+    fn place_names_are_stable_and_capitalized() {
         for script in [Script::Latin, Script::Cyrillic, Script::Greek] {
             let name = place_name(42, script, 3);
             assert_eq!(name, place_name(42, script, 3));

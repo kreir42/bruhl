@@ -12,7 +12,7 @@ struct ScreenFrame {
     proj_rot: vec4<f32>, //the azimuthal map's rotation (see projection.wgsl)
 };
 
-//where the unit point p lands, in physical pixels from the viewport's centre, y up. in the repeating flat views its longitude is unwrapped to the period nearest near_lon, so two nearby points never straddle the seam
+//where the unit point p lands, in physical pixels from the viewport's center, y up. in the repeating flat views its longitude is unwrapped to the period nearest near_lon, so two nearby points never straddle the seam
 fn screen_point(f: ScreenFrame, p: vec3<f32>, near_lon: f32) -> vec2<f32> {
     var clip: vec4<f32>;
     if (f.mode == 0u) {
@@ -100,7 +100,7 @@ fn warped_clip(f: ScreenFrame, center_lon: f32, anchor: vec3<f32>, p: vec3<f32>,
     return f.view_proj * vec4<f32>(x, m.y, 0.0, 1.0);
 }
 
-//whether the unit point p of a warped shape lies on the drawn map: in front of the globe's horizon, or within the azimuthal map's radius of its centre (eye_dir and horizon as the uniforms give them, see CameraFrame), or within the cylindrical flat map's band. a warped shape is cut here per fragment rather than culled whole, so one crossing the globe's limb or a flat map's edge draws up to it
+//whether the unit point p of a warped shape lies on the drawn map: in front of the globe's horizon, or within the azimuthal map's radius of its center (eye_dir and horizon as the uniforms give them, see CameraFrame), or within the cylindrical flat map's band. a warped shape is cut here per fragment rather than culled whole, so one crossing the globe's limb or a flat map's edge draws up to it
 fn on_map(mode: u32, p: vec3<f32>, eye_dir: vec3<f32>, horizon: f32, proj_param: f32) -> bool {
     if (mode == 0u || mode == AZIMUTHAL) {
         return dot(p, eye_dir) >= horizon;

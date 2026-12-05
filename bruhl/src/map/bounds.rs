@@ -9,12 +9,12 @@ pub(super) const OUTER_PROBE_OFFSET: f64 = 1e-7; //reference nudge for the outer
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaBounds {
     pub cap_center: DVec3, //unit vector
-    pub cap_radius: f64,   //angular radius, radians; PI where the boundary has no usable centre
+    pub cap_radius: f64,   //angular radius, radians; PI where the boundary has no usable center
     pub lon_min: f64,
     pub lon_max: f64, //past PI when the box wraps through the antimeridian
     pub lat_min: f64,
     pub lat_max: f64,
-    pub outer: bool, //the interior reaches the antipode of the cap centre, or the area has no boundary at all
+    pub outer: bool, //the interior reaches the antipode of the cap center, or the area has no boundary at all
 }
 
 //coordinate convention matches lat_lon_to_unit
@@ -76,7 +76,7 @@ pub(super) fn area_bounds(rings: &Rings, area: usize) -> AreaBounds {
     } else {
         (lons[gap_at + 1], lons[gap_at] + TAU) //covering arc wraps through the antimeridian
     };
-    //an area whose interior is the "outer" side is not contained by the cap of its boundary vertices. test the point farthest from the cap centre: if the area reaches its own antipode, no sub-hemisphere cap bounds it
+    //an area whose interior is the "outer" side is not contained by the cap of its boundary vertices. test the point farthest from the cap center: if the area reaches its own antipode, no sub-hemisphere cap bounds it
     let antipode = -cap_center;
     let outer = area_rings.clone().all(|ring| rings.ring_contains(ring, antipode, OUTER_PROBE_OFFSET));
     AreaBounds {

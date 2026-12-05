@@ -36,7 +36,7 @@ fn gpu_flat_lat_to_y(mode: u32, lat: f32, p: f32) -> f32 {
     lat * p
 }
 
-//non-default params so the equirectangular y-scale (p != 1) and an azimuthal map off the default centre, turned and cut short of the antipode are actually exercised against the f64 methods and the real shader
+//non-default params so the equirectangular y-scale (p != 1) and an azimuthal map off the default center, turned and cut short of the antipode are actually exercised against the f64 methods and the real shader
 fn test_params() -> ProjectionParams {
     ProjectionParams {
         equirect_std_parallel: 0.5,
@@ -158,10 +158,10 @@ fn wgsl_mirror_unit_vector_matches_primitives() {
     }
 }
 
-//unit points over the projection's mapped range, with longitudes on both sides of the seam; the poles are left out, where every longitude is the same point. on the azimuthal map, points all over the sphere but near the antipode of the test centre, which the map spreads round its rim
+//unit points over the projection's mapped range, with longitudes on both sides of the seam; the poles are left out, where every longitude is the same point. on the azimuthal map, points all over the sphere but near the antipode of the test center, which the map spreads round its rim
 fn forward_samples(proj: Projection) -> Vec<DVec3> {
     if proj == Projection::AzimuthalEquidistant {
-        let antipode = -test_params().azimuthal_centre();
+        let antipode = -test_params().azimuthal_center();
         return (-4..=4)
             .flat_map(|i| [-PI + 1e-3, -2.0, -0.5, 0.0, 1.0, PI - 1e-3].map(|lon| lat_lon_to_unit(i as f64 / 4.0 * (FRAC_PI_2 - 1e-3), lon)))
             .filter(|&p| spherical_distance(p, antipode) > 0.05)
@@ -465,7 +465,7 @@ fn gpu_forward_projection_matches_cpu() {
     }
 }
 
-//the faces and background passes' inverse projection, flat map point -> unit point, through the real shader: across each cylindrical map's band and the azimuthal disc out to near its rim
+//the faces and background passes' inverse projection, flat map point -> unit point, through the real shader: across each cylindrical map's band and the azimuthal disk out to near its rim
 #[test]
 fn gpu_inverse_projection_matches_cpu() {
     let _gpu_lock = super::shader_tests::lock_gpu();
@@ -690,8 +690,8 @@ fn gpu_warp_matches_placement() {
             let limb = (-frame.eye_dir.as_dvec3().normalize()).cross(DVec3::Y).normalize(); //a point on the globe's rim, seen edge-on
             anchors.push((limb + frame.eye_dir.as_dvec3().normalize() * 0.02).normalize());
         } else if viewport.view == View::Flat(Projection::AzimuthalEquidistant) {
-            let centre = viewport.flat.params.azimuthal_centre();
-            anchors.push(exp_map(centre, local_east(centre), DVec2::new(AZIMUTHAL_RIM - 0.02, 0.0))); //just inside the disc's rim
+            let center = viewport.flat.params.azimuthal_center();
+            anchors.push(exp_map(center, local_east(center), DVec2::new(AZIMUTHAL_RIM - 0.02, 0.0))); //just inside the disk's rim
         } else {
             anchors.push(lat_lon_to_unit(lat, PI - 0.02)); //on the seam's east side, its glyph reaching across it
         }

@@ -5,7 +5,7 @@ struct Uniforms {
     eye: vec3<f32>,  //camera world position
     center_lon: f32, //flat mode: the 2D camera's center longitude, so the map quad follows the wrapped pan
     proj_param: f32, //flat mode: projection tunable (see projection.wgsl flat_half_height)
-    base_color: vec4<f32>, //the unlit globe/map surface colour (rgb; a unused), set via MapMode::set_background_color
+    base_color: vec4<f32>, //the unlit globe/map surface color (rgb; a unused), set via MapMode::set_background_color
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -38,7 +38,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let base = u.base_color.rgb;
     if u.mode != 0u {
         if !on_flat_map(u.mode, in.world_pos.xy, u.proj_param) {
-            discard; //past the azimuthal disc's rim
+            discard; //past the azimuthal disk's rim
         }
         //flat map: an even, fully lit tone
         return vec4<f32>(base * (ambient + 0.85), 1.0);
@@ -54,7 +54,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let p = u.eye - rd * (b + sqrt(disc)); //nearest intersection: visible front-facing surface point, unit length
     let n = p; //analytic surface normal (p is unit length)
-    let l = u.light_dir; //unit direction towards the light
+    let l = u.light_dir; //unit direction toward the light
     let diff = dot(n, l); //near hemisphere only, light from the camera side, so this stays >0
     let shaded = base * (ambient + diff * 0.85);
     return vec4<f32>(shaded, 1.0);
