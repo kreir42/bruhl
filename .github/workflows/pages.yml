@@ -1,5 +1,5 @@
-#builds globe_tiler for the browser and publishes it on GitHub Pages (Settings > Pages > Source: GitHub Actions)
-name: globe_tiler on Pages
+#builds globe_tiler and the showcase for the browser and publishes them on GitHub Pages (Settings > Pages > Source: GitHub Actions): globe_tiler at the root, the showcase under showcase/
+name: Pages
 
 on:
   push:
@@ -26,9 +26,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Trunk
         run: wget -qO- https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xzf- -C /usr/local/bin
-      - name: Build
+      - name: Build globe_tiler
         working-directory: globe_tiler
         run: trunk build --release --locked --public-url ./
+      - name: Build the showcase
+        working-directory: bruhl_showcase
+        run: trunk build --release --locked --public-url ./ --dist ../globe_tiler/dist/showcase
       - uses: actions/upload-pages-artifact@v5
         with:
           path: globe_tiler/dist

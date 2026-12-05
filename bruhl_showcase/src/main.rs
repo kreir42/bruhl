@@ -8,12 +8,8 @@ use bruhl::{
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use glam::DVec3;
-use std::{
-    collections::VecDeque,
-    f64::consts::FRAC_PI_2,
-    sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::VecDeque, f64::consts::FRAC_PI_2, sync::Arc};
+use web_time::{Instant, SystemTime, UNIX_EPOCH}; //std's panic on wasm32
 
 const PANEL_COUNT: usize = 3;
 
@@ -186,7 +182,8 @@ const WARPED_ZOOM_PERIOD: f64 = 20.0;
 const WARPED_TURN_RATE: f64 = 0.1; //radians of longitude per second: a turn a minute, so the antimeridian and every limb pass by
 const WARPED_CITIES: usize = 30; //in each hemisphere, the south's mirroring the north's
 const WARPED_UNITS: usize = 12; //likewise
-const FRAME_PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 120); //the frame-rate cap: the surface presents without vsync, so a 60 Hz display doesn't hold the showcases to 60
+#[cfg(not(target_arch = "wasm32"))]
+const FRAME_PERIOD: std::time::Duration = std::time::Duration::from_nanos(1_000_000_000 / 120); //the native frame-rate cap: the surface presents without vsync, so a 60 Hz display doesn't hold the showcases to 60. the browser paces frames itself
 const BENCH_WARMUP: f64 = 1.0; //seconds each showcase runs under --bench before its frames count
 const PAINTED_NAME: [f32; 4] = [0.14, 0.09, 0.06, 0.85]; //ink on the map
 const PAINTED_HALO: [f32; 4] = [1.0, 0.97, 0.88, 0.55];
@@ -1492,32 +1489,57 @@ struct ShowcaseApp {
     labels: LabelsDemo,      //Demo::Labels; its marker and label sets follow the picking showcase's
     warped: WarpedDemo,      //Demo::WarpedLettering; its marker and label sets follow the labels showcase's
     fps: Fps,
+    #[cfg(not(target_arch = "wasm32"))]
     next_frame: Instant, //when the capped frame loop paints next
     bench: Option<Bench>,
+    bench_table: Option<String>, //the finished bench's table, kept on screen where the window can't close
 }
 
-//`--bench [seconds] [showcase]`: runs every showcase (or just the one numbered, from 1) uncapped for that long each (5 s by default), prints its frame-time statistics, then quits
+//`--bench [seconds] [showcase]`, or `?bench=seconds&showcase=n` in the browser: runs every showcase (or just the one numbered, from 1) uncapped for that long each (5 s by default), prints its frame-time statistics, then quits. the browser can't quit, so there the table stays on screen, and it only runs uncapped if the browser's own frame pacing is off
 struct Bench {
     seconds: f64,
     only: Option<Demo>,
     started: Instant, //when the current showcase came up
     frames: Vec<f32>, //seconds between frames, past the warm-up
     cpu: Vec<f32>,    //eframe's CPU time per frame: the app's ui and the paint, without the wait for the surface
+    table: String,    //the rows printed so far
 }
 
 impl Bench {
-    fn from_args() -> Option<Self> {
-        let mut args = std::env::args().skip(1);
-        (args.next()? == "--bench").then(|| Bench {
-            seconds: args.next().and_then(|s| s.parse().ok()).unwrap_or(5.0),
-            only: args
-                .next()
+    fn new(seconds: Option<&str>, only: Option<&str>) -> Self {
+        Bench {
+            seconds: seconds.and_then(|s| s.parse().ok()).unwrap_or(5.0),
+            only: only
                 .and_then(|s| s.parse::<usize>().ok())
                 .map(|n| Demo::ALL[n.clamp(1, Demo::ALL.len()) - 1]),
             started: Instant::now(),
             frames: Vec::new(),
             cpu: Vec::new(),
-        })
+            table: String::new(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_args(_cc: &eframe::CreationContext<'_>) -> Option<Self> {
+        let mut args = std::env::args().skip(1);
+        (args.next()? == "--bench").then(|| Bench::new(args.next().as_deref(), args.next().as_deref()))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn from_args(cc: &eframe::CreationContext<'_>) -> Option<Self> {
+        let query = &cc.integration_info.web_info.location.query_map;
+        let arg = |key: &str| query.get(key).and_then(|v| v.first()).map(String::as_str);
+        query.contains_key("bench").then(|| Bench::new(arg("bench"), arg("showcase")))
+    }
+
+    //natively to stdout, in the browser to the console
+    fn print(&mut self, row: String) {
+        #[cfg(not(target_arch = "wasm32"))]
+        println!("{row}");
+        #[cfg(target_arch = "wasm32")]
+        log::info!("{row}");
+        self.table += &row;
+        self.table.push('\n');
     }
 
     //records one frame of the showcase on screen; true once its time is up, after printing its row
@@ -1531,10 +1553,10 @@ impl Bench {
             return false;
         }
         if showcase == self.only.unwrap_or(Demo::ALL[0]) {
-            println!(
+            self.print(format!(
                 "{:<18} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8}",
                 "showcase", "fps", "mean ms", "p50 ms", "p99 ms", "max ms", "cpu ms"
-            );
+            ));
         }
         self.frames.sort_by(f32::total_cmp);
         let ms = |q: f64| {
@@ -1544,7 +1566,7 @@ impl Bench {
         };
         let mean = self.frames.iter().sum::<f32>() / self.frames.len().max(1) as f32;
         let cpu = self.cpu.iter().sum::<f32>() / self.cpu.len().max(1) as f32;
-        println!(
+        let row = format!(
             "{:<18} {:>7.0} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}",
             showcase.name(),
             1.0 / mean,
@@ -1554,6 +1576,7 @@ impl Bench {
             ms(1.0),
             cpu * 1e3
         );
+        self.print(row);
         self.frames.clear();
         self.cpu.clear();
         self.started = Instant::now();
@@ -1647,7 +1670,7 @@ impl Fps {
 impl ShowcaseApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let wgpu = cc.wgpu_render_state.clone().expect("eframe was started without the wgpu backend");
-        let bench = Bench::from_args();
+        let bench = Bench::from_args(cc);
         let poly_map = build_polyarea_map();
         let province_map = build_province_map();
         let mut rng = Rng::from_time();
@@ -1722,8 +1745,10 @@ impl ShowcaseApp {
             labels,
             warped,
             fps: Fps::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             next_frame: Instant::now(),
             bench,
+            bench_table: None,
         }
     }
 
@@ -1766,6 +1791,7 @@ impl ShowcaseApp {
 impl eframe::App for ShowcaseApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         //keep animating / ticking the timers: as fast as possible under --bench, else at the cap, every frame (those eframe paints at input events too) waiting for its deadline, each a period after the last so wake-up latency doesn't drift the rate
+        #[cfg(not(target_arch = "wasm32"))] //a browser tab can't block, and paces its frames itself
         if self.bench.is_none() {
             if let Some(wait) = self.next_frame.checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait);
@@ -1783,7 +1809,8 @@ impl eframe::App for ShowcaseApp {
                 self.current = next;
                 self.start = Instant::now(); //each showcase's animation runs from its start, so runs compare
             } else {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); //the browser ignores it
+                self.bench_table = self.bench.take().map(|b| b.table);
             }
         }
 
@@ -1972,10 +1999,17 @@ impl eframe::App for ShowcaseApp {
                 );
             }
             self.fps.draw(&painter, rect.min);
+            if let Some(table) = &self.bench_table {
+                let text = painter.layout_no_wrap(table.clone(), egui::FontId::monospace(13.0), egui::Color32::from_white_alpha(230));
+                let at = rect.center() - text.size() * 0.5;
+                painter.rect_filled(egui::Rect::from_min_size(at, text.size()).expand(10.0), 4.0, egui::Color32::from_black_alpha(210));
+                painter.galley(at, text, egui::Color32::WHITE);
+            }
         });
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), eframe::Error> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1989,6 +2023,47 @@ fn main() -> Result<(), eframe::Error> {
         ..Default::default()
     };
     eframe::run_native("Bruhl Showcase", native_options, Box::new(|cc| Ok(Box::new(ShowcaseApp::new(cc)))))
+}
+
+//the browser build, started by index.html: runs in its canvas, and replaces its loading text with the error when eframe fails to start
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use eframe::{wasm_bindgen::JsCast, web_sys};
+    eframe::WebLogger::init(log::LevelFilter::Info).ok(); //the --bench table reaches the console
+    //WebGPU only: the faces pass reads storage buffers, which WebGL2 lacks
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = wgpu::Backends::BROWSER_WEBGPU;
+    let mut web_options = eframe::WebOptions::default();
+    web_options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
+    wasm_bindgen_futures::spawn_local(async {
+        let document = web_sys::window().and_then(|w| w.document()).expect("no document");
+        let canvas = document
+            .get_element_by_id("bruhl_showcase")
+            .expect("index.html has no #bruhl_showcase canvas")
+            .unchecked_into::<web_sys::HtmlCanvasElement>();
+        let started = eframe::WebRunner::new()
+            .start(
+                canvas,
+                web_options,
+                Box::new(|cc| {
+                    cc.egui_ctx.set_theme(egui::Theme::Dark); //as natively, where winit reports no system theme, rather than the browser's light one
+                    Ok(Box::new(ShowcaseApp::new(cc)))
+                }),
+            )
+            .await;
+        if let Some(status) = document.get_element_by_id("status") {
+            match started {
+                Ok(()) => status.remove(),
+                Err(e) => {
+                    log::error!("eframe failed to start: {e:?}");
+                    status.set_inner_html(
+                        "The bruhl showcase could not start: it needs WebGPU, which this browser doesn't offer or has disabled.<br>\
+                         Recent Chrome, Edge, Safari and Firefox (Windows, macOS) have it. The developer console has the details.",
+                    );
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
