@@ -4,6 +4,8 @@
 
 const EPS: f32 = 1e-10;   //degeneracy guard: an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
 const CAP_MARGIN: f32 = 0.02; //angular slack on a cap's proxy so the fan's straight chords still cover the cap rim
+const SMALL_CAP: f32 = 0.2;   //cap angular radius under which the globe proxy is a SMALL_SEGMENTS fan (see cap_vertex). its hub, lifted by 1 / cos(r), stays under 1.03, short of the camera's near plane
+const SMALL_SEGMENTS: u32 = 8u;
 const FLAT_MARGIN: f32 = 1e-4; //slack in radians on each side of a flat proxy's bbox, so neighboring areas' quads overlap along their shared edges and the membership test alone settles which of them a pixel on one falls in
 const GLOBE_FULL: u32 = 1u; //instance flag: cap too large (or whole-sphere face) -> use the full silhouette disk on the globe, the whole disk's square on the azimuthal map
 const FLAT_WIDE: u32 = 2u;  //instance flag: face spans over half the globe in longitude (around a pole, or whole-sphere) -> the flat proxy spans the map's width, between the face's latitudes
@@ -40,22 +42,33 @@ struct VsOut {
     @location(2) @interpolate(flat) rng: vec2<u32>, //.x = first cycle index, .y = cycle count for this instance
     @location(3) @interpolate(flat) pattern_color: vec4<f32>,
     @location(4) @interpolate(flat) pattern: u32,
+    @location(5) @interpolate(flat) cap: vec4<f32>, //.xyz = the face's bounding cap center, .w = the squared chord to its rim; 5, past the sphere's squared diameter, bounds nothing
 };
 
-//a fan tracing the spherical cap (center cc, angular radius cr) directly on the unit sphere, so the rasterized triangles cover exactly the cap's screen footprint; fs_main ray-casts the analytic sphere per fragment
+//a fan over the spherical cap (center cc, angular radius cr), so the rasterized triangles cover the cap's screen footprint; fs_main ray-casts the analytic sphere per fragment. a large cap's fan traces it on the unit sphere. a small cap, only a few pixels across, gets a SMALL_SEGMENTS fan instead, as a full one's slivers rasterize poorly, which sits on or outside the sphere: its edges, as great-circle arcs, touch the circle of radius r, its rim is lifted so each straight edge touches the sphere at its midpoint, and its hub is lifted to where the rim's tangent planes meet the axis, so each spoke touches it at the rim. seen edge-on at the limb, a fan dipping under the sphere would fall short of the cap's outline
 fn cap_vertex(vi: u32, cc: vec3<f32>, cr: f32) -> vec3<f32> {
-    let corner = vi % 3u;
-    if corner == 0u {
-        return cc;
+    var r = cr * LIMB_SAFETY + CAP_MARGIN;
+    var segments = LIMB_SEGMENTS;
+    var hub = cc;
+    var lift = 1.0;
+    if cr < SMALL_CAP {
+        segments = SMALL_SEGMENTS;
+        r = atan(tan(r) / cos(PI / f32(SMALL_SEGMENTS)));
+        let cos_edge = cos(r) * cos(r) + sin(r) * sin(r) * cos(TAU / f32(SMALL_SEGMENTS)); //cosine of the angle an edge spans
+        lift = inverseSqrt(0.5 * (1.0 + cos_edge));
+        hub = cc / cos(r);
     }
-    let r = cr * LIMB_SAFETY + CAP_MARGIN;
+    let corner = vi % 3u;
+    if corner == 0u || vi >= segments * 3u {
+        return hub; //past a small fan's triangles, the vertices degenerate there
+    }
     let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(cc.y) > 0.9);
     let su = normalize(cross(up, cc));
     let sv = cross(cc, su);
     let k = vi / 3u + corner - 1u;
-    let ang = f32(k) / f32(LIMB_SEGMENTS) * TAU;
+    let ang = f32(k) / f32(segments) * TAU;
     let rim = su * cos(ang) + sv * sin(ang);
-    return cc * cos(r) + rim * sin(r);
+    return (cc * cos(r) + rim * sin(r)) * lift;
 }
 
 //flat-view quad over a face's [lon_min, lon_max] x [lat_min, lat_max] bbox, shifted to the map period nearest the camera, or for a wide face over the period centered on the camera. the first 6 vertices form the quad; the next 6 a second copy of a narrow face's one period away on the far side of the camera, so a face cut by the window's edge at full zoom-out shows on both edges; the rest of the fan degenerates to a point
@@ -131,6 +144,9 @@ fn vs_main(
     out.rng = info.xy;
     out.pattern_color = pattern_color;
     out.pattern = pattern;
+    //below CAP_FULL_RADIUS (under PI / 2) the cap bounds the face's edges and interior alike (see AreaBounds), so fs_main can reject past it without the membership test. it is widened by the reference offset so rounding never rejects a pixel on its rim
+    let chord = 2.0 * sin(0.5 * (cap.w + u.reference_offset));
+    out.cap = vec4<f32>(cap.xyz, select(chord * chord, 5.0, (info.z & GLOBE_FULL) != 0u));
     if color.a <= 0.0 && (pattern == 0u || pattern_color.a <= 0.0) {
         out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0); //transparent: collapse the proxy so it rasterizes nothing
         return out;
@@ -144,6 +160,12 @@ fn vs_main(
     } else if (flags & GLOBE_FULL) != 0u {
         pos = silhouette_vertex(vi, u.eye); //the full silhouette disk, for whole-sphere / oversized faces
     } else {
+        //a cap wholly past the horizon shows nothing, yet its fan would rasterize over the near side, every fragment failing the membership test
+        let d = length(u.eye);
+        if acos(clamp(dot(cap.xyz, u.eye) / d, -1.0, 1.0)) > acos(1.0 / d) + cap.w + CAP_MARGIN {
+            out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+            return out;
+        }
         pos = cap_vertex(vi, cap.xyz, cap.w);
     }
     out.clip = u.view_proj * vec4<f32>(pos, 1.0);
@@ -282,6 +304,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let g = sqrt(dx * dx + dy * dy); //turns per pixel, across each coordinate's lines
     if !on_sphere {
         discard; //ray misses the sphere, or the pixel lies past the azimuthal disk's rim
+    }
+    let off_center = p - in.cap.xyz;
+    if dot(off_center, off_center) > in.cap.w {
+        discard; //outside the face's bounding cap: the proxy's margin and corners, settled without the membership test
     }
     //a point is inside the face iff inside every cycle; a whole-sphere face is always inside. every stored cycle encloses an area
     var inside = true;
