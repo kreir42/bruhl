@@ -5,8 +5,8 @@ An OSS Rust map engine for interactable globes and flat world maps.
 The workspace holds 3 crates:
 
 - **`bruhl`**: the engine. Its GPU-free model (`Map`: areas, shared edges, adjacency, bounds, spatial queries, label anchors; spherical primitives as `bruhl::geo`) works headless. The default `render` feature adds raw `wgpu` rendering: globe and flat projections (equirectangular, Mercator), filled and patterned areas, styled borders, a graticule, background images, markers and paths, labels along curves and paths, and unified cursor picking.
-- **`bruhl_showcase`**: a demo of the `bruhl` API, showing globe, equirectangular and Mercator views side by side. **[Try it in your browser](https://kreir42.github.io/bruhl/showcase/)** (needs WebGPU, like globe_tiler).
-- **`globe_tiler`**: a graphical editor for partitioning a sphere into non-overlapping labeled polyareas (e.g. countries, with holes and islands). Place vertices, connect them with great-circle edges, label the resulting closed regions, and export as GeoJSON or TopoJSON. **[Try it in your browser](https://kreir42.github.io/bruhl/)** (needs WebGPU: recent Chrome, Edge, Safari, or Firefox on Windows/macOS).
+- **`bruhl_showcase`**: a demo of the `bruhl` API, showing globe, equirectangular and Mercator views side by side. **[Try it in your browser](https://kreir42.github.io/bruhl/showcase/)** (needs WebGPU: recent Chrome, Edge, Safari, or Firefox on Windows/macOS).
+- **`globe_tiler`**: a graphical editor for partitioning a sphere into non-overlapping labeled polyareas (e.g. countries, with holes and islands). Place vertices, connect them with great-circle edges, label the resulting closed regions, and export as GeoJSON or TopoJSON. **[Try it in your browser](https://kreir42.github.io/bruhl/)**.
 
 ## Build and run
 

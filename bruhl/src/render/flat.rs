@@ -1,4 +1,5 @@
 use crate::sphere::primitives::{lat_lon_to_unit, spherical_distance, unit_to_lat_lon};
+use glam::dcamera::rh::proj::directx;
 use glam::{DMat3, DMat4, DQuat, DVec2, DVec3, Mat4};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -341,7 +342,7 @@ impl Camera2D {
     pub(crate) fn view_proj(&self, aspect: f64) -> DMat4 {
         let half_h = self.height / 2.0;
         let half_w = half_h * aspect;
-        DMat4::orthographic_rh(
+        directx::orthographic(
             self.center_lon - half_w,
             self.center_lon + half_w,
             self.center_y - half_h,
