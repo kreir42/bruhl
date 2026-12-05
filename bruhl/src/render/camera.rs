@@ -1,3 +1,4 @@
+use glam::dcamera::rh::{proj::directx, view};
 use glam::{DMat4, DVec3, Mat4, Vec3};
 
 pub const MIN_DISTANCE: f64 = 1.15;
@@ -42,12 +43,12 @@ impl Camera {
 
     //world -> camera space transformation matrix
     pub(crate) fn view(&self) -> DMat4 {
-        DMat4::look_at_rh(self.eye(), DVec3::ZERO, DVec3::Y)
+        view::look_at_mat4(self.eye(), DVec3::ZERO, DVec3::Y)
     }
 
     //camera -> clip space transformation matrix
     pub(crate) fn projection(&self, aspect: f64) -> DMat4 {
-        DMat4::perspective_rh(self.fov_y_rad, aspect, self.near, self.far)
+        directx::perspective(self.fov_y_rad, aspect, self.near, self.far)
     }
 
     //f32 version of view() for wgpu
