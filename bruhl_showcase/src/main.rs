@@ -1,7 +1,8 @@
 use bruhl::{
     Area, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, FontId, HitTarget,
-    IconId, Label, LabelId, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapBuilder, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize,
-    MarkerStyle, Markers, OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect, Rotation, Vertex, VertexId, View, Viewport,
+    IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapBuilder, MapMode, MapView, Marker, MarkerId, MarkerRef,
+    MarkerSize, MarkerStyle, Markers, OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect, Rotation, Vertex, VertexId, View,
+    Viewport,
     geo::{lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
@@ -189,11 +190,12 @@ const SURFACE_COLOR: [f32; 4] = [0.3, 0.85, 0.95, 1.0];
 const ZOOM_PERIOD: f64 = 12.0; //seconds per zoom in and out
 const NATION_NAME: [f32; 4] = [1.0, 1.0, 1.0, 0.95]; //Demo::PoliticalMap's nation names
 const NAME_HALO: [f32; 4] = [0.05, 0.04, 0.06, 0.75];
-//Demo::Labels: the countries map under a slow zoom, country names (group labels) giving way to province names (area labels) as it zooms in, over cities named in three scripts and placed by population, every name clear of every city's disk, the capital's population label rewritten every frame
+//Demo::Labels: the countries map under a slow zoom, country names (group labels) giving way to province names (area labels) as it zooms in, over cities named in three scripts and placed by population, each name at the first of the eight places round its disk clear of the names before it, every name clear of every city's disk, the capital's population label rewritten every frame
 const LABEL_ZOOM_PERIOD: f64 = 16.0;
 const LABEL_CITIES: usize = 36;
 const LABEL_CITY_REACH: f64 = 0.8; //radians from the view's center the cities are scattered over
-const CITY_NAME_OFFSET: [f32; 2] = [0.0, 12.0]; //below the city's disk
+const CITY_NAME_OFFSET: [f32; 2] = [0.0, 12.0]; //Demo::WarpedLettering's: below the city's tower
+const CITY_NAME_GAP: f32 = 1.0; //Demo::Labels': logical pixels between a city's disk and its name's box
 const COUNTRY_PRIORITY: i32 = 200; //over every city name and province name, all of them on the cities' z, so they keep clear of one another and of the city disks
 const CITY_PRIORITY: i32 = 100; //city names rank 100 + their population order, on the cities' z, each attached to its disk so it keeps clear of the other disks alone
 const ARMY_Z: i32 = MARKER_Z + 2; //armies and their routes over the cities (MARKER_Z) and capitals (one above)
@@ -1215,7 +1217,7 @@ fn place_name(seed: u64, script: Script, syllables: usize) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-//Demo::Labels' point labels: a set of cities, each named below its disk in one of three scripts, ranked by population, the largest the capital, whose label carries its population, rewritten every frame. the countries' and provinces' names are labels on the showcase's mode
+//Demo::Labels' point labels: a set of cities, each named beside its disk (above and to the right where that is clear, else the next clear one of the eight places round it) in one of three scripts, ranked by population, the largest the capital, whose label carries its population, rewritten every frame. the countries' and provinces' names are labels on the showcase's mode
 struct LabelsDemo {
     cities: usize, //the cities' index among the showcase's marker sets
     names: usize,  //their names' index among its label sets
@@ -1239,10 +1241,14 @@ impl LabelsDemo {
             let script = [Script::Latin, Script::Cyrillic, Script::Greek][i % 3];
             let name = place_name(1000 + i as u64, script, 2 + i % 2);
             let large = i < 6;
-            let disk = cities.add(Marker::new(pos, MarkerStyle::disk(CITY_COLOR, if large { 5.0 } else { 3.5 })));
+            let radius = if large { 5.0 } else { 3.5 };
+            let disk = cities.add(Marker::new(pos, MarkerStyle::disk(CITY_COLOR, radius)));
             let style = LabelStyle::new(font, if large { 15.0 } else { 12.0 }, WHITE).with_halo(NAME_HALO, 2.0);
+            let [own, fallbacks @ ..] = LabelPlace::around(radius + CITY_NAME_GAP);
             let id = names.add(Label {
-                offset: CITY_NAME_OFFSET,
+                offset: own.offset,
+                align: own.align,
+                fallbacks: fallbacks.into(),
                 priority: CITY_PRIORITY + (LABEL_CITIES - i) as i32,
                 z: MARKER_Z,
                 attached: Some(MarkerRef::new(&cities, disk)),
@@ -2017,7 +2023,7 @@ impl eframe::App for ShowcaseApp {
                             *label_panel = vec![self.labels.names];
                         }
                         readout = Some(
-                            "country names (group labels) give way to province names (area labels) as the view zooms in; city names, in Latin, Cyrillic and Greek, are placed by population; the capital's population label changes text every frame"
+                            "country names (group labels) give way to province names (area labels) as the view zooms in; city names, in Latin, Cyrillic and Greek, are placed by population, each at the first clear one of the eight places round its city; the capital's population label changes text every frame"
                                 .to_owned(),
                         );
                     }

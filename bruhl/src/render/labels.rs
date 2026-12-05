@@ -94,13 +94,43 @@ pub enum Collision {
     Ignore,
 }
 
-//one retained label: one line of text, left to right. a point label (a city's name, a counter) is centered on its anchor shifted by offset (x right, y down, so a label can sit beside its marker; logical pixels on flat text, em on warped text), flat text upright on screen and warped text laid out heading east from its anchor on the surface. a path label (a river's, a route's or a border's name; Label::along) follows its path instead: a polyline of great-circle arcs between its points, as a Markers path draws, its text centered on the path's point nearest anchor, each glyph turned to the path's direction under it, reading left to right on screen whichever way the path runs; offset then moves the text along the path and down from it (up for a negative y). flat text is laid along the path as it runs on screen, at the style's pixel size; warped text along the path on the surface, by distance, so it bends with the path in every view. each view draws the labels it is handed that fit: it hides those whose anchor is behind the globe or off the map (warped text: whose every glyph is) and those off screen, warped text below its least size, a path label also where the path's run (on screen, or for warped text on the surface) around its anchor is shorter than its text, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed on its z (see Collision; a path label's or warped label's text tested glyph by glyph, each warped glyph by the box round its outline as projected). a label attached to a marker (MarkerRef) never keeps clear of that marker, nor it of the label, and hides while a hiding marker is hidden, placed straight after it. z also orders what draws on top, across every marker and label set and the mode's names: a higher z on top; within one z the markers' paths, then warped text (painted on the map), then the markers' sprites, then flat text; then the later set handed in (the mode's names first), then the later label added
+//one place a point label can show at round its anchor: the point align of its text box (x from -1 its left edge to 1 its right, y from -1 its top to 1 its bottom, 0 its middle) put at the anchor shifted by offset (x right, y down; logical pixels on flat text, em on warped text). a box beside a marker so stays clear of it whatever its text's width
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LabelPlace {
+    pub offset: [f32; 2],
+    pub align: [f32; 2],
+}
+
+impl LabelPlace {
+    pub const fn new(offset: [f32; 2], align: [f32; 2]) -> Self {
+        Self { offset, align }
+    }
+
+    //the eight places round a point, each with gap (as offset) between the point and the text box's nearest corner or edge, in the order maps by convention prefer them: the corners before the sides, the right before the left and above before below
+    pub fn around(gap: f32) -> [Self; 8] {
+        let d = gap * std::f32::consts::FRAC_1_SQRT_2;
+        [
+            Self::new([d, -d], [-1.0, 1.0]),
+            Self::new([d, d], [-1.0, -1.0]),
+            Self::new([-d, -d], [1.0, 1.0]),
+            Self::new([-d, d], [1.0, -1.0]),
+            Self::new([gap, 0.0], [-1.0, 0.0]),
+            Self::new([-gap, 0.0], [1.0, 0.0]),
+            Self::new([0.0, -gap], [0.0, 1.0]),
+            Self::new([0.0, gap], [0.0, -1.0]),
+        ]
+    }
+}
+
+//one retained label: one line of text, left to right. a point label (a city's name, a counter) shows at its place round its anchor, offset and align (see LabelPlace; by default centered on it), or where a label placed before it covers that, at the first of its fallbacks that is clear, so a city's name can move round its marker; flat text upright on screen and warped text laid out heading east from its anchor on the surface. a path label (a river's, a route's or a border's name; Label::along) follows its path instead: a polyline of great-circle arcs between its points, as a Markers path draws, its text centered on the path's point nearest anchor, each glyph turned to the path's direction under it, reading left to right on screen whichever way the path runs; offset then moves the text along the path and down from it (up for a negative y), and align and fallbacks are unused. flat text is laid along the path as it runs on screen, at the style's pixel size; warped text along the path on the surface, by distance, so it bends with the path in every view. each view draws the labels it is handed that fit: it hides those whose anchor is behind the globe or off the map (warped text: whose every glyph is) and those off screen, warped text below its least size, a path label also where the path's run (on screen, or for warped text on the surface) around its anchor is shorter than its text, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed on its z (see Collision; a path label's or warped label's text tested glyph by glyph, each warped glyph by the box round its outline as projected). a label attached to a marker (MarkerRef) never keeps clear of that marker, nor it of the label, and hides while a hiding marker is hidden, placed straight after it. z also orders what draws on top, across every marker and label set and the mode's names: a higher z on top; within one z the markers' paths, then warped text (painted on the map), then the markers' sprites, then flat text; then the later set handed in (the mode's names first), then the later label added
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub anchor: DVec3,
     pub text: String,
     pub style: LabelStyle,
     pub offset: [f32; 2],
+    pub align: [f32; 2],
+    pub fallbacks: Arc<[LabelPlace]>, //a point label's; a path label has none
     pub priority: i32,
     pub collision: Collision,
     pub z: i32,
@@ -109,13 +139,15 @@ pub struct Label {
 }
 
 impl Label {
-    //a point label centered on its anchor at priority 0, hiding where it would overlap another, at LABEL_Z, attached to no marker; set the rest with struct update syntax
+    //a point label centered on its anchor, with no fallback places, at priority 0, hiding where it would overlap another, at LABEL_Z, attached to no marker; set the rest with struct update syntax
     pub fn new(anchor: DVec3, text: impl Into<String>, style: LabelStyle) -> Self {
         Self {
             anchor,
             text: text.into(),
             style,
             offset: [0.0; 2],
+            align: [0.0; 2],
+            fallbacks: Arc::new([]),
             priority: 0,
             collision: Collision::Hide,
             z: LABEL_Z,
@@ -364,6 +396,16 @@ impl Labels {
 
     pub fn set_offset(&mut self, id: LabelId, offset: [f32; 2]) {
         self.update(id, |l| &mut l.offset, offset);
+    }
+
+    pub fn set_align(&mut self, id: LabelId, align: [f32; 2]) {
+        self.update(id, |l| &mut l.align, align);
+    }
+
+    pub fn set_fallbacks(&mut self, id: LabelId, fallbacks: Arc<[LabelPlace]>) {
+        if let Some(slot) = self.labels.get_mut(id) {
+            slot.label.fallbacks = fallbacks; //as the priority
+        }
     }
 
     //a label's path, making it a path label, or None to make it a point label at its anchor. a new path keeps the anchor, so the text sits at the new path's point nearest it

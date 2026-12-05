@@ -8,7 +8,9 @@ use crate::{
             Alternates, CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, ViewRoom, WINDOWS, fit_profile, may_show, place_name,
             place_on_sphere, segment_at, windowed,
         },
-        labels::{AreaLabel, Collision, Halo, Label, LabelId, LabelStyle, Labels, Sizing, SlotView, SurfaceFit, TextSize, nearest_on_path},
+        labels::{
+            AreaLabel, Collision, Halo, Label, LabelId, LabelPlace, LabelStyle, Labels, Sizing, SlotView, SurfaceFit, TextSize, nearest_on_path,
+        },
         marker_layer::{SpriteOrder, Upload},
         markers::{MarkerId, MarkerRef, Markers},
         renderer::MapMode,
@@ -351,18 +353,29 @@ impl LabelGlyphs {
         }
     }
 
-    //move a fitted point label's glyphs to the place the placement showed it at: its anchor (turning warped text to the east there) and its em fitted to the clearance there; rewrites them only if it moved
-    fn set_point_glyphs(&mut self, i: usize, anchor: DVec3, clearance: f64) {
+    //move a point label's glyphs to the place the placement showed it at: its anchor (turning warped text to the east there), its shift off it and, fitted, its em fitted to the clearance there; rewrites them only if it moved
+    fn set_point_glyphs(&mut self, i: usize, point: PointAt) {
         let slot = self.slots[i];
-        let size = fit_em_rad(clearance, slot.box_em) as f32;
-        let at: [f32; 3] = anchor.as_vec3().into();
         let range = slot.start as usize..(slot.start + slot.len) as usize;
-        if self.instances[range.clone()].iter().all(|inst| inst.anchor == at && inst.size == size) {
+        let Some(first) = self.instances.get(slot.start as usize).filter(|_| slot.len > 0) else {
+            return;
+        };
+        let size = point.fit.map_or(first.size, |(clearance, ..)| fit_em_rad(clearance, slot.box_em) as f32);
+        let at: [f32; 3] = point.anchor.as_vec3().into();
+        let offset = [point.shift.x as f32, -point.shift.y as f32];
+        if self.instances[range.clone()]
+            .iter()
+            .all(|inst| inst.anchor == at && inst.size == size && inst.offset == offset)
+        {
             return;
         }
-        let tangent = if slot.warped { local_east(anchor).as_vec3().into() } else { [0.0; 3] };
+        let tangent = if slot.warped {
+            local_east(point.anchor).as_vec3().into()
+        } else {
+            [0.0; 3]
+        };
         for inst in &mut self.instances[range] {
-            (inst.anchor, inst.size, inst.tangent) = (at, size, tangent);
+            (inst.anchor, inst.size, inst.tangent, inst.offset) = (at, size, tangent, offset);
         }
         self.dirty.push(i);
     }
@@ -447,21 +460,48 @@ fn fitting(sizing: &Sizing) -> Option<(f64, f32, f32, bool)> {
     }
 }
 
-//where a point label shows at one of its places (see candidates): its anchor and, for a fitted one, the clearance there with its size bounds
-fn point_at(label: &Label, sizing: &Sizing, candidate: usize) -> (DVec3, Option<(f64, f32, f32, bool)>) {
+//where a point label shows at one of its places: its anchor; its text box's center off the anchor on screen (x right, y down; logical pixels on flat text, em on warped text); and, for a fitted one, the clearance there with its size bounds
+#[derive(Clone, Copy, Debug)]
+struct PointAt {
+    anchor: DVec3,
+    shift: DVec2,
+    fit: Option<(f64, f32, f32, bool)>,
+}
+
+//where a point label shows at one of its places (see candidates): a fitted one (an area's name) at its own anchor or an alternate, shifted by its offset; any other at its own place round its anchor or a fallback (LabelPlace), its align read off its box (em) at its style's size
+fn point_at(label: &Label, sizing: &Sizing, box_em: Vec2, candidate: usize) -> PointAt {
+    let offset = |offset: [f32; 2]| DVec2::from(offset.map(|v| v as f64));
     match (fitting(sizing), sizing) {
         (Some((clearance, min_px, max_px, hide_above)), Sizing::Fit { alternates, .. }) => {
             let (anchor, clearance) = candidate.checked_sub(1).map_or((label.anchor, clearance), |k| alternates[k]);
-            (anchor, Some((clearance, min_px, max_px, hide_above)))
+            PointAt {
+                anchor,
+                shift: offset(label.offset),
+                fit: Some((clearance, min_px, max_px, hide_above)),
+            }
         }
-        _ => (label.anchor, None),
+        _ => {
+            let place = candidate
+                .checked_sub(1)
+                .map_or(LabelPlace::new(label.offset, label.align), |k| label.fallbacks[k]);
+            let em = match label.style.size {
+                TextSize::Px(px) => px as f64,
+                TextSize::Warped { .. } => 1.0,
+            };
+            PointAt {
+                anchor: label.anchor,
+                shift: offset(place.offset) - offset(place.align) * box_em.as_dvec2() * em * 0.5,
+                fit: None,
+            }
+        }
     }
 }
 
-//how many places a label can show at, tried in turn by the placement (a warped label's only while the one before shows but is covered): a fitted point label's own and then its alternates (a flat one tries its slides, from SLIDE_BASE on, between the two; see place); a flat curved label's line, then its text fitted to each later one of the line's WINDOWS; a warped curved one's stretch, then its alternates (SurfaceFit); any other label its one
+//how many places a label can show at, tried in turn by the placement (a warped label's only while the one before shows but is covered): a fitted point label's own and then its alternates (a flat one tries its slides, from SLIDE_BASE on, between the two; see place); any other point label its own place and then its fallbacks; a flat curved label's line, then its text fitted to each later one of the line's WINDOWS; a warped curved one's stretch, then its alternates (SurfaceFit); any other label its one
 fn candidates(s: &SlotView, slot: &Slot) -> usize {
     match (slot.kind, s.sizing) {
         (Kind::Point, Sizing::Fit { alternates, .. }) => 1 + alternates.len(),
+        (Kind::Point, _) => 1 + s.label.fallbacks.len(),
         (Kind::Curved, Sizing::Curve { surface: Some(fit), .. }) => 1 + fit.alternates.len(),
         (Kind::Curved, Sizing::Curve { surface: None, .. }) => WINDOWS.len(),
         _ => 1,
@@ -496,7 +536,10 @@ fn base_instance(label: &Label, sizing: &Sizing, box_em: Vec2, visible: bool) ->
         size,
         min: [0.0; 2],
         extent: [0.0; 2],
-        offset: [label.offset[0], -label.offset[1]],
+        offset: {
+            let shift = point_at(label, sizing, box_em, 0).shift;
+            [shift.x as f32, -shift.y as f32]
+        },
         clamp_px,
         color: style.color,
         halo: halo.color,
@@ -558,7 +601,7 @@ fn footprint(
     if slot.warped {
         let reveal_px = |min_px: f32| min_px * reveal;
         return match slot.kind {
-            Kind::Point => warped_point(screen, s.label, point_at(s.label, s.sizing, candidate), &text, reveal_px),
+            Kind::Point => warped_point(screen, s.label, point_at(s.label, s.sizing, slot.box_em, candidate), &text, reveal_px),
             Kind::Curved => match s.sizing {
                 Sizing::Curve {
                     line,
@@ -591,7 +634,7 @@ fn footprint(
             screen,
             max_fit_px_per_rad,
             s.label,
-            point_at(s.label, s.sizing, candidate),
+            point_at(s.label, s.sizing, slot.box_em, candidate),
             slot.box_em,
             size,
             reveal,
@@ -625,12 +668,12 @@ fn footprint(
     }
 }
 
-//a point label's rect at this anchor (with, fitted, its clearance and size bounds there; see point_at), as footprint, a fitted one hidden below reveal times its least size
+//a point label's rect at one of its places (see point_at), as footprint, a fitted one hidden below reveal times its least size
 fn label_rect(
     screen: &Screen,
     max_fit_px_per_rad: f64,
     label: &Label,
-    (anchor, fit): (DVec3, Option<(f64, f32, f32, bool)>),
+    PointAt { anchor, shift, fit }: PointAt,
     box_em: Vec2,
     size: DVec2,
     reveal: f32,
@@ -642,7 +685,7 @@ fn label_rect(
     {
         return None;
     }
-    let c = screen.project_on_map(anchor)? + DVec2::from(label.offset.map(|v| v as f64));
+    let c = screen.project_on_map(anchor)? + shift;
     //a label whose largest rect is off screen is hidden at any size, which spares finding its fitted size
     let max_px = fit.map_or(px_size(style), |f| f.2);
     if !on_screen(c, box_em.as_dvec2() * max_px as f64 * 0.5 + halo_px(style, max_px as f64), size) {
@@ -677,7 +720,7 @@ impl Slide {
     //None for a label not fitted, off the map, or hidden past its size bounds (hide_above)
     fn new(screen: &Screen, label: &Label, sizing: &Sizing, box_em: Vec2) -> Option<Self> {
         let (clearance, min_px, max_px, hide_above) = fitting(sizing)?;
-        let center = screen.project_on_map(label.anchor)? + DVec2::from(label.offset.map(|v| v as f64));
+        let center = screen.project_on_map(label.anchor)? + point_at(label, sizing, box_em, 0).shift;
         let (north, east) = screen.local_scales(label.anchor);
         let radius = clearance * north.min(east);
         let em = fit_em_rad(clearance, box_em) * north.min(east);
@@ -719,12 +762,17 @@ impl Slide {
         })
     }
 
-    //slide j's anchor on the sphere and the clearance there that fits the text to its em, or None where it draws off the map
-    fn anchor(&self, screen: &Screen, label: &Label, j: usize, box_em: Vec2, reveal: f32) -> Option<(DVec3, f64)> {
+    //slide j's place: its anchor on the sphere with the clearance there that fits the text to its em, or None where it draws off the map
+    fn point(&self, screen: &Screen, own: PointAt, j: usize, box_em: Vec2, reveal: f32) -> Option<PointAt> {
         let (c, em) = self.at(j, box_em, reveal)?;
-        let anchor = screen.surface_to_sphere(screen.screen_to_surface(c - DVec2::from(label.offset.map(|v| v as f64))))?;
+        let anchor = screen.surface_to_sphere(screen.screen_to_surface(c - own.shift))?;
         let (north, east) = screen.local_scales(anchor);
-        Some((anchor, em * 0.5 * box_em.length() as f64 / north.min(east).max(1e-12)))
+        let clearance = em * 0.5 * box_em.length() as f64 / north.min(east).max(1e-12);
+        Some(PointAt {
+            anchor,
+            fit: own.fit.map(|(_, min_px, max_px, hide_above)| (clearance, min_px, max_px, hide_above)),
+            ..own
+        })
     }
 }
 
@@ -1152,11 +1200,11 @@ fn warped_glyph_box(
     (lo.x <= hi.x).then_some([lo.x, lo.y, hi.x, hi.y])
 }
 
-//a warped point label's glyph boxes this frame at this anchor (with, fitted, its clearance and size bounds there; see point_at), each glyph boxed as drawn, none past a cap round the anchor holding the text that cannot show (label_trace::may_show), nor below its least size or (a warped name with hide_above_max) past its largest, its em measured at the larger local scale at its anchor. a name fitted to its area (Sizing::Fit) takes the em that makes its box's diagonal span its clearance circle, as a flat one does, but on the surface
+//a warped point label's glyph boxes this frame at one of its places (see point_at), each glyph boxed as drawn, none past a cap round the anchor holding the text that cannot show (label_trace::may_show), nor below its least size or (a warped name with hide_above_max) past its largest, its em measured at the larger local scale at its anchor. a name fitted to its area (Sizing::Fit) takes the em that makes its box's diagonal span its clearance circle, as a flat one does, but on the surface
 fn warped_point(
     screen: &Screen,
     label: &Label,
-    (anchor, fit): (DVec3, Option<(f64, f32, f32, bool)>),
+    PointAt { anchor, shift, fit }: PointAt,
     text: &LineText,
     reveal_px: impl Fn(f32) -> f32,
 ) -> Option<Footprint> {
@@ -1166,7 +1214,7 @@ fn warped_point(
         (TextSize::Px(_), None) => return None,
     };
     let halo = warped_halo(&label.style);
-    let offset = DVec2::new(label.offset[0] as f64, -label.offset[1] as f64);
+    let offset = DVec2::new(shift.x, -shift.y);
     let reach = ((text.box_em.as_dvec2() * 0.5 + halo).length() + offset.length()) * em_rad;
     if em_rad <= 0.0 || !may_show(screen, (anchor, reach), 0.0) {
         return None;
@@ -1536,14 +1584,11 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                             continue;
                         }
                         let point = match slide {
-                            Some(b) => match b.anchor(screen, s.label, k - SLIDE_BASE, slot.box_em, reveal) {
+                            Some(b) => match b.point(screen, point_at(s.label, s.sizing, slot.box_em, 0), k - SLIDE_BASE, slot.box_em, reveal) {
                                 Some(point) => Some(point),
                                 None => continue,
                             },
-                            None => match point_at(s.label, s.sizing, k) {
-                                (anchor, Some((clearance, ..))) if slot.kind == Kind::Point => Some((anchor, clearance)),
-                                _ => None,
-                            },
+                            None => (slot.kind == Kind::Point).then(|| point_at(s.label, s.sizing, slot.box_em, k)),
                         };
                         //a name slid clear of its cover needs no fallback places
                         blocked &= slide.is_none();
@@ -1563,8 +1608,8 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                 if !footprint.glyphs.is_empty() {
                     layer.set_line_glyphs(i, &footprint.glyphs);
                 }
-                if let Some((anchor, clearance)) = point {
-                    layer.set_point_glyphs(i, anchor, clearance);
+                if let Some(point) = point {
+                    layer.set_point_glyphs(i, point);
                 }
             }
         }
@@ -2200,7 +2245,16 @@ mod tests {
         let em = fit_em_rad(0.1, layout.size) * north.min(east);
         let label = Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, 0.0, [1.0; 4]));
         let width = |sizing: Sizing| {
-            label_rect(&s, s.max_fit_px_per_rad(), &label, point_at(&label, &sizing, 0), layout.size, SIZE, 1.0).map(|r| r[2] - r[0])
+            label_rect(
+                &s,
+                s.max_fit_px_per_rad(),
+                &label,
+                point_at(&label, &sizing, layout.size, 0),
+                layout.size,
+                SIZE,
+                1.0,
+            )
+            .map(|r| r[2] - r[0])
         };
         assert!((width(fit(1.0, 1e3, false)).unwrap() - em * layout.size.x as f64).abs() < 1e-6);
         assert!((width(fit(1.0, em as f32 / 2.0, false)).unwrap() - em * layout.size.x as f64 / 2.0).abs() < 1e-3);
@@ -2226,7 +2280,15 @@ mod tests {
         };
         let rect = |x: f64, sizing: &Sizing| {
             let label = label(x);
-            label_rect(&s, s.max_fit_px_per_rad(), &label, point_at(&label, sizing, 0), layout.size, SIZE, 1.0)
+            label_rect(
+                &s,
+                s.max_fit_px_per_rad(),
+                &label,
+                point_at(&label, sizing, layout.size, 0),
+                layout.size,
+                SIZE,
+                1.0,
+            )
         };
         assert!(rect(100.0, &fit).is_some());
         assert!(rect(20.0, &fit).is_none(), "cut by the edge");
@@ -2441,6 +2503,101 @@ mod tests {
         assert!(spherical_distance(at, own) < 1e-6, "back at its own place");
     }
 
+    //a label's place round its anchor puts its box's aligned point at the anchor shifted by the offset, whatever its text's width: each of the eight places round a point keeps the gap between the point and the box
+    #[test]
+    fn a_place_aligns_the_box_and_the_places_around_keep_their_gap() {
+        let (mut atlas, font) = atlas_with_font();
+        let s = screen(&centered(crate::View::Flat(Projection::Equirectangular), 1.0));
+        let c = s.project(deg(0.0, 0.0)).unwrap();
+        for text in ["Io", "Constantinople"] {
+            let box_em = atlas.lay_out(font, text).size;
+            let rect = |place: LabelPlace| {
+                let label = Label {
+                    offset: place.offset,
+                    align: place.align,
+                    ..Label::new(deg(0.0, 0.0), text, LabelStyle::new(font, 14.0, [1.0; 4]))
+                };
+                label_rect(
+                    &s,
+                    s.max_fit_px_per_rad(),
+                    &label,
+                    point_at(&label, &Sizing::Px, box_em, 0),
+                    box_em,
+                    SIZE,
+                    1.0,
+                )
+                .unwrap()
+            };
+            let r = rect(LabelPlace::new([10.0, 0.0], [-1.0, 0.0]));
+            assert!(
+                (r[0] - (c.x + 10.0)).abs() < 1e-4 && ((r[1] + r[3]) * 0.5 - c.y).abs() < 1e-4,
+                "left edge at the offset: {text}"
+            );
+            let r = rect(LabelPlace::new([0.0, -6.0], [1.0, 1.0]));
+            assert!(
+                (r[2] - c.x).abs() < 1e-4 && (r[3] - (c.y - 6.0)).abs() < 1e-4,
+                "lower right corner at the offset: {text}"
+            );
+            for place in LabelPlace::around(8.0) {
+                let r = rect(place);
+                let nearest = DVec2::new(c.x.clamp(r[0], r[2]), c.y.clamp(r[1], r[3]));
+                assert!(
+                    (nearest.distance(c) - 8.0).abs() < 1e-3,
+                    "{place:?} keeps its gap: {}",
+                    nearest.distance(c)
+                );
+            }
+        }
+    }
+
+    //a point label covered at its own place shows at the first of its fallbacks clear of the label before it, drawn there, and returns once its own place clears
+    #[test]
+    fn a_covered_point_label_takes_its_first_clear_fallback() {
+        let (mut atlas, font) = atlas_with_font();
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let s = screen(&viewport);
+        let style = LabelStyle::new(font, 12.0, [1.0; 4]);
+        let [right, below, left] = [
+            LabelPlace::new([6.0, 0.0], [-1.0, 0.0]),
+            LabelPlace::new([0.0, 6.0], [0.0, -1.0]),
+            LabelPlace::new([-6.0, 0.0], [1.0, 0.0]),
+        ];
+        let mut cities = Labels::new();
+        let city = cities.add(Label {
+            offset: right.offset,
+            align: right.align,
+            fallbacks: Arc::new([below, left]),
+            ..Label::new(deg(0.0, 0.0), "Ur", style)
+        });
+        //a town over the city's right and below it, but not its left
+        let mut towns = Labels::new();
+        let cover = |at| Label {
+            priority: 9,
+            ..Label::new(at, "Town", style)
+        };
+        let c = s.project(deg(0.0, 0.0)).unwrap();
+        let at = |d: DVec2| s.surface_to_sphere(s.screen_to_surface(c + d)).unwrap();
+        let blockers = [towns.add(cover(at(DVec2::new(30.0, 0.0)))), towns.add(cover(at(DVec2::new(0.0, 18.0))))];
+        let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
+        place_all(&[&cities, &towns], &mut glyphs, &mut atlas, &viewport);
+        assert!(blockers.iter().all(|&b| glyphs[1].visible(b)) && glyphs[0].visible(city));
+        let slot = glyphs[0].slots[0];
+        assert_eq!(slot.candidate, 2, "at its left, the first clear fallback");
+        let at = point_at(cities.get(city).unwrap(), &Sizing::Px, slot.box_em, 2);
+        let inst = glyphs[0].instances[slot.start as usize];
+        assert_eq!(inst.offset, [at.shift.x as f32, -at.shift.y as f32], "drawn there");
+        let rect = label_rect(&s, s.max_fit_px_per_rad(), cities.get(city).unwrap(), at, slot.box_em, SIZE, 1.0).unwrap();
+        assert!(rect[2] <= c.x - 6.0 + 1e-4, "left of its anchor");
+        for b in blockers {
+            towns.remove(b);
+        }
+        place_all(&[&cities, &towns], &mut glyphs, &mut atlas, &viewport);
+        let slot = glyphs[0].slots[0];
+        assert_eq!(slot.candidate, 0, "back at its own place");
+        let own = point_at(cities.get(city).unwrap(), &Sizing::Px, slot.box_em, 0).shift;
+        assert_eq!(glyphs[0].instances[slot.start as usize].offset, [own.x as f32, -own.y as f32]);
+    }
+
     //a fitted name "Atlantis" at the equator with this clearance (radians) and size bounds, and one fallback place far off; its slot's index in its layer is its id's
     fn atlantis(font: FontId, clearance: f64, max_px: f32) -> (Labels, LabelId) {
         let mut names = Labels::new();
@@ -2472,7 +2629,11 @@ mod tests {
             s,
             s.max_fit_px_per_rad(),
             label,
-            (at, Some((clearance, 0.0, f32::MAX, false))),
+            PointAt {
+                anchor: at,
+                shift: DVec2::ZERO,
+                fit: Some((clearance, 0.0, f32::MAX, false)),
+            },
             slot.box_em,
             SIZE,
             1.0,
@@ -2515,7 +2676,7 @@ mod tests {
             &s,
             s.max_fit_px_per_rad(),
             towns.get(town).unwrap(),
-            (deg(0.0, 0.0), None),
+            point_at(towns.get(town).unwrap(), &Sizing::Px, glyphs[1].slots[0].box_em, 0),
             glyphs[1].slots[0].box_em,
             SIZE,
             1.0,
@@ -2558,7 +2719,7 @@ mod tests {
             &s,
             s.max_fit_px_per_rad(),
             towns.get(town).unwrap(),
-            (at, None),
+            point_at(towns.get(town).unwrap(), &Sizing::Px, glyphs[1].slots[0].box_em, 0),
             glyphs[1].slots[0].box_em,
             SIZE,
             1.0,
