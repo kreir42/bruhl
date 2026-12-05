@@ -139,7 +139,7 @@ pub fn build_topology(graph: &Graph, opts: &TopoJsonExportOptions) -> Topology {
         arcs: Vec::new(),
         arc_keys: HashMap::new(),
     };
-    let (labeled, unlabeled) = faces_by_label(graph);
+    let (labeled, unlabeled) = faces_by_label(graph, opts.common.merge_same_labels);
     let mut geometries: Vec<Geometry> = Vec::new();
     for (name, faces) in labeled {
         if let Some(g) = builder.label_geometry(&faces, Some(&name), &opts.common) {
@@ -613,6 +613,27 @@ mod tests {
         g.set_face_label(g.face_at(lat_lon_to_unit(0.0, 1.0)), Some(l)).unwrap();
         let topo = build_topology(&g, &labeled_only());
         assert_eq!(multipolygon(&geometries(&topo)[0]).len(), 2);
+    }
+
+    //two separately created labels with one name: one MultiPolygon geometry by default, two Polygons with merging off
+    #[test]
+    fn same_named_labels_export_as_one_geometry_unless_merging_is_off() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.1);
+        add_triangle(&mut g, 0.0, 1.0, 0.1);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "France");
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 1.0), "France");
+        let topo = build_topology(&g, &labeled_only());
+        assert_eq!(geometries(&topo).len(), 1);
+        assert_eq!(property(&geometries(&topo)[0], "label"), "France");
+        assert_eq!(multipolygon(&geometries(&topo)[0]).len(), 2);
+        let mut opts = labeled_only();
+        opts.common.merge_same_labels = false;
+        let topo = build_topology(&g, &opts);
+        assert_eq!(geometries(&topo).len(), 2);
+        assert!(geometries(&topo).iter().all(|g| property(g, "label") == "France"));
+        polygon_rings(&geometries(&topo)[0]);
+        polygon_rings(&geometries(&topo)[1]);
     }
 
     #[test]

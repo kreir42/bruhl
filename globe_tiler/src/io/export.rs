@@ -20,6 +20,7 @@ pub struct CommonExportOptions {
     pub coordinate_precision: Option<u8>, //None: full precision; Some(n): round lon/lat to n decimal places
     pub pretty: bool,                     //true: pretty-print the JSON with indentation; false: compact single-line output
     pub include_unlabeled: bool,          //true: emit each unlabeled face as its own feature with a null label; false: omit unlabeled faces
+    pub merge_same_labels: bool, //true: labels sharing a name export as one feature, so a province labeled in several pieces stays one; false: one feature per label, names repeating
 }
 
 impl Default for CommonExportOptions {
@@ -31,6 +32,7 @@ impl Default for CommonExportOptions {
             coordinate_precision: None,
             pretty: true,
             include_unlabeled: true,
+            merge_same_labels: true,
         }
     }
 }
@@ -72,9 +74,9 @@ pub fn export_geojson(graph: &Graph, opts: &GeoJsonExportOptions) -> anyhow::Res
     })
 }
 
-//return FeatureCollection with one Feature per label that has faces, sorted by label name for deterministic output. when opts.include_unlabeled is set, each unlabeled face follows as its own Feature with a null label, in deterministic slot order
+//return FeatureCollection with one Feature per label (or per label name, with opts.merge_same_labels) that has faces, sorted by label name for deterministic output. when opts.include_unlabeled is set, each unlabeled face follows as its own Feature with a null label, in deterministic slot order
 fn build_feature_collection(graph: &Graph, opts: &GeoJsonExportOptions) -> FeatureCollection {
-    let (labeled, unlabeled) = faces_by_label(graph);
+    let (labeled, unlabeled) = faces_by_label(graph, opts.common.merge_same_labels);
     let mut features: Vec<Feature> = labeled
         .into_iter()
         .filter_map(|(name, faces)| faces_feature(graph, &faces, Some(&name), opts))
@@ -89,8 +91,8 @@ fn build_feature_collection(graph: &Graph, opts: &GeoJsonExportOptions) -> Featu
     }
 }
 
-//return the graph's faces grouped for export: each label that has faces as (its name, its faces), sorted by name, labels sharing a name in id order; then the unlabeled faces. faces are in slot order throughout, so the output is deterministic
-pub(crate) fn faces_by_label(graph: &Graph) -> (Vec<(String, Vec<FaceId>)>, Vec<FaceId>) {
+//return the graph's faces grouped for export: each label that has faces as (its name, its faces), sorted by name, labels sharing a name in id order; then the unlabeled faces. merge joins the labels sharing a name into one group. faces are in slot order throughout, so the output is deterministic
+pub(crate) fn faces_by_label(graph: &Graph, merge: bool) -> (Vec<(String, Vec<FaceId>)>, Vec<FaceId>) {
     let mut by_label: BTreeMap<LabelId, Vec<FaceId>> = BTreeMap::new();
     let mut unlabeled: Vec<FaceId> = Vec::new();
     for (fid, face) in graph.faces.iter() {
@@ -101,6 +103,16 @@ pub(crate) fn faces_by_label(graph: &Graph) -> (Vec<(String, Vec<FaceId>)>, Vec<
     }
     let mut labeled: Vec<(String, Vec<FaceId>)> = by_label.into_iter().map(|(l, faces)| (graph.labels[l].name.clone(), faces)).collect();
     labeled.sort_by(|a, b| a.0.cmp(&b.0)); //stable, so labels sharing a name stay in id order
+    if merge {
+        labeled.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                kept.1.append(&mut later.1);
+                kept.1.sort(); //back to slot order across the merged labels
+            }
+            same
+        });
+    }
     (labeled, unlabeled)
 }
 
@@ -510,10 +522,56 @@ mod tests {
             label_face_at(&mut g, p, "same");
             want.push(vec![g.face_at(p)]);
         }
-        let (labeled, unlabeled) = faces_by_label(&g);
+        let (labeled, unlabeled) = faces_by_label(&g, false);
         assert!(labeled.iter().all(|(name, _)| name == "same"));
         assert_eq!(labeled.into_iter().map(|(_, faces)| faces).collect::<Vec<_>>(), want);
         assert_eq!(unlabeled.len(), 1, "the face around the triangles");
+    }
+
+    //merging joins labels sharing a name into one group, its faces in slot order, and leaves differently named labels alone
+    #[test]
+    fn merging_groups_same_named_labels() {
+        let mut g = Graph::new();
+        let mut same = Vec::new();
+        for i in 0..8 {
+            let lon = -1.4 + 0.4 * i as f64;
+            add_triangle(&mut g, 0.0, lon, 0.1);
+            let p = lat_lon_to_unit(0.0, lon);
+            label_face_at(&mut g, p, if i == 3 { "other" } else { "same" });
+            if i != 3 {
+                same.push(g.face_at(p));
+            }
+        }
+        same.sort();
+        let (labeled, _) = faces_by_label(&g, true);
+        assert_eq!(
+            labeled,
+            [
+                ("other".to_string(), vec![g.face_at(lat_lon_to_unit(0.0, -0.2))]),
+                ("same".to_string(), same)
+            ]
+        );
+    }
+
+    //two separately created labels with one name, as the Label tool makes them: one MultiPolygon feature by default, two Polygon features with merging off
+    #[test]
+    fn same_named_labels_export_as_one_feature_unless_merging_is_off() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.1);
+        add_triangle(&mut g, 0.0, 1.0, 0.1);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "France");
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 1.0), "France");
+        let merged = features(&g, &labeled_only());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].properties.as_ref().unwrap()["label"], "France");
+        assert_eq!(multipolygon(&merged[0]).len(), 2, "one polygon per piece");
+        let mut opts = labeled_only();
+        opts.common.merge_same_labels = false;
+        let separate = features(&g, &opts);
+        assert_eq!(separate.len(), 2);
+        assert!(separate.iter().all(|f| f.properties.as_ref().unwrap()["label"] == "France"));
+        polygon(&separate[0]);
+        polygon(&separate[1]);
     }
 
     #[test]
