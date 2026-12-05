@@ -15,6 +15,7 @@ const OBJECT_NAME: &str = "faces"; //the single object name carrying every label
 pub struct TopoJsonExportOptions {
     pub common: CommonExportOptions,
     pub quantize: Option<u32>, //None: plain float arcs; Some(q): integer-delta encoding with q steps per axis and a top-level transform
+    pub spherical_winding: bool, //true: every ring keeps the graph's orientation, interior on the left on the sphere, so each border is referenced once each way and an importer can rebuild the areas exactly; false: rings are rewound by their area on the flat lon/lat map, which can't tell a face containing a pole, crossing the antimeridian or wrapping most of the sphere from its complement
 }
 
 //TopoJSON quantization transform: a quantized integer position q decodes to (q*scale + translate) in (lon, lat)
@@ -135,6 +136,7 @@ pub fn build_topology(graph: &Graph, opts: &TopoJsonExportOptions) -> Topology {
     let mut builder = ArcBuilder {
         graph,
         densify: opts.common.densify_max_dev_rad,
+        spherical_winding: opts.spherical_winding,
         junctions: border_junctions(graph),
         arcs: Vec::new(),
         arc_keys: HashMap::new(),
@@ -187,6 +189,7 @@ pub fn build_topology(graph: &Graph, opts: &TopoJsonExportOptions) -> Topology {
 struct ArcBuilder<'g> {
     graph: &'g Graph,
     densify: Option<f64>,
+    spherical_winding: bool,
     junctions: HashSet<VertexId>,
     arcs: Vec<Vec<[f64; 2]>>,
     arc_keys: HashMap<Vec<VertexId>, usize>,
@@ -309,7 +312,7 @@ impl ArcBuilder<'_> {
         }
     }
 
-    //order a face's rings as a polygon: the largest-|area| ring is the exterior (forced CCW), the rest are holes (forced CW)
+    //order a face's rings as a polygon: the largest-|area| ring is the exterior (forced CCW), the rest are holes (forced CW). with spherical_winding the rings keep their interior-on-the-left orientation and only the order applies: a face small enough for the flat map to read gets the same winding either way
     fn finalize_polygon(&self, rings: Vec<Vec<i32>>) -> Vec<Vec<i32>> {
         let areas: Vec<f64> = rings.iter().map(|r| shoelace(&ring_positions(r, &self.arcs))).collect();
         let ext = (0..rings.len()).max_by(|&a, &b| areas[a].abs().total_cmp(&areas[b].abs())).unwrap();
@@ -317,7 +320,7 @@ impl ArcBuilder<'_> {
         for (i, mut ring) in rings.into_iter().enumerate() {
             let want_ccw = i == ext;
             let is_ccw = areas[i] > 0.0;
-            if want_ccw != is_ccw {
+            if !self.spherical_winding && want_ccw != is_ccw {
                 reverse_ring(&mut ring);
             }
             if i == ext {
@@ -449,6 +452,7 @@ mod tests {
                 ..Default::default()
             },
             quantize: Some(steps),
+            ..Default::default()
         }
     }
 
@@ -857,5 +861,89 @@ mod tests {
         assert_eq!(parsed["type"], "Topology");
         assert_eq!(parsed["objects"][OBJECT_NAME]["type"], "GeometryCollection");
         assert!(parsed["arcs"].as_array().unwrap().len() >= 2);
+    }
+
+    //every arc index each geometry ring references, as (index, reversed)
+    fn arc_uses(topo: &Topology) -> Vec<(usize, bool)> {
+        let rings: Vec<&Vec<i32>> = geometries(topo)
+            .iter()
+            .flat_map(|g| match g {
+                Geometry::Polygon { arcs, .. } => arcs.iter().collect::<Vec<_>>(),
+                Geometry::MultiPolygon { arcs, .. } => arcs.iter().flatten().collect(),
+            })
+            .collect();
+        rings
+            .into_iter()
+            .flatten()
+            .map(|&a| if a < 0 { ((!a) as usize, true) } else { (a as usize, false) })
+            .collect()
+    }
+
+    //whether each arc is referenced exactly once forward and once reversed: a full partition with every border's two sides in their own faces, as interior-on-the-left rings give it
+    fn each_arc_used_once_each_way(topo: &Topology) -> bool {
+        let uses = arc_uses(topo);
+        (0..topo.arcs.len()).all(|i| [false, true].iter().all(|&rev| uses.iter().filter(|&&u| u == (i, rev)).count() == 1))
+    }
+
+    fn spherical() -> TopoJsonExportOptions {
+        TopoJsonExportOptions {
+            spherical_winding: true,
+            ..Default::default()
+        }
+    }
+
+    //a small triangle and the rest of the sphere: flat winding writes both as the same ring, spherical winding as the two sides of one arc
+    #[test]
+    fn spherical_winding_tells_a_face_from_its_complement() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.1);
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "A");
+        label_face_at(&mut g, lat_lon_to_unit(0.0, PI), "ocean");
+        let flat = build_topology(&g, &TopoJsonExportOptions::default());
+        assert_eq!(arc_uses(&flat), [(0, false), (0, false)], "flat winding loses which side is inside");
+        let sph = build_topology(&g, &spherical());
+        assert!(each_arc_used_once_each_way(&sph));
+        let a = geometries(&sph).iter().find(|g| property(g, "label") == "A").unwrap();
+        assert!(
+            ring_area(&polygon_rings(a)[0], &sph) > 0.0,
+            "the small face is CCW, as flat winding has it"
+        );
+    }
+
+    //faces the flat map misreads: a cap around the north pole, and a triangle straddling the antimeridian. every face is exported, unlabeled ones included, so the geometries partition the sphere
+    #[test]
+    fn spherical_winding_partitions_polar_and_antimeridian_faces() {
+        let mut g = Graph::new();
+        let cap: Vec<_> = [0.0, 2.1, 4.2].iter().map(|&lon| g.add_vertex(lat_lon_to_unit(1.2, lon))).collect();
+        for i in 0..3 {
+            g.add_edge(cap[i], cap[(i + 1) % 3]).unwrap();
+        }
+        add_triangle(&mut g, 0.0, PI, 0.1);
+        label_face_at(&mut g, lat_lon_to_unit(1.5, 0.0), "cap");
+        label_face_at(&mut g, lat_lon_to_unit(0.0, PI), "straddle");
+        let topo = build_topology(&g, &spherical());
+        assert_eq!(geometries(&topo).len(), 3, "the cap, the straddling triangle and the rest");
+        assert!(each_arc_used_once_each_way(&topo));
+        assert!(
+            !each_arc_used_once_each_way(&build_topology(&g, &TopoJsonExportOptions::default())),
+            "flat winding gets these wrong"
+        );
+    }
+
+    //a face small enough for the flat map to read, holes included, exports identically either way
+    #[test]
+    fn spherical_winding_matches_flat_winding_on_small_faces() {
+        let mut g = Graph::new();
+        add_triangle(&mut g, 0.0, 0.0, 0.3);
+        add_triangle(&mut g, 0.0, 0.0, 0.1);
+        label_face_at(&mut g, lat_lon_to_unit(0.15, 0.0), "country");
+        label_face_at(&mut g, lat_lon_to_unit(0.0, 0.0), "lake");
+        let mut opts = labeled_only();
+        let flat = serde_json::to_value(build_topology(&g, &opts)).unwrap();
+        opts.spherical_winding = true;
+        let sph = build_topology(&g, &opts);
+        assert_eq!(serde_json::to_value(&sph).unwrap(), flat);
+        let country = geometries(&sph).iter().find(|g| property(g, "label") == "country").unwrap();
+        assert_eq!(polygon_rings(country).len(), 2, "an exterior and the lake's hole");
     }
 }

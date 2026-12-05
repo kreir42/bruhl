@@ -339,6 +339,7 @@ impl GlobeTilerApp {
                         let opts = TopoJsonExportOptions {
                             common,
                             quantize: dialog.quantize.then_some(dialog.quantize_steps),
+                            spherical_winding: dialog.spherical_winding,
                         };
                         ("map.topojson", &TOPOJSON_FILES, export_topojson(&self.editor.graph, &opts))
                     }
