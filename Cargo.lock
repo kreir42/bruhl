@@ -290,6 +290,10 @@ dependencies = [
  "epaint_default_fonts",
  "glam",
  "image",
+ "log",
+ "wasm-bindgen-futures",
+ "web-time",
+ "wgpu",
 ]
 
 [[package]]
