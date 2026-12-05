@@ -358,7 +358,7 @@ impl MapMode {
         self.edge_styles.set_all(styles);
     }
 
-    //an area's label, drawn at its pole of inaccessibility and fitted to the largest circle there that stays inside it (see AreaLabelStyle), or None for none, the default
+    //an area's label, fitted to the largest box of its text's shape that stays inside it (see AreaLabelStyle), or None for none, the default
     pub fn set_area_label(&mut self, id: AreaId, label: Option<AreaLabel>) {
         self.area_labels.set(id.index(), label);
     }
@@ -368,7 +368,7 @@ impl MapMode {
         self.area_labels.set_all(labels);
     }
 
-    //a group's label (a country's name over its provinces), or None for none, the default: drawn at the point of the group's areas farthest from the group's boundary and fitted to the circle that distance spans, like an area label. a view finds that point again for a group only when its areas change, so the label follows the group's borders as areas change hands
+    //a group's label (a country's name over its provinces), or None for none, the default: fitted to the largest box of its text's shape that stays inside the group's areas, like an area label. a view finds that point again for a group only when its areas change, so the label follows the group's borders as areas change hands
     pub fn set_group_label(&mut self, group: u32, label: Option<AreaLabel>) {
         if self.group_labels.get(&group).map(|(l, _)| l) == label.as_ref() {
             return;

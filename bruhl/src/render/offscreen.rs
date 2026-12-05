@@ -1366,7 +1366,7 @@ fn box_area(lat0: f64, lat1: f64, lon0: f64, lon1: f64) -> Map {
     .build()
 }
 
-//a curved area label writes along a long strip in every view, as tall as the strip holds and spread across most of its length, where the straight label squeezes into its clearance circle
+//a curved area label writes along a long strip in every view, as tall as the strip holds and spread across most of its length, where the straight label, as tall, keeps its letters together
 #[test]
 fn a_curved_area_label_draws_along_its_area() {
     let Some(mut rig) = Rig::new("a_curved_area_label_draws_along_its_area", box_area(-6.0, 6.0, -28.0, 28.0)) else {
@@ -1379,7 +1379,7 @@ fn a_curved_area_label_draws_along_its_area() {
     for (i, view) in VIEWS.into_iter().enumerate() {
         rig.mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
         let frame = rig.draw(&format!("straight_label_{i}"), view, Overlays::default());
-        let (s0, _, s1, _) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the straight label draws"));
+        let (s0, t0, s1, t1) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the straight label draws"));
         rig.mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style.curved())));
         let frame = rig.draw(&format!("curved_label_{i}"), view, Overlays::default());
         let (x0, y0, x1, y1) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the curved label draws"));
@@ -1392,10 +1392,15 @@ fn a_curved_area_label_draws_along_its_area() {
         );
         assert!((x1 - x0) as f64 > half_w, "{view:?}: spread along the strip, {:?}", (x0, x1));
         assert!(
-            x1 - x0 > 2 * (s1 - s0),
+            x1 - x0 > s1 - s0,
             "{view:?}: wider than the straight label, {:?} vs {:?}",
             (x0, x1),
             (s0, s1)
+        );
+        assert!(
+            (t1 - t0) as f64 > half_h,
+            "{view:?}: the straight label about as tall as the strip too, {:?}",
+            (t0, t1)
         );
         assert!((y1 - y0) as f64 > half_h, "{view:?}: and about as tall as the strip, {:?}", (y0, y1));
     }

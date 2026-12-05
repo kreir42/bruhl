@@ -5,7 +5,7 @@ use crate::{
         buffer::{GrowableBuffer, join_runs},
         fonts::{GlyphAtlas, SDF_EM, SDF_SPREAD, TextLayout},
         label_trace::{
-            Alternates, CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, ViewRoom, WINDOWS, fit_profile, may_show, place_name,
+            Alternates, CURVE_SAMPLES, LINE_POINTS, LabelLine, Placement, Stretch, ViewRoom, WINDOWS, fit_box, fit_profile, may_show, place_name,
             place_on_sphere, segment_at, windowed,
         },
         labels::{
@@ -44,7 +44,7 @@ const ANCHOR_SLACK: f64 = 1.1; //an area's anchor clearance is searched for to w
 const KEEP_BELOW: f64 = 1.25; //a placed straight name keeps its place, hidden, until its room is this many times smaller than its text needs at its least size, so one dipping under that size comes back where it was
 const CAP_SLACK: f64 = 1e-6; //radians past a name's cap a point is still looked up in its areas, far above the map's own probe offset
 const SLIDE_BASE: usize = 128; //a fitted name's slides are its places from this index on, past any fallback place's
-//how far a straight fitted name covered at its own place slides within its circle, nearest and largest first, each tried along every SLIDE_DIRS: its em as a share of its own place's (no less than its least size), and its move as a share of the way to the circle's edge
+//how far a straight fitted name covered at its own place slides within its room's box, nearest and largest first, each tried along every SLIDE_DIRS: its em as a share of its own place's (no less than its least size), and its move as a share of the way to the circle's edge
 const SLIDE_STEPS: [(f64, f64); 3] = [(1.0, 0.5), (1.0, 1.0), (0.8, 1.0)];
 const SLIDE_DIRS: [DVec2; 9] = [
     DVec2::ZERO, //shrunk in place; unmoved at its own size it is its own place, so skipped
@@ -550,9 +550,9 @@ fn base_instance(label: &Label, sizing: &Sizing, box_em: Vec2, visible: bool) ->
     }
 }
 
-//radians of surface per em that make the text box's diagonal span the diameter of the clearance circle, so the whole box stays inside it
+//radians of surface per em that make the text's fit_box twice the clearance high (a fitted name's clearance is the half height of the largest box of that shape in its room), so the whole box stays inside the room
 fn fit_em_rad(clearance: f64, box_em: Vec2) -> f64 {
-    2.0 * clearance / (box_em.length() as f64).max(1e-6)
+    2.0 * clearance / fit_box(box_em).y.max(1e-6)
 }
 
 //what a view needs to place a label this frame: its boxes on screen (left, top, right, bottom, logical pixels), and for a curved or path label where each glyph draws
@@ -708,11 +708,11 @@ fn label_rect(
     shown.then_some([c.x - half.x, c.y - half.y, c.x + half.x, c.y + half.y])
 }
 
-//a straight fitted label's own place as its slides see it: where its anchor draws (with the label's offset), its em size there and its circle's radius on screen, logical pixels, and its least size
+//a straight fitted label's own place as its slides see it: where its anchor draws (with the label's offset), its em size there and the half extents of its room's box on screen (the largest of its fit_box's shape there), logical pixels, and its least size
 struct Slide {
     center: DVec2,
     em: f64,
-    radius: f64,
+    room: DVec2,
     min_px: f32,
 }
 
@@ -722,7 +722,8 @@ impl Slide {
         let (clearance, min_px, max_px, hide_above) = fitting(sizing)?;
         let center = screen.project_on_map(label.anchor)? + point_at(label, sizing, box_em, 0).shift;
         let (north, east) = screen.local_scales(label.anchor);
-        let radius = clearance * north.min(east);
+        let fit = fit_box(box_em);
+        let room = DVec2::new(fit.x / fit.y, 1.0) * clearance * north.min(east);
         let em = fit_em_rad(clearance, box_em) * north.min(east);
         if hide_above && em > max_px as f64 {
             return None;
@@ -730,12 +731,12 @@ impl Slide {
         Some(Self {
             center,
             em: em.min(max_px as f64),
-            radius,
+            room,
             min_px,
         })
     }
 
-    //where slide j draws, its center and em size: its text box shrunk by its step but no smaller than reveal times its least size, then moved along its direction its step's share of the way until a corner meets the circle. None where the label is too small to show even unshrunk, or the slide is its own place or has no room to move a pixel
+    //where slide j draws, its center and em size: its text box shrunk by its step but no smaller than reveal times its least size, then moved along its direction its step's share of the way until its fit_box meets the room's box's edge. None where the label is too small to show even unshrunk, or the slide is its own place or has no room to move a pixel
     fn at(&self, j: usize, box_em: Vec2, reveal: f32) -> Option<(DVec2, f64)> {
         let ((scale, share), dir) = (SLIDE_STEPS[j / SLIDE_DIRS.len()], SLIDE_DIRS[j % SLIDE_DIRS.len()]);
         let least = (self.min_px * reveal) as f64;
@@ -743,11 +744,10 @@ impl Slide {
         if self.em < least || em >= self.em && dir == DVec2::ZERO {
             return None;
         }
-        //the farthest t with the box's far corner, half + t * |dir|, on the circle
-        let half = box_em.as_dvec2() * em * 0.5;
-        let along = dir.abs().dot(half);
-        let room = along * along + self.radius * self.radius - half.length_squared();
-        let t = (room.max(0.0).sqrt() - along) * share;
+        //the farthest t with the fit_box's far side, half + t * |dir|, on the room's
+        let slack = self.room - fit_box(box_em) * em * 0.5;
+        let reach = |slack: f64, d: f64| if d.abs() > 1e-9 { slack / d.abs() } else { f64::INFINITY };
+        let t = reach(slack.x, dir.x).min(reach(slack.y, dir.y)) * share;
         (dir == DVec2::ZERO || t >= 1.0).then(|| (self.center + dir * t, em))
     }
 
@@ -767,7 +767,7 @@ impl Slide {
         let (c, em) = self.at(j, box_em, reveal)?;
         let anchor = screen.surface_to_sphere(screen.screen_to_surface(c - own.shift))?;
         let (north, east) = screen.local_scales(anchor);
-        let clearance = em * 0.5 * box_em.length() as f64 / north.min(east).max(1e-12);
+        let clearance = em * 0.5 * fit_box(box_em).y / north.min(east).max(1e-12);
         Some(PointAt {
             anchor,
             fit: own.fit.map(|(_, min_px, max_px, hide_above)| (clearance, min_px, max_px, hide_above)),
@@ -1200,7 +1200,7 @@ fn warped_glyph_box(
     (lo.x <= hi.x).then_some([lo.x, lo.y, hi.x, hi.y])
 }
 
-//a warped point label's glyph boxes this frame at one of its places (see point_at), each glyph boxed as drawn, none past a cap round the anchor holding the text that cannot show (label_trace::may_show), nor below its least size or (a warped name with hide_above_max) past its largest, its em measured at the larger local scale at its anchor. a name fitted to its area (Sizing::Fit) takes the em that makes its box's diagonal span its clearance circle, as a flat one does, but on the surface
+//a warped point label's glyph boxes this frame at one of its places (see point_at), each glyph boxed as drawn, none past a cap round the anchor holding the text that cannot show (label_trace::may_show), nor below its least size or (a warped name with hide_above_max) past its largest, its em measured at the larger local scale at its anchor. a name fitted to its area (Sizing::Fit) takes the em that makes its fit_box twice its clearance high, as a flat one does, but on the surface
 fn warped_point(
     screen: &Screen,
     label: &Label,
@@ -1464,7 +1464,7 @@ enum Item {
 //the order the hiding items are placed in: higher priority first; ties to markers, then to the later set, then to the earlier added. a label attached to a hiding marker comes straight after it, by its own set and order
 type PlaceKey = (Reverse<i32>, u8, Reverse<usize>, u64, u8, Reverse<usize>, u64);
 
-//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realizes, in the order they were handed in (see Collision): each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates, a flat fitted point label trying its slides within its own circle, see Slide, after its own place; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, and hidden while that marker, hiding, is. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it, and that no slide clears, is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
+//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realizes, in the order they were handed in (see Collision): each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates, a flat fitted point label trying its slides within its own room's box, see Slide, after its own place; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, and hidden while that marker, hiding, is. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it, and that no slide clears, is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
 pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(&mut SpriteOrder, &Markers)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
     let mut contested: HashSet<i32> = HashSet::new();
@@ -1647,7 +1647,7 @@ impl Named {
     }
 }
 
-//one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary, a cap (center, angular radius) and longitudes and latitudes (lon_lat_of) holding them, its label in the store while it shows somewhere, the view generation it was last placed at, whether its fallback places were found, and its text box's diagonal (em) once measured
+//one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary, a cap (center, angular radius) and longitudes and latitudes (lon_lat_of) holding them, its label in the store while it shows somewhere, the view generation it was last placed at, whether its fallback places were found, and its text's box (em) once measured
 struct Name {
     label: AreaLabel,
     members: Vec<AreaId>,
@@ -1657,7 +1657,7 @@ struct Name {
     id: Option<LabelId>,
     placed: Option<u64>,
     fallbacks: bool, //whether its fallback places were found since it was last placed anew
-    box_diagonal: Option<f64>,
+    box_em: Option<Vec2>,
 }
 
 impl Name {
@@ -1758,7 +1758,7 @@ impl ModeLabels {
                     name.label = label.clone();
                     name.placed = None;
                     name.fallbacks = false;
-                    name.box_diagonal = None;
+                    name.box_em = None;
                 }
             }
             Some(name) => {
@@ -1769,7 +1769,7 @@ impl ModeLabels {
                 name.label = label.clone();
                 name.placed = None;
                 name.fallbacks = false;
-                name.box_diagonal = None;
+                name.box_em = None;
             }
             None => {
                 self.names.insert(
@@ -1783,7 +1783,7 @@ impl ModeLabels {
                         id: None,
                         placed: None,
                         fallbacks: false,
-                        box_diagonal: None,
+                        box_em: None,
                     },
                 );
             }
@@ -1835,12 +1835,13 @@ impl ModeLabels {
             let search = (generation + key.turn()).is_multiple_of(SEARCH_EVERY) || wants_fallbacks(name);
             let members = &name.members;
             let style = &name.label.style;
+            let box_em = *name.box_em.get_or_insert_with(|| atlas.lay_out(style.font, &name.label.text).size);
             if style.warped {
                 let anchor = match members.as_slice() {
                     &[a] => Some(map.area_anchor(a)),
                     _ => map.region_anchor(members),
                 };
-                let placement = anchor.map(|a| place_on_sphere((a.pos, a.clearance), &name.boundary, name.contains(map), style.curved));
+                let placement = anchor.map(|a| place_on_sphere((a.pos, a.clearance), &name.boundary, name.contains(map), style.curved, box_em));
                 //a curved name's text is fitted to its line here, once, as the line is; one whose line has no room for it leaves the store
                 let placement = placement.and_then(|(placement, alternates)| match &placement {
                     Placement::Line(line) => {
@@ -1871,24 +1872,23 @@ impl ModeLabels {
                 Sizing::Curve { line, .. } if style.curved => Some(Placement::Line(Box::new(LabelLine::clone(line)))),
                 _ => None,
             });
-            //a curved name is fitted along its line, so only its least size bounds its room
-            let least_px = if style.curved {
-                style.min_px
+            //a curved name is fitted along its line, so only its least size bounds its room; a straight one's is the height of its fit_box at its least size, whose shorter side (across, logical pixels) any room holding it is as wide as at least
+            let (least_px, across) = if style.curved {
+                (style.min_px, style.min_px as f64)
             } else {
-                let diagonal = *name
-                    .box_diagonal
-                    .get_or_insert_with(|| atlas.lay_out(style.font, &name.label.text).size.length() as f64);
-                let least = style.min_px.min(style.max_px) as f64 * diagonal;
-                (if name.id.is_some() { least / KEEP_BELOW } else { least }) as f32
+                let fit = fit_box(box_em);
+                let least = style.min_px.min(style.max_px) as f64 * fit.y;
+                let least = if name.id.is_some() { least / KEEP_BELOW } else { least };
+                (least as f32, least * (fit.x / fit.y).min(1.0))
             };
-            //a circle on screen least_px across inside an area holds a circle of the surface that many pixels across at the largest scale the area draws at, which the area's anchor clearance bounds
+            //a box on screen holds a circle across wide, and a circle on screen across wide inside an area holds a circle of the surface that many pixels across at the largest scale the area draws at, which the area's anchor clearance bounds
             let room_may_fit = || match members.as_slice() {
-                &[a] => 2.0 * map.area_anchor(a).clearance * ANCHOR_SLACK * screen.max_px_per_rad_in_cap(name.cap.0, name.cap.1) >= least_px as f64,
+                &[a] => 2.0 * map.area_anchor(a).clearance * ANCHOR_SLACK * screen.max_px_per_rad_in_cap(name.cap.0, name.cap.1) >= across,
                 _ => true,
             };
             let placement = view
                 .as_ref()
-                .filter(|_| screen.box_room_px(name.lon_lat) >= least_px as f64 && may_show(screen, name.cap, least_px) && room_may_fit())
+                .filter(|_| screen.box_room_px(name.lon_lat) >= across && may_show(screen, name.cap, across as f32) && room_may_fit())
                 .and_then(|view| {
                     place_name(
                         screen,
@@ -1899,6 +1899,7 @@ impl ModeLabels {
                         least_px,
                         previous.map(|p| (p, search)),
                         fallbacks,
+                        box_em,
                     )
                 });
             name.placed = Some(generation);
@@ -2621,7 +2622,7 @@ mod tests {
         let at = DVec3::from(inst.anchor.map(|v| v as f64)).normalize();
         let [min_px, max_px] = inst.clamp_px;
         let em = fitted_em(s, at, inst.size as f64, min_px, max_px, false).unwrap();
-        let clearance = em * 0.5 * slot.box_em.length() as f64 / {
+        let clearance = em * 0.5 * fit_box(slot.box_em).y / {
             let (north, east) = s.local_scales(at);
             north.min(east)
         };
@@ -2646,9 +2647,9 @@ mod tests {
         a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
     }
 
-    //a fitted name clamped below the room its circle has, covered at its own place, slides within the circle at its own size rather than falling back or hiding, and returns once clear
+    //a fitted name clamped below the room it has, covered at its own place, slides within the room's box at its own size rather than falling back or hiding, and returns once clear
     #[test]
-    fn a_covered_fitted_name_slides_within_its_circle() {
+    fn a_covered_fitted_name_slides_within_its_room() {
         let (mut atlas, font) = atlas_with_font();
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
         let s = screen(&viewport);
@@ -2665,12 +2666,13 @@ mod tests {
         let (c, rect, em) = drawn_fit(&s, &glyphs[0], names.get(name).unwrap(), name);
         let (own, scale) = (s.project(deg(0.0, 0.0)).unwrap(), s.local_scales(deg(0.0, 0.0)));
         assert!((em - 12.0).abs() < 1e-3, "at its own size: {em}");
-        let radius = 0.15 * scale.0.min(scale.1);
+        let fit = fit_box(glyphs[0].slots[0].box_em);
+        let room = DVec2::new(fit.x / fit.y, 1.0) * 0.15 * scale.0.min(scale.1);
         assert!(c.distance(own) > 1.0, "moved");
         let corners = [(rect[0], rect[1]), (rect[2], rect[1]), (rect[0], rect[3]), (rect[2], rect[3])];
         assert!(
-            corners.iter().all(|&(x, y)| DVec2::new(x, y).distance(own) <= radius + 1e-6),
-            "its box within its circle"
+            corners.iter().all(|&(x, y)| (DVec2::new(x, y) - own).abs().cmple(room + 1e-6).all()),
+            "its box within its room's"
         );
         let town_rect = label_rect(
             &s,
@@ -2688,17 +2690,17 @@ mod tests {
         assert_eq!(glyphs[0].slots[0].candidate, 0, "back at its own place");
     }
 
-    //a fitted name that fills its circle, a label placed before it just over its edge, shrinks clear of that label rather than falling back or hiding
+    //a fitted name that fills its room, a label placed before it just over its edge, shrinks clear of that label rather than falling back or hiding
     #[test]
-    fn a_fitted_name_filling_its_circle_shrinks_clear_of_its_cover() {
+    fn a_fitted_name_filling_its_room_shrinks_clear_of_its_cover() {
         let (mut atlas, font) = atlas_with_font();
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
         let s = screen(&viewport);
-        let (names, name) = atlantis(font, 0.1, 100.0);
+        let (names, name) = atlantis(font, 0.03, 100.0);
         let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
         place_all(&[&names], &mut glyphs[..1], &mut atlas, &viewport);
         let (_, own_rect, own_em) = drawn_fit(&s, &glyphs[0], names.get(name).unwrap(), name);
-        assert!(own_em < 100.0, "fills its circle: {own_em}");
+        assert!(own_em < 100.0, "fills its room: {own_em}");
         //a town whose left edge reaches a pixel into the name's right end
         let mut towns = Labels::new();
         let style = LabelStyle::new(font, 10.0, [1.0; 4]);
@@ -2712,7 +2714,11 @@ mod tests {
         });
         place_all(&[&names, &towns], &mut glyphs, &mut atlas, &viewport);
         assert!(glyphs[1].visible(town) && glyphs[0].visible(name));
-        assert!(glyphs[0].slots[0].candidate as usize >= SLIDE_BASE, "slid, not fallen back");
+        assert!(
+            glyphs[0].slots[0].candidate as usize >= SLIDE_BASE,
+            "slid, not fallen back: {}",
+            glyphs[0].slots[0].candidate
+        );
         let (_, rect, em) = drawn_fit(&s, &glyphs[0], names.get(name).unwrap(), name);
         assert!(em < own_em * 0.99 && em >= 4.0, "smaller: {em} of {own_em}");
         let town_rect = label_rect(
@@ -3255,7 +3261,7 @@ mod tests {
         );
     }
 
-    //a curved area label is laid along its area's line: spaced out along the strip, level, in reading order, and sized by the strip's height rather than squeezed into its clearance circle
+    //a curved area label is laid along its area's line: spaced out along the strip, level, in reading order, and sized by the strip's height, as a straight one is, whose box fills the strip's height but not its length
     #[test]
     fn a_curved_area_label_spreads_along_its_area() {
         let (mut atlas, font) = atlas_with_font();
@@ -3290,8 +3296,8 @@ mod tests {
         let (.., straight) = shown(style, &mut atlas);
         let (height, straight) = (curved.boxes[0][3] - curved.boxes[0][1], straight.boxes[0]);
         assert!(
-            height > (straight[3] - straight[1]) * 1.5,
-            "larger than the circle allows: {height} vs {straight:?}"
+            (straight[3] - straight[1]) > 0.8 * height && straight[2] - straight[0] < spread * 0.8,
+            "the straight name as tall, the curved one spread wider: {height} high, {spread} wide vs {straight:?}"
         );
     }
 
