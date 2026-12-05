@@ -3,7 +3,7 @@ use glam::{DMat3, DMat4, DQuat, DVec2, DVec3, Mat4};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-//flat map space convention: on the cylindrical maps (equirectangular, Mercator) x = lon in [-PI, PI], y = lat_to_y(lat), z = 0; on the azimuthal map x, y are the disc's plane, in radians of great-circle distance from its centre at the origin
+//flat map space convention: on the cylindrical maps (equirectangular, Mercator) x = lon in [-PI, PI], y = lat_to_y(lat), z = 0; on the azimuthal map x, y are the disk's plane, in radians of great-circle distance from its center at the origin
 
 pub(crate) const MIN_HEIGHT_2D: f64 = 0.01; //deepest zoom: visible vertical span in radians
 pub(crate) const MAX_HEIGHT_2D: f64 = 4.0; //equirectangular: whole map visible with margin even at narrow aspects
@@ -11,11 +11,11 @@ pub(crate) const MAX_HEIGHT_2D: f64 = 4.0; //equirectangular: whole map visible 
 //Mercator clamps the poles (y->infinity) at a max latitude. y_max = PI gives a square [-PI, PI]^2 world, matching the equirectangular [-PI, PI] x [-PI/2, PI/2] convention; the whole map then fits at aspect <= 1 under the "cap visible width at one period" rule. MERCATOR_MAX_LAT ~= 85.05 deg.
 pub(crate) const MERCATOR_Y_MAX: f64 = PI;
 
-//the azimuthal map's deepest zoom-out shows its whole disc, this much wider than the disc on the window's shorter side
+//the azimuthal map's deepest zoom-out shows its whole disk, this much wider than the disk on the window's shorter side
 const AZIMUTHAL_ZOOM_OUT_MARGIN: f64 = 1.1;
 //longest map-plane step, in radians, a chord of a densified arc takes on the azimuthal map; longer, its ends lie on opposite sides of the antipode, which the map spreads round the whole rim
 const AZIMUTHAL_MAX_CHORD: f64 = 1.0;
-const AZIMUTHAL_RIM_BISECTIONS: u32 = 48; //halvings locating where a chord leaves the azimuthal disc, well below f64 resolution at a chord's length
+const AZIMUTHAL_RIM_BISECTIONS: u32 = 48; //halvings locating where a chord leaves the azimuthal disk, well below f64 resolution at a chord's length
 
 pub(crate) const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map); TODO derive from others
 const FLAT_DENSIFY_MAX_DEPTH: u32 = 24; //cap the bisection depth so an arc through/near a pole can't recurse without bound
@@ -26,7 +26,7 @@ pub enum Projection {
     #[default]
     Equirectangular,
     Mercator,
-    //azimuthal equidistant about any centre, at any rotation (see ProjectionParams): a point's distance and direction from the centre are true on the map. a view projection only, never a background image's
+    //azimuthal equidistant about any center, at any rotation (see ProjectionParams): a point's distance and direction from the center are true on the map. a view projection only, never a background image's
     AzimuthalEquidistant,
 }
 
@@ -65,8 +65,8 @@ pub fn mercator_max_lat() -> f64 {
 pub struct ProjectionParams {
     pub mercator_max_lat: f64,      //latitude of the Mercator map's top/bottom edge in radians
     pub equirect_std_parallel: f64, //equirectangular standard parallel φ1, radians; 0 = Plate Carrée
-    pub azimuthal_rotation: DQuat, //turns the sphere into the azimuthal map's frame: its centre to +Z, the map's up to +Y and its right to +X; see azimuthal_rotation
-    pub azimuthal_max_dist: f64,   //the azimuthal map's radius, radians of great-circle distance from its centre; PI shows the whole sphere
+    pub azimuthal_rotation: DQuat, //turns the sphere into the azimuthal map's frame: its center to +Z, the map's up to +Y and its right to +X; see azimuthal_rotation
+    pub azimuthal_max_dist: f64,   //the azimuthal map's radius, radians of great-circle distance from its center; PI shows the whole sphere
 }
 
 impl Default for ProjectionParams {
@@ -80,21 +80,21 @@ impl Default for ProjectionParams {
     }
 }
 
-//the azimuthal map's rotation (ProjectionParams::azimuthal_rotation) centred on (lat, lon) with the compass bearing (radians clockwise from north) pointing up
+//the azimuthal map's rotation (ProjectionParams::azimuthal_rotation) centered on (lat, lon) with the compass bearing (radians clockwise from north) pointing up
 pub fn azimuthal_rotation(lat: f64, lon: f64, bearing: f64) -> DQuat {
-    let centre = lat_lon_to_unit(lat, lon);
-    let north = azimuthal_north(centre);
-    let east = north.cross(centre);
+    let center = lat_lon_to_unit(lat, lon);
+    let north = azimuthal_north(center);
+    let east = north.cross(center);
     let up = north * bearing.cos() + east * bearing.sin();
-    DQuat::from_mat3(&DMat3::from_cols(up.cross(centre), up, centre).transpose())
+    DQuat::from_mat3(&DMat3::from_cols(up.cross(center), up, center).transpose())
 }
 
-//the unit tangent pointing north at centre. a pole has no north, so there the one leaving along the prime meridian's continuation stands in, as a polar map holds lon 0 down at the north pole and up at the south
-fn azimuthal_north(centre: DVec3) -> DVec3 {
-    (DVec3::Y - centre * centre.y).try_normalize().unwrap_or(DVec3::X * -centre.y.signum())
+//the unit tangent pointing north at center. a pole has no north, so there the one leaving along the prime meridian's continuation stands in, as a polar map holds lon 0 down at the north pole and up at the south
+fn azimuthal_north(center: DVec3) -> DVec3 {
+    (DVec3::Y - center * center.y).try_normalize().unwrap_or(DVec3::X * -center.y.signum())
 }
 
-//the azimuthal equidistant map in its frame: the point l at great-circle distance rho from the centre (+Z) lands rho from the origin, along l's own direction in the plane. the antipode, which every direction reaches, takes +x
+//the azimuthal equidistant map in its frame: the point l at great-circle distance rho from the center (+Z) lands rho from the origin, along l's own direction in the plane. the antipode, which every direction reaches, takes +x
 fn azimuthal_forward(l: DVec3) -> DVec2 {
     let s = l.truncate().length();
     let rho = s.atan2(l.z);
@@ -111,7 +111,7 @@ fn azimuthal_inverse(m: DVec2) -> DVec3 {
     }
 }
 
-//how far the azimuthal map stretches across a circle rho from its centre (its scale along the circle; along the radius it is true): rho / sin(rho), unbounded at the antipode
+//how far the azimuthal map stretches across a circle rho from its center (its scale along the circle; along the radius it is true): rho / sin(rho), unbounded at the antipode
 pub(crate) fn azimuthal_stretch(rho: f64) -> f64 {
     if rho >= PI {
         f64::INFINITY
@@ -147,28 +147,28 @@ impl ProjectionParams {
         self.azimuthal_rotation.as_quat().to_array()
     }
 
-    //the sphere point at the azimuthal map's centre
-    pub fn azimuthal_centre(self) -> DVec3 {
+    //the sphere point at the azimuthal map's center
+    pub fn azimuthal_center(self) -> DVec3 {
         self.azimuthal_rotation.inverse() * DVec3::Z
     }
 
-    //the azimuthal map's centre and the compass bearing pointing up on it, as (lat, lon, bearing) in radians: azimuthal_rotation's inverse
+    //the azimuthal map's center and the compass bearing pointing up on it, as (lat, lon, bearing) in radians: azimuthal_rotation's inverse
     pub fn azimuthal_frame(self) -> (f64, f64, f64) {
         let to_sphere = self.azimuthal_rotation.inverse();
-        let (centre, up) = (to_sphere * DVec3::Z, to_sphere * DVec3::Y);
-        let north = azimuthal_north(centre);
-        let (lat, lon) = unit_to_lat_lon(centre);
-        (lat, lon, up.dot(north.cross(centre)).atan2(up.dot(north)))
+        let (center, up) = (to_sphere * DVec3::Z, to_sphere * DVec3::Y);
+        let north = azimuthal_north(center);
+        let (lat, lon) = unit_to_lat_lon(center);
+        (lat, lon, up.dot(north.cross(center)).atan2(up.dot(north)))
     }
 
-    //centre the azimuthal map on (lat, lon) with the compass bearing pointing up
+    //center the azimuthal map on (lat, lon) with the compass bearing pointing up
     pub fn set_azimuthal_frame(&mut self, lat: f64, lon: f64, bearing: f64) {
         self.azimuthal_rotation = azimuthal_rotation(lat, lon, bearing);
     }
 }
 
 impl Projection {
-    //whether the map repeats every turn of longitude along x: the cylindrical maps do, the azimuthal map is one disc
+    //whether the map repeats every turn of longitude along x: the cylindrical maps do, the azimuthal map is one disk
     pub(crate) fn repeats(self) -> bool {
         self != Projection::AzimuthalEquidistant
     }
@@ -200,7 +200,7 @@ impl Projection {
         }
     }
 
-    //the map's top/bottom edge in y: the azimuthal disc's radius
+    //the map's top/bottom edge in y: the azimuthal disk's radius
     pub(crate) fn y_limit(self, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => params.mercator_edge_y(),
@@ -209,14 +209,14 @@ impl Projection {
         }
     }
 
-    //deepest zoom-out (largest visible vertical span) at the window's aspect: the azimuthal disc fits whole, with a margin
+    //deepest zoom-out (largest visible vertical span) at the window's aspect: the azimuthal disk fits whole, with a margin
     pub(crate) fn max_height(self, params: ProjectionParams, aspect: f64) -> f64 {
         match self {
             Projection::Mercator => 2.0 * params.mercator_edge_y(), //the full square world is twice the edge tall
             Projection::Equirectangular => MAX_HEIGHT_2D * params.equirect_scale(),
             Projection::AzimuthalEquidistant => {
-                let disc = 2.0 * params.azimuthal_max_dist * AZIMUTHAL_ZOOM_OUT_MARGIN;
-                if aspect > 0.0 && aspect < 1.0 { disc / aspect } else { disc }
+                let disk = 2.0 * params.azimuthal_max_dist * AZIMUTHAL_ZOOM_OUT_MARGIN;
+                if aspect > 0.0 && aspect < 1.0 { disk / aspect } else { disk }
             }
         }
     }
@@ -238,7 +238,7 @@ impl Projection {
         }
     }
 
-    //whether the map-plane position m lies on the drawn map: within the cylindrical maps' band (longitude wraps, so any x is), or the azimuthal disc
+    //whether the map-plane position m lies on the drawn map: within the cylindrical maps' band (longitude wraps, so any x is), or the azimuthal disk
     pub(crate) fn on_map(self, m: DVec2, params: ProjectionParams) -> bool {
         match self {
             Projection::AzimuthalEquidistant => m.length() <= params.azimuthal_max_dist,
@@ -251,21 +251,21 @@ impl Projection {
         self.on_map(m, params).then(|| self.map_to_unit_unclipped(m, params))
     }
 
-    //a box (min, max corners) in the map plane holding the azimuthal image of the cap of this centre and angular radius, cut to the disc's square: round the centre's image, as far each way as the radius stretched by the most the map stretches over the cap (azimuthal_stretch at its farthest from the map's centre), as no path within the cap is drawn longer than that; the whole square where the cap reaches the antipode. faces.wgsl's azimuthal proxy mirrors this
-    pub(crate) fn azimuthal_cap_box(centre: DVec3, radius: f64, params: ProjectionParams) -> (DVec2, DVec2) {
+    //a box (min, max corners) in the map plane holding the azimuthal image of the cap of this center and angular radius, cut to the disk's square: round the center's image, as far each way as the radius stretched by the most the map stretches over the cap (azimuthal_stretch at its farthest from the map's center), as no path within the cap is drawn longer than that; the whole square where the cap reaches the antipode. faces.wgsl's azimuthal proxy mirrors this
+    pub(crate) fn azimuthal_cap_box(center: DVec3, radius: f64, params: ProjectionParams) -> (DVec2, DVec2) {
         let r = params.azimuthal_max_dist;
-        let disc = (DVec2::splat(-r), DVec2::splat(r));
-        let c = azimuthal_forward(params.azimuthal_rotation * centre);
+        let disk = (DVec2::splat(-r), DVec2::splat(r));
+        let c = azimuthal_forward(params.azimuthal_rotation * center);
         let half = radius * azimuthal_stretch(c.length() + radius);
         if !half.is_finite() {
-            return disc;
+            return disk;
         }
-        ((c - half).max(disc.0), (c + half).min(disc.1))
+        ((c - half).max(disk.0), (c + half).min(disk.1))
     }
 
     //project the short chord a->b to the map plane, splitting it at lon = +-PI when it crosses the antimeridian
     //the crossing latitude comes from linearly interpolating the 3D chord to the z = 0, x < 0 half-plane; chords from arc_densify are <~0.07 rad, so the lerp error is below pixel size
-    //on the azimuthal map it is cut where it leaves the disc instead, or split where it passes the antipode with its ends on opposite sides of the rim
+    //on the azimuthal map it is cut where it leaves the disk instead, or split where it passes the antipode with its ends on opposite sides of the rim
     pub(crate) fn split_chord(self, a: DVec3, b: DVec3, params: ProjectionParams) -> FlatChord {
         let ma = self.unit_to_map(a, params);
         let mb = self.unit_to_map(b, params);
@@ -365,7 +365,7 @@ impl Camera2D {
         }
     }
 
-    //visible vertical span at the screen center, in radians of latitude (the shared zoom metric): height is in map-y units, divided by the local map-y-per-lat scale at the center. the azimuthal map is true to scale at its centre
+    //visible vertical span at the screen center, in radians of latitude (the shared zoom metric): height is in map-y units, divided by the local map-y-per-lat scale at the center. the azimuthal map is true to scale at its center
     pub(crate) fn angular_span(&self, proj: Projection) -> f64 {
         match proj {
             Projection::AzimuthalEquidistant => self.height,
@@ -376,7 +376,7 @@ impl Camera2D {
         }
     }
 
-    //center the screen on (lat, lon) at the given vertical span (radians of latitude), expressed in the given projection. the azimuthal map is centred there instead, keeping the bearing it has up
+    //center the screen on (lat, lon) at the given vertical span (radians of latitude), expressed in the given projection. the azimuthal map is centered there instead, keeping the bearing it has up
     pub(crate) fn set_anchor(&mut self, proj: Projection, lat: f64, lon: f64, span: f64) {
         if proj == Projection::AzimuthalEquidistant {
             let (_, _, bearing) = self.params.azimuthal_frame();
@@ -389,7 +389,7 @@ impl Camera2D {
         self.height = span * proj.map_y_per_lat(lat, self.params);
     }
 
-    //keep the pan center on the map and the zoom in range: the vertical center clamps to the projection's map edge, longitude wraps, and the visible width is capped at one full period so no feature can show up twice. the azimuthal map pans by turning (roll_azimuthal), so its window stays on the disc's centre
+    //keep the pan center on the map and the zoom in range: the vertical center clamps to the projection's map edge, longitude wraps, and the visible width is capped at one full period so no feature can show up twice. the azimuthal map pans by turning (roll_azimuthal), so its window stays on the disk's center
     pub(crate) fn clamp(&mut self, proj: Projection, aspect: f64) {
         let proj_max = proj.max_height(self.params, aspect);
         if proj.repeats() {
@@ -407,7 +407,7 @@ impl Camera2D {
         self.height = self.height.clamp(MIN_HEIGHT_2D, max_height.max(MIN_HEIGHT_2D));
     }
 
-    //turn the azimuthal map as a trackball rolls, so the sphere point drawn at the map-plane point from is drawn at to. a point past the disc's rim stands at the rim
+    //turn the azimuthal map as a trackball rolls, so the sphere point drawn at the map-plane point from is drawn at to. a point past the disk's rim stands at the rim
     pub(crate) fn roll_azimuthal(&mut self, from: DVec2, to: DVec2) {
         let r = self.params.azimuthal_max_dist;
         let frame_point = |m: DVec2| azimuthal_inverse(m.clamp_length_max(r));
@@ -416,14 +416,14 @@ impl Camera2D {
     }
 }
 
-//a densified chord projected to the map plane: one segment, or two when it crosses the antimeridian or passes the azimuthal map's antipode, or none where it lies wholly off the azimuthal disc
+//a densified chord projected to the map plane: one segment, or two when it crosses the antimeridian or passes the azimuthal map's antipode, or none where it lies wholly off the azimuthal disk
 pub(crate) enum FlatChord {
     Off,
     One([DVec2; 2]),
     Two([DVec2; 2], [DVec2; 2]),
 }
 
-//Projection::split_chord on the azimuthal map, given the chord's ends a, b and their images ma, mb: the part on the disc, its end where the chord leaves it found by halving the chord, and moved onto the rim exactly; a chord whose images jump across the map passes the antipode, and is drawn from each end out to the rim
+//Projection::split_chord on the azimuthal map, given the chord's ends a, b and their images ma, mb: the part on the disk, its end where the chord leaves it found by halving the chord, and moved onto the rim exactly; a chord whose images jump across the map passes the antipode, and is drawn from each end out to the rim
 fn azimuthal_chord(a: DVec3, b: DVec3, ma: DVec2, mb: DVec2, params: ProjectionParams) -> FlatChord {
     let r = params.azimuthal_max_dist;
     let to_rim = |m: DVec2| m.normalize_or(DVec2::X) * r;
@@ -434,11 +434,11 @@ fn azimuthal_chord(a: DVec3, b: DVec3, ma: DVec2, mb: DVec2, params: ProjectionP
         (a_in, _) => {
             let (inside, outside, m_in) = if a_in { (a, b, ma) } else { (b, a, mb) };
             let cos_r = r.cos();
-            let centre = params.azimuthal_centre();
+            let center = params.azimuthal_center();
             let (mut lo, mut hi) = (0.0, 1.0);
             for _ in 0..AZIMUTHAL_RIM_BISECTIONS {
                 let mid = 0.5 * (lo + hi);
-                if (inside + (outside - inside) * mid).normalize().dot(centre) >= cos_r {
+                if (inside + (outside - inside) * mid).normalize().dot(center) >= cos_r {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -793,19 +793,19 @@ mod tests {
         }
     }
 
-    //a point's distance on the azimuthal map from its centre is its great-circle distance, and the inverse takes it back
+    //a point's distance on the azimuthal map from its center is its great-circle distance, and the inverse takes it back
     #[test]
-    fn azimuthal_keeps_distance_from_the_centre_and_round_trips() {
+    fn azimuthal_keeps_distance_from_the_center_and_round_trips() {
         let proj = Projection::AzimuthalEquidistant;
         let params = azimuthal_params(0.7, -2.1, 0.4, PI);
-        let centre = params.azimuthal_centre();
-        assert!(proj.unit_to_map(centre, params).length() < 1e-12);
+        let center = params.azimuthal_center();
+        assert!(proj.unit_to_map(center, params).length() < 1e-12);
         for lat in (-8..=8).map(|i| i as f64 * 0.19) {
             for lon in (-6..6).map(|i| i as f64 * 0.5 + 0.1) {
                 let p = lat_lon_to_unit(lat, lon);
                 let m = proj.unit_to_map(p, params);
-                assert!((m.length() - spherical_distance(p, centre)).abs() < 1e-12, "{p:?}");
-                let back = proj.map_to_unit(m, params).expect("the whole sphere is on the disc");
+                assert!((m.length() - spherical_distance(p, center)).abs() < 1e-12, "{p:?}");
+                let back = proj.map_to_unit(m, params).expect("the whole sphere is on the disk");
                 assert!((back - p).length() < 1e-12, "{p:?} came back as {back:?}");
             }
         }
@@ -854,9 +854,9 @@ mod tests {
         }
     }
 
-    //a chord leaving the azimuthal disc ends on its rim, one wholly off it draws nothing, and one passing the antipode of a whole-sphere map runs from each end out to the rim
+    //a chord leaving the azimuthal disk ends on its rim, one wholly off it draws nothing, and one passing the antipode of a whole-sphere map runs from each end out to the rim
     #[test]
-    fn azimuthal_chords_are_cut_to_the_disc() {
+    fn azimuthal_chords_are_cut_to_the_disk() {
         let proj = Projection::AzimuthalEquidistant;
         let params = azimuthal_params(0.0, 0.0, 0.0, 1.0);
         let (inside, outside) = (lat_lon_to_unit(0.0, 0.99), lat_lon_to_unit(0.0, 1.01));
@@ -885,12 +885,12 @@ mod tests {
         use crate::sphere::primitives::{exp_map, local_east};
         let params = azimuthal_params(0.4, 1.0, 0.3, 2.8);
         for (lat, lon, radius) in [(0.4, 1.0, 0.2), (-0.5, 2.0, 0.6), (0.1, -1.5, 0.05), (-0.3, -2.0, 1.2)] {
-            let centre = lat_lon_to_unit(lat, lon);
-            let (lo, hi) = Projection::azimuthal_cap_box(centre, radius, params);
-            let east = local_east(centre);
+            let center = lat_lon_to_unit(lat, lon);
+            let (lo, hi) = Projection::azimuthal_cap_box(center, radius, params);
+            let east = local_east(center);
             for k in 0..64 {
                 for r in [0.25, 0.5, 1.0] {
-                    let p = exp_map(centre, east, DVec2::from_angle(k as f64 * TAU / 64.0) * radius * r);
+                    let p = exp_map(center, east, DVec2::from_angle(k as f64 * TAU / 64.0) * radius * r);
                     let m = Projection::AzimuthalEquidistant.unit_to_map(p, params);
                     if m.length() <= params.azimuthal_max_dist {
                         assert!(
@@ -903,9 +903,9 @@ mod tests {
         }
     }
 
-    //the azimuthal camera stays on the disc's centre, zooms out no further than the disc with its margin, and anchors by turning the map, keeping its bearing
+    //the azimuthal camera stays on the disk's center, zooms out no further than the disk with its margin, and anchors by turning the map, keeping its bearing
     #[test]
-    fn azimuthal_camera_anchors_by_turning_and_clamps_to_the_disc() {
+    fn azimuthal_camera_anchors_by_turning_and_clamps_to_the_disk() {
         let proj = Projection::AzimuthalEquidistant;
         let mut cam = Camera2D {
             center_lon: 1.0,
@@ -917,7 +917,7 @@ mod tests {
         assert_eq!((cam.center_lon, cam.center_y), (0.0, 0.0));
         assert!(
             (cam.height - 2.0 * 2.0 * AZIMUTHAL_ZOOM_OUT_MARGIN / 0.5).abs() < 1e-12,
-            "a narrow window fits the disc's width: {}",
+            "a narrow window fits the disk's width: {}",
             cam.height
         );
         cam.set_anchor(proj, -0.6, 2.5, 0.4);

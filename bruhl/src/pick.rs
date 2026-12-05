@@ -22,7 +22,7 @@ pub struct PickOptions {
     pub edges: bool,
     pub areas: bool,
     pub marker_margin_px: f32,  //how far past a marker's drawn radius it is still hit, in logical pixels
-    pub line_tolerance_px: f32, //how far from a path's or edge's centre line it is hit, in logical pixels. measured from the centre line, so at least half the widest line's width makes every drawn pixel of a line hit it
+    pub line_tolerance_px: f32, //how far from a path's or edge's center line it is hit, in logical pixels. measured from the center line, so at least half the widest line's width makes every drawn pixel of a line hit it
     pub area_offset: f64,       //Map::area_at's probe nudge off a boundary edge
 }
 
@@ -52,10 +52,10 @@ pub enum HitTarget {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
     pub target: HitTarget,
-    pub point: Option<DVec3>, //the surface point under the cursor; None only for a marker hit where its disc overhangs the globe's limb or the map's top or bottom edge
+    pub point: Option<DVec3>, //the surface point under the cursor; None only for a marker hit where its disk overhangs the globe's limb or the map's top or bottom edge
 }
 
-//what lies under the cursor in this viewport, in priority order: the topmost marker whose disc (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
+//what lies under the cursor in this viewport, in priority order: the topmost marker whose disk (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pick(
     cursor: Vec2,
@@ -183,10 +183,10 @@ pub(crate) struct Screen {
     viewport: Viewport,
 }
 
-//the drawn map as it lies in surface_point's plane: a disc centred on the origin holding the cap of sphere whose points p have dot(p, centre) >= horizon (the globe's visible sphere about the point facing the eye, or the azimuthal map about its centre), or the cylindrical flat map's band, |y| up to y_limit, repeating every period along x
+//the drawn map as it lies in surface_point's plane: a disk centered on the origin holding the cap of sphere whose points p have dot(p, center) >= horizon (the globe's visible sphere about the point facing the eye, or the azimuthal map about its center), or the cylindrical flat map's band, |y| up to y_limit, repeating every period along x
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SurfaceKind {
-    Disc { centre: DVec3, horizon: f64, disc_radius: f64 },
+    Disk { center: DVec3, horizon: f64, disk_radius: f64 },
     Flat { period: f64, y_limit: f64 },
 }
 
@@ -243,10 +243,10 @@ impl Screen {
         match self.proj {
             ScreenProjection::Globe { eye_dir, horizon, .. } => {
                 let limb = eye_dir * horizon + eye_dir.any_orthonormal_vector() * (1.0 - horizon * horizon).max(0.0).sqrt();
-                SurfaceKind::Disc {
-                    centre: eye_dir,
+                SurfaceKind::Disk {
+                    center: eye_dir,
                     horizon,
-                    disc_radius: self.surface_point(limb, 0.0).length(),
+                    disk_radius: self.surface_point(limb, 0.0).length(),
                 }
             }
             ScreenProjection::Flat {
@@ -254,10 +254,10 @@ impl Screen {
                 params,
                 px_per_unit,
                 ..
-            } => SurfaceKind::Disc {
-                centre: params.azimuthal_centre(),
+            } => SurfaceKind::Disk {
+                center: params.azimuthal_center(),
                 horizon: params.azimuthal_max_dist.cos(),
-                disc_radius: params.azimuthal_max_dist * px_per_unit,
+                disk_radius: params.azimuthal_max_dist * px_per_unit,
             },
             ScreenProjection::Flat {
                 proj, params, px_per_unit, ..
@@ -268,12 +268,12 @@ impl Screen {
         }
     }
 
-    //whether some of the cap of this centre and angular radius may draw within the view's rect, false only where it surely lies wholly off it: on the globe, the ball holding the cap is wholly outside one of the view frustum's sides; on the azimuthal map, the cap lies wholly past the disc's rim, or the box holding its image (Projection::azimuthal_cap_box) misses the rect; on a cylindrical map, the cap's latitude band lies wholly above or below the rect, or its longitude span (all of them round a pole) misses every period's copy of the rect's
-    pub(crate) fn cap_may_reach_rect(&self, centre: DVec3, radius: f64) -> bool {
+    //whether some of the cap of this center and angular radius may draw within the view's rect, false only where it surely lies wholly off it: on the globe, the ball holding the cap is wholly outside one of the view frustum's sides; on the azimuthal map, the cap lies wholly past the disk's rim, or the box holding its image (Projection::azimuthal_cap_box) misses the rect; on a cylindrical map, the cap's latitude band lies wholly above or below the rect, or its longitude span (all of them round a pole) misses every period's copy of the rect's
+    pub(crate) fn cap_may_reach_rect(&self, center: DVec3, radius: f64) -> bool {
         match self.proj {
             ScreenProjection::Globe { view_proj, .. } => {
                 let (ball, ball_radius) = if radius < FRAC_PI_2 {
-                    (centre * radius.cos(), radius.sin())
+                    (center * radius.cos(), radius.sin())
                 } else {
                     (DVec3::ZERO, 1.0)
                 };
@@ -290,16 +290,16 @@ impl Screen {
                 let top_left = self.screen_to_surface(self.rect.min.as_dvec2()) / px_per_unit;
                 let bottom_right = self.screen_to_surface((self.rect.min + self.rect.size).as_dvec2()) / px_per_unit;
                 if proj == Projection::AzimuthalEquidistant {
-                    if spherical_distance(centre, params.azimuthal_centre()) - radius > params.azimuthal_max_dist {
+                    if spherical_distance(center, params.azimuthal_center()) - radius > params.azimuthal_max_dist {
                         return false;
                     }
-                    let (lo, hi) = Projection::azimuthal_cap_box(centre, radius, params);
+                    let (lo, hi) = Projection::azimuthal_cap_box(center, radius, params);
                     return lo.x <= bottom_right.x + slack
                         && hi.x >= top_left.x - slack
                         && lo.y <= top_left.y + slack
                         && hi.y >= bottom_right.y - slack;
                 }
-                let (lat, lon) = unit_to_lat_lon(centre);
+                let (lat, lon) = unit_to_lat_lon(center);
                 let (south, north) = ((lat - radius).max(-FRAC_PI_2), (lat + radius).min(FRAC_PI_2));
                 if proj.lat_to_y(north, params) < bottom_right.y - slack || proj.lat_to_y(south, params) > top_left.y + slack {
                     return false;
@@ -334,7 +334,7 @@ impl Screen {
         surface_hit(self.surface_to_screen(q), self.rect, &self.viewport).map(|hit| hit.point)
     }
 
-    //where the unit point p draws, as project, or None where it is off the drawn map: behind the globe's horizon, past the cylindrical flat map's top or bottom edge, or past the azimuthal disc's rim
+    //where the unit point p draws, as project, or None where it is off the drawn map: behind the globe's horizon, past the cylindrical flat map's top or bottom edge, or past the azimuthal disk's rim
     pub(crate) fn project_on_map(&self, p: DVec3) -> Option<DVec2> {
         match self.proj {
             ScreenProjection::Globe { .. } => self.project(p),
@@ -396,7 +396,7 @@ impl Screen {
         }
     }
 
-    //the box on screen (left, top, right, bottom; logical pixels, y down) a marker draws in, as sprites.wgsl draws it, given its icon's atlas rect (a zero width for a disc): a flat one's disc, or its icon at the icon's aspect where it stands upright (the circle's square where it turns), round its projection; a decal's disc on the surface, sampled at its centre and round its rim and projected, only the samples on the drawn map counting. None where it draws nothing: transparent, of no size, behind the globe or off the map, or a decal under its least size
+    //the box on screen (left, top, right, bottom; logical pixels, y down) a marker draws in, as sprites.wgsl draws it, given its icon's atlas rect (a zero width for a disk): a flat one's disk, or its icon at the icon's aspect where it stands upright (the circle's square where it turns), round its projection; a decal's disk on the surface, sampled at its center and round its rim and projected, only the samples on the drawn map counting. None where it draws nothing: transparent, of no size, behind the globe or off the map, or a decal under its least size
     pub(crate) fn marker_box(&self, marker: &Marker, icon: [u16; 4]) -> Option<[f64; 4]> {
         if marker.style.color[3] <= 0.0 {
             return None;
@@ -468,8 +468,8 @@ impl Screen {
         bound * 1.01
     }
 
-    //logical pixels per radian of surface that neither of local_scales' two exceeds anywhere in the cap of this centre and angular radius, with a percent to spare: the globe's peak at the point facing the eye; the cylindrical maps' east-west scale grows with the secant of the latitude, so it peaks at the cap's point farthest from the equator (on the Mercator map, which scales north-south alike, no farther than its cut-off), over the equirectangular map's north-south scale; the azimuthal map's stretch peaks at the cap's point farthest from its centre, no farther than its rim
-    pub(crate) fn max_px_per_rad_in_cap(&self, centre: DVec3, radius: f64) -> f64 {
+    //logical pixels per radian of surface that neither of local_scales' two exceeds anywhere in the cap of this center and angular radius, with a percent to spare: the globe's peak at the point facing the eye; the cylindrical maps' east-west scale grows with the secant of the latitude, so it peaks at the cap's point farthest from the equator (on the Mercator map, which scales north-south alike, no farther than its cut-off), over the equirectangular map's north-south scale; the azimuthal map's stretch peaks at the cap's point farthest from its center, no farther than its rim
+    pub(crate) fn max_px_per_rad_in_cap(&self, center: DVec3, radius: f64) -> f64 {
         let bound = match self.proj {
             ScreenProjection::Globe { eye_dir, .. } => self.local_px_per_rad(eye_dir),
             ScreenProjection::Flat {
@@ -478,13 +478,13 @@ impl Screen {
                 px_per_unit,
                 ..
             } => {
-                let reach = (spherical_distance(centre, params.azimuthal_centre()) + radius).min(params.azimuthal_max_dist);
+                let reach = (spherical_distance(center, params.azimuthal_center()) + radius).min(params.azimuthal_max_dist);
                 px_per_unit * azimuthal_stretch(reach)
             }
             ScreenProjection::Flat {
                 proj, params, px_per_unit, ..
             } => {
-                let mut lat = (centre.y.clamp(-1.0, 1.0).asin().abs() + radius).min(FRAC_PI_2);
+                let mut lat = (center.y.clamp(-1.0, 1.0).asin().abs() + radius).min(FRAC_PI_2);
                 if proj == Projection::Mercator {
                     lat = lat.min((params.mercator_max_lat + SURFACE_STEP_RAD).min(FRAC_PI_2));
                 }
@@ -650,7 +650,7 @@ pub(crate) fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport
 }
 
 //invert the orthographic map window: cursor -> map-plane point -> unit vector
-//None off the map: above/below the cylindrical maps (longitude wraps, so any horizontal position is on them), or past the azimuthal disc's rim
+//None off the map: above/below the cylindrical maps (longitude wraps, so any horizontal position is on them), or past the azimuthal disk's rim
 fn cursor_to_map(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D, proj: Projection) -> Option<SphereHit> {
     let m = cursor_map_point(cursor_in_rect, rect, camera)?;
     proj.map_to_unit(m, camera.params).map(|point| SphereHit { point })
@@ -895,7 +895,7 @@ mod tests {
     }
 
     fn style(radius_px: f32) -> MarkerStyle {
-        MarkerStyle::disc([1.0; 4], radius_px)
+        MarkerStyle::disk([1.0; 4], radius_px)
     }
 
     //the sphere cut in two along the equator: north is AreaId(0), south AreaId(1), and EdgeId(0) runs east from lon 0 to lon 120
@@ -942,7 +942,7 @@ mod tests {
         )
     }
 
-    //an azimuthal view centred on (lat, lon) degrees with the bearing (degrees) up, of the radius (radians) and height
+    //an azimuthal view centered on (lat, lon) degrees with the bearing (degrees) up, of the radius (radians) and height
     fn azimuthal(lat: f64, lon: f64, bearing: f64, max_dist: f64, height: f64) -> Viewport {
         let mut params = ProjectionParams {
             azimuthal_max_dist: max_dist,
@@ -959,17 +959,17 @@ mod tests {
         )
     }
 
-    //the azimuthal view's middle is its centre, a pixel's distance from the middle is its point's great-circle distance from the centre, and past the rim nothing is hit
+    //the azimuthal view's middle is its center, a pixel's distance from the middle is its point's great-circle distance from the center, and past the rim nothing is hit
     #[test]
-    fn the_azimuthal_cursor_measures_distance_from_its_centre() {
+    fn the_azimuthal_cursor_measures_distance_from_its_center() {
         let view = azimuthal(48.0, 2.0, 30.0, 2.0, 4.0);
-        let centre = view.flat.params.azimuthal_centre();
+        let center = view.flat.params.azimuthal_center();
         let at = |x: f32, y: f32| cursor_to_surface(Vec2::new(x, y), rect_100(), &view).map(|hit| hit.point);
-        assert!(spherical_distance(at(50.0, 50.0).unwrap(), centre) < 1e-12);
+        assert!(spherical_distance(at(50.0, 50.0).unwrap(), center) < 1e-12);
         let units_per_px = 4.0 / 100.0;
         for (x, y) in [(70.0, 50.0), (50.0, 15.0), (30.0, 80.0)] {
             let px = (x as f64 - 50.0).hypot(y as f64 - 50.0);
-            let d = spherical_distance(at(x, y).unwrap(), centre);
+            let d = spherical_distance(at(x, y).unwrap(), center);
             assert!((d - px * units_per_px).abs() < 1e-9, "({x}, {y}): {d}");
         }
         assert!(at(2.0, 2.0).is_none(), "the corner is past the rim");
@@ -1009,15 +1009,15 @@ mod tests {
             let mut reported = 0;
             for clat in (-80..=80).step_by(20) {
                 for clon in (-180..180).step_by(20) {
-                    let (centre, radius) = (deg(clat as f64, clon as f64), 0.3);
-                    if s.cap_may_reach_rect(centre, radius) {
+                    let (center, radius) = (deg(clat as f64, clon as f64), 0.3);
+                    if s.cap_may_reach_rect(center, radius) {
                         reported += 1;
                         continue;
                     }
-                    let east = local_east(centre);
+                    let east = local_east(center);
                     for k in 0..48 {
                         for r in [0.0, 0.5, 1.0] {
-                            let p = exp_map(centre, east, DVec2::from_angle(k as f64 * TAU / 48.0) * radius * r);
+                            let p = exp_map(center, east, DVec2::from_angle(k as f64 * TAU / 48.0) * radius * r);
                             if let Some(q) = s.project_on_map(p) {
                                 assert!(
                                     q.x < lo.x || q.y < lo.y || q.x > hi.x || q.y > hi.y,
@@ -1044,7 +1044,7 @@ mod tests {
         let hit = pick_at(at + Vec2::new(reach - 0.5, 0.0), &view, &map, &mode, &[&set]);
         assert_eq!(hit, Some(HitTarget::Marker { set: 0, id }));
         let miss = pick_at(at + Vec2::new(reach + 0.5, 0.0), &view, &map, &mode, &[&set]);
-        assert_eq!(miss, Some(HitTarget::Area(AreaId(0))), "past the disc the pick falls through to the area");
+        assert_eq!(miss, Some(HitTarget::Area(AreaId(0))), "past the disk the pick falls through to the area");
         let full = pick(at, rect_400(), &view, &map, &mode, &[&set], |_, _| false, PickOptions::default()).unwrap();
         assert!(spherical_distance(full.point.unwrap(), pos) < 1e-6, "the hit carries the surface point");
     }
@@ -1088,7 +1088,7 @@ mod tests {
             Some(HitTarget::Marker { set: 0, id: first })
         );
         for id in [raised, first] {
-            lower.set_style(id, MarkerStyle::disc([1.0, 1.0, 1.0, 0.0], 6.0));
+            lower.set_style(id, MarkerStyle::disk([1.0, 1.0, 1.0, 0.0], 6.0));
         }
         assert_eq!(
             pick_at(at, &view, &map, &mode, &[&lower, &upper]),
@@ -1153,16 +1153,16 @@ mod tests {
         }
         let globe = Viewport::globe(Camera::default());
         let screen = Screen::new(Vec2::ZERO, rect, &globe).unwrap();
-        let centre = cursor_to_surface(rect.min + rect.size * 0.5, rect, &globe).unwrap().point;
+        let center = cursor_to_surface(rect.min + rect.size * 0.5, rect, &globe).unwrap().point;
         let one_px = pixel_radius_to_rad(rect.min + rect.size * 0.5, rect, &globe, 1.0).unwrap();
-        let scale = screen.local_px_per_rad(centre);
+        let scale = screen.local_px_per_rad(center);
         assert!(
             (scale * one_px - 1.0).abs() < 1e-2,
-            "at the globe's centre a pixel spans 1/scale radians: {scale} {one_px}"
+            "at the globe's center a pixel spans 1/scale radians: {scale} {one_px}"
         );
     }
 
-    //a decal is hit where the cursor's surface point lies within its radius on the surface, however the view stretches or cuts it: in Mercator out to its edge, which reaches farther on screen toward the pole than toward the equator, and on the globe on the part of it still in front of the horizon though its centre has gone behind; one drawn too small is not hit
+    //a decal is hit where the cursor's surface point lies within its radius on the surface, however the view stretches or cuts it: in Mercator out to its edge, which reaches farther on screen toward the pole than toward the equator, and on the globe on the part of it still in front of the horizon though its center has gone behind; one drawn too small is not hit
     #[test]
     fn decals_are_hit_on_the_surface_as_drawn() {
         use crate::sphere::primitives::{exp_map, local_east};
@@ -1301,8 +1301,8 @@ mod tests {
         let mut set = Markers::new();
         let id = set.add(Marker::new(lat_lon_to_unit(0.1, -PI + 0.05), style(4.0)));
         let px_per_rad = SIDE / 1.0;
-        let centre = rect_400().min + rect_400().size * 0.5;
-        let at = centre + Vec2::new(0.05 * px_per_rad, -0.1 * px_per_rad);
+        let center = rect_400().min + rect_400().size * 0.5;
+        let at = center + Vec2::new(0.05 * px_per_rad, -0.1 * px_per_rad);
         assert_eq!(pick_at(at, &view, &map, &mode, &[&set]), Some(HitTarget::Marker { set: 0, id }));
     }
 
@@ -1402,12 +1402,12 @@ mod tests {
             let s = screen(viewport);
             for clat in (-80..=80).step_by(20) {
                 for clon in (-180..180).step_by(30) {
-                    let centre = deg(clat as f64, clon as f64);
-                    let bound = s.max_px_per_rad_in_cap(centre, radius);
+                    let center = deg(clat as f64, clon as f64);
+                    let bound = s.max_px_per_rad_in_cap(center, radius);
                     for lat in (-89..=89).step_by(2) {
                         for lon in (-180..180).step_by(3) {
                             let p = deg(lat as f64, lon as f64);
-                            if spherical_distance(p, centre) > radius || s.project_on_map(p).is_none() {
+                            if spherical_distance(p, center) > radius || s.project_on_map(p).is_none() {
                                 continue;
                             }
                             let (north, east) = s.local_scales(p);

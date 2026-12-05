@@ -21,7 +21,7 @@ const CAP_FULL_RADIUS: f64 = 1.4; //cap angular radius beyond which the globe pr
 const RUN_GAP: u32 = 32; //transparent areas one draw may span to join two runs of visible ones: each spanned area costs a proxy collapsed in the vertex shader, each separate run a draw call
 pub(crate) const DEFAULT_PATTERN_PERIOD_PX: f32 = 10.0;
 
-//a pattern drawn over an area's fill in a second colour, to mark territory that is occupied, contested or claimed while keeping its own colour. every pattern lies in one coordinate system on the surface shared by every area, so the marks of neighbouring areas run on across their borders: the stripes follow rhumb lines on a bearing of 45° (straight diagonals on the Mercator map; they spiral into the poles, where they fade to their mean colour), spaced about MapMode::set_pattern_period apart on screen at any zoom
+//a pattern drawn over an area's fill in a second color, to mark territory that is occupied, contested or claimed while keeping its own color. every pattern lies in one coordinate system on the surface shared by every area, so the marks of neighboring areas run on across their borders: the stripes follow rhumb lines on a bearing of 45° (straight diagonals on the Mercator map; they spiral into the poles, where they fade to their mean color), spaced about MapMode::set_pattern_period apart on screen at any zoom
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pattern {
     Stripes,     //"/": north-east to south-west, half the period wide
@@ -42,7 +42,7 @@ impl Pattern {
     }
 }
 
-//an area's pattern and the colour its marks draw in (rgba, over the area's own colour, which may be transparent)
+//an area's pattern and the color its marks draw in (rgba, over the area's own color, which may be transparent)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaPattern {
     pub pattern: Pattern,
@@ -55,7 +55,7 @@ impl AreaPattern {
     }
 }
 
-//one area's pattern, read beside its colour at the area's instance index; matches the pattern attributes in faces.wgsl
+//one area's pattern, read beside its color at the area's instance index; matches the pattern attributes in faces.wgsl
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct PatternInstance {
@@ -81,7 +81,7 @@ impl PatternInstance {
     }
 }
 
-//narrow every area's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + filament flag), the (start, count) per cycle into them, and one FaceInstance per area, in AreaId order (proxy bounds + cycle range). view- and mode-independent: membership runs on unit-sphere points in both views and the colour comes from each view's own buffer, so this is keyed only on the map
+//narrow every area's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + filament flag), the (start, count) per cycle into them, and one FaceInstance per area, in AreaId order (proxy bounds + cycle range). view- and mode-independent: membership runs on unit-sphere points in both views and the color comes from each view's own buffer, so this is keyed only on the map
 //each vertex's .w marks whether the directed edge leaving it is a filament edge (its reverse is also in the cycle: a spur woven into a real ring, or the bridge joining a hole to its outer ring). pip excludes those from its exterior-reference search, and the flag spares the shader an O(count) reverse-scan per edge per fragment, every frame
 pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceInstance>) {
     let (ring_points, ring_filament, ring_spans) = map.ring_buffers();
@@ -132,11 +132,11 @@ struct Uniforms {
     proj_rot: [f32; 4], //the azimuthal map's rotation (see projection.wgsl)
 }
 
-//one area's proxy bounds + range into the shared cycles buffer, at instance index = its AreaId. its colour arrives from the view's colour buffer at the same instance index. matches the instance attributes in faces.wgsl
+//one area's proxy bounds + range into the shared cycles buffer, at instance index = its AreaId. its color arrives from the view's color buffer at the same instance index. matches the instance attributes in faces.wgsl
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub(crate) struct FaceInstance {
-    pub cap: [f32; 4],  //.012 = cap centre (unit vector), .3 = cap angular radius (globe proxy)
+    pub cap: [f32; 4],  //.012 = cap center (unit vector), .3 = cap angular radius (globe proxy)
     pub bbox: [f32; 4], //lon_min, lon_max, lat_min, lat_max (flat proxy)
     pub cycle_start: u32,
     pub cycle_count: u32,
@@ -247,7 +247,7 @@ impl FacesProgram {
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Uint32x4],
                     },
-                    //the view's per-area colour and pattern, read at the same instance index
+                    //the view's per-area color and pattern, read at the same instance index
                     wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<[f32; 4]>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
@@ -277,7 +277,7 @@ impl FacesProgram {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), //so a pattern's antialiased edge over a transparent fill fades in its own colour
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), //so a pattern's antialiased edge over a transparent fill fades in its own color
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -313,14 +313,14 @@ impl FacesProgram {
     }
 }
 
-//one view's faces-pass state: its camera uniform + group-0 bind group, plus one colour and one pattern per area under the view's MapMode and the runs of areas worth drawing. the instances and the boundary storage they index live shared in the FacesProgram
+//one view's faces-pass state: its camera uniform + group-0 bind group, plus one color and one pattern per area under the view's MapMode and the runs of areas worth drawing. the instances and the boundary storage they index live shared in the FacesProgram
 pub(crate) struct FacesLayer {
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     color_buffer: GrowableBuffer, //one RGBA per area, in AreaId order; replaced on a map or mode change, patched per changed range otherwise
-    pattern_buffer: GrowableBuffer, //one PatternInstance per area, kept like the colours
-    filled: Vec<bool>,            //per AreaId, whether its colour has any alpha
-    patterned: Vec<bool>,         //per AreaId, whether it has a pattern whose colour has any alpha
+    pattern_buffer: GrowableBuffer, //one PatternInstance per area, kept like the colors
+    filled: Vec<bool>,            //per AreaId, whether its color has any alpha
+    patterned: Vec<bool>,         //per AreaId, whether it has a pattern whose color has any alpha
     runs: Vec<Range<u32>>, //the instance ranges drawn: visible_runs over filled or patterned, rebuilt only when an area turns visible or transparent
 }
 
@@ -352,14 +352,14 @@ impl FacesLayer {
         }
     }
 
-    //replace every area's colour, sized to the map
+    //replace every area's color, sized to the map
     pub(crate) fn upload_colors(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, colors: &[[f32; 4]]) {
         self.color_buffer.upload(device, queue, colors);
         self.filled = colors.iter().map(|c| c[3] > 0.0).collect();
         self.rebuild_runs();
     }
 
-    //overwrite the colours of the areas from start on
+    //overwrite the colors of the areas from start on
     pub(crate) fn write_colors(&mut self, queue: &wgpu::Queue, start: usize, colors: &[[f32; 4]]) {
         self.color_buffer.write(queue, start, colors);
         if update_flags(&mut self.filled[start..start + colors.len()], colors.iter().map(|c| c[3] > 0.0)) {
@@ -385,7 +385,7 @@ impl FacesLayer {
         }
     }
 
-    //an area draws when its fill or its pattern shows. a full sync uploads the colours before the patterns, so the two can differ in length in between
+    //an area draws when its fill or its pattern shows. a full sync uploads the colors before the patterns, so the two can differ in length in between
     fn rebuild_runs(&mut self) {
         let len = self.filled.len().max(self.patterned.len());
         let visible: Vec<bool> = (0..len)
@@ -408,7 +408,7 @@ impl FacesLayer {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    //one draw per run of visible areas; instance index = AreaId throughout, so every vertex buffer is read at the area's own slot. the MapView draws only when its colours were sized for the map the program baked
+    //one draw per run of visible areas; instance index = AreaId throughout, so every vertex buffer is read at the area's own slot. the MapView draws only when its colors were sized for the map the program baked
     pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &FacesProgram) {
         if self.runs.is_empty() {
             return;
@@ -548,7 +548,7 @@ mod tests {
         //the two triangles bake into disjoint cycle ranges
         let m2 = meta[1];
         assert_ne!(m1.cycle_start, m2.cycle_start, "the two faces own distinct cycle ranges");
-        //the cap centre points outward toward the faces' shared region near (lat 0, lon 0) ~ +X
+        //the cap center points outward toward the faces' shared region near (lat 0, lon 0) ~ +X
         assert!(DVec3::new(m1.cap[0] as f64, m1.cap[1] as f64, m1.cap[2] as f64).dot(DVec3::X) > 0.9);
         assert_eq!(m1.flags, 0, "a small face needs neither full-disk nor full-map fallback");
     }

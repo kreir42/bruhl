@@ -1,4 +1,4 @@
-//one step of a mip chain: draws the next level by sampling the level above it bilinearly. at the destination texel's centre the bilinear tap lands on the corner shared by its 2×2 source texels, so it is their box-filtered average (in linear light, when the format is sRGB)
+//one step of a mip chain: draws the next level by sampling the level above it bilinearly. at the destination texel's center the bilinear tap lands on the corner shared by its 2×2 source texels, so it is their box-filtered average (in linear light, when the format is sRGB)
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_samp: sampler;
 

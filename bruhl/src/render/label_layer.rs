@@ -31,7 +31,7 @@ const RUN_GAP: usize = 16; //two runs of rewritten glyphs at most this many apar
 const CELL_PX: f64 = 64.0; //the placement grid's cell, logical pixels
 const PATH_STEP_RAD: f64 = 0.0087; //a path label's path is walked on screen in pieces no longer than this (about half a degree), so its glyphs sit on the arcs it draws
 const MAX_PATH_PIECES: usize = 256; //per arc of the path
-const MAX_GLYPH_TURN: f64 = 0.4; //radians a path label's glyph may turn from the one before it: past about this, neighbours' corners meet on the inside of the bend
+const MAX_GLYPH_TURN: f64 = 0.4; //radians a path label's glyph may turn from the one before it: past about this, neighbors' corners meet on the inside of the bend
 const PATH_SHIFTS: usize = 12; //places a path label tries either side of its own, half an em apart, when its own bends too sharply
 const LAY_TRIES: usize = 4; //times a curved or path label's text is moved back (or a curved one's shrunk) to end within its line, each by what it last ran short
 const LAY_MARGIN_PX: f64 = 0.01; //added to each such move, as the chords' cut across the bends changes a little with where the text lies
@@ -81,7 +81,7 @@ pub(crate) struct LabelGlyphs {
     slots: Vec<Slot>,
     index: SecondaryMap<LabelId, u32>,
     instances: Vec<GlyphInstance>,
-    middles: Vec<f32>, //per instance, the glyph's middle along its text, em from the text box's centre
+    middles: Vec<f32>, //per instance, the glyph's middle along its text, em from the text box's center
     chars: Vec<u32>,   //per instance, the index of the glyph's char in the text
     paths: SecondaryMap<LabelId, PathPoints>,
     runs: Vec<Run>, //the instances of each (warped, z) in turn, which draw in a call of their own, so the view can interleave every layer's by z
@@ -97,7 +97,7 @@ pub(crate) struct Run {
     pub(crate) range: Range<u32>,
 }
 
-//one view's GPU realisation of one Labels set: its glyphs and the buffer they upload to once per frame
+//one view's GPU realization of one Labels set: its glyphs and the buffer they upload to once per frame
 pub(crate) struct LabelLayer {
     pub(crate) id: u64, //the Labels set's id
     pub(crate) glyphs: LabelGlyphs,
@@ -373,7 +373,7 @@ impl LabelGlyphs {
     }
 }
 
-//lay a label's text out and build its glyph instances: a curved or path label's each centred on its own middle, to be put on its line by the placement; any other's around its anchor
+//lay a label's text out and build its glyph instances: a curved or path label's each centered on its own middle, to be put on its line by the placement; any other's around its anchor
 fn lay_out(s: &SlotView, atlas: &mut GlyphAtlas, visible: bool) -> LaidOut {
     let label = s.label;
     let layout = atlas.lay_out(label.style.font, &label.text);
@@ -673,7 +673,7 @@ fn fitted_em(screen: &Screen, p: DVec3, em_rad: f64, min_px: f32, max_px: f32, h
     Some(em.min(max_px as f64))
 }
 
-//the box on screen of one glyph centred at c (logical pixels, y down) and turned to dir (y up): its ink's width (its quad less the field's padding) by the text's height, grown by the halo
+//the box on screen of one glyph centered at c (logical pixels, y down) and turned to dir (y up): its ink's width (its quad less the field's padding) by the text's height, grown by the halo
 fn glyph_box(c: DVec2, dir: DVec2, extent_em: f32, height_em: f32, em: f64, halo: f64) -> [f64; 4] {
     let w = ((extent_em - 2.0 * SDF_SPREAD / SDF_EM).max(0.0) as f64 * em * 0.5) + halo;
     let h = height_em as f64 * em * 0.5 + halo;
@@ -681,7 +681,7 @@ fn glyph_box(c: DVec2, dir: DVec2, extent_em: f32, height_em: f32, em: f64, halo
     [c.x - half.x, c.y - half.y, c.x + half.x, c.y + half.y]
 }
 
-//a curved or path label's text as its instances hold it: each glyph's middle (em from the text box's centre, before any letter spacing) and the index of its char, the text box and the gaps between its chars
+//a curved or path label's text as its instances hold it: each glyph's middle (em from the text box's center, before any letter spacing) and the index of its char, the text box and the gaps between its chars
 struct LineText<'a> {
     instances: &'a [GlyphInstance],
     middles: &'a [f32],
@@ -782,7 +782,7 @@ struct LinePos {
     t: f64,
 }
 
-//glyphs laid along a line by ScreenLine::lay: each one's centre on screen, the way it faces (y up) and its place on the line
+//glyphs laid along a line by ScreenLine::lay: each one's center on screen, the way it faces (y up) and its place on the line
 type Laid = Vec<(DVec2, DVec2, LinePos)>;
 
 //why ScreenLine::lay could not lay a text: it ran this many logical pixels past the line's end, as far as its glyphs' shares measure, or a glyph turned more than MAX_GLYPH_TURN from the one before
@@ -862,7 +862,7 @@ impl ScreenLine {
         None
     }
 
-    //the glyphs laid from from along the line at em logical pixels per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells): each spans a chord of the line as long as its share, from where the glyph before it ends, so neighbours meet on the line however it bends, its middle on the chord as on its share. each glyph's centre on screen, the way it faces (y up) and its place on the line; or why it could not be laid
+    //the glyphs laid from from along the line at em logical pixels per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells): each spans a chord of the line as long as its share, from where the glyph before it ends, so neighbors meet on the line however it bends, its middle on the chord as on its share. each glyph's center on screen, the way it faces (y up) and its place on the line; or why it could not be laid
     fn lay(&self, from: f64, middles: &[f64], bounds: &[f64], em: f64) -> Result<Laid, Unlaid> {
         let mut pos = self.pos_at(from.max(0.0));
         let mut placed = Vec::with_capacity(middles.len());
@@ -879,9 +879,9 @@ impl ScreenLine {
                 return Err(Unlaid::Turn);
             }
             let frac = ((m - bounds[i]) / share.max(1e-9)).clamp(0.0, 1.0);
-            let centre = a.lerp(b, frac);
+            let center = a.lerp(b, frac);
             let (la, lb) = (self.length_at(pos), self.length_at(next));
-            placed.push((centre, dir, self.pos_at(la + frac * (lb - la))));
+            placed.push((center, dir, self.pos_at(la + frac * (lb - la))));
             prev_dir = Some(dir);
             pos = next;
         }
@@ -911,24 +911,24 @@ impl ScreenLine {
         None
     }
 
-    //the boxes and places of glyphs laid by lay, at em logical pixels per em: each anchored at its place's point of the sphere, its tangent there turned to the way it faces, and shifted to its centre
+    //the boxes and places of glyphs laid by lay, at em logical pixels per em: each anchored at its place's point of the sphere, its tangent there turned to the way it faces, and shifted to its center
     fn footprint(&self, screen: &Screen, placed: Laid, label: &Label, text: &LineText, em: f64) -> Footprint {
         let halo = halo_px(&label.style, em);
         let mut footprint = Footprint {
             boxes: Vec::with_capacity(placed.len()),
             glyphs: Vec::with_capacity(placed.len()),
         };
-        for (inst, (centre, dir, pos)) in text.instances.iter().zip(placed) {
+        for (inst, (center, dir, pos)) in text.instances.iter().zip(placed) {
             let (a, b) = (self.points[pos.k], self.points[pos.k + 1]);
             let anchor = slerp(a.p, b.p, pos.t);
-            let shift = centre - screen.surface_near(anchor, Some(a.at));
+            let shift = center - screen.surface_near(anchor, Some(a.at));
             let tangent = screen.tangent_toward(anchor, dir).unwrap_or_else(|| {
                 let chord = b.p - a.p;
                 (chord - anchor * anchor.dot(chord)).normalize_or_zero()
             });
             footprint
                 .boxes
-                .push(glyph_box(screen.surface_to_screen(centre), dir, inst.extent[0], text.box_em.y, em, halo));
+                .push(glyph_box(screen.surface_to_screen(center), dir, inst.extent[0], text.box_em.y, em, halo));
             footprint.glyphs.push(LineGlyph {
                 anchor,
                 tangent,
@@ -956,7 +956,7 @@ impl Footprint {
     }
 }
 
-//a path label's glyph boxes and places this frame, laid along the path on screen at the style's size. the walk runs both ways from the anchor over the path's visible points, far enough to hold the text even shifted to one side, and reads left to right, so it runs backwards along a path heading left; offset[1] moves the line the glyphs' middles sit on down off it. the text centres on the anchor moved offset[0] along, shifted back within the line if that leaves it short, and is laid by ScreenLine::lay_fitted at its own size (moved back where it runs a little past the line's end); where that fails on a glyph turning too far, the text tries places up to PATH_SHIFTS half ems either side along the line, nearest first, and hides if none is straight enough
+//a path label's glyph boxes and places this frame, laid along the path on screen at the style's size. the walk runs both ways from the anchor over the path's visible points, far enough to hold the text even shifted to one side, and reads left to right, so it runs backwards along a path heading left; offset[1] moves the line the glyphs' middles sit on down off it. the text centers on the anchor moved offset[0] along, shifted back within the line if that leaves it short, and is laid by ScreenLine::lay_fitted at its own size (moved back where it runs a little past the line's end); where that fails on a glyph turning too far, the text tries places up to PATH_SHIFTS half ems either side along the line, nearest first, and hides if none is straight enough
 fn path_boxes(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText, size: DVec2) -> Option<Footprint> {
     let em = px_size(&label.style) as f64;
     let width = text.box_em.x as f64 * em;
@@ -1041,7 +1041,7 @@ fn warped_halo(style: &LabelStyle) -> f64 {
     style.halo.map_or(0.0, |h| (h.width as f64).clamp(0.0, (SDF_SPREAD / SDF_EM) as f64))
 }
 
-//the box on screen round one warped glyph as text.wgsl draws it: its ink's width (its quad less the field's padding) by the text's height, both grown by the halo, laid out in the tangent plane at anchor (x along tangent, shifted by offset, em) at em_rad radians per em, sampled at its corners, edge middles and centre, each walked onto the sphere and projected. only the samples on the drawn map count, so a glyph across the globe's limb or the Mercator map's edge is boxed up to it; None where no sample is on it
+//the box on screen round one warped glyph as text.wgsl draws it: its ink's width (its quad less the field's padding) by the text's height, both grown by the halo, laid out in the tangent plane at anchor (x along tangent, shifted by offset, em) at em_rad radians per em, sampled at its corners, edge middles and center, each walked onto the sphere and projected. only the samples on the drawn map count, so a glyph across the globe's limb or the Mercator map's edge is boxed up to it; None where no sample is on it
 #[allow(clippy::too_many_arguments)]
 fn warped_glyph_box(
     screen: &Screen,
@@ -1120,7 +1120,7 @@ fn point_along(points: &[DVec3], lengths: &[f64], d: f64) -> DVec3 {
     slerp(points[k], points[k + 1], t)
 }
 
-//a warped curved or path label's glyphs laid along a polyline of the sphere (its points and the arc length to each) from `from` radians along it, at em_rad radians per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells; width em in all): each spans the great-circle chord between the points its share's ends fall on along the line, so neighbours meet on the line however it bends, its middle on the chord as on its share, and faces along it, shifted down_em off the line (to the right of the way it reads). the text reads left to right on screen, so where it would run leftward there it is laid along the line reversed instead, which a view finds afresh every frame. the glyphs' boxes are as drawn (warped_glyph_box)
+//a warped curved or path label's glyphs laid along a polyline of the sphere (its points and the arc length to each) from `from` radians along it, at em_rad radians per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells; width em in all): each spans the great-circle chord between the points its share's ends fall on along the line, so neighbors meet on the line however it bends, its middle on the chord as on its share, and faces along it, shifted down_em off the line (to the right of the way it reads). the text reads left to right on screen, so where it would run leftward there it is laid along the line reversed instead, which a view finds afresh every frame. the glyphs' boxes are as drawn (warped_glyph_box)
 #[allow(clippy::too_many_arguments)]
 fn lay_warped(
     screen: &Screen,
@@ -1151,18 +1151,18 @@ fn lay_warped(
         let (pa, pb) = (at(a), at(b));
         let share = bounds[i + 1] - bounds[i];
         let frac = if share > 0.0 { ((m - bounds[i]) / share).clamp(0.0, 1.0) } else { 0.5 };
-        let (centre, chord) = if spherical_distance(pa, pb) > 1e-12 {
+        let (center, chord) = if spherical_distance(pa, pb) > 1e-12 {
             (slerp(pa, pb, frac), pb - pa)
         } else {
             let p = at(a + (m - bounds[i]) * em_rad);
             (p, at(a + 1e-6) - at(a - 1e-6))
         };
-        let tangent = (chord - centre * centre.dot(chord)).try_normalize().unwrap_or_else(|| local_east(centre));
-        if let Some(b) = warped_glyph_box(screen, centre, tangent, inst, offset, text.box_em.y, em_rad, halo) {
+        let tangent = (chord - center * center.dot(chord)).try_normalize().unwrap_or_else(|| local_east(center));
+        if let Some(b) = warped_glyph_box(screen, center, tangent, inst, offset, text.box_em.y, em_rad, halo) {
             footprint.boxes.push(b);
         }
         footprint.glyphs.push(LineGlyph {
-            anchor: centre,
+            anchor: center,
             tangent,
             offset: [0.0, -down_em as f32],
             size: em_rad as f32,
@@ -1203,7 +1203,7 @@ fn warped_curved(
     ))
 }
 
-//a warped path label's glyphs this frame, laid along its path on the surface at its em: centred on the path's point nearest its anchor moved offset[0] em along the path (held within it), offset[1] em down off it; hidden below its least size at the larger local scale at the anchor, where the path is shorter than the text, and where the cap round the anchor holding the text cannot show
+//a warped path label's glyphs this frame, laid along its path on the surface at its em: centered on the path's point nearest its anchor moved offset[0] em along the path (held within it), offset[1] em down off it; hidden below its least size at the larger local scale at the anchor, where the path is shorter than the text, and where the cap round the anchor holding the text cannot show
 fn warped_path(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText, reveal_px: impl Fn(f32) -> f32) -> Option<Footprint> {
     let TextSize::Warped { em_rad, min_px } = label.style.size else {
         return None;
@@ -1336,7 +1336,7 @@ enum Item {
 //the order the hiding items are placed in: higher priority first; ties to markers, then to the later set, then to the earlier added. a label attached to a hiding marker comes straight after it, by its own set and order
 type PlaceKey = (Reverse<i32>, u8, Reverse<usize>, u64, u8, Reverse<usize>, u64);
 
-//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realises, in the order they were handed in (see Collision): each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, and hidden while that marker, hiding, is. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
+//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realizes, in the order they were handed in (see Collision): each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, and hidden while that marker, hiding, is. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
 pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(&mut SpriteOrder, &Markers)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
     let mut contested: HashSet<i32> = HashSet::new();
@@ -1476,7 +1476,7 @@ pub(crate) enum GroupChanges {
     Some(Vec<u32>),
 }
 
-//a mode's labelled area or group, as a view keys its name
+//a mode's labeled area or group, as a view keys its name
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Named {
     Area(u32),
@@ -1493,7 +1493,7 @@ impl Named {
     }
 }
 
-//one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary and a cap (centre, angular radius) holding them, its label in the store while it shows somewhere, the view generation it was last placed at, whether its fallback places were found, and its text box's diagonal (em) once measured
+//one area's or group's name as a view keeps it: the mode's text and style, the areas it covers (sorted), their boundary and a cap (center, angular radius) holding them, its label in the store while it shows somewhere, the view generation it was last placed at, whether its fallback places were found, and its text box's diagonal (em) once measured
 struct Name {
     label: AreaLabel,
     members: Vec<AreaId>,
@@ -1505,7 +1505,7 @@ struct Name {
     box_diagonal: Option<f64>,
 }
 
-//one view's realisation of a mode's area and group labels: a private Labels set the view keeps in step with the mode, each name placed where its area (or its group's areas, under the view's groups) lies on screen, which the view draws through a layer of its own. the view's generation counts its camera's moves; a name placed under an older one is placed again, a few each frame (see place_names), keeping its last place on the map until then
+//one view's realization of a mode's area and group labels: a private Labels set the view keeps in step with the mode, each name placed where its area (or its group's areas, under the view's groups) lies on screen, which the view draws through a layer of its own. the view's generation counts its camera's moves; a name placed under an older one is placed again, a few each frame (see place_names), keeping its last place on the map until then
 #[derive(Default)]
 pub(crate) struct ModeLabels {
     pub(crate) store: Labels,
@@ -1532,8 +1532,8 @@ impl ModeLabels {
                     self.set_name(map, Named::Area(a as u32), label, vec![AreaId(a as u32)]);
                 }
             }
-            let labelled: Vec<u32> = mode.group_labels().map(|(g, ..)| g).collect();
-            self.sync_groups(map, mode, &labelled, groups);
+            let labeled: Vec<u32> = mode.group_labels().map(|(g, ..)| g).collect();
+            self.sync_groups(map, mode, &labeled, groups);
             return;
         };
         let mut regroup: Vec<u32> = match changed {
@@ -1566,9 +1566,9 @@ impl ModeLabels {
         self.sync_groups(map, mode, &regroup, groups);
     }
 
-    //name these groups (each labelled on the mode) over their areas, finding every one's areas in one pass over the groups; a group without areas has no name
-    fn sync_groups(&mut self, map: &Map, mode: &MapMode, labelled: &[u32], groups: &[u32]) {
-        let mut members: HashMap<u32, Vec<AreaId>> = labelled.iter().map(|&g| (g, Vec::new())).collect();
+    //name these groups (each labeled on the mode) over their areas, finding every one's areas in one pass over the groups; a group without areas has no name
+    fn sync_groups(&mut self, map: &Map, mode: &MapMode, labeled: &[u32], groups: &[u32]) {
+        let mut members: HashMap<u32, Vec<AreaId>> = labeled.iter().map(|&g| (g, Vec::new())).collect();
         for (a, g) in groups.iter().enumerate() {
             if let Some(m) = members.get_mut(g) {
                 m.push(AreaId(a as u32));
@@ -1762,9 +1762,9 @@ fn cap_of(map: &Map, members: &[AreaId]) -> (DVec3, f64) {
         .map(|&a| map.area_bounds(a))
         .map(|b| (b.cap_center, b.cap_radius))
         .collect();
-    let centre = caps.iter().map(|c| c.0).sum::<DVec3>().try_normalize().unwrap_or(caps[0].0);
-    let radius = caps.iter().map(|&(c, r)| spherical_distance(centre, c) + r).fold(0.0, f64::max);
-    (centre, radius.min(std::f64::consts::PI))
+    let center = caps.iter().map(|c| c.0).sum::<DVec3>().try_normalize().unwrap_or(caps[0].0);
+    let radius = caps.iter().map(|&(c, r)| spherical_distance(center, c) + r).fold(0.0, f64::max);
+    (center, radius.min(std::f64::consts::PI))
 }
 
 //a warped curved name's text, of this box (em) with gaps gaps between characters, fitted to its line on the surface, and as fallbacks to each later one of the line's WINDOWS, those that differ from the fits before them; None where the line has no room for it
@@ -1893,7 +1893,7 @@ mod tests {
         Screen::new(rect.size * 0.5, rect, viewport).unwrap()
     }
 
-    fn centred(view: crate::View, span: f64) -> Viewport {
+    fn centered(view: crate::View, span: f64) -> Viewport {
         let mut viewport = Viewport { view, ..Viewport::default() };
         viewport.set_anchor(0.0, 0.0, span);
         viewport.clamp(SIZE.x / SIZE.y);
@@ -1924,7 +1924,7 @@ mod tests {
     #[test]
     fn placement_shows_the_higher_priority_of_overlapping_labels() {
         let (mut atlas, font) = atlas_with_font();
-        let viewport = centred(crate::View::Globe, 1.0);
+        let viewport = centered(crate::View::Globe, 1.0);
         let (mut a, mut b) = (Labels::new(), Labels::new());
         let low = a.add(label(font, deg(0.0, 0.0), "Lowtown", 1));
         let high = a.add(label(font, deg(0.0, 0.5), "Hightown", 5));
@@ -1987,13 +1987,13 @@ mod tests {
         let back = set.add(label(font, deg(0.0, 180.0), "Back", 0));
         let east = set.add(label(font, deg(0.0, 60.0), "East", 0));
         let mut glyphs = [LabelGlyphs::default()];
-        place_all(&[&set], &mut glyphs, &mut atlas, &centred(crate::View::Globe, 3.0));
+        place_all(&[&set], &mut glyphs, &mut atlas, &centered(crate::View::Globe, 3.0));
         assert!(glyphs[0].visible(front) && !glyphs[0].visible(back));
         place_all(
             &[&set],
             &mut glyphs,
             &mut atlas,
-            &centred(crate::View::Flat(Projection::Equirectangular), 0.5),
+            &centered(crate::View::Flat(Projection::Equirectangular), 0.5),
         );
         assert!(
             glyphs[0].visible(front) && !glyphs[0].visible(east),
@@ -2047,7 +2047,7 @@ mod tests {
             hide_above,
             alternates: Arc::new([]),
         };
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
         let s = screen(&viewport);
         let (north, east) = s.local_scales(deg(0.0, 0.0));
         let em = fit_em_rad(0.1, layout.size) * north.min(east);
@@ -2066,7 +2066,7 @@ mod tests {
     fn a_stale_area_name_hides_past_the_view_edge() {
         let (mut atlas, font) = atlas_with_font();
         let layout = atlas.lay_out(font, "Atlantis");
-        let s = screen(&centred(crate::View::Flat(Projection::Equirectangular), 1.0));
+        let s = screen(&centered(crate::View::Flat(Projection::Equirectangular), 1.0));
         let edge = s.screen_to_surface(DVec2::new(0.0, SIZE.y * 0.5));
         let at = |x: f64| s.surface_to_sphere(edge + DVec2::new(x, 0.0)).unwrap();
         let label = |x: f64| Label::new(at(x), "Atlantis", LabelStyle::new(font, 20.0, [1.0; 4]));
@@ -2088,7 +2088,7 @@ mod tests {
 
     //a label hidden the frame before must clear the rects placed before it by its margin to show, one shown only not overlap them
     #[test]
-    fn a_hidden_label_shows_again_only_clear_of_its_neighbours() {
+    fn a_hidden_label_shows_again_only_clear_of_its_neighbors() {
         let mut grid = Grid::new(SIZE);
         assert!(grid.try_place(&[[10.0, 10.0, 50.0, 20.0]], 0.0, Owner::Label(None)));
         let near = [[52.0, 10.0, 90.0, 20.0]];
@@ -2104,7 +2104,7 @@ mod tests {
     #[test]
     fn overlapping_labels_collide_only_on_one_z() {
         let (mut atlas, font) = atlas_with_font();
-        let viewport = centred(crate::View::Globe, 1.0);
+        let viewport = centered(crate::View::Globe, 1.0);
         let mut set = Labels::new();
         let high = set.add(label(font, deg(0.0, 0.0), "Hightown", 5));
         let low = set.add(label(font, deg(0.0, 0.5), "Lowtown", 1));
@@ -2134,11 +2134,11 @@ mod tests {
     fn markers_take_part_in_their_zs_placement() {
         let (mut atlas, font) = atlas_with_font();
         let icons = crate::render::icons::IconAtlas::new(1024);
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
         let s = screen(&viewport);
-        let disc = crate::render::markers::MarkerStyle::disc([1.0; 4], 10.0);
+        let disk = crate::render::markers::MarkerStyle::disk([1.0; 4], 10.0);
         let mut markers = Markers::new();
-        let tower = markers.add(crate::render::markers::Marker::new(deg(0.0, 0.0), disc));
+        let tower = markers.add(crate::render::markers::Marker::new(deg(0.0, 0.0), disk));
         let mut names = Labels::new();
         let town = names.add(label(font, deg(0.0, 0.0), "Town", 0));
         let place_both = |names: &Labels, markers: &Markers, atlas: &mut GlyphAtlas, glyphs: &mut LabelGlyphs, sprites: &mut SpriteOrder| {
@@ -2155,7 +2155,7 @@ mod tests {
         names.set_attached(town, Some(MarkerRef::new(&markers, tower)));
         place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
         assert!(glyphs.visible(town), "attached, so exempt from its own marker");
-        let other = markers.add(crate::render::markers::Marker::new(deg(0.0, 1.0), disc));
+        let other = markers.add(crate::render::markers::Marker::new(deg(0.0, 1.0), disk));
         place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
         assert!(!glyphs.visible(town) && !sprites.hidden(other), "but not from another");
         markers.remove(other);
@@ -2251,7 +2251,7 @@ mod tests {
     #[test]
     fn a_covered_fitted_name_falls_back_to_an_alternate() {
         let (mut atlas, font) = atlas_with_font();
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
         let (own, covered, clear) = (deg(0.0, 0.0), deg(0.0, 20.0), deg(0.0, -20.0));
         let mut names = Labels::new();
         let name = names.add_sized(
@@ -2299,7 +2299,7 @@ mod tests {
     fn a_curved_name_covered_in_its_middle_takes_a_window_of_its_line() {
         let (mut atlas, font) = atlas_with_font();
         let map = strip();
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.4);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
         let s = screen(&viewport);
         let mut mode = MapMode::new();
         mode.set_area_label(
@@ -2347,7 +2347,7 @@ mod tests {
     fn a_name_carries_its_z_collision_and_fallbacks() {
         let (_, font) = atlas_with_font();
         let map = strip();
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.4);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
         let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0)
             .with_z(-2)
             .with_collision(Collision::Block);
@@ -2382,7 +2382,7 @@ mod tests {
     fn a_blocked_name_finds_its_fallbacks_on_the_next_frame() {
         let (mut atlas, font) = atlas_with_font();
         let map = strip();
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.4);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
         let s = screen(&viewport);
         let mut mode = MapMode::new();
         mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0))));
@@ -2454,7 +2454,7 @@ mod tests {
         let mut mode = MapMode::new();
         mode.set_area_label(a0, Some(AreaLabel::new("West", style)));
         mode.set_group_label(7, Some(AreaLabel::new("Realm", style.with_priority(3))));
-        let s = screen(&centred(crate::View::Flat(Projection::Equirectangular), 1.4));
+        let s = screen(&centered(crate::View::Flat(Projection::Equirectangular), 1.4));
         let seen = |mode: &MapMode| LabelsSeen {
             areas: mode.area_labels_stamp(),
             groups: mode.group_labels_stamp(),
@@ -2501,7 +2501,7 @@ mod tests {
         let mut mode = MapMode::new();
         mode.set_area_label(AreaId(0), Some(AreaLabel::new("West", style)));
         mode.set_area_label(AreaId(1), Some(AreaLabel::new("East", style.with_priority(2))));
-        let s = screen(&centred(crate::View::Flat(Projection::Equirectangular), 1.4));
+        let s = screen(&centered(crate::View::Flat(Projection::Equirectangular), 1.4));
         let mut mirror = ModeLabels::default();
         mirror.sync(&map, &mode, None, &[0, 1], GroupChanges::All);
         let past = Some(Instant::now());
@@ -2513,7 +2513,7 @@ mod tests {
         mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, past, |_| false);
         let (west, east) = (mirror.label_of(Named::Area(0)).unwrap(), mirror.label_of(Named::Area(1)).unwrap());
         mirror.view_moved();
-        let moved = screen(&centred(crate::View::Globe, 1.4));
+        let moved = screen(&centered(crate::View::Globe, 1.4));
         mirror.place_names(&map, &mut atlas_with_font().0, &moved, SIZE, past, |_| false);
         assert_eq!(mirror.names.values().filter(|n| n.placed == Some(mirror.generation)).count(), 1);
         assert_eq!(
@@ -2548,8 +2548,8 @@ mod tests {
         b.build()
     }
 
-    //the centres of a label's boxes, left to right as placed
-    fn box_centres(f: &Footprint) -> Vec<DVec2> {
+    //the centers of a label's boxes, left to right as placed
+    fn box_centers(f: &Footprint) -> Vec<DVec2> {
         f.boxes.iter().map(|b| DVec2::new(b[0] + b[2], b[1] + b[3]) * 0.5).collect()
     }
 
@@ -2602,7 +2602,7 @@ mod tests {
         let warped = |at| Label::new(at, "HHHH", LabelStyle::warped(font, em_rad, [1.0; 4]));
         let flat_first = set.add(label(font, deg(30.0, 30.0), "Flat", 0));
         let middle = set.add(warped(deg(0.0, 0.0)));
-        let globe = centred(crate::View::Globe, 2.0);
+        let globe = centered(crate::View::Globe, 2.0);
         let s = screen(&globe);
         let horizon_lon = (0..=9000)
             .map(|k| k as f64 * 0.01)
@@ -2653,7 +2653,7 @@ mod tests {
             s.project(p(-2.0 * em_rad)).is_some() && s.project(p(2.0 * em_rad)).is_none(),
             "the label straddles the horizon"
         );
-        let mercator = centred(crate::View::Flat(Projection::Mercator), 3.0);
+        let mercator = centered(crate::View::Flat(Projection::Mercator), 3.0);
         let (_, low) = bounds(&footprint_of(&set, &mut glyphs, &mut atlas, middle, &mercator).unwrap());
         let (_, high) = bounds(&footprint_of(&set, &mut glyphs, &mut atlas, north, &mercator).unwrap());
         assert!(
@@ -2702,7 +2702,7 @@ mod tests {
             ..Label::along(path.clone(), "Riverrun", style)
         });
         let mut glyphs = LabelGlyphs::default();
-        for viewport in [centred(crate::View::Globe, 1.5), centred(crate::View::Flat(Projection::Mercator), 1.5)] {
+        for viewport in [centered(crate::View::Globe, 1.5), centered(crate::View::Flat(Projection::Mercator), 1.5)] {
             let s = screen(&viewport);
             let laid = |id, glyphs: &mut LabelGlyphs, atlas: &mut GlyphAtlas| footprint_of(&set, glyphs, atlas, id, &viewport).expect("shows").glyphs;
             for id in [ahead, back] {
@@ -2727,7 +2727,7 @@ mod tests {
         }
         let short = set.add(Label::along(vec![deg(0.0, 0.0), deg(0.0, 1.0)], "Riverrun", style));
         assert!(
-            footprint_of(&set, &mut glyphs, &mut atlas, short, &centred(crate::View::Globe, 1.5)).is_none(),
+            footprint_of(&set, &mut glyphs, &mut atlas, short, &centered(crate::View::Globe, 1.5)).is_none(),
             "a path shorter than its text"
         );
     }
@@ -2742,13 +2742,13 @@ mod tests {
             let style = if curved { style.curved() } else { style };
             let mut mode = MapMode::new();
             mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
-            let near = centred(crate::View::Flat(Projection::Equirectangular), 0.3);
+            let near = centered(crate::View::Flat(Projection::Equirectangular), 0.3);
             let mut mirror = mirrored(&map, &mode, &[0], &near);
             let id = mirror.label_of(Named::Area(0)).expect("placed though the view shows a sliver of it");
             let before = (mirror.store.slot(id).unwrap().sizing.clone(), mirror.store.stamp());
             assert!(mirror.store.get(id).unwrap().style.is_warped());
             mirror.view_moved();
-            let globe = centred(crate::View::Globe, 2.0);
+            let globe = centered(crate::View::Globe, 2.0);
             mirror.place_names(&map, &mut atlas_with_font().0, &screen(&globe), SIZE, None, |_| false);
             assert_eq!(
                 (mirror.store.slot(id).unwrap().sizing.clone(), mirror.store.stamp()),
@@ -2827,7 +2827,7 @@ mod tests {
         let (mut atlas, font) = atlas_with_font();
         let map = strip();
         let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0);
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 1.4);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
         let s = screen(&viewport);
         let shown = |style: AreaLabelStyle, atlas: &mut GlyphAtlas| {
             let mut mode = MapMode::new();
@@ -2847,10 +2847,10 @@ mod tests {
                 .iter()
                 .all(|g| g.flags & (TURNED | SIZE_FIT) == TURNED)
         );
-        let centres = box_centres(&curved);
-        assert!(centres.windows(2).all(|w| w[1].x > w[0].x), "reads left to right: {centres:?}");
-        assert!(centres.iter().all(|c| (c.y - centres[0].y).abs() < 1.0), "level along the level strip");
-        let spread = centres.last().unwrap().x - centres[0].x;
+        let centers = box_centers(&curved);
+        assert!(centers.windows(2).all(|w| w[1].x > w[0].x), "reads left to right: {centers:?}");
+        assert!(centers.iter().all(|c| (c.y - centers[0].y).abs() < 1.0), "level along the level strip");
+        let spread = centers.last().unwrap().x - centers[0].x;
         let strip_px = 50f64.to_radians() * s.local_scales(deg(0.0, 0.0)).1;
         assert!(spread > strip_px * 0.5, "spread over the strip: {spread} of {strip_px}");
         let (.., straight) = shown(style, &mut atlas);
@@ -2861,7 +2861,7 @@ mod tests {
         );
     }
 
-    //a name is flat in every view, one size along its line, placed in the room its area has on screen in that view: smaller where the globe turns the strip away towards the limb, gone behind it, and within the view where the strip runs off it, straight or curved
+    //a name is flat in every view, one size along its line, placed in the room its area has on screen in that view: smaller where the globe turns the strip away toward the limb, gone behind it, and within the view where the strip runs off it, straight or curved
     #[test]
     fn an_area_label_fits_its_room_on_screen() {
         let (mut atlas, font) = atlas_with_font();
@@ -2885,8 +2885,8 @@ mod tests {
             let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs, &slot, SIZE, 0)?;
             let em = f.glyphs.first().map_or(f.boxes[0][3] - f.boxes[0][1], |g| g.size as f64);
             assert!(f.glyphs.iter().all(|g| g.size as f64 == em), "one size along the line");
-            let centres = box_centres(&f);
-            assert!(centres.windows(2).all(|w| w[1].x > w[0].x), "reads left to right: {centres:?}");
+            let centers = box_centers(&f);
+            assert!(centers.windows(2).all(|w| w[1].x > w[0].x), "reads left to right: {centers:?}");
             assert!(
                 f.boxes
                     .iter()
@@ -2899,7 +2899,7 @@ mod tests {
         let curved = style.curved();
         let front = fit(curved, crate::View::Globe, 0.0, 1.6).expect("the label shows facing the eye");
         let aside = fit(curved, crate::View::Globe, -50.0, 1.6).expect("the label shows turned away");
-        assert!(aside < front * 0.9, "smaller turned towards the limb: {aside} vs {front}");
+        assert!(aside < front * 0.9, "smaller turned toward the limb: {aside} vs {front}");
         assert!(fit(curved, crate::View::Globe, -150.0, 1.6).is_none(), "hidden behind the globe");
         let whole = fit(curved, crate::View::Flat(Projection::Equirectangular), 0.0, 1.4).unwrap();
         let cut = fit(curved, crate::View::Flat(Projection::Equirectangular), 20.0, 0.6).expect("the visible part holds it");
@@ -2907,7 +2907,7 @@ mod tests {
         fit(style, crate::View::Flat(Projection::Equirectangular), 20.0, 0.3).expect("a straight name in the part on screen");
     }
 
-    //letter spacing widens every gap between chars, spaces included, around the text's centre
+    //letter spacing widens every gap between chars, spaces included, around the text's center
     #[test]
     fn letter_spacing_widens_the_gaps_between_chars() {
         let instances = [GlyphInstance::zeroed(); 3];
@@ -2924,13 +2924,13 @@ mod tests {
         assert_eq!((spaced, width), (vec![0.5, 1.5, 4.0], 4.5));
     }
 
-    //a path label's glyphs land on the path in reading order whichever way the path runs, centred on its anchor, and hide where the path on screen is shorter than the text
+    //a path label's glyphs land on the path in reading order whichever way the path runs, centered on its anchor, and hide where the path on screen is shorter than the text
     #[test]
     fn a_path_label_follows_its_path_left_to_right() {
         let (mut atlas, font) = atlas_with_font();
         let eastward: Vec<DVec3> = (0..=8).map(|k| deg(5.0 * (k as f64 * 0.8).sin(), -20.0 + 5.0 * k as f64)).collect();
         let westward: Vec<DVec3> = eastward.iter().rev().copied().collect();
-        let viewport = centred(crate::View::Flat(Projection::Mercator), 1.0);
+        let viewport = centered(crate::View::Flat(Projection::Mercator), 1.0);
         let s = screen(&viewport);
         for path in [eastward, westward] {
             let mut set = Labels::new();
@@ -2956,11 +2956,11 @@ mod tests {
             assert!(xs.windows(2).all(|w| w[1] > w[0]), "reads left to right: {xs:?}");
             let mid = (xs[0] + xs[xs.len() - 1]) * 0.5;
             let anchor = s.project(set.get(id).unwrap().anchor).unwrap().x;
-            assert!((mid - anchor).abs() < 15.0, "centred on the anchor: {mid} vs {anchor}");
+            assert!((mid - anchor).abs() < 15.0, "centered on the anchor: {mid} vs {anchor}");
             let view = set.slot(id).unwrap();
             let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs[0], &slot, SIZE, 0).unwrap();
             assert_eq!(f.boxes.len(), slot.len as usize, "a box per glyph");
-            for ((c, _), b) in at.iter().zip(box_centres(&f)) {
+            for ((c, _), b) in at.iter().zip(box_centers(&f)) {
                 assert!((*c - b).length() < 0.5, "drawn where placed: {c} vs {b}");
             }
         }
@@ -2980,9 +2980,9 @@ mod tests {
     fn a_path_label_shifts_to_fit_and_by_its_offset() {
         let (mut atlas, font) = atlas_with_font();
         let path: Vec<DVec3> = (0..=10).map(|k| deg(0.0, 2.0 * k as f64)).collect();
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 0.6);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 0.6);
         let s = screen(&viewport);
-        let mut centre_x = |label: Label| {
+        let mut center_x = |label: Label| {
             let mut set = Labels::new();
             let id = set.add(label);
             let mut glyphs = [LabelGlyphs::default()];
@@ -2992,28 +2992,28 @@ mod tests {
             (at[0].0.x + at[at.len() - 1].0.x) * 0.5
         };
         let style = LabelStyle::new(font, 14.0, [1.0; 4]);
-        let at_start = centre_x(Label {
+        let at_start = center_x(Label {
             anchor: deg(0.0, 0.0),
             ..Label::along(path.clone(), "Shore", style)
         });
         let start = s.project(deg(0.0, 0.0)).unwrap().x;
         assert!(at_start > start + 10.0, "shifted onto the path: {at_start} vs {start}");
-        let plain = centre_x(Label::along(path.clone(), "Shore", style));
-        let moved = centre_x(Label {
+        let plain = center_x(Label::along(path.clone(), "Shore", style));
+        let moved = center_x(Label {
             offset: [30.0, 0.0],
             ..Label::along(path, "Shore", style)
         });
         assert!((moved - plain - 30.0).abs() < 2.0, "{moved} vs {plain}");
     }
 
-    //a path label laid round a bend: each glyph a chord of the line, so neighbours keep their spacing on screen, turning gently, and down by offset[1] on the bend's outside
+    //a path label laid round a bend: each glyph a chord of the line, so neighbors keep their spacing on screen, turning gently, and down by offset[1] on the bend's outside
     #[test]
     fn a_path_label_keeps_its_spacing_round_a_bend() {
         let (mut atlas, font) = atlas_with_font();
         let bend = 30f64.to_radians();
         let mut path: Vec<DVec3> = (0..=8).map(|k| deg(0.0, -16.0 + 2.0 * k as f64)).collect();
         path.extend((1..=8).map(|k| deg(2.0 * k as f64 * bend.sin(), 2.0 * k as f64 * bend.cos())));
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 0.6);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 0.6);
         let s = screen(&viewport);
         let style = LabelStyle::new(font, 14.0, [1.0; 4]);
         for down in [0.0, 6.0] {
@@ -3045,7 +3045,7 @@ mod tests {
     #[test]
     fn a_path_label_fits_a_bent_path_barely_longer_than_it() {
         let (mut atlas, font) = atlas_with_font();
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 0.6);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 0.6);
         let s = screen(&viewport);
         let style = LabelStyle::new(font, 14.0, [1.0; 4]);
         let width = atlas.lay_out(font, "Riverrun").size.x as f64 * 14.0;
@@ -3081,7 +3081,7 @@ mod tests {
     #[test]
     fn a_path_label_moves_off_a_sharp_bend() {
         let (mut atlas, font) = atlas_with_font();
-        let viewport = centred(crate::View::Flat(Projection::Equirectangular), 0.6);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 0.6);
         let s = screen(&viewport);
         let style = LabelStyle::new(font, 14.0, [1.0; 4]);
         let mut corner: Vec<DVec3> = (0..=10).map(|k| deg(0.0, -20.0 + 2.0 * k as f64)).collect();
@@ -3187,12 +3187,12 @@ mod tests {
     //where a seen name draws in this view: the middle of its glyphs' anchors and, when it has several glyphs on a line, the direction from its first to its last (folded to point right)
     fn probe_pose(s: &Screen, seen: &ProbeSeen, curved: bool) -> Option<(DVec2, Option<DVec2>)> {
         let at: Vec<DVec2> = seen.anchors.iter().map(|&p| s.project_on_map(p)).collect::<Option<_>>()?;
-        let centre = at.iter().sum::<DVec2>() / at.len() as f64;
+        let center = at.iter().sum::<DVec2>() / at.len() as f64;
         let dir = (curved && at.len() > 1).then(|| {
             let d = (at[at.len() - 1] - at[0]).normalize_or_zero();
             if d.x < 0.0 { -d } else { d }
         });
-        Some((centre, dir))
+        Some((center, dir))
     }
 
     #[derive(Default)]
@@ -3375,7 +3375,7 @@ mod tests {
         let mut mode = MapMode::new();
         let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0).curved().warped();
         mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
-        let facing = centred(crate::View::Globe, 2.0);
+        let facing = centered(crate::View::Globe, 2.0);
         let mirror = mirrored(&map, &mode, &[0], &facing);
         let mut towns = Labels::new();
         let town = towns.add(Label {

@@ -279,7 +279,7 @@ fn borders(vertices: &[Vertex], edges: &[Edge], sides: &[EdgeSides]) -> HashMap<
     borders
 }
 
-//each area's neighbours, ascending, in one flat list
+//each area's neighbors, ascending, in one flat list
 fn neighbor_table(borders: &HashMap<(AreaId, AreaId), Border>, area_count: usize) -> (Vec<AreaId>, Vec<Range<u32>>) {
     let mut pairs: Vec<(AreaId, AreaId)> = borders.keys().flat_map(|&(a, b)| [(a, b), (b, a)]).collect();
     pairs.sort_unstable();

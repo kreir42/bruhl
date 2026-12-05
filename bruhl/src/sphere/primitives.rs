@@ -1196,7 +1196,7 @@ mod tests {
         point_in_spherical_polygon(DVec3::X, &ring);
     }
 
-    //exp_map keeps distance and direction from its centre, east and north on the plane's axes, and log_map undoes it, also across a pole
+    //exp_map keeps distance and direction from its center, east and north on the plane's axes, and log_map undoes it, also across a pole
     #[test]
     fn the_tangent_plane_maps_round_trip() {
         use glam::DVec2;

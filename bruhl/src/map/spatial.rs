@@ -9,7 +9,7 @@ fn chord_sq_for_angle(angle: f64) -> f64 {
     (2.0 * (angle / 2.0).sin()).powi(2)
 }
 
-//k-d trees over a Map's vertices and edges; a query result is an index into the slice the tree was built from. euclidean distance on unit vectors is monotonic with angular distance, so nearest-neighbour and radius queries correspond to the spherical ones
+//k-d trees over a Map's vertices and edges; a query result is an index into the slice the tree was built from. euclidean distance on unit vectors is monotonic with angular distance, so nearest-neighbor and radius queries correspond to the spherical ones
 //immutable trees, since a Map never changes and its points commonly share a coordinate exactly (a lat/lon grid's rows all have one y), which the mutable tree's fixed-size buckets reject with a panic
 #[derive(Debug)]
 pub(super) struct SpatialIndex {
@@ -65,7 +65,7 @@ impl ArcIndex {
         let spacing = (lengths.iter().sum::<f64>() / arcs.len().max(1) as f64).max(1e-9);
         let (mut samples, mut sample_arcs) = (Vec::new(), Vec::new());
         for (i, (&(a, b), &length)) in arcs.iter().zip(&lengths).enumerate() {
-            //one sample at the centre of each of n equal sub-arcs, none longer than spacing
+            //one sample at the center of each of n equal sub-arcs, none longer than spacing
             let n = (length / spacing).ceil().max(1.0) as usize;
             for k in 0..n {
                 samples.push(slerp(a, b, (k as f64 + 0.5) / n as f64).to_array());

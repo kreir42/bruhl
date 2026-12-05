@@ -26,14 +26,14 @@ const NOMINAL_GAPS: usize = 7;
 const BAND: f64 = 0.9; //the share of the clearance on each side of the curve the text may fill
 const FIT_BLEND: f64 = 0.93; //a text's size and place along its line blend every stretch holding text at least this share of the largest, weighted by how far past it they are
 pub(crate) const BASE_TRACKING: f64 = 0.1; //em of extra letter spacing every curved label gets
-pub(crate) const MAX_TRACKING: f64 = 1.5; //em; a short name in a long shape spreads its letters no farther apart than this, and centres instead
+pub(crate) const MAX_TRACKING: f64 = 1.5; //em; a short name in a long shape spreads its letters no farther apart than this, and centers instead
 const POLE_PRECISION_PX: f64 = 0.5; //the pole search stops once no cell can beat the best clearance found by more than this
 const MAX_CELLS: usize = 2048; //and in any case after evaluating this many cells
 const FLATNESS_PX: f64 = 0.25; //a boundary arc is halved until each piece strays from its chord on screen by no more than this
 const MAX_HALVINGS: u32 = 10; //of one arc
-const DISC_PIECES: usize = 128; //sides of the polygon the globe's or the azimuthal map's disc is traced as
-const HIDDEN_RADIUS: f64 = 1.25; //the boundary behind the globe is routed round the disc at this many times its radius
-const MAX_HIDDEN_STEP: f64 = FRAC_PI_8; //radians of boundary behind the globe per piece of its route round the disc
+const DISK_PIECES: usize = 128; //sides of the polygon the globe's or the azimuthal map's disk is traced as
+const HIDDEN_RADIUS: f64 = 1.25; //the boundary behind the globe is routed round the disk at this many times its radius
+const MAX_HIDDEN_STEP: f64 = FRAC_PI_8; //radians of boundary behind the globe per piece of its route round the disk
 const MAX_HIDDEN_TURN: f64 = FRAC_PI_4; //radians that route turns per piece
 const KEEP: f64 = 1.25; //a name keeps its place until a fresh one would fit a nominal name this many times larger
 const CLIMB_PX: f64 = 0.25; //a kept point climbs the room's clearance in steps down to this
@@ -71,14 +71,14 @@ impl LabelLine {
     }
 }
 
-//whether a shape within the cap of this centre and angular radius might hold a room least_px across in the view: not where the cap lies wholly behind the globe or off the view's rect (Screen::cap_may_reach_rect), nor where even its diameter at the largest scale the view draws at is less (no circle on screen inside the shape is wider than that: it spans a stretch of the shape along the direction the view scales least, which no projection here scales more than max_fit_px_per_rad)
-pub(crate) fn may_show(screen: &Screen, (centre, radius): (DVec3, f64), least_px: f32) -> bool {
-    if 2.0 * radius * screen.max_fit_px_per_rad() < least_px as f64 || !screen.cap_may_reach_rect(centre, radius) {
+//whether a shape within the cap of this center and angular radius might hold a room least_px across in the view: not where the cap lies wholly behind the globe or off the view's rect (Screen::cap_may_reach_rect), nor where even its diameter at the largest scale the view draws at is less (no circle on screen inside the shape is wider than that: it spans a stretch of the shape along the direction the view scales least, which no projection here scales more than max_fit_px_per_rad)
+pub(crate) fn may_show(screen: &Screen, (center, radius): (DVec3, f64), least_px: f32) -> bool {
+    if 2.0 * radius * screen.max_fit_px_per_rad() < least_px as f64 || !screen.cap_may_reach_rect(center, radius) {
         return false;
     }
     match screen.surface_kind() {
-        SurfaceKind::Disc { centre: facing, horizon, .. } => {
-            spherical_distance(centre, facing) - radius < (1.0 - horizon * horizon).max(0.0).sqrt().atan2(horizon)
+        SurfaceKind::Disk { center: facing, horizon, .. } => {
+            spherical_distance(center, facing) - radius < (1.0 - horizon * horizon).max(0.0).sqrt().atan2(horizon)
         }
         SurfaceKind::Flat { .. } => true,
     }
@@ -377,11 +377,11 @@ fn intersect(a: &[(f64, f64)], b: &[(f64, f64)], out: &mut Vec<(f64, f64)>) {
     }
 }
 
-//a view's outline in the screen's surface plane (Screen::surface_near: logical pixels, y up), the same for every shape's room in it: the screen rect, of size logical pixels, cut to the globe's or the azimuthal map's disc (DISC_PIECES sides of this circumradius) or the cylindrical flat map's band, which leaves the box. None where the flat map's band misses the rect
+//a view's outline in the screen's surface plane (Screen::surface_near: logical pixels, y up), the same for every shape's room in it: the screen rect, of size logical pixels, cut to the globe's or the azimuthal map's disk (DISK_PIECES sides of this circumradius) or the cylindrical flat map's band, which leaves the box. None where the flat map's band misses the rect
 #[derive(Clone)]
 pub(crate) struct ViewRoom {
     rect: (DVec2, DVec2),
-    shape: ((DVec2, DVec2), Option<f64>), //the box and the disc's radius
+    shape: ((DVec2, DVec2), Option<f64>), //the box and the disk's radius
     outline: Outline,
 }
 
@@ -390,11 +390,11 @@ impl ViewRoom {
         let (a, b) = (screen.screen_to_surface(DVec2::ZERO), screen.screen_to_surface(size));
         let rect = (a.min(b), a.max(b));
         let (view, shape) = match screen.surface_kind() {
-            SurfaceKind::Disc { disc_radius, .. } => {
-                let disc: Vec<DVec2> = (0..DISC_PIECES)
-                    .map(|i| DVec2::from_angle(TAU * i as f64 / DISC_PIECES as f64) * disc_radius)
+            SurfaceKind::Disk { disk_radius, .. } => {
+                let disk: Vec<DVec2> = (0..DISK_PIECES)
+                    .map(|i| DVec2::from_angle(TAU * i as f64 / DISK_PIECES as f64) * disk_radius)
                     .collect();
-                (closed(&disc), (rect, Some(disc_radius)))
+                (closed(&disk), (rect, Some(disk_radius)))
             }
             SurfaceKind::Flat { y_limit, .. } => {
                 let (y0, y1) = (rect.0.y.max(-y_limit), rect.1.y.min(y_limit));
@@ -417,7 +417,7 @@ impl ViewRoom {
         })
     }
 
-    //a box with no disc, its own rect
+    //a box with no disk, its own rect
     fn boxed(min: DVec2, max: DVec2) -> Self {
         let square = [min, DVec2::new(max.x, min.y), max, DVec2::new(min.x, max.y)];
         Self {
@@ -427,20 +427,20 @@ impl ViewRoom {
         }
     }
 
-    //the outline's signed clearance, read off the convex shape it traces rather than its segments: inside, the nearer of the box's sides and the line of the disc's nearest side, as it is; outside, never farther than the outline, and like it 1-Lipschitz, as the pole search needs
+    //the outline's signed clearance, read off the convex shape it traces rather than its segments: inside, the nearer of the box's sides and the line of the disk's nearest side, as it is; outside, never farther than the outline, and like it 1-Lipschitz, as the pole search needs
     fn signed_clearance(&self, p: DVec2) -> f64 {
-        let ((min, max), disc) = self.shape;
+        let ((min, max), disk) = self.shape;
         let half = (max - min) * 0.5;
         let q = (p - (min + max) * 0.5).abs() - half;
         let in_box = -(q.max(DVec2::ZERO).length() + q.max_element().min(0.0));
-        let Some(radius) = disc else { return in_box };
-        let piece = TAU / DISC_PIECES as f64;
+        let Some(radius) = disk else { return in_box };
+        let piece = TAU / DISK_PIECES as f64;
         let side = ((p.y.atan2(p.x).rem_euclid(TAU) / piece).floor() + 0.5) * piece;
         in_box.min(radius * (0.5 * piece).cos() - p.dot(DVec2::from_angle(side)))
     }
 }
 
-//the room a shape has in a view, in the screen's surface plane: where both its outline and the view's (ViewRoom) hold. the shape's boundary is projected and clamped onto the rect (every point outside moved to the rect's nearest point, which leaves its winding round every point inside the rect as it was); on the globe its stretches behind the horizon are routed round the disc instead, turning as far round as they do behind it (on the azimuthal map likewise its stretches past the rim), and on the cylindrical flat map it is laid in every copy along the rect, the copies' loose ends at either side joined over the top. a point inside is then in the shape when the reference point (on the globe the one facing away from the eye, on the azimuthal map its centre's antipode, on the cylindrical flat map the south pole, all off the routes) is or the winding says so
+//the room a shape has in a view, in the screen's surface plane: where both its outline and the view's (ViewRoom) hold. the shape's boundary is projected and clamped onto the rect (every point outside moved to the rect's nearest point, which leaves its winding round every point inside the rect as it was); on the globe its stretches behind the horizon are routed round the disk instead, turning as far round as they do behind it (on the azimuthal map likewise its stretches past the rim), and on the cylindrical flat map it is laid in every copy along the rect, the copies' loose ends at either side joined over the top. a point inside is then in the shape when the reference point (on the globe the one facing away from the eye, on the azimuthal map its center's antipode, on the cylindrical flat map the south pole, all off the routes) is or the winding says so
 struct Room<'a> {
     shape: Outline,
     view: Cow<'a, ViewRoom>,
@@ -450,11 +450,11 @@ impl<'a> Room<'a> {
     fn new(screen: &Screen, view: &'a ViewRoom, boundary: &[(DVec3, DVec3)], contains: impl Fn(DVec3) -> bool) -> Self {
         let rect = view.rect;
         let (chain, reference) = match screen.surface_kind() {
-            SurfaceKind::Disc {
-                centre,
+            SurfaceKind::Disk {
+                center,
                 horizon,
-                disc_radius,
-            } => (globe_chain(screen, boundary, centre, horizon, disc_radius * HIDDEN_RADIUS, rect), -centre),
+                disk_radius,
+            } => (globe_chain(screen, boundary, center, horizon, disk_radius * HIDDEN_RADIUS, rect), -center),
             SurfaceKind::Flat { period, y_limit } => (flat_chain(screen, boundary, period, y_limit, rect), DVec3::NEG_Y),
         };
         Self {
@@ -552,12 +552,12 @@ impl<'a> Room<'a> {
         !self.shape.inside((self.view.outline.min + self.view.outline.max) * 0.5)
     }
 
-    //the point farthest inside the room and that distance, by polylabel's search over the view: square cells, refined best potential first (the room's signed clearance is 1-Lipschitz, so no point of a cell is farther inside than its centre's clearance plus half its diagonal) until none can beat the best by POLE_PRECISION_PX, none can reach enough (the best found is then returned, short of it), or MAX_CELLS are spent
+    //the point farthest inside the room and that distance, by polylabel's search over the view: square cells, refined best potential first (the room's signed clearance is 1-Lipschitz, so no point of a cell is farther inside than its center's clearance plus half its diagonal) until none can beat the best by POLE_PRECISION_PX, none can reach enough (the best found is then returned, short of it), or MAX_CELLS are spent
     fn pole(&self, enough: f64) -> (DVec2, f64) {
         self.pole_apart(enough, &[], (POLE_PRECISION_PX, MAX_CELLS))
     }
 
-    //the pole of the room with these holes (centre, radius) cut out of it, to within this precision and cell budget: the clearance searched is the least of the room's and the distance to each hole's rim, which is 1-Lipschitz too
+    //the pole of the room with these holes (center, radius) cut out of it, to within this precision and cell budget: the clearance searched is the least of the room's and the distance to each hole's rim, which is 1-Lipschitz too
     fn pole_apart(&self, enough: f64, holes: &[(DVec2, f64)], (precision, max_cells): (f64, usize)) -> (DVec2, f64) {
         let (min, max) = (self.view.outline.min, self.view.outline.max);
         let side = (max - min).min_element().max(1e-9);
@@ -632,7 +632,7 @@ impl<'a> Room<'a> {
         (reach, (clearance * 0.5).max(reach / MAX_STATIONS as f64))
     }
 
-    //the curved name's bow through the pole (see place_name), profiled, and where along it a nominal name centres; None when no axis gives one
+    //the curved name's bow through the pole (see place_name), profiled, and where along it a nominal name centers; None when no axis gives one
     fn best_bow(&self, pole: DVec2, clearance: f64) -> Option<(Bow, f64)> {
         let (reach, delta) = self.reach(pole, clearance);
         let mut candidates: Vec<(usize, Bow)> = (0..DIRECTIONS)
@@ -691,11 +691,11 @@ impl<'a> Room<'a> {
             if to - from <= 0.0 {
                 return None;
             }
-            let centre = (from + to) * 0.5;
-            middle -= centre;
+            let center = (from + to) * 0.5;
+            middle -= center;
             arc = Bow {
-                centre: arc.point(centre),
-                tangent: arc.tangent_at(centre),
+                center: arc.point(center),
+                tangent: arc.tangent_at(center),
                 half_length: (to - from) * 0.5,
                 ..arc
             };
@@ -711,7 +711,7 @@ impl<'a> Room<'a> {
         }
     }
 
-    //the room's middle along the axis through origin, one station every delta (each cross-section reading only the segments whose span along the axis reaches it, bucketed per station first): the cross-section through origin takes the stretch nearest it, each later one the stretch overlapping its neighbour's the most, both ways until none does, the stretch is narrower than NECK or wider than WIDE times the clearance, the middle turns steeper than MAX_SLOPE, or the march passes reach. a section through origin already too wide marches nowhere: the axis runs across the room
+    //the room's middle along the axis through origin, one station every delta (each cross-section reading only the segments whose span along the axis reaches it, bucketed per station first): the cross-section through origin takes the stretch nearest it, each later one the stretch overlapping its neighbor's the most, both ways until none does, the stretch is narrower than NECK or wider than WIDE times the clearance, the middle turns steeper than MAX_SLOPE, or the march passes reach. a section through origin already too wide marches nowhere: the axis runs across the room
     fn march(&self, origin: DVec2, axis: DVec2, delta: f64, clearance: f64, reach: f64) -> Vec<Station> {
         let (neck, wide) = (clearance * NECK, clearance * WIDE);
         let across = axis.perp();
@@ -805,23 +805,23 @@ impl Plane for Screen {
 
 //the tangent plane at a shape's anchor, the sphere laid on it by log_map (distances and directions from the anchor kept, x east, y north), scaled so the shape reaches PLANE_SPAN units from it: the plane a warped name's room is traced in, once, the same for every view
 pub(crate) struct SpherePlane {
-    centre: DVec3,
+    center: DVec3,
     east: DVec3,
     scale: f64, //units per radian
 }
 
 impl SpherePlane {
-    pub(crate) fn new(centre: DVec3, boundary: &[(DVec3, DVec3)]) -> Self {
-        let reach = boundary.iter().map(|&(u, _)| spherical_distance(centre, u)).fold(0.0, f64::max);
+    pub(crate) fn new(center: DVec3, boundary: &[(DVec3, DVec3)]) -> Self {
+        let reach = boundary.iter().map(|&(u, _)| spherical_distance(center, u)).fold(0.0, f64::max);
         Self {
-            centre,
-            east: local_east(centre),
+            center,
+            east: local_east(center),
             scale: PLANE_SPAN / reach.max(1e-9),
         }
     }
 
     fn to_plane(&self, p: DVec3) -> DVec2 {
-        log_map(self.centre, self.east, p) * self.scale
+        log_map(self.center, self.east, p) * self.scale
     }
 
     //the plane's step for a PLANE_STEP_RAD step from p along t
@@ -832,7 +832,7 @@ impl SpherePlane {
 
 impl Plane for SpherePlane {
     fn surface_to_sphere(&self, q: DVec2) -> Option<DVec3> {
-        Some(exp_map(self.centre, self.east, q / self.scale))
+        Some(exp_map(self.center, self.east, q / self.scale))
     }
 
     fn tangent_toward(&self, p: DVec3, dir: DVec2) -> Option<DVec3> {
@@ -872,7 +872,7 @@ impl Room<'static> {
         }
         let pad = (max - min) * 0.5;
         Some(Self {
-            shape: Outline::new(segments, contains(-plane.centre) as i32),
+            shape: Outline::new(segments, contains(-plane.center) as i32),
             view: Cow::Owned(ViewRoom::boxed(min - pad, max + pad)),
         })
     }
@@ -903,7 +903,7 @@ pub(crate) fn place_on_sphere(
     (point, alternates)
 }
 
-//one square cell of the pole search: its centre, half its side, and the room's signed clearance at its centre
+//one square cell of the pole search: its center, half its side, and the room's signed clearance at its center
 struct Cell {
     c: DVec2,
     half: f64,
@@ -1003,7 +1003,7 @@ fn subdivide(project: &impl Fn(DVec3, DVec2) -> DVec2, rect: (DVec2, DVec2), (u,
     halve(project, rect, (u, q0), (v, q1), 0, out);
 }
 
-//the shape's boundary on the globe, or on the azimuthal map with its centre for eye and the cosine of its radius for horizon, as one closed chain (see Room): each arc cut where it crosses the horizon, its pieces in front projected, its pieces behind replaced by a route at radius round the disc turning as they turn about the eye, and a piece's end joined radially to the route where the point it ends at falls on the other side of the horizon from the piece
+//the shape's boundary on the globe, or on the azimuthal map with its center for eye and the cosine of its radius for horizon, as one closed chain (see Room): each arc cut where it crosses the horizon, its pieces in front projected, its pieces behind replaced by a route at radius round the disk turning as they turn about the eye, and a piece's end joined radially to the route where the point it ends at falls on the other side of the horizon from the piece
 fn globe_chain(screen: &Screen, boundary: &[(DVec3, DVec3)], eye: DVec3, horizon: f64, radius: f64, rect: (DVec2, DVec2)) -> Vec<(DVec2, DVec2)> {
     let project = |p: DVec3, _: DVec2| screen.surface_near(p, None);
     let around = |p: DVec3| screen.surface_near(p, None).normalize_or(DVec2::X) * radius;
@@ -1066,7 +1066,7 @@ fn globe_chain(screen: &Screen, boundary: &[(DVec3, DVec3)], eye: DVec3, horizon
     chain
 }
 
-//the route round the disc for the boundary behind the globe from t0 to t1: the points around places, at least every MAX_HIDDEN_STEP of arc and every MAX_HIDDEN_TURN of turn, so the route turns as far round as the arc does
+//the route round the disk for the boundary behind the globe from t0 to t1: the points around places, at least every MAX_HIDDEN_STEP of arc and every MAX_HIDDEN_TURN of turn, so the route turns as far round as the arc does
 fn route_behind(around: &impl Fn(DVec3) -> DVec2, (t0, p0): (f64, DVec3), (t1, p1): (f64, DVec3), at: &impl Fn(f64) -> DVec3, out: &mut Vec<DVec2>) {
     fn step(
         around: &impl Fn(DVec3) -> DVec2,
@@ -1164,7 +1164,7 @@ fn distance_to(&(lo, hi): &(f64, f64), y: f64) -> f64 {
 //a circular arc in the surface plane, a bow for a name to be written along: its middle point, the unit tangent there, its curvature (positive bending left), its half length, and its clearance profile, one sample every 2 × half_length / (CURVE_SAMPLES - 1) from -half_length to half_length
 #[derive(Clone, Copy, Debug)]
 struct Bow {
-    centre: DVec2,
+    center: DVec2,
     tangent: DVec2,
     curvature: f64,
     half_length: f64,
@@ -1176,9 +1176,9 @@ impl Bow {
         let (k, n) = (self.curvature, self.tangent.perp());
         let turn = k * s;
         if turn.abs() < 1e-9 {
-            return self.centre + self.tangent * s + n * (turn * s * 0.5);
+            return self.center + self.tangent * s + n * (turn * s * 0.5);
         }
-        self.centre + self.tangent * (turn.sin() / k) + n * ((1.0 - turn.cos()) / k)
+        self.center + self.tangent * (turn.sin() / k) + n * ((1.0 - turn.cos()) / k)
     }
 
     fn tangent_at(&self, s: f64) -> DVec2 {
@@ -1196,8 +1196,8 @@ fn arc_along(stations: &[Station], origin: DVec2, axis: DVec2, delta: f64) -> Op
     let (a, b, c) = fit_parabola(stations);
     let across = axis.perp();
     let at = |x: f64| origin + axis * x + across * (a + b * x + c * x * x);
-    let (start, centre, end) = (at(first.x), at((first.x + last.x) * 0.5), at(last.x));
-    let (s, e) = (start - centre, end - centre);
+    let (start, center, end) = (at(first.x), at((first.x + last.x) * 0.5), at(last.x));
+    let (s, e) = (start - center, end - center);
     let d = 2.0 * s.perp_dot(e);
     let (tangent, mut curvature) = if d.abs() > 1e-9 * s.length_squared().max(e.length_squared()) {
         let o = DVec2::new(
@@ -1215,7 +1215,7 @@ fn arc_along(stations: &[Station], origin: DVec2, axis: DVec2, delta: f64) -> Op
         curvature = curvature.signum() * MAX_BEND / (2.0 * half_length);
     }
     Some(Bow {
-        centre,
+        center,
         tangent,
         curvature,
         half_length,
@@ -1448,7 +1448,7 @@ mod tests {
         ring
     }
 
-    //a view of SIZE centred on (lat, lon) showing span radians of latitude
+    //a view of SIZE centered on (lat, lon) showing span radians of latitude
     fn screen(view: View, lat: f64, lon: f64, span: f64) -> Screen {
         let mut viewport = Viewport { view, ..Viewport::default() };
         viewport.set_anchor(lat.to_radians(), lon.to_radians(), span);
@@ -1602,7 +1602,7 @@ mod tests {
         assert!(inside > 100 && outside > 100, "{inside} inside, {outside} outside");
     }
 
-    //a point on the level line through a vertex of the room's outline, as the pole search's first cells are when the view is centred on a latitude the boundary has vertices at, is in the room just where the shape shows: the outline closes exactly there, also where the screen's edge cuts it, so no crossing goes uncancelled
+    //a point on the level line through a vertex of the room's outline, as the pole search's first cells are when the view is centered on a latitude the boundary has vertices at, is in the room just where the shape shows: the outline closes exactly there, also where the screen's edge cuts it, so no crossing goes uncanceled
     #[test]
     fn the_room_holds_the_shape_on_its_vertices_level_lines() {
         let mut rings = Vec::new();
@@ -1646,7 +1646,7 @@ mod tests {
         assert!(checked > 10_000, "{checked} points checked");
     }
 
-    //the view's clearance read off its shape is its outline's inside it, and outside no farther, with the same sign: on the globe's disc cut by the screen's edges and on the flat map's band
+    //the view's clearance read off its shape is its outline's inside it, and outside no farther, with the same sign: on the globe's disk cut by the screen's edges and on the flat map's band
     #[test]
     fn the_view_clearance_matches_its_outline() {
         let screens = [
@@ -1675,7 +1675,7 @@ mod tests {
         }
     }
 
-    //a long, thin box takes a level line along its length, inside it and centred, its room about the box's half height where it is widest and gone past its ends
+    //a long, thin box takes a level line along its length, inside it and centered, its room about the box's half height where it is widest and gone past its ends
     #[test]
     fn a_long_box_takes_a_level_line_along_it() {
         let map = map_of(&[boxed(-3.0, 3.0, -20.0, 20.0)]);
@@ -1687,7 +1687,7 @@ mod tests {
             "level: {first} to {last}"
         );
         let middle = at(&s, line.middle());
-        assert!((middle - SIZE * 0.5).length() < 3.0, "centred: {middle}");
+        assert!((middle - SIZE * 0.5).length() < 3.0, "centered: {middle}");
         assert!(spherical_distance(line.points[0], line.points[LINE_POINTS - 1]) > 36f64.to_radians());
         let room = line.clearance[CURVE_SAMPLES / 2];
         assert!((room - 3f64.to_radians()).abs() < 0.2f64.to_radians(), "{}", room.to_degrees());
@@ -1890,12 +1890,12 @@ mod tests {
             }
             let every = best.map(|(_, bow)| bow);
             assert!(pruned.is_some(), "shape {n} takes a bow");
-            let same = |a: &Bow, b: &Bow| a.centre == b.centre && a.tangent == b.tangent && a.half_length == b.half_length;
+            let same = |a: &Bow, b: &Bow| a.center == b.center && a.tangent == b.tangent && a.half_length == b.half_length;
             assert!(same(pruned.as_ref().unwrap(), every.as_ref().unwrap()), "shape {n}");
         }
     }
 
-    //a text fills the stretch of the profile where its height fits: a short name spreads out to MAX_TRACKING and centres, a long one tracks less; one longer than the room fits smaller; a cap holds the size to it
+    //a text fills the stretch of the profile where its height fits: a short name spreads out to MAX_TRACKING and centers, a long one tracks less; one longer than the room fits smaller; a cap holds the size to it
     #[test]
     fn a_fit_fills_the_profile_up_to_its_tracking() {
         let at: Vec<f64> = (0..CURVE_SAMPLES).map(|i| i as f64 * 10.0).collect();
@@ -1904,7 +1904,7 @@ mod tests {
         assert_eq!(short.tracking, MAX_TRACKING);
         let band = 2.0 * 20.0 * BAND / 1.2;
         assert!((short.em - band).abs() < band * 0.05, "height-bound: {} vs {band}", short.em);
-        assert!((short.middle() - 160.0).abs() < 1e-9, "centred");
+        assert!((short.middle() - 160.0).abs() < 1e-9, "centered");
         let long = fit_profile(&at, &room, DVec2::new(8.0, 1.2), 12, f64::INFINITY).unwrap();
         assert!(long.tracking < short.tracking && long.tracking >= BASE_TRACKING);
         assert!(

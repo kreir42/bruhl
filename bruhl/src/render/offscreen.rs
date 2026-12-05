@@ -15,7 +15,7 @@ use std::sync::{Arc, MutexGuard};
 const SIZE: u32 = 256;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const CLEAR: [u8; 4] = [0, 0, 0, 255];
-const SPAN: f64 = 1.2; //the angular span every test's viewport shows, centred on lat 0 / lon 0
+const SPAN: f64 = 1.2; //the angular span every test's viewport shows, centered on lat 0 / lon 0
 const VIEWS: [View; 4] = [
     View::Globe,
     View::Flat(Projection::Equirectangular),
@@ -200,7 +200,7 @@ impl Frame {
         self.at(SIZE / 2, SIZE / 2)
     }
 
-    //how many pixels are within a small tolerance of an opaque colour
+    //how many pixels are within a small tolerance of an opaque color
     fn count(&self, color: [f32; 4]) -> usize {
         self.pixels.chunks_exact(4).filter(|p| is(p, color)).count()
     }
@@ -270,7 +270,7 @@ fn style_all_edges(mode: &mut MapMode, style: Option<LineStyle>) {
     }
 }
 
-//the square's sides by EdgeId, as seen in an unrotated frame: 0 south, 1 east, 2 north, 3 west. whether the colour shows on the frame's middle column or row on that side of the centre
+//the square's sides by EdgeId, as seen in an unrotated frame: 0 south, 1 east, 2 north, 3 west. whether the color shows on the frame's middle column or row on that side of the center
 fn side_shows(frame: &Frame, edge: u32, color: [f32; 4]) -> bool {
     let half = SIZE / 2;
     let (lower, upper) = (0..half - 4, half + 4..SIZE);
@@ -298,7 +298,7 @@ fn an_area_fill_lands_where_area_at_says_in_every_view() {
     assert_eq!(
         map.area_at(DVec3::X, 1e-4).map(|a| map.area_tag(a)),
         Some(1),
-        "the viewport's centre is in the square"
+        "the viewport's center is in the square"
     );
     let Some(mut rig) = Rig::new("an_area_fill_lands_where_area_at_says_in_every_view", map) else {
         return;
@@ -375,10 +375,10 @@ fn quadrants(half_deg: f64) -> Map {
     MapBuilder { vertices, edges, areas }.build()
 }
 
-//a pixel centre on an edge two areas share falls in exactly one of them, so with the border hidden no seam of the globe shows between the two fills, wherever the pixel grid lands against the edge
+//a pixel center on an edge two areas share falls in exactly one of them, so with the border hidden no seam of the globe shows between the two fills, wherever the pixel grid lands against the edge
 #[test]
-fn no_seam_shows_between_neighbouring_fills() {
-    let Some(mut rig) = Rig::new("no_seam_shows_between_neighbouring_fills", quadrants(20.0)) else {
+fn no_seam_shows_between_neighboring_fills() {
+    let Some(mut rig) = Rig::new("no_seam_shows_between_neighboring_fills", quadrants(20.0)) else {
         return;
     };
     rig.mode.set_area_colors(&[FILL; 4]);
@@ -531,8 +531,8 @@ fn borders_reclassify_when_an_area_changes_group() {
 
 //two views drawing one mode each catch up on a write on their own, whichever prepares first
 #[test]
-fn a_recolour_reaches_every_view_of_the_mode() {
-    let Some(mut rig) = Rig::new("a_recolour_reaches_every_view_of_the_mode", square_on_a_sphere(8.0)) else {
+fn a_recolor_reaches_every_view_of_the_mode() {
+    let Some(mut rig) = Rig::new("a_recolor_reaches_every_view_of_the_mode", square_on_a_sphere(8.0)) else {
         return;
     };
     style_all_edges(&mut rig.mode, None);
@@ -627,7 +627,7 @@ fn mark_share(frame: &Frame) -> (usize, f64) {
     (mixed.len(), mixed.iter().sum::<f64>() / mixed.len().max(1) as f64)
 }
 
-//the shortest lag, in pixels, at which the centre row's share of OTHER_FILL matches itself about as well as at any: the spacing of the marks along it
+//the shortest lag, in pixels, at which the center row's share of OTHER_FILL matches itself about as well as at any: the spacing of the marks along it
 fn row_period(frame: &Frame) -> usize {
     let row: Vec<f64> = (SIZE / 8..SIZE * 7 / 8).map(|x| frame.at(x, SIZE / 2)[0] as f64).collect();
     let mean = row.iter().sum::<f64>() / row.len() as f64;
@@ -637,7 +637,7 @@ fn row_period(frame: &Frame) -> usize {
     (3..64).find(|&lag| correlation(lag) >= 0.8 * best).unwrap() //the first good match: a multiple of the spacing matches as well when the spacing is a fraction of a pixel off whole
 }
 
-//each pattern covers about its mean share of an opaque fill in every view: stripes a half, crosshatch 1 - 0.75², dots a quarter-period disc per period-square cell
+//each pattern covers about its mean share of an opaque fill in every view: stripes a half, crosshatch 1 - 0.75², dots a quarter-period disk per period-square cell
 #[test]
 fn patterns_cover_their_mean_share_of_an_area_in_every_view() {
     let Some(mut rig) = Rig::new("patterns_cover_their_mean_share_of_an_area_in_every_view", square_on_a_sphere(20.0)) else {
@@ -773,10 +773,10 @@ fn the_pattern_period_sets_the_spacing_on_screen() {
     }
 }
 
-fn disc(pos: DVec3, color: [f32; 4], z: i32) -> Marker {
+fn disk(pos: DVec3, color: [f32; 4], z: i32) -> Marker {
     Marker {
         z,
-        ..Marker::new(pos, MarkerStyle::disc(color, 6.0))
+        ..Marker::new(pos, MarkerStyle::disk(color, 6.0))
     }
 }
 
@@ -788,7 +788,7 @@ fn markers_draw_where_they_are_and_follow_their_moves() {
     };
     style_all_edges(&mut rig.mode, None);
     let set = rig.add_markers();
-    let id = rig.markers[set].add(disc(DVec3::X, FILL, 0));
+    let id = rig.markers[set].add(disk(DVec3::X, FILL, 0));
     for (i, view) in VIEWS.into_iter().enumerate() {
         rig.markers[set].set_pos(id, DVec3::X);
         assert_eq!(
@@ -798,7 +798,7 @@ fn markers_draw_where_they_are_and_follow_their_moves() {
         );
         rig.markers[set].set_pos(id, lat_lon_to_unit(0.25, 0.25));
         let moved = rig.draw(&format!("marker_moved_{i}"), view, Overlays::default());
-        assert_ne!(moved.center(), rgba(FILL), "{view:?}: it left the centre");
+        assert_ne!(moved.center(), rgba(FILL), "{view:?}: it left the center");
         assert!(moved.count(FILL) > 20, "{view:?}: and draws up and to the right");
         assert!(
             (0..SIZE / 2).all(|y| (0..SIZE / 2).all(|x| !moved.is(x, y + SIZE / 2, FILL))),
@@ -816,13 +816,13 @@ fn markers_stack_by_z_and_by_set_order() {
         return;
     };
     let (low, high) = (rig.add_markers(), rig.add_markers());
-    let under = rig.markers[low].add(disc(DVec3::X, FILL, 0));
-    rig.markers[low].add(disc(DVec3::X, OTHER_FILL, 1));
+    let under = rig.markers[low].add(disk(DVec3::X, FILL, 0));
+    rig.markers[low].add(disk(DVec3::X, OTHER_FILL, 1));
     assert_eq!(rig.draw("z_before", View::Globe, Overlays::default()).center(), rgba(OTHER_FILL));
     rig.markers[low].set_z(under, 2);
     assert_eq!(rig.draw("z_after", View::Globe, Overlays::default()).center(), rgba(FILL));
     const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
-    let blue = rig.markers[high].add(disc(DVec3::X, BLUE, -5));
+    let blue = rig.markers[high].add(disk(DVec3::X, BLUE, -5));
     assert_eq!(
         rig.draw("sets_under", View::Globe, Overlays::default()).center(),
         rgba(FILL),
@@ -846,8 +846,8 @@ fn each_view_draws_only_its_own_marker_sets() {
     };
     let (shared, own) = (rig.add_markers(), rig.add_markers());
     rig.shown = [vec![shared], vec![shared, own]];
-    let a = rig.markers[shared].add(disc(lat_lon_to_unit(0.0, -0.2), FILL, 0));
-    rig.markers[own].add(disc(lat_lon_to_unit(0.0, 0.2), OTHER_FILL, 0));
+    let a = rig.markers[shared].add(disk(lat_lon_to_unit(0.0, -0.2), FILL, 0));
+    rig.markers[own].add(disk(lat_lon_to_unit(0.0, 0.2), OTHER_FILL, 0));
     for which in 0..2 {
         let frame = rig.draw_on(which, &format!("sets_view_{which}"), View::Globe, Overlays::default());
         assert!(frame.count(FILL) > 20, "view {which}: the shared set");
@@ -870,7 +870,7 @@ fn a_marker_on_the_seam_shows_on_both_edges() {
         return;
     };
     let set = rig.add_markers();
-    rig.markers[set].add(disc(lat_lon_to_unit(0.0, PI), FILL, 0));
+    rig.markers[set].add(disk(lat_lon_to_unit(0.0, PI), FILL, 0));
     let whole = Viewport::flat(
         Camera2D {
             height: 2.0 * MERCATOR_Y_MAX,
@@ -909,7 +909,7 @@ fn half_icon() -> DecodedImage {
     DecodedImage { width: w, height: h, rgba }
 }
 
-//an icon marker draws its image tinted by its colour, keeping its aspect, in every view; it survives an atlas repack that grows the texture, and falls back to a disc once its icon is removed
+//an icon marker draws its image tinted by its color, keeping its aspect, in every view; it survives an atlas repack that grows the texture, and falls back to a disk once its icon is removed
 #[test]
 fn icon_markers_draw_their_tinted_image() {
     let Some(mut rig) = Rig::new("icon_markers_draw_their_tinted_image", Map::default()) else {
@@ -939,7 +939,7 @@ fn icon_markers_draw_their_tinted_image() {
     check(&rig.draw("icon_repacked", View::Globe, Overlays::default()), "after a repack");
     rig.core.remove_icon(icon);
     let frame = rig.draw("icon_removed", View::Globe, Overlays::default());
-    assert!(frame.is(c - 12, c, FILL) && frame.is(c + 12, c, FILL), "a disc");
+    assert!(frame.is(c - 12, c, FILL) && frame.is(c + 12, c, FILL), "a disk");
 }
 
 //an icon of w × h texels, each from texel(x, y), y down
@@ -959,7 +959,7 @@ fn icons_turn_by_bearing_and_by_screen_angle() {
     let set = rig.add_markers();
     let id = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, [1.0; 4], 24.0)));
     let c = SIZE / 2;
-    //where the icon's top and bottom halves show, 12 px out from the centre: up, right, down, left
+    //where the icon's top and bottom halves show, 12 px out from the center: up, right, down, left
     let arms = |frame: &Frame| [(c, c - 12), (c + 12, c), (c, c + 12), (c - 12, c)].map(|(x, y)| (frame.is(x, y, FILL), frame.is(x, y, OTHER_FILL)));
     let (t, b, none) = ((true, false), (false, true), (false, false));
     for (i, view) in VIEWS.into_iter().enumerate() {
@@ -976,10 +976,10 @@ fn icons_turn_by_bearing_and_by_screen_angle() {
     }
 }
 
-//a mask recolours its part of the icon in the secondary colour, and the colour tints the rest; an icon without a mask tints whole
+//a mask recolors its part of the icon in the secondary color, and the color tints the rest; an icon without a mask tints whole
 #[test]
-fn a_mask_recolours_only_its_part() {
-    let Some(mut rig) = Rig::new("a_mask_recolours_only_its_part", Map::default()) else {
+fn a_mask_recolors_only_its_part() {
+    let Some(mut rig) = Rig::new("a_mask_recolors_only_its_part", Map::default()) else {
         return;
     };
     let white = || icon_of(16, 8, |_, _| [255; 4]);
@@ -991,14 +991,14 @@ fn a_mask_recolours_only_its_part() {
     let id = rig.markers[set].add(Marker::new(DVec3::X, style));
     let c = SIZE / 2;
     let frame = rig.draw("masked", View::Globe, Overlays::default());
-    assert!(frame.is(c - 12, c, OTHER_FILL), "the masked half takes the secondary colour");
-    assert!(frame.is(c + 12, c, [1.0; 4]), "a white colour keeps the art");
+    assert!(frame.is(c - 12, c, OTHER_FILL), "the masked half takes the secondary color");
+    assert!(frame.is(c + 12, c, [1.0; 4]), "a white color keeps the art");
     rig.markers[set].set_style(id, MarkerStyle { color: FILL, ..style });
     let frame = rig.draw("masked_tinted", View::Globe, Overlays::default());
     assert!(frame.is(c - 12, c, OTHER_FILL) && frame.is(c + 12, c, FILL));
     rig.markers[set].set_style(id, MarkerStyle { icon: Some(plain), ..style });
     let frame = rig.draw("unmasked", View::Globe, Overlays::default());
-    assert!(frame.is(c - 12, c, [1.0; 4]) && frame.is(c + 12, c, [1.0; 4]), "no mask, no recolour");
+    assert!(frame.is(c - 12, c, [1.0; 4]) && frame.is(c + 12, c, [1.0; 4]), "no mask, no recolor");
 }
 
 //a surface-sized marker grows with the zoom, in every view, up to its max_px; a pixel-sized one keeps its size
@@ -1013,7 +1013,7 @@ fn surface_sized_markers_follow_the_zoom() {
         min_px: 0.0,
         max_px,
     };
-    let id = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::disc(FILL, 0.0).with_size(size(100.0))));
+    let id = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::disk(FILL, 0.0).with_size(size(100.0))));
     let drawn = |rig: &mut Rig, name: &str, view: View, span: f64| {
         let mut viewport = Viewport { view, ..Viewport::default() };
         viewport.set_anchor(0.0, 0.0, span);
@@ -1028,11 +1028,11 @@ fn surface_sized_markers_follow_the_zoom() {
             (near / far - 4.0).abs() < 0.6,
             "{view:?}: twice the zoom, four times the area: {far} -> {near}"
         );
-        let r = 0.05 * SIZE as f64 / SPAN * 0.72; //the disc's unshaded core
+        let r = 0.05 * SIZE as f64 / SPAN * 0.72; //the disk's unshaded core
         assert!((far / (PI * r * r) - 1.0).abs() < 0.2, "{view:?}: radius_rad at the view's scale: {far}");
-        rig.markers[set].set_style(id, MarkerStyle::disc(FILL, 0.0).with_size(size(5.0)));
+        rig.markers[set].set_style(id, MarkerStyle::disk(FILL, 0.0).with_size(size(5.0)));
         assert!(drawn(&mut rig, "surface_clamped", view, SPAN / 2.0) < 60.0, "{view:?}: max_px bounds it");
-        rig.markers[set].set_style(id, MarkerStyle::disc(FILL, 0.0).with_size(size(100.0)));
+        rig.markers[set].set_style(id, MarkerStyle::disk(FILL, 0.0).with_size(size(100.0)));
     }
 }
 
@@ -1063,7 +1063,7 @@ fn icon_edges_have_no_dark_fringe() {
     let frame = rig.draw("half_alpha", View::Flat(Projection::Equirectangular), Overlays::default());
     assert!(
         frame.center()[0].abs_diff(128) <= 2,
-        "half-transparent white over black is half grey: {:?}",
+        "half-transparent white over black is half gray: {:?}",
         frame.center()
     );
 }
@@ -1199,7 +1199,7 @@ fn the_graticule_draws_in_every_view_and_on_both_seam_edges() {
     assert_eq!(rig.draw("graticule_off", View::Globe, Overlays::default()).count(FILL), 0);
 }
 
-//an arc across the antimeridian, seen on a flat map centred on the seam, draws as one short line, with no streak back across the map
+//an arc across the antimeridian, seen on a flat map centered on the seam, draws as one short line, with no streak back across the map
 #[test]
 fn a_seam_crossing_line_does_not_streak() {
     let Some(mut rig) = Rig::new("a_seam_crossing_line_does_not_streak", Map::default()) else {
@@ -1237,7 +1237,7 @@ fn test_font(rig: &mut Rig) -> FontId {
     rig.core.add_font(epaint_default_fonts::HACK_REGULAR.to_vec()).expect("Hack parses")
 }
 
-//the bounding box (x0, y0, x1, y1) of a colour's pixels, None without any
+//the bounding box (x0, y0, x1, y1) of a color's pixels, None without any
 fn extent(frame: &Frame, color: [f32; 4]) -> Option<(u32, u32, u32, u32)> {
     let mut b: Option<(u32, u32, u32, u32)> = None;
     for y in 0..SIZE {
@@ -1250,7 +1250,7 @@ fn extent(frame: &Frame, color: [f32; 4]) -> Option<(u32, u32, u32, u32)> {
     b
 }
 
-//a label's text draws centred on its anchor in every view, over a halo cut from the same field
+//a label's text draws centered on its anchor in every view, over a halo cut from the same field
 #[test]
 fn a_label_draws_its_text_over_its_halo_at_its_anchor() {
     let Some(mut rig) = Rig::new("a_label_draws_its_text_over_its_halo_at_its_anchor", Map::default()) else {
@@ -1263,10 +1263,10 @@ fn a_label_draws_its_text_over_its_halo_at_its_anchor() {
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("label_{i}"), view, Overlays::default());
         let (x0, y0, x1, y1) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the text draws"));
-        let centre = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+        let center = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
         assert!(
-            (centre.0 - SIZE as f32 / 2.0).abs() < 3.0 && (centre.1 - SIZE as f32 / 2.0).abs() < 3.0,
-            "{view:?}: centred, {centre:?}"
+            (center.0 - SIZE as f32 / 2.0).abs() < 3.0 && (center.1 - SIZE as f32 / 2.0).abs() < 3.0,
+            "{view:?}: centered, {center:?}"
         );
         assert!(
             x1 - x0 > 40 && x1 - x0 < 64 && y1 - y0 > 25 && y1 - y0 < 40,
@@ -1323,7 +1323,7 @@ fn area_and_group_labels_fit_their_areas() {
     style_all_edges(&mut rig.mode, None);
     let style = AreaLabelStyle::new(font, TEXT, 14.0, 200.0);
     rig.mode.set_area_label(AreaId(0), Some(AreaLabel::new("Mid", style)));
-    let half_px = (8f64.to_radians() * SIZE as f64 / SPAN) as u32; //the square's half width at the view centre
+    let half_px = (8f64.to_radians() * SIZE as f64 / SPAN) as u32; //the square's half width at the view center
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("area_label_{i}"), view, Overlays::default());
         let (x0, y0, x1, y1) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the label draws"));
@@ -1348,7 +1348,7 @@ fn area_and_group_labels_fit_their_areas() {
     assert!((x0 + x1) / 2 > SIZE / 2 - 4 && (x0 + x1) / 2 < SIZE / 2 + 4, "at its one area's pole");
 }
 
-//a box from (lat0, lon0) to (lat1, lon1) around the view's centre, its edges hidden
+//a box from (lat0, lon0) to (lat1, lon1) around the view's center, its edges hidden
 fn box_area(lat0: f64, lat1: f64, lon0: f64, lon1: f64) -> Map {
     let corners = [(lat0, lon0), (lat0, lon1), (lat1, lon1), (lat1, lon0)];
     MapBuilder {
@@ -1419,10 +1419,10 @@ fn a_path_label_draws_along_its_path_either_way() {
         let frame = rig.draw(&format!("path_label_{i}"), View::Flat(Projection::Equirectangular), Overlays::default());
         let (x0, y0, x1, y1) = extent(&frame, TEXT).expect("the path label draws");
         assert!(x1 - x0 > 30 && y1 - y0 > 30, "turned to the diagonal: {:?}", (x0, y0, x1, y1));
-        let centre = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+        let center = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
         assert!(
-            (centre.0 - SIZE as f32 / 2.0).abs() < 7.0 && (centre.1 - SIZE as f32 / 2.0).abs() < 7.0,
-            "centred on the path's middle, give or take the descender's pull on the ink: {centre:?}"
+            (center.0 - SIZE as f32 / 2.0).abs() < 7.0 && (center.1 - SIZE as f32 / 2.0).abs() < 7.0,
+            "centered on the path's middle, give or take the descender's pull on the ink: {center:?}"
         );
         extents.push((x0, y0, x1, y1, frame.count(TEXT)));
     }
@@ -1433,7 +1433,7 @@ fn a_path_label_draws_along_its_path_either_way() {
     );
 }
 
-//warped text draws painted on the map: centred on its anchor at its em's size on screen where the view faces it in every view, twice as large zoomed in twice, whole across the flat map's seam, cut at the globe's limb rather than collapsed, and with its halo; it draws in the warped run under the flat labels
+//warped text draws painted on the map: centered on its anchor at its em's size on screen where the view faces it in every view, twice as large zoomed in twice, whole across the flat map's seam, cut at the globe's limb rather than collapsed, and with its halo; it draws in the warped run under the flat labels
 #[test]
 fn warped_text_draws_painted_on_the_map() {
     let Some(mut rig) = Rig::new("warped_text_draws_painted_on_the_map", Map::default()) else {
@@ -1449,10 +1449,10 @@ fn warped_text_draws_painted_on_the_map() {
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("warped_{i}"), view, Overlays::default());
         let (x0, y0, x1, y1) = extent(&frame, TEXT).unwrap_or_else(|| panic!("{view:?}: the text draws"));
-        let centre = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+        let center = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
         assert!(
-            (centre.0 - SIZE as f32 / 2.0).abs() < 3.0 && (centre.1 - SIZE as f32 / 2.0).abs() < 3.0,
-            "{view:?}: centred, {centre:?}"
+            (center.0 - SIZE as f32 / 2.0).abs() < 3.0 && (center.1 - SIZE as f32 / 2.0).abs() < 3.0,
+            "{view:?}: centered, {center:?}"
         );
         assert!(
             x1 - x0 > 33 && x1 - x0 < 56 && y1 - y0 > 20 && y1 - y0 < 34,
@@ -1478,7 +1478,7 @@ fn warped_text_draws_painted_on_the_map() {
     assert!((x1 - x0).abs_diff(widths[1]) <= 3, "whole across the seam: {:?}", (x0, x1));
     rig.labels[0].set_anchor(id, DVec3::X);
     let mut limb = Viewport::globe(crate::Camera::default());
-    limb.set_anchor(0.0, 0.0, 3.0); //the whole disc in the frame
+    limb.set_anchor(0.0, 0.0, 3.0); //the whole disk in the frame
     let whole = rig.draw_at("warped_front", limb, Overlays::default());
     let horizon = (1.0 / limb.globe.eye().length()).acos();
     assert!(whole.count(TEXT) > 0);
@@ -1490,7 +1490,7 @@ fn warped_text_draws_painted_on_the_map() {
     assert!(x1 > SIZE / 2 && x1 - x0 < SIZE / 3, "up to the rim: {:?}", (x0, x1));
 }
 
-//a decal is a disc or icon painted on the map: its radius in radians at the view's scale, larger toward the Mercator pole as the map stretches, cut at the globe's limb where its centre has gone behind, and drawn with the flat sprites of its set in their order
+//a decal is a disk or icon painted on the map: its radius in radians at the view's scale, larger toward the Mercator pole as the map stretches, cut at the globe's limb where its center has gone behind, and drawn with the flat sprites of its set in their order
 #[test]
 fn decals_draw_painted_on_the_map() {
     let Some(mut rig) = Rig::new("decals_draw_painted_on_the_map", Map::default()) else {
@@ -1498,12 +1498,12 @@ fn decals_draw_painted_on_the_map() {
     };
     let set = rig.add_markers();
     let radius = 0.1;
-    let decal = MarkerStyle::disc(FILL, 0.0).with_size(MarkerSize::decal(radius));
+    let decal = MarkerStyle::disk(FILL, 0.0).with_size(MarkerSize::decal(radius));
     let id = rig.markers[set].add(Marker::new(DVec3::X, decal));
     let r = radius * SIZE as f64 / SPAN;
     for view in VIEWS {
         let drawn = rig.draw(&format!("decal_{view:?}"), view, Overlays::default()).count(FILL) as f64;
-        let core = PI * (0.72 * r).powi(2); //the disc's unshaded core
+        let core = PI * (0.72 * r).powi(2); //the disk's unshaded core
         assert!(
             (drawn / core - 1.0).abs() < 0.2,
             "{view:?}: radius_rad at the view's scale: {drawn} vs {core}"
@@ -1525,10 +1525,10 @@ fn decals_draw_painted_on_the_map() {
     let core = PI * (0.72 * r * stretch).powi(2);
     assert!((up / core - 1.0).abs() < 0.25, "stretched by sec(lat) both ways: {up} vs {core}");
     let mut limb = Viewport::globe(crate::Camera::default());
-    limb.set_anchor(0.0, 0.0, 3.0); //the whole disc in the frame
+    limb.set_anchor(0.0, 0.0, 3.0); //the whole disk in the frame
     let horizon = (1.0 / limb.globe.eye().length()).acos();
     //the globe squashes the surface toward its rim to nothing, so decals large enough to show there
-    let large = MarkerStyle::disc(FILL, 0.0).with_size(MarkerSize::decal(0.5));
+    let large = MarkerStyle::disk(FILL, 0.0).with_size(MarkerSize::decal(0.5));
     rig.markers[set].set_style(id, large);
     rig.markers[set].set_pos(id, DVec3::X);
     let facing = rig.draw_at("decal_facing", limb, Overlays::default()).count(FILL);
@@ -1539,7 +1539,7 @@ fn decals_draw_painted_on_the_map() {
     assert!(straddling > 0 && straddling < facing / 2, "its near part draws: {straddling} of {facing}");
     assert!(
         behind > 0 && behind < straddling / 2,
-        "its centre behind, the sliver in front draws, its far side cut rather than folded over the disc: {behind}"
+        "its center behind, the sliver in front draws, its far side cut rather than folded over the disk: {behind}"
     );
     rig.markers[set].set_pos(id, lat_lon_to_unit(0.0, horizon + 0.6));
     assert_eq!(
@@ -1575,9 +1575,9 @@ fn background_minifies_without_aliasing_or_seam() {
         let frame = rig.draw(&format!("background_minified_{i}"), view, Overlays::default());
         for y in (mid - 60..mid - 8).chain(mid + 8..mid + 60) {
             for x in mid - 60..mid + 60 {
-                let grey = frame.at(x, y)[0];
+                let gray = frame.at(x, y)[0];
                 let (want, tolerance) = if y < mid { (128, 24) } else { (255, 8) };
-                assert!(grey.abs_diff(want) <= tolerance, "{view:?}: ({x}, {y}) is {grey}, not about {want}");
+                assert!(gray.abs_diff(want) <= tolerance, "{view:?}: ({x}, {y}) is {gray}, not about {want}");
             }
         }
     }
@@ -1591,7 +1591,7 @@ fn labels_and_markers_draw_and_place_by_z() {
     };
     let font = test_font(&mut rig);
     let set = rig.add_markers();
-    let disc = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::disc(FILL, 40.0)));
+    let disk = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::disk(FILL, 40.0)));
     let mut labels = Labels::new();
     let text = labels.add(Label::new(DVec3::X, "HH", LabelStyle::new(font, 40.0, OTHER_FILL)));
     rig.labels.push(labels);
@@ -1602,7 +1602,7 @@ fn labels_and_markers_draw_and_place_by_z() {
     assert!(frame.count(OTHER_FILL) == 0 && frame.count(FILL) > 50, "under the marker");
     rig.labels[0].set_z(text, MARKER_Z);
     rig.labels[0].set_priority(text, 1);
-    rig.markers[set].set_collision(disc, Collision::Hide);
+    rig.markers[set].set_collision(disk, Collision::Hide);
     let frame = rig.draw("marker_hidden", View::Globe, Overlays::default());
     assert!(frame.count(FILL) == 0 && frame.count(OTHER_FILL) > 50, "the hiding marker gives way");
 }

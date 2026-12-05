@@ -17,7 +17,7 @@ pub(crate) const EDGE_STYLE: LineStyle = LineStyle::solid([0.78, 0.84, 0.92, 1.0
 pub(crate) const HIDDEN: LineStyle = LineStyle::solid([0.0, 0.0, 0.0, 0.0], 0.0); //an edge whose class is hidden: zero alpha, so the vertex shader collapses it
 pub(crate) const RUN_GAP: u32 = 256; //hidden edge instances one draw may span to join two runs of shown ones: each spanned instance costs 6 vertex shader runs (12 on the flat map) collapsing it, each separate run a draw call
 
-//how a line draws: colour, width in logical pixels (see MapView::set_pixels_per_point), and an optional dash pattern. the width stays constant on screen at any zoom; joins and caps are round
+//how a line draws: color, width in logical pixels (see MapView::set_pixels_per_point), and an optional dash pattern. the width stays constant on screen at any zoom; joins and caps are round
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LineStyle {
     pub color: [f32; 4],
@@ -44,7 +44,7 @@ impl LineStyle {
     }
 }
 
-//a dash pattern in logical pixels, measured at the view centre: the pattern follows the line's arc length on the sphere, so it keeps its phase while panning and stretches where the projection does (toward the Mercator poles, the globe's limb). the dash ends are square
+//a dash pattern in logical pixels, measured at the view center: the pattern follows the line's arc length on the sphere, so it keeps its phase while panning and stretches where the projection does (toward the Mercator poles, the globe's limb). the dash ends are square
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dash {
     pub on_px: f32,
@@ -475,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn set_style_rewrites_colour_width_and_dash() {
+    fn set_style_rewrites_color_width_and_dash() {
         let mut out = Vec::new();
         push_arc(
             &mut out,

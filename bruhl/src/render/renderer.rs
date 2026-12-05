@@ -31,7 +31,7 @@ use std::{
 };
 
 pub const DEFAULT_EPSILON: f64 = 1e-3; //default minimum feature size; the embedder overrides it via set_epsilon to match its own topology tolerance; TODO max/min limits
-const DEFAULT_BACKGROUND: [f32; 4] = [0.22, 0.38, 0.62, 1.0]; //the default surface colour of the unlit globe/map
+const DEFAULT_BACKGROUND: [f32; 4] = [0.22, 0.38, 0.62, 1.0]; //the default surface color of the unlit globe/map
 const TRANSPARENT: [f32; 4] = [0.0; 4];
 
 static NEXT_MODE_ID: AtomicU64 = AtomicU64::new(0); //hands each MapMode a process-unique id
@@ -51,27 +51,27 @@ pub struct Bruhl {
     backgrounds: HashMap<u32, BackgroundFrame>, //reference image pool keyed by id; a MapMode draws one by id, and several modes/views can share one upload
     icons: IconAtlas,                           //the marker icons, packed into the sprite program's atlas texture
     glyphs: GlyphAtlas,                         //the fonts and every glyph laid out so far, packed into the text program's atlas texture
-    faces_built_for: Option<u64>, //the map id the faces program's geometry and instances were baked from; colour-independent, so a recolour never re-bakes
+    faces_built_for: Option<u64>, //the map id the faces program's geometry and instances were baked from; color-independent, so a recolor never re-bakes
 }
 
-//one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colours, patterns, groups and labels, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
+//one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colors, patterns, groups and labels, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
 pub struct MapMode {
     id: u64,                                       //process-unique; a MapView re-syncs everything when a different mode is bound
     background: Option<u32>,                       //which background pool id to draw, or None for no reference image
     background_color: [f32; 4],                    //the unlit globe/flat-map surface
     graticule: Option<LineStyle>,                  //None hides the graticule
     border_styles: [Option<LineStyle>; 3],         //per BorderClass, indexed by its discriminant; None hides the class
-    area_colors: Tracked<[f32; 4]>,                //per AreaId; transparent by default, so nothing is filled until the embedder colours an area
+    area_colors: Tracked<[f32; 4]>,                //per AreaId; transparent by default, so nothing is filled until the embedder colors an area
     area_patterns: Tracked<Option<AreaPattern>>,   //per AreaId; none by default
     pattern_period_px: f32,                        //the patterns' period on screen, logical pixels
     area_groups: Tracked<u32>,                     //per AreaId; all in group 0 by default, so every border between two areas is WithinGroup
     edge_styles: Tracked<Option<LineStyle>>,       //per EdgeId; None takes the style of the edge's class
     area_labels: Tracked<Option<AreaLabel>>,       //per AreaId; none by default
-    group_labels: BTreeMap<u32, (AreaLabel, u64)>, //per labelled group, its label and the stamp of its latest change
+    group_labels: BTreeMap<u32, (AreaLabel, u64)>, //per labeled group, its label and the stamp of its latest change
     group_labels_stamp: u64,                       //the latest stamp handed to a group label, set or cleared
 }
 
-//one view of a shared Bruhl under a given MapMode, drawing the Markers and Labels sets it is handed: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line buffers + its area colours), one marker layer per marker set, one label layer per label set plus one for the mode's area and group labels, and the view-dependent edge tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
+//one view of a shared Bruhl under a given MapMode, drawing the Markers and Labels sets it is handed: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line buffers + its area colors), one marker layer per marker set, one label layer per label set plus one for the mode's area and group labels, and the view-dependent edge tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
 pub struct MapView {
     viewport: Viewport,    //this view's active view plus both cameras
     pixels_per_point: f32, //physical pixels per logical pixel; scales every _px width, radius and dash length
@@ -128,14 +128,14 @@ pub(crate) struct CameraFrame {
     pub view_proj: Mat4,
     pub inv_view_proj: Mat4,
     pub eye: Vec3,     //camera world position (origin in the flat view)
-    pub eye_dir: Vec3, //normalized view direction; on the azimuthal map its centre
+    pub eye_dir: Vec3, //normalized view direction; on the azimuthal map its center
     pub horizon: f32, //sphere visibility cutoff: a unit point p is drawn iff dot(p, eye_dir) >= horizon. -1 in the cylindrical flat views keeps every position visible; on the azimuthal map the cosine of its radius
     pub center_lon: f32,
     pub proj_param: f32,    //flat-mode projection tunable (see render::flat); 0 in the globe view
     pub proj_rot: [f32; 4], //the azimuthal map's rotation (ProjectionParams::shader_rotation)
     pub viewport: Vec2,     //physical pixels
     pub px_scale: f32,      //physical pixels per logical pixel
-    pub px_per_rad: f32,    //physical pixels per radian of arc at the view centre, from the shared zoom metric
+    pub px_per_rad: f32,    //physical pixels per radian of arc at the view center, from the shared zoom metric
     pub light_dir: Vec3,    //unit length
     pub view: View,
 }
@@ -147,7 +147,7 @@ impl CameraFrame {
                 let eye = vp.globe.eye_f32();
                 (vp.globe.view_proj_f32(aspect), eye, eye.normalize(), 1.0 / eye.length().max(1.001), 0.0)
             }
-            //the azimuthal map draws the cap of the sphere within its radius of its centre, the cap a globe's horizon would bound
+            //the azimuthal map draws the cap of the sphere within its radius of its center, the cap a globe's horizon would bound
             View::Flat(Projection::AzimuthalEquidistant) => {
                 let params = vp.flat.params;
                 let horizon = if params.azimuthal_max_dist >= std::f64::consts::PI {
@@ -158,7 +158,7 @@ impl CameraFrame {
                 (
                     vp.flat.view_proj_f32(aspect),
                     Vec3::ZERO,
-                    params.azimuthal_centre().as_vec3(),
+                    params.azimuthal_center().as_vec3(),
                     horizon,
                     0.0,
                 )
@@ -228,12 +228,12 @@ impl Bruhl {
         self.backgrounds.remove(&id);
     }
 
-    //add an icon for markers to draw (MarkerStyle::icon), packed into the shared atlas texture and uploaded by the next prepare. mask, an image of the icon's size, marks the part a marker's MarkerStyle::secondary recolours, weighted per texel by its red channel times its alpha; without one the whole icon tints by MarkerStyle::color. refused when it cannot fit even an atlas of the device's largest texture size. adding an icon that does not fit the atlas's free space repacks every icon, growing the atlas if need be, after which each view rebuilds its marker sprites once
+    //add an icon for markers to draw (MarkerStyle::icon), packed into the shared atlas texture and uploaded by the next prepare. mask, an image of the icon's size, marks the part a marker's MarkerStyle::secondary recolors, weighted per texel by its red channel times its alpha; without one the whole icon tints by MarkerStyle::color. refused when it cannot fit even an atlas of the device's largest texture size. adding an icon that does not fit the atlas's free space repacks every icon, growing the atlas if need be, after which each view rebuilds its marker sprites once
     pub fn add_icon(&mut self, image: DecodedImage, mask: Option<DecodedImage>) -> Result<IconId, AtlasFull> {
         self.icons.add(image, mask)
     }
 
-    //drop an icon; markers still naming it draw as discs, and its atlas space is reclaimed at the next repack. returns whether the id was live
+    //drop an icon; markers still naming it draw as disks, and its atlas space is reclaimed at the next repack. returns whether the id was live
     pub fn remove_icon(&mut self, id: IconId) -> bool {
         self.icons.remove(id)
     }
@@ -303,7 +303,7 @@ impl MapMode {
         self.graticule = style;
     }
 
-    //the unlit globe/flat-map surface colour. pushed to the globe pass every frame, so no rebuild is needed
+    //the unlit globe/flat-map surface color. pushed to the globe pass every frame, so no rebuild is needed
     pub fn set_background_color(&mut self, color: [f32; 4]) {
         self.background_color = color;
     }
@@ -318,7 +318,7 @@ impl MapMode {
         self.area_colors.set_all(colors);
     }
 
-    //a pattern drawn over an area's fill in its own colour (stripes for occupied territory, say), or None for a plain fill, the default. an area with a transparent fill and a pattern draws just the pattern. a view uploads 20 bytes per changed area
+    //a pattern drawn over an area's fill in its own color (stripes for occupied territory, say), or None for a plain fill, the default. an area with a transparent fill and a pattern draws just the pattern. a view uploads 20 bytes per changed area
     pub fn set_area_pattern(&mut self, id: AreaId, pattern: Option<AreaPattern>) {
         self.area_patterns.set(id.index(), pattern);
     }
@@ -480,7 +480,7 @@ impl MapView {
         pick(cursor, rect, &self.viewport, map, mode, markers, hidden, options)
     }
 
-    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: by z first, then a later set over an earlier one; see Label) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colours, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view
+    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: by z first, then a later set over an earlier one; see Label) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colors, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -576,7 +576,7 @@ impl MapView {
             .iter()
             .map(|o| {
                 debug_assert!(is_unit(o.pos), "overlay point is not a unit vector");
-                SpriteInstance::disc(o.pos, o.color, o.radius_px)
+                SpriteInstance::disk(o.pos, o.color, o.radius_px)
             })
             .collect();
         self.overlay_line_count = self.lines.prepare(device, queue, &cam, &arc_lines);
@@ -663,7 +663,7 @@ impl MapView {
         }
     }
 
-    //the per-area colours, whole when seen is None, else only the chunks written after the stamp seen
+    //the per-area colors, whole when seen is None, else only the chunks written after the stamp seen
     fn sync_area_colors(&mut self, map: &Map, mode: &MapMode, seen: Option<u64>, device: &wgpu::Device, queue: &wgpu::Queue) {
         let count = map.areas().len();
         let colors = |run: std::ops::Range<usize>| run.map(|a| mode.area_colors.get(a)).collect::<Vec<_>>();
@@ -677,7 +677,7 @@ impl MapView {
         }
     }
 
-    //the per-area patterns, like the colours
+    //the per-area patterns, like the colors
     fn sync_area_patterns(&mut self, map: &Map, mode: &MapMode, seen: Option<u64>, device: &wgpu::Device, queue: &wgpu::Queue) {
         let count = map.areas().len();
         let patterns = |run: std::ops::Range<usize>| run.map(|a| PatternInstance::from(mode.area_patterns.get(a))).collect::<Vec<_>>();
@@ -788,7 +788,7 @@ impl MapView {
         if let Some(id) = self.background_id {
             self.background.paint(render_pass, &core.background, id);
         }
-        //the colours index the core's instances by AreaId, so they must have been sized for the map the core baked
+        //the colors index the core's instances by AreaId, so they must have been sized for the map the core baked
         if self.synced.is_some_and(|s| core.faces_built_for == Some(s.map)) {
             self.faces.paint(render_pass, &core.faces);
         }

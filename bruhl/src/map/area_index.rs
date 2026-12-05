@@ -15,7 +15,7 @@ pub(super) struct AreaIndex {
     cell_start: Vec<u32>,    //rows * cols + 1 offsets into cell_areas
     cell_areas: Vec<AreaId>, //ascending within a cell
     unbounded: Vec<AreaId>,  //ascending
-    caps: Vec<(DVec3, f64)>, //per area: cap centre and the minimum dot product with it of a point in the padded cap
+    caps: Vec<(DVec3, f64)>, //per area: cap center and the minimum dot product with it of a point in the padded cap
 }
 
 impl AreaIndex {

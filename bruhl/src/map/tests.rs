@@ -98,7 +98,7 @@ fn two_triangles() -> (Map, DVec3, DVec3) {
     (build(&[a, b, c, d], edges, vec![p1, p2]), a, c)
 }
 
-//a lat/lon square (degrees, centred on lat 0) appended as 4 vertices SW, SE, NE, NW and the 4 edges between them in that order, tagged edge_tag.. . returns the index of its first edge
+//a lat/lon square (degrees, centered on lat 0) appended as 4 vertices SW, SE, NE, NW and the 4 edges between them in that order, tagged edge_tag.. . returns the index of its first edge
 fn push_square(vertices: &mut Vec<DVec3>, edges: &mut Vec<Edge>, half_deg: f64, center_lon_deg: f64, edge_tag: u64) -> u32 {
     let (h, c) = (half_deg.to_radians(), center_lon_deg.to_radians());
     let base = vertices.len() as u32;
@@ -369,7 +369,7 @@ fn bounds_cap_and_box_enclose_a_small_area() {
     let (m, ..) = two_triangles();
     let b = m.area_bounds(AreaId(0));
     assert!(!b.outer);
-    assert!(b.cap_center.dot(DVec3::X) > 0.9, "the cap centre points toward the area");
+    assert!(b.cap_center.dot(DVec3::X) > 0.9, "the cap center points toward the area");
     assert!(b.cap_radius > 0.05 && b.cap_radius < 0.2);
     assert!(b.lon_min < 0.0 && b.lon_max > 0.0 && b.lat_min < 0.0 && b.lat_max > 0.0);
 }
@@ -597,7 +597,7 @@ fn area_at_and_borders_handle_a_bridged_hole() {
     assert!(border_tags(&m, 2, 3).is_empty());
 }
 
-//a border made of several edges (a ±10° square split into west/east halves by a two-edge chain through its centre) lists every shared edge and sums their lengths
+//a border made of several edges (a ±10° square split into west/east halves by a two-edge chain through its center) lists every shared edge and sums their lengths
 #[test]
 fn border_spanning_several_edges_sums_them() {
     let (sw, s_mid, se, ne, n_mid, nw, c) = (
@@ -871,7 +871,7 @@ fn area_at_asserts_a_unit_query() {
     m.area_at(DVec3::new(1.0, 0.1, 0.0), OFFSET);
 }
 
-//a square's anchor is its centre, as far from each side as the square is half wide
+//a square's anchor is its center, as far from each side as the square is half wide
 #[test]
 fn an_anchor_is_the_middle_of_a_square() {
     let (m, ..) = nested_squares();

@@ -925,7 +925,7 @@ impl Graph {
         Ok(mid)
     }
 
-    //attempt the inverse of split_edge_raw: dissolve a degree-2 regular vertex v, replacing its two edges v-n0, v-n1 with a single edge n0-n1 while keeping both bordering faces' FaceIds and labels. returns true (and mutates) only when the bridge is provably non-structural: nothing currently routed through v gets re-grouped, so the two faces are the same two regions with one fewer boundary vertex. otherwise nothing is mutated and the caller must fall back. this is the degree-2 analogue of try_move_vertex
+    //attempt the inverse of split_edge_raw: dissolve a degree-2 regular vertex v, replacing its two edges v-n0, v-n1 with a single edge n0-n1 while keeping both bordering faces' FaceIds and labels. returns true (and mutates) only when the bridge is provably non-structural: nothing currently routed through v gets re-grouped, so the two faces are the same two regions with one fewer boundary vertex. otherwise nothing is mutated and the caller must fall back. this is the degree-2 analog of try_move_vertex
     pub fn try_dissolve_vertex(&mut self, v: VertexId) -> bool {
         //only a regular, exactly-degree-2 vertex can dissolve into a single bridging edge
         if !matches!(self.vertices.get(v).map(|vt| vt.kind), Some(VertexKind::Regular(_))) {

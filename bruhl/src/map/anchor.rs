@@ -17,7 +17,7 @@ pub struct AreaAnchor {
     pub clearance: f64,
 }
 
-//one square cell of the search, in the azimuthal-equidistant plane around the area's centre: its centre (x, y), half its side, and the signed clearance of its centre (negative outside the area)
+//one square cell of the search, in the azimuthal-equidistant plane around the area's center: its center (x, y), half its side, and the signed clearance of its center (negative outside the area)
 struct Cell {
     x: f64,
     y: f64,
@@ -26,7 +26,7 @@ struct Cell {
 }
 
 impl Cell {
-    //no point of the cell is farther inside than this: the plane-to-sphere map is 1-Lipschitz (its radial scale is 1, its tangential one sin ρ / ρ), so a point of the cell lies within half × √2 of the centre on the sphere too, and the signed clearance is 1-Lipschitz
+    //no point of the cell is farther inside than this: the plane-to-sphere map is 1-Lipschitz (its radial scale is 1, its tangential one sin ρ / ρ), so a point of the cell lies within half × √2 of the center on the sphere too, and the signed clearance is 1-Lipschitz
     fn potential(&self) -> f64 {
         self.d + self.half * SQRT_2
     }
@@ -52,7 +52,7 @@ impl Ord for Cell {
     }
 }
 
-//an area's pole of inaccessibility, by polylabel's search (Agafonkin, mapbox/polylabel) moved onto the sphere: square cells over the azimuthal-equidistant plane around the cap centre (or, for an outer area, its antipode), refined best potential first until none can beat the best clearance by more than PRECISION of the reach. an area without a boundary covers the sphere: its anchor is its cap centre with clearance π
+//an area's pole of inaccessibility, by polylabel's search (Agafonkin, mapbox/polylabel) moved onto the sphere: square cells over the azimuthal-equidistant plane around the cap center (or, for an outer area, its antipode), refined best potential first until none can beat the best clearance by more than PRECISION of the reach. an area without a boundary covers the sphere: its anchor is its cap center with clearance π
 pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
     let area_rings = rings.of_area(a);
     if area_rings.is_empty() {
@@ -61,10 +61,10 @@ pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
             clearance: PI,
         };
     }
-    let centre = if bounds.outer { -bounds.cap_center } else { bounds.cap_center };
+    let center = if bounds.outer { -bounds.cap_center } else { bounds.cap_center };
     let reach = if bounds.outer { PI } else { bounds.cap_radius };
-    let east = local_east(centre);
-    let at = |x: f64, y: f64| exp_map(centre, east, DVec2::new(x, y));
+    let east = local_east(center);
+    let at = |x: f64, y: f64| exp_map(center, east, DVec2::new(x, y));
     let sides: Vec<Side> = area_rings
         .clone()
         .flat_map(|ring| {

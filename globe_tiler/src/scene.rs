@@ -21,7 +21,7 @@ const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
 //the DCEL baked into bruhl's runtime model, plus the vertex markers drawn over it
 pub struct Projected {
     pub map: Map,
-    pub vertex_markers: Vec<Marker>, //one per map vertex, in VertexId order and tagged like it, derived vertices in their own colour
+    pub vertex_markers: Vec<Marker>, //one per map vertex, in VertexId order and tagged like it, derived vertices in their own color
 }
 
 //turn the DCEL into bruhl's runtime model: shared vertices + edges + one Area per face. tags carry the graph ids so a picking query maps a hit back to the topology
@@ -81,7 +81,7 @@ pub fn project(graph: &Graph) -> Projected {
             tag: v.tag,
             ..Marker::new(
                 v.pos,
-                MarkerStyle::disc(
+                MarkerStyle::disk(
                     if matches!(vertex.kind, VertexKind::Derived { .. }) {
                         VERTEX_DERIVED_COLOR
                     } else {
@@ -127,7 +127,7 @@ pub mod arcs {
         use bruhl::geo::lat_lon_to_unit;
 
         #[test]
-        fn overlay_carries_hover_and_ghost_colours() {
+        fn overlay_carries_hover_and_ghost_colors() {
             let mut g = Graph::new();
             let a = g.add_vertex(lat_lon_to_unit(0.0, -0.1));
             let b = g.add_vertex(lat_lon_to_unit(0.0, 0.1));
@@ -213,7 +213,7 @@ mod project_tests {
         assert!(projected.vertex_markers.iter().all(|m| m.style.size == MarkerSize::Px(VERTEX_RADIUS)));
         assert!(
             projected.vertex_markers.iter().all(|m| m.style.color == VERTEX_COLOR),
-            "two regular vertices in the regular colour"
+            "two regular vertices in the regular color"
         );
         //the edge's endpoints index real vertex positions, and tags round-trip the graph ids so a picking query maps a hit back to the topology
         let edge = map.edges()[0];
@@ -234,7 +234,7 @@ mod project_tests {
     }
 
     #[test]
-    fn project_colours_only_derived_vertices() {
+    fn project_colors_only_derived_vertices() {
         let mut g = Graph::new();
         let a0 = g.add_vertex(lat_lon_to_unit(0.0, -0.2));
         let a1 = g.add_vertex(lat_lon_to_unit(0.0, 0.2));
@@ -254,7 +254,7 @@ mod project_tests {
                 g.vertices[VertexId::from(slotmap::KeyData::from_ffi(tag))].kind,
                 VertexKind::Derived { .. }
             ),
-            "the colour sits on the derived vertex's own marker"
+            "the color sits on the derived vertex's own marker"
         );
     }
 

@@ -45,7 +45,7 @@ impl MapRenderer {
     }
 }
 
-//the Move and Remove tools pick what they act on: a vertex sprite reaches DEFAULT_SNAP_RADIUS_PX from its centre, an edge as far from its centre line, as snapping's pixel term does
+//the Move and Remove tools pick what they act on: a vertex sprite reaches DEFAULT_SNAP_RADIUS_PX from its center, an edge as far from its center line, as snapping's pixel term does
 fn hover_pick(edges: bool) -> PickOptions {
     PickOptions {
         markers: true,
@@ -123,7 +123,7 @@ enum DragKind {
     None,
     Orbit,      //rotate the camera
     MoveVertex, //drag the vertex grabbed at drag start
-    Cancelled,  //a Move drag cancelled by Esc: neither moves nor orbits until release
+    Canceled,   //a Move drag canceled by Esc: neither moves nor orbits until release
 }
 
 //the Label tool's edit dialog: open while Some
@@ -276,7 +276,7 @@ impl GlobeTilerApp {
     fn show_label_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.label_dialog.take() else { return };
         let mut confirmed = false;
-        let mut cancelled = false;
+        let mut canceled = false;
         let modal = egui::Modal::new(egui::Id::new("label_dialog")).show(ctx, |ui| {
             ui.set_width(260.0);
             ui.label("Face label");
@@ -293,13 +293,13 @@ impl GlobeTilerApp {
                     confirmed = true;
                 }
                 if ui.button("Cancel").clicked() {
-                    cancelled = true;
+                    canceled = true;
                 }
             });
         });
         if confirmed {
             self.editor.set_selected_face_label(dialog.text.trim());
-        } else if !cancelled && !modal.should_close() {
+        } else if !canceled && !modal.should_close() {
             dialog.just_opened = false;
             self.label_dialog = Some(dialog); //still open: keep editing
         }
@@ -354,7 +354,7 @@ impl GlobeTilerApp {
                         self.error_dialog = Some(msg);
                     }
                 } else {
-                    self.export_dialog = Some(dialog); //save dialog cancelled: back to the options
+                    self.export_dialog = Some(dialog); //save dialog canceled: back to the options
                 }
             }
         }
@@ -497,12 +497,12 @@ impl GlobeTilerApp {
                         }
                     }
                     View::Flat(Projection::AzimuthalEquidistant) => {
-                        //the centre and bearing are read back from the map's rotation, which dragging turns, and written back whole when any one changes. at a pole the longitude names no other centre
+                        //the center and bearing are read back from the map's rotation, which dragging turns, and written back whole when any one changes. at a pole the longitude names no other center
                         let params = &mut self.viewport.flat.params;
                         let (lat, lon, bearing) = params.azimuthal_frame();
                         let (mut lat_deg, mut lon_deg, mut bearing_deg) = (lat.to_degrees(), lon.to_degrees(), bearing.to_degrees());
-                        let changed = ui.add(egui::Slider::new(&mut lat_deg, -90.0..=90.0).text("Centre latitude °")).changed()
-                            | ui.add(egui::Slider::new(&mut lon_deg, -180.0..=180.0).text("Centre longitude °"))
+                        let changed = ui.add(egui::Slider::new(&mut lat_deg, -90.0..=90.0).text("Center latitude °")).changed()
+                            | ui.add(egui::Slider::new(&mut lon_deg, -180.0..=180.0).text("Center longitude °"))
                                 .changed()
                             | ui.add(egui::Slider::new(&mut bearing_deg, -180.0..=180.0).text("Rotation °")).changed();
                         if changed {
@@ -671,7 +671,7 @@ impl eframe::App for GlobeTilerApp {
             //Esc cancels an in-progress move; it must not start orbiting for the rest of this drag
             if self.drag == DragKind::MoveVertex && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.editor.escape();
-                self.drag = DragKind::Cancelled;
+                self.drag = DragKind::Canceled;
             }
             //left-drag moves the map under the cursor: orbits the globe, pans a cylindrical map, rolls the azimuthal one
             if self.drag == DragKind::Orbit
