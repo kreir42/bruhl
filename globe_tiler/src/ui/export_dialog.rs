@@ -26,6 +26,7 @@ pub struct ExportDialog {
     pub precision_digits: u8,    //decimal places kept when limit_precision is set
     pub quantize: bool,          //encode arcs as integer deltas with a top-level transform (TopoJSON only; mutually exclusive with limit_precision)
     pub quantize_steps: u32,     //grid steps per axis when quantize is set
+    pub spherical_winding: bool, //keep each ring's orientation on the sphere instead of rewinding it on the flat map (TopoJSON only)
     pub cut_antimeridian: bool,  //split rings at the antimeridian/poles per RFC 7946 (GeoJSON only; not yet supported for TopoJSON)
     pub pretty: bool,            //pretty-print the JSON with indentation, vs compact single-line
     pub include_unlabeled: bool, //export unlabeled faces as features with a null label
@@ -44,6 +45,7 @@ impl Default for ExportDialog {
             precision_digits: 6,
             quantize: false,
             quantize_steps: 100_000,
+            spherical_winding: false,
             cut_antimeridian: true,
             pretty: true,
             include_unlabeled: true,
@@ -83,6 +85,13 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
                 "Split rings crossing the antimeridian or poles per RFC 7946"
             } else {
                 "Not yet supported for TopoJSON; rings are projected as-is"
+            });
+        let spherical_enabled = dialog.format == ExportFormat::TopoJson;
+        ui.add_enabled(spherical_enabled, egui::Checkbox::new(&mut dialog.spherical_winding, "Keep spherical winding"))
+            .on_hover_text(if spherical_enabled {
+                "Keep each ring's orientation on the sphere (interior on the left) instead of rewinding it on the flat lon/lat map. Exact for faces containing a pole, crossing the antimeridian or wrapping most of the sphere, which flat winding gets wrong; without densifying, precision limits or quantization the file is lossless"
+            } else {
+                "TopoJSON only"
             });
         ui.checkbox(&mut dialog.densify, "Densify arcs");
         ui.horizontal(|ui| {
