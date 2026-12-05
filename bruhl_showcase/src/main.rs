@@ -1,8 +1,8 @@
 use bruhl::{
-    Area, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, BorderClass, Bruhl, Dash, DecodedImage, Edge, EdgeId, FontId, HitTarget,
-    IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapBuilder, MapMode, MapView, Marker, MarkerId, MarkerRef,
-    MarkerSize, MarkerStyle, Markers, OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect, Rotation, Vertex, VertexId, View,
-    Viewport,
+    Area, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, BorderClass, Bruhl, Collision, Dash, DecodedImage, Edge, EdgeId, FontId,
+    HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapBuilder, MapMode, MapView, Marker, MarkerId,
+    MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect, Rotation, Vertex, VertexId,
+    View, Viewport,
     geo::{lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon},
 };
 use eframe::{egui, egui_wgpu, wgpu};
@@ -155,14 +155,13 @@ const SURFACE_COLOR: [f32; 4] = [0.3, 0.85, 0.95, 1.0];
 const ZOOM_PERIOD: f64 = 12.0; //seconds per zoom in and out
 const NATION_NAME: [f32; 4] = [1.0, 1.0, 1.0, 0.95];
 const NAME_HALO: [f32; 4] = [0.05, 0.04, 0.06, 0.75];
-//Demo::Labels: a political world under a slow zoom and sway, nation names curved through their nations (group labels) giving way to province names (area labels) as it zooms in, over cities named in three scripts and placed by population, each name at the first of the eight places round its disk clear of the names before it, every name clear of every city's disk, the capital's population label rewritten every frame; rivers, a road and the equator named along them
+//Demo::Labels: a political world under a slow zoom and sway, nation names painted along curves through their nations (warped group labels) under everything, province names (area labels) over them as it zooms in, cities named in three scripts and placed by population, each name at the first of the eight places round its disk clear of the names before it, every name clear of every city's disk, the capital's population label rewritten every frame; rivers, a road and the equator named along them
 const LABEL_ZOOM_PERIOD: f64 = 16.0;
 const LABEL_SWAY_PERIOD: f64 = 30.0; //seconds per pan east and back
 const LABEL_CITIES: usize = 36;
 const LABEL_CITY_REACH: f64 = 0.8; //radians from the view's center the cities are scattered over
 const CITY_NAME_OFFSET: [f32; 2] = [0.0, 12.0]; //Demo::WarpedLettering's: below the city's tower
 const CITY_NAME_GAP: f32 = 1.0; //Demo::Labels': logical pixels between a city's disk and its name's box
-const NATION_PRIORITY: i32 = 200; //over every city name and province name, all of them on the cities' z, so they keep clear of one another and of the city disks
 const CITY_PRIORITY: i32 = 100; //city names rank 100 + their population order, on the cities' z, each attached to its disk so it keeps clear of the other disks alone
 const ARMY_Z: i32 = MARKER_Z + 2; //armies and their routes over the cities (MARKER_Z) and capitals (one above)
 const CAPITAL_POPULATION: f64 = 1_204_331.0;
@@ -1189,7 +1188,7 @@ fn place_name(seed: u64, script: Script, syllables: usize) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-//Demo::Labels: a political world of its own, each nation's name spaced out along a curve through it (a curved group label), traced again whenever the nation's borders shift, and hidden once it would grow past its maximum, so the provinces' names (area labels) show as the view zooms in; cities, each named beside its disk (above and to the right where that is clear, else the next clear one of the eight places round it) in one of three scripts, ranked by population, the largest the capital, whose label carries its population, rewritten every frame; rivers and a road, drawn as marker paths, named along them by path labels; and the equator, a run of the map's own edges strung together by Map::edge_chains, named along it at the view's longitude. the cities' disks and the paths share one marker set, all their names one label set
+//Demo::Labels: a political world of its own, each nation's name painted on the map along a curve through it (a warped curved group label), traced again on the surface whenever the nation's borders shift, on its own z under every other name and marker and ignoring placement, so it always shows, and the provinces' names (area labels) over it as the view zooms in; cities, each named beside its disk (above and to the right where that is clear, else the next clear one of the eight places round it) in one of three scripts, ranked by population, the largest the capital, whose label carries its population, rewritten every frame; rivers and a road, drawn as marker paths, named along them by path labels; and the equator, a run of the map's own edges strung together by Map::edge_chains, named along it at the view's longitude. the cities' disks and the paths share one marker set, all their names one label set
 struct LabelsDemo {
     world: Political,
     set: usize,   //the cities', rivers' and road's marker set among the showcase's
@@ -1205,12 +1204,11 @@ impl LabelsDemo {
     #[allow(clippy::too_many_arguments)]
     fn new(map: &Map, mode: &mut MapMode, sets: &mut Vec<Markers>, labels: &mut Vec<Labels>, font: FontId, center: DVec3, rng: &mut Rng) -> Self {
         let world = Political::new(map, rng);
-        let nation = AreaLabelStyle::new(font, NATION_NAME, 9.0, 48.0)
-            .with_halo(NAME_HALO, 2.0)
-            .with_priority(NATION_PRIORITY)
-            .with_z(MARKER_Z)
+        let nation = AreaLabelStyle::new(font, NATION_NAME, 0.0, 0.0) //never hidden by its size; max_px only counts with hide_above_max
+            .with_halo(NAME_HALO, 0.08)
+            .with_collision(Collision::Ignore)
             .curved()
-            .hiding_above_max();
+            .warped(); //on AREA_NAME_Z, under every other label and marker, and ignoring, so it always shows
         world.style(map, mode, nation);
         let province = AreaLabelStyle::new(font, [0.08, 0.06, 0.1, 0.9], 9.0, 13.0)
             .with_halo([1.0, 1.0, 1.0, 0.45], 1.5)
@@ -1453,7 +1451,7 @@ fn route_arcs() -> Vec<OverlayArc> {
         .collect()
 }
 
-//Demo::Labels' slow zoom at a given second, in to where province names show and out to where nation names do, under a sway east and back that keeps the cities in view
+//Demo::Labels' slow zoom at a given second, in to where province names show and out to where the nations fit on screen, under a sway east and back that keeps the cities in view
 fn labels_anchor(seconds: f64) -> (f64, f64, f64) {
     let phase = |period: f64| seconds / period * std::f64::consts::TAU;
     (
@@ -1929,7 +1927,7 @@ impl eframe::App for ShowcaseApp {
                             *label_panel = vec![self.labels.names];
                         }
                         readout = Some(format!(
-                            "nation names curve through their nations, retraced as {} provinces change hands, and give way to province names zoomed in; cities named in three scripts; paths named along them",
+                            "nation names painted along their nations under everything, retraced as {} provinces change hands, province names over them zoomed in; cities named in three scripts; paths named along them",
                             self.labels.world.flips
                         ));
                     }
