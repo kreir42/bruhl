@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Globe Tiler</title>
+    <!-- the browser build: trunk build --release, run in this directory -->
+    <link data-trunk rel="rust" data-bin="globe_tiler" data-wasm-opt="2">
+    <style>
+        html { touch-action: manipulation; }
+        html, body { overflow: hidden; margin: 0; padding: 0; width: 100%; height: 100%; background: #1b1b1b; }
+        canvas { display: block; position: absolute; top: 0; left: 0; width: 100%; height: 100%; outline: none; }
+        #status { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); max-width: 40em; color: #ccc; font: 16px sans-serif; text-align: center; }
+    </style>
+</head>
+<body>
+    <canvas id="globe_tiler"></canvas>
+    <p id="status">Loading Globe Tiler…</p>
+</body>
+</html>

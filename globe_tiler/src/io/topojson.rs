@@ -7,10 +7,7 @@ use crate::topo::graph::{FaceId, Graph, HalfEdgeId, VertexId};
 use anyhow::Context;
 use bruhl::geo::arc_densify;
 use serde::Serialize;
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const OBJECT_NAME: &str = "faces"; //the single object name carrying every label's geometry
 
@@ -58,11 +55,8 @@ enum Geometry {
     },
 }
 
-pub fn export_topojson(path: &Path, graph: &Graph, opts: &TopoJsonExportOptions) -> anyhow::Result<()> {
-    let topo = build_topology(graph, opts);
-    let text = topology_json(&topo, opts).context("serializing TopoJSON")?;
-    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+pub fn export_topojson(graph: &Graph, opts: &TopoJsonExportOptions) -> anyhow::Result<String> {
+    topology_json(&build_topology(graph, opts), opts).context("serializing TopoJSON")
 }
 
 //serialize a built topology, applying quantization when requested. quantization re-encodes only the shared arcs (integer deltas + a top-level transform); arc indices, geometries and winding are untouched, so it overwrites those two keys on the finished float topology

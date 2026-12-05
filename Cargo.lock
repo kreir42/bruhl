@@ -276,6 +276,7 @@ dependencies = [
  "slotmap",
  "tracing",
  "ttf-parser",
+ "web-time",
  "wgpu",
 ]
 
@@ -1083,7 +1084,9 @@ dependencies = [
  "geojson",
  "glam",
  "image",
+ "js-sys",
  "kiddo",
+ "log",
  "rfd",
  "ron",
  "serde",
@@ -1092,6 +1095,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
 ]
 
