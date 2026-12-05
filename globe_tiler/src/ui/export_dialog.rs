@@ -29,6 +29,7 @@ pub struct ExportDialog {
     pub cut_antimeridian: bool,  //split rings at the antimeridian/poles per RFC 7946 (GeoJSON only; not yet supported for TopoJSON)
     pub pretty: bool,            //pretty-print the JSON with indentation, vs compact single-line
     pub include_unlabeled: bool, //export unlabeled faces as features with a null label
+    pub merge_same_labels: bool, //export labels sharing a name as one feature
 }
 
 impl Default for ExportDialog {
@@ -46,6 +47,7 @@ impl Default for ExportDialog {
             cut_antimeridian: true,
             pretty: true,
             include_unlabeled: true,
+            merge_same_labels: true,
         }
     }
 }
@@ -72,6 +74,8 @@ pub fn show_export_dialog(ctx: &egui::Context, dialog: &mut ExportDialog) -> Exp
         ui.separator();
         ui.checkbox(&mut dialog.include_unlabeled, "Include unlabeled faces")
             .on_hover_text("Export faces without a label as features with a null label property");
+        ui.checkbox(&mut dialog.merge_same_labels, "Merge same-named labels")
+            .on_hover_text("Export labels sharing a name as one feature, e.g. a country and its islands; uncheck for one feature per label");
         //antimeridian cutting; TODO TopoJSON
         let cut_enabled = dialog.format == ExportFormat::GeoJson;
         ui.add_enabled(cut_enabled, egui::Checkbox::new(&mut dialog.cut_antimeridian, "Cut at antimeridian"))

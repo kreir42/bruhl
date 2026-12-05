@@ -325,6 +325,7 @@ impl GlobeTilerApp {
                     coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
                     pretty: dialog.pretty,
                     include_unlabeled: dialog.include_unlabeled,
+                    merge_same_labels: dialog.merge_same_labels,
                 };
                 let (name, filter, text) = match dialog.format {
                     ui::ExportFormat::GeoJson => {
