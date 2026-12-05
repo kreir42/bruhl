@@ -27,8 +27,8 @@ use std::{
     f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU},
     ops::Range,
     sync::Arc,
-    time::Instant,
 };
+use web_time::Instant; //std's panics on wasm32
 
 const RUN_GAP: usize = 16; //two runs of rewritten glyphs at most this many apart upload as one write, re-sending the unchanged ones between
 const CELL_PX: f64 = 64.0; //the placement grid's cell, logical pixels

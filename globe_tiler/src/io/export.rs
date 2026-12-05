@@ -10,7 +10,6 @@ use glam::DVec3;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
-    path::Path,
 };
 
 //export options common to GeoJSON and TopoJSON; the format-specific option structs embed this so the shared knobs live in one place
@@ -64,16 +63,13 @@ pub(crate) fn round_coord(v: f64, places: Option<u8>) -> f64 {
 //a planar ring or chain in (lon, lat) degrees; rings are open (first point not repeated)
 type Ring2 = Vec<[f64; 2]>;
 
-pub fn export_geojson(path: &Path, graph: &Graph, opts: &GeoJsonExportOptions) -> anyhow::Result<()> {
-    let fc = build_feature_collection(graph, opts);
-    let geojson = GeoJson::from(fc);
-    let text = if opts.common.pretty {
+pub fn export_geojson(graph: &Graph, opts: &GeoJsonExportOptions) -> anyhow::Result<String> {
+    let geojson = GeoJson::from(build_feature_collection(graph, opts));
+    Ok(if opts.common.pretty {
         serde_json::to_string_pretty(&geojson).context("serializing GeoJSON")?
     } else {
         geojson.to_string()
-    };
-    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    })
 }
 
 //return FeatureCollection with one Feature per label that has faces, sorted by label name for deterministic output. when opts.include_unlabeled is set, each unlabeled face follows as its own Feature with a null label, in deterministic slot order
@@ -943,10 +939,7 @@ mod tests {
         add_triangle(&mut g, 0.0, 0.0, 0.05);
         label_face_at(&mut g, lat_lon_to_unit(0.1, 0.0), "annulus");
         label_face_at(&mut g, lat_lon_to_unit(0.0, PI), "ocean");
-        let path = std::env::temp_dir().join("globe_tiler_export_test.geojson");
-        export_geojson(&path, &g, &labeled_only()).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::remove_file(&path).ok();
+        let text = export_geojson(&g, &labeled_only()).unwrap();
         let parsed: GeoJson = text.parse().unwrap();
         let GeoJson::FeatureCollection(fc) = parsed else {
             panic!("expected a FeatureCollection")

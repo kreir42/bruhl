@@ -3,6 +3,7 @@ use crate::{
     input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget, SphereHit, Viewport, cursor_to_surface, pixel_radius_to_rad},
     io::{
         export::{CommonExportOptions, GeoJsonExportOptions, export_geojson},
+        files::{Files, Filter, Opened, Purpose},
         project::{self, BackgroundConfig, BackgroundImage},
         topojson::{TopoJsonExportOptions, export_topojson},
     },
@@ -105,14 +106,22 @@ impl CallbackTrait for BruhlShim {
     }
 }
 
-//create a FileDialog pre-pointed at the directory the app was launched from
-fn file_dialog() -> rfd::FileDialog {
-    let dialog = rfd::FileDialog::new();
-    match std::env::current_dir() {
-        Ok(dir) => dialog.set_directory(dir),
-        Err(_) => dialog,
-    }
-}
+const PROJECT_FILES: Filter = Filter {
+    name: "Globe Tiler (.ron)",
+    extensions: &["ron"],
+};
+const IMAGE_FILES: Filter = Filter {
+    name: "Images (PNG, JPEG)",
+    extensions: &["png", "jpg", "jpeg"],
+};
+const GEOJSON_FILES: Filter = Filter {
+    name: "GeoJSON (.geojson)",
+    extensions: &["geojson", "json"],
+};
+const TOPOJSON_FILES: Filter = Filter {
+    name: "TopoJSON (.topojson)",
+    extensions: &["topojson", "json"],
+};
 
 const ZOOM_SENSITIVITY: f64 = 0.0015;
 
@@ -148,9 +157,10 @@ pub struct GlobeTilerApp {
     export_dialog: Option<ui::ExportDialog>, //the File>Export options dialog
     confirm_load: bool,                      //File>Load: "discard current map?"
     background: Option<BackgroundState>,
-    show_background: bool,                //when false (or no image), only the plain shaded globe is drawn
-    max_texture_size: u32,                //device's max 2D texture dimension; images larger than this are rejected
-    error_dialog: Option<String>,         //a message shown in an error modal
+    show_background: bool,        //when false (or no image), only the plain shaded globe is drawn
+    max_texture_size: u32,        //device's max 2D texture dimension; images larger than this are rejected
+    error_dialog: Option<String>, //a message shown in an error modal
+    files: Files,
     render_state: egui_wgpu::RenderState, //shared handle to egui's renderer; lets us reach the resident Bruhl to push its retained state each frame
 }
 
@@ -208,6 +218,7 @@ impl GlobeTilerApp {
             show_background: true,
             max_texture_size,
             error_dialog: None,
+            files: Files::new(&cc.egui_ctx),
             render_state: wgpu,
         }
     }
@@ -222,11 +233,7 @@ impl GlobeTilerApp {
                 });
                 self.show_background = true;
             }
-            Err(e) => {
-                let msg = format!("{e:#}");
-                tracing::error!("failed to load background image: {msg}");
-                self.error_dialog = Some(msg);
-            }
+            Err(e) => self.show_error("failed to load background image".into(), e),
         }
     }
 
@@ -311,87 +318,59 @@ impl GlobeTilerApp {
             ui::ExportDialogAction::None => self.export_dialog = Some(dialog), //still open: keep editing
             ui::ExportDialogAction::Cancel => {}
             ui::ExportDialogAction::Export => {
-                let picked = match dialog.format {
-                    ui::ExportFormat::GeoJson => file_dialog()
-                        .add_filter("GeoJSON (.geojson)", &["geojson", "json"])
-                        .add_filter("All files", &["*"])
-                        .set_file_name("map.geojson"),
-                    ui::ExportFormat::TopoJson => file_dialog()
-                        .add_filter("TopoJSON (.topojson)", &["topojson", "json"])
-                        .add_filter("All files", &["*"])
-                        .set_file_name("map.topojson"),
-                }
-                .set_can_create_directories(true)
-                .save_file();
-                if let Some(path) = picked {
-                    let common = CommonExportOptions {
-                        densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
-                        emit_labels: dialog.emit_labels,
-                        label_property: dialog.label_property.trim().to_string(),
-                        coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
-                        pretty: dialog.pretty,
-                        include_unlabeled: dialog.include_unlabeled,
-                    };
-                    let result = match dialog.format {
-                        ui::ExportFormat::GeoJson => {
-                            let opts = GeoJsonExportOptions {
-                                common,
-                                cut_antimeridian: dialog.cut_antimeridian,
-                            };
-                            export_geojson(&path, &self.editor.graph, &opts)
-                        }
-                        ui::ExportFormat::TopoJson => {
-                            let opts = TopoJsonExportOptions {
-                                common,
-                                quantize: dialog.quantize.then_some(dialog.quantize_steps),
-                            };
-                            export_topojson(&path, &self.editor.graph, &opts)
-                        }
-                    };
-                    if let Err(e) = result {
-                        let msg = format!("{e:#}");
-                        tracing::error!("failed to export {}: {msg}", dialog.format.name());
-                        self.error_dialog = Some(msg);
+                let common = CommonExportOptions {
+                    densify_max_dev_rad: dialog.densify.then(|| dialog.max_dev_deg.to_radians()),
+                    emit_labels: dialog.emit_labels,
+                    label_property: dialog.label_property.trim().to_string(),
+                    coordinate_precision: dialog.limit_precision.then_some(dialog.precision_digits),
+                    pretty: dialog.pretty,
+                    include_unlabeled: dialog.include_unlabeled,
+                };
+                let (name, filter, text) = match dialog.format {
+                    ui::ExportFormat::GeoJson => {
+                        let opts = GeoJsonExportOptions {
+                            common,
+                            cut_antimeridian: dialog.cut_antimeridian,
+                        };
+                        ("map.geojson", &GEOJSON_FILES, export_geojson(&self.editor.graph, &opts))
                     }
-                } else {
-                    self.export_dialog = Some(dialog); //save dialog canceled: back to the options
+                    ui::ExportFormat::TopoJson => {
+                        let opts = TopoJsonExportOptions {
+                            common,
+                            quantize: dialog.quantize.then_some(dialog.quantize_steps),
+                        };
+                        ("map.topojson", &TOPOJSON_FILES, export_topojson(&self.editor.graph, &opts))
+                    }
+                };
+                match text.and_then(|text| self.files.save(name, filter, text.as_bytes())) {
+                    Ok(true) => {}
+                    Ok(false) => self.export_dialog = Some(dialog), //save dialog canceled: back to the options
+                    Err(e) => self.show_error(format!("failed to export {}", dialog.format.name()), e),
                 }
             }
         }
+    }
+
+    //log an error and surface it in the error modal, which the browser build relies on, having no visible log
+    fn show_error(&mut self, what: String, e: anyhow::Error) {
+        let msg = format!("{e:#}");
+        tracing::error!("{what}: {msg}");
+        self.error_dialog = Some(msg);
     }
 
     fn handle_menu_action(&mut self, ctx: &egui::Context, action: MenuAction) {
         match action {
             MenuAction::Save => {
                 let background = self.background.as_ref().map(|b| &b.source);
-                if let Some(path) = file_dialog()
-                    .add_filter("Globe Tiler (.ron)", &["ron"])
-                    .add_filter("All files", &["*"])
-                    .set_can_create_directories(true)
-                    .save_file()
-                    && let Err(e) = project::save(&path, &self.editor.graph, background)
-                {
-                    tracing::error!("failed to save project: {e:#}");
+                let saved =
+                    project::to_ron(&self.editor.graph, background).and_then(|ron| self.files.save("map.ron", &PROJECT_FILES, ron.as_bytes()));
+                if let Err(e) = saved {
+                    self.show_error("failed to save project".into(), e);
                 }
             }
             MenuAction::Export => self.export_dialog = Some(ui::ExportDialog::default()),
             MenuAction::Load => self.confirm_load = true,
-            MenuAction::SetBackground => {
-                if let Some(path) = file_dialog()
-                    .add_filter("Images (PNG, JPEG)", &["png", "jpg", "jpeg"])
-                    .add_filter("All files", &["*"])
-                    .set_can_create_directories(false)
-                    .pick_file()
-                {
-                    match std::fs::read(&path) {
-                        Ok(data) => self.set_background(BackgroundImage {
-                            data,
-                            config: BackgroundConfig::default(),
-                        }),
-                        Err(e) => tracing::error!("failed to read image {}: {e:#}", path.display()),
-                    }
-                }
-            }
+            MenuAction::SetBackground => self.files.open(Purpose::Background, &IMAGE_FILES),
             MenuAction::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
@@ -420,23 +399,31 @@ impl GlobeTilerApp {
         }
         if load {
             self.confirm_load = false;
-            if let Some(path) = file_dialog()
-                .add_filter("Globe Tiler (.ron)", &["ron"])
-                .add_filter("All files", &["*"])
-                .set_can_create_directories(false)
-                .pick_file()
-            {
-                match project::load(&path) {
-                    Ok(pf) => {
-                        self.editor = Editor::from_project(pf.graph);
-                        match pf.background {
-                            Some(bg) => self.set_background(bg),
-                            None => self.background = None,
-                        }
+            self.files.open(Purpose::Project, &PROJECT_FILES);
+        }
+    }
+
+    //act on a file the user picked, which in the browser arrives frames after the pick
+    fn on_opened(&mut self, opened: Opened) {
+        let data = match opened.data {
+            Ok(data) => data,
+            Err(e) => return self.show_error("failed to read file".into(), e),
+        };
+        match opened.purpose {
+            Purpose::Project => match project::parse(&data) {
+                Ok(pf) => {
+                    self.editor = Editor::from_project(pf.graph);
+                    match pf.background {
+                        Some(bg) => self.set_background(bg),
+                        None => self.background = None,
                     }
-                    Err(e) => tracing::error!("failed to load project: {e:#}"),
                 }
-            }
+                Err(e) => self.show_error("failed to load project".into(), e),
+            },
+            Purpose::Background => self.set_background(BackgroundImage {
+                data,
+                config: BackgroundConfig::default(),
+            }),
         }
     }
 
@@ -583,6 +570,9 @@ impl GlobeTilerApp {
 
 impl eframe::App for GlobeTilerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        for opened in self.files.take_opened() {
+            self.on_opened(opened);
+        }
         ui::handle_tool_shortcuts(ui.ctx(), &mut self.editor);
         if let Some(action) = ui::show_toolbar(ui, &mut self.editor) {
             self.handle_menu_action(ui.ctx(), action);

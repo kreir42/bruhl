@@ -41,10 +41,13 @@ pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) -> Option<MenuAction
                     action = Some(MenuAction::Export);
                     ui.close();
                 }
-                ui.separator();
-                if ui.button("Exit").clicked() {
-                    action = Some(MenuAction::Exit);
-                    ui.close();
+                if cfg!(not(target_arch = "wasm32")) {
+                    //a browser tab is closed by the browser
+                    ui.separator();
+                    if ui.button("Exit").clicked() {
+                        action = Some(MenuAction::Exit);
+                        ui.close();
+                    }
                 }
             });
             ui.separator();

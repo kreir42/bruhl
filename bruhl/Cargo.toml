@@ -5,7 +5,7 @@ edition = "2024"
 
 [features]
 default = ["render"]
-render = ["dep:wgpu", "dep:bytemuck", "dep:slotmap", "dep:ab_glyph", "dep:ttf-parser"]
+render = ["dep:wgpu", "dep:bytemuck", "dep:slotmap", "dep:ab_glyph", "dep:ttf-parser", "dep:web-time"]
 
 [dependencies]
 ab_glyph = { version = "0.2.32", default-features = false, features = ["std"], optional = true }
@@ -16,6 +16,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 slotmap = { version = "1.1.1", optional = true }
 tracing = "0.1.44"
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std", "opentype-layout"], optional = true } #the GPOS pair kerning ab_glyph does not read; the version ab_glyph already parses with
+web-time = { version = "1.1.0", optional = true } #the name budget's Instant: std's panics on wasm32, and off it this is std's
 wgpu = { version = "29", optional = true }
 
 [dev-dependencies]

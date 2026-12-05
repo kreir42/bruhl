@@ -2,7 +2,6 @@ use crate::topo::graph::Graph;
 use anyhow::{Context, Result, bail};
 use bruhl::Projection;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
 
 const SCHEMA_VERSION: u32 = 1; //bump when the on-disk shape of a saved map changes incompatibly; older files are rejected
 
@@ -51,30 +50,20 @@ struct ProjectFileRef<'a> {
     background: Option<&'a BackgroundImage>,
 }
 
-//serialize the graph and background to a .ron file at path. it is written to a sibling temp file and renamed over path, so a failed write leaves the previous save intact
-pub fn save(path: &Path, graph: &Graph, background: Option<&BackgroundImage>) -> Result<()> {
+//serialize the graph and background to a .ron project file's text
+pub fn to_ron(graph: &Graph, background: Option<&BackgroundImage>) -> Result<String> {
     let project = ProjectFileRef {
         version: SCHEMA_VERSION,
         graph,
         background,
     };
-    let ron = ron::ser::to_string_pretty(&project, ron::ser::PrettyConfig::default()).context("serializing project")?;
-    let mut tmp_name = path.file_name().with_context(|| format!("{} names no file", path.display()))?.to_owned();
-    tmp_name.push(".tmp");
-    let tmp = path.with_file_name(tmp_name);
-    let written = fs::write(&tmp, ron)
-        .with_context(|| format!("writing {}", tmp.display()))
-        .and_then(|()| fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display())));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
+    ron::ser::to_string_pretty(&project, ron::ser::PrettyConfig::default()).context("serializing project")
 }
 
-//read and parse a .ron project file, rejecting an unrecognized schema version
-pub fn load(path: &Path) -> Result<ProjectFile> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut project: ProjectFile = ron::from_str(&text).context("parsing project")?;
+//parse a .ron project file's bytes, rejecting an unrecognized schema version
+pub fn parse(data: &[u8]) -> Result<ProjectFile> {
+    let text = std::str::from_utf8(data).context("project file is not UTF-8 text")?;
+    let mut project: ProjectFile = ron::from_str(text).context("parsing project")?;
     if project.version != SCHEMA_VERSION {
         bail!(
             "unsupported project schema version {} (this build expects {SCHEMA_VERSION})",
@@ -123,10 +112,7 @@ mod tests {
         let g = &editor.graph;
         let (nv, nhe, ne, nf, nl) = (g.vertices.len(), g.half_edges.len(), g.edges.len(), g.faces.len(), g.labels.len());
         assert!(nl >= 1, "expected at least one label");
-        let path = std::env::temp_dir().join(format!("globe_tiler_roundtrip_{}.ron", std::process::id()));
-        save(&path, &editor.graph, None).unwrap();
-        let loaded = load(&path).unwrap().graph;
-        let _ = fs::remove_file(&path);
+        let loaded = parse(to_ron(&editor.graph, None).unwrap().as_bytes()).unwrap().graph;
         assert_eq!(loaded.vertices.len(), nv);
         assert_eq!(loaded.half_edges.len(), nhe);
         assert_eq!(loaded.edges.len(), ne);
@@ -148,10 +134,10 @@ mod tests {
                 lon_offset_deg: 12.5,
             },
         };
-        let path = std::env::temp_dir().join(format!("globe_tiler_bg_roundtrip_{}.ron", std::process::id()));
-        save(&path, &editor.graph, Some(&bg)).unwrap();
-        let loaded = load(&path).unwrap().background.expect("background should survive");
-        let _ = fs::remove_file(&path);
+        let loaded = parse(to_ron(&editor.graph, Some(&bg)).unwrap().as_bytes())
+            .unwrap()
+            .background
+            .expect("background should survive");
         assert_eq!(loaded.data, bg.data);
         assert_eq!(loaded.config, bg.config);
     }
