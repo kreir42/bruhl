@@ -26,7 +26,7 @@ const PLACE_RADIUS_PX: f32 = 4.0;
 const SELECTED_PLACE_RADIUS_PX: f32 = 6.5;
 const BORDER_STYLE: LineStyle = LineStyle::solid([0.85, 0.9, 0.96, 1.0], 1.5); //between areas of different ids or groups
 const PIECE_BORDER_STYLE: LineStyle = LineStyle::solid([0.85, 0.9, 0.96, 0.3], 1.0); //within one id, or one group
-const MISSING_COLOR: [f32; 4] = [0.85, 0.15, 0.15, 0.75]; //an area without an id
+const MISSING_COLOR: [f32; 4] = [0.85, 0.15, 0.15, 0.75]; //an area without an id, or coloring by a layer, in none of its groups
 const SELECTED_COLOR: [f32; 4] = [1.0, 0.82, 0.25, 0.9];
 const SELECTED_PIECE_COLOR: [f32; 4] = [1.0, 0.82, 0.25, 0.5]; //the other pieces of the selected area's id
 const BRUHL_FILTER: (&str, &[&str]) = ("bruhl map (.bruhl)", &["bruhl"]);
@@ -63,11 +63,11 @@ fn face_id(editor: &Editor<Styling>, face: FaceId) -> Option<&str> {
 //what the map is colored by
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColorBy {
-    Ids,          //each id its own color, so pieces match; borders full between ids
-    Layer(usize), //the layer's groups and the ids' own colors, as a game styles it with MapMode::set_file_style
+    Ids,          //each id its own color where it has one, else one fixed by its text, so pieces match; borders full between ids
+    Layer(usize), //the layer's groups' colors alone, so editing them shows what each holds; borders between its groups
 }
 
-//each area's fill and border group. an area without an id is red in either coloring; the selection is drawn over the rest
+//each area's fill and border group. an area without an id is red in either coloring, and so is one in none of the colored-by layer's groups; the selection is drawn over the rest
 fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, Vec<u32>) {
     let map = editor.map();
     let ids: Vec<Option<&str>> = (0..map.area_count())
@@ -75,7 +75,15 @@ fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, V
         .collect();
     let styling = editor.data();
     let (mut colors, groups) = match color_by {
-        ColorBy::Layer(l) if l < styling.layers.len() => area_style_of(&ids, &styling.layers, Some(l), &styling.area_colors),
+        ColorBy::Layer(l) if l < styling.layers.len() => {
+            let (colors, groups) = area_style_of(&ids, &styling.layers, Some(l), &Default::default());
+            let colors = colors
+                .into_iter()
+                .zip(&groups)
+                .map(|(c, &g)| if g == 0 { MISSING_COLOR } else { c })
+                .collect::<Vec<_>>();
+            (colors, groups)
+        }
         _ => {
             let mut group_of: HashMap<&str, u32> = HashMap::new();
             ids.iter()
@@ -83,7 +91,8 @@ fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, V
                 .map(|(a, id)| match id {
                     Some(id) => {
                         let next = group_of.len() as u32;
-                        (id_color(id, 0.8), *group_of.entry(id).or_insert(next))
+                        let color = styling.area_colors.get(*id).copied().unwrap_or_else(|| id_color(id, 0.8));
+                        (color, *group_of.entry(id).or_insert(next))
                     }
                     None => (MISSING_COLOR, u32::MAX - a as u32), //a group of its own: full borders all round
                 })
@@ -663,7 +672,7 @@ impl EditorApp {
                 let mut on = own.is_some();
                 if ui
                     .checkbox(&mut on, "")
-                    .on_hover_text("A color for this id alone, over its groups'")
+                    .on_hover_text("A color for this id alone, over its groups' in a game. Coloring by Ids shows it")
                     .changed()
                 {
                     self.doc.set_id_color(&id, on.then(|| id_color(&id, 1.0)));
