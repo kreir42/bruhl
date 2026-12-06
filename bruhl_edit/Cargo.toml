@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 bruhl = { path = "../bruhl" }
 egui = "0.34.3"
+epaint_default_fonts = "0.34.3" #the font of the canvas's point labels; egui's default fonts already build it
 egui-wgpu = { version = "0.34.3", default-features = false } #the canvas's paint callback. without its defaults, which compile in wgpu's WebGL backend globe_tiler's browser build never uses
 glam = { version = "0.33.0", features = ["serde"] }
 kiddo = "5.3.1"
