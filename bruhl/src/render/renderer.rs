@@ -7,12 +7,13 @@ use crate::{
         buffer::join_runs,
         default_light_dir,
         faces::{AreaPattern, DEFAULT_PATTERN_PERIOD_PX, PatternInstance, bake_faces},
+        flat::FLAT_RENDER_MAX_DEV,
         fonts::{FontId, GlyphAtlas, InvalidFont},
         graticule::graticule_lines,
         icons::{AtlasFull, IconAtlas, IconId},
         label_layer::{GroupChanges, LabelGlyphs, LabelLayer, LabelsSeen, ModeLabels, place},
         labels::{AreaLabel, Labels},
-        lines::{self, EDGE_STYLE, HIDDEN, LineInstance, push_arc, tessellate_arcs},
+        lines::{self, EDGE_STYLE, HIDDEN, LineInstance, OVERLAY_MAX_DEV_PX, push_arc_within, tessellate_arcs},
         marker_layer::{MarkerLayer, SpriteOrder},
         sprites::{SpriteInstance, SpriteRun},
         text::TextProgram,
@@ -603,10 +604,12 @@ impl MapView {
             self.graticule_built = graticule_key;
         }
         let mut arc_lines = Vec::new();
+        let px_height = self.viewport.clamped(aspect).flat.height / viewport_px.y.max(1.0) as f64; //map-plane units per physical pixel, on a flat view
+        let overlay_dev = (OVERLAY_MAX_DEV_PX * px_height).max(FLAT_RENDER_MAX_DEV);
         for o in overlays.arcs {
             debug_assert!(is_unit(o.a) && is_unit(o.b), "overlay arc endpoint is not a unit vector");
             debug_assert!(arc_is_well_defined(o.a, o.b), "overlay arc has coincident or antipodal endpoints");
-            push_arc(&mut arc_lines, o.a, o.b, 0.0, &o.style, view, params);
+            push_arc_within(&mut arc_lines, o.a, o.b, 0.0, &o.style, view, params, Some(overlay_dev));
         }
         let sprites: Vec<SpriteInstance> = overlays
             .points

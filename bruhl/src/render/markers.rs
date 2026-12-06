@@ -1,10 +1,11 @@
 use crate::{
     render::{
+        flat::FLAT_RENDER_MAX_DEV,
         icons::IconId,
         labels::{Collision, MARKER_Z, WARPED_MIN_PX},
         lines::LineStyle,
     },
-    sphere::primitives::{arc_is_well_defined, is_unit},
+    sphere::primitives::{arc_is_well_defined, is_unit, local_east},
 };
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
@@ -280,6 +281,11 @@ impl Markers {
         })
     }
 
+    //a small circle of radius radians (in (0, PI)) round center, a missile's range or a blast's reach, as a closed path drawn and picked like any other: path_points reads its points back and set_path_points reshapes it. it takes as many points as keep its great-circle chords within a flat map's line tolerance of the true circle, so on every view it reads as a circle down to the deepest zoom: about 1000 for one a quarter of the globe across, a few hundred for one of 600 km
+    pub fn add_circle(&mut self, center: DVec3, radius: f64, style: LineStyle) -> PathId {
+        self.add_path(small_circle(center, radius, FLAT_RENDER_MAX_DEV), style)
+    }
+
     //a path's draw order among every marker and label set's (see Marker); each view re-concatenates the set's paths
     pub fn set_path_z(&mut self, id: PathId, z: i32) {
         if self.paths.get(id).is_some_and(|slot| slot.z != z) {
@@ -383,6 +389,27 @@ impl Markers {
     }
 }
 
+//MIN_CIRCLE_POINTS to MAX_CIRCLE_POINTS points round the small circle, closed (its last point its first), as many as keep each great-circle chord within max_dev radians of the circle: a chord across a step of t radians bulges from it by about sin(radius) t² / 8
+const MIN_CIRCLE_POINTS: usize = 16;
+const MAX_CIRCLE_POINTS: usize = 4096;
+fn small_circle(center: DVec3, radius: f64, max_dev: f64) -> Vec<DVec3> {
+    debug_assert!(is_unit(center), "Markers: a circle's center is not a unit vector");
+    debug_assert!(
+        radius > 0.0 && radius < std::f64::consts::PI,
+        "Markers: a circle's radius {radius} is not in (0, PI)"
+    );
+    let step = (8.0 * max_dev / radius.sin()).sqrt();
+    let n = ((std::f64::consts::TAU / step).ceil() as usize).clamp(MIN_CIRCLE_POINTS, MAX_CIRCLE_POINTS);
+    let east = local_east(center);
+    let north = center.cross(east);
+    (0..=n)
+        .map(|k| {
+            let a = (k % n) as f64 / n as f64 * std::f64::consts::TAU;
+            (center * radius.cos() + (east * a.cos() + north * a.sin()) * radius.sin()).normalize()
+        })
+        .collect()
+}
+
 fn debug_assert_path(points: &[DVec3]) {
     debug_assert!(points.iter().all(|&p| is_unit(p)), "Markers: a path point is not a unit vector");
     debug_assert!(
@@ -394,7 +421,7 @@ fn debug_assert_path(points: &[DVec3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sphere::primitives::lat_lon_to_unit;
+    use crate::sphere::primitives::{lat_lon_to_unit, spherical_distance};
 
     const STYLE: MarkerStyle = MarkerStyle::disk([1.0; 4], 4.0);
 
@@ -443,6 +470,29 @@ mod tests {
         assert_eq!(set.marker_layout(), set.stamp());
         let key = set.marker_slots().find(|s| s.0 == a).unwrap().2;
         assert_eq!(key, (3, 0), "z first, then the order of addition");
+    }
+
+    //a circle's points lie on it and close it, each chord's middle strays from it no more than the tolerance, and a larger circle takes more points
+    #[test]
+    fn a_circle_keeps_to_its_radius() {
+        let center = lat_lon_to_unit(0.9, -1.2);
+        let mut counts = Vec::new();
+        for radius in [1e-4, 0.01, 0.1, 1.0, 1.7, 3.0] {
+            let mut set = Markers::new();
+            let id = set.add_circle(center, radius, LineStyle::solid([1.0; 4], 1.0));
+            let points = set.path_points(id).unwrap();
+            assert_eq!(points.first(), points.last());
+            for w in points.windows(2) {
+                assert!((spherical_distance(center, w[0]) - radius).abs() < 1e-12);
+                let mid = (w[0] + w[1]).normalize();
+                let dev = (spherical_distance(center, mid) - radius).abs();
+                assert!(dev <= FLAT_RENDER_MAX_DEV * 1.01, "radius {radius}: a chord strays {dev}");
+            }
+            counts.push(points.len());
+        }
+        assert!(counts.windows(2).take(4).all(|w| w[0] <= w[1]), "{counts:?}");
+        assert_eq!(counts[0], MIN_CIRCLE_POINTS + 1);
+        assert!(counts.iter().all(|&n| n <= MAX_CIRCLE_POINTS + 1));
     }
 
     #[test]

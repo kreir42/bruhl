@@ -1,0 +1,22 @@
+id,name,range_km,warheads,yield_kt
+minuteman_ii,Minuteman II,11300,1,1200
+minuteman_iii,Minuteman III,13000,3,335
+titan_ii,Titan II,15000,1,9000
+ss_11,SS-11,10600,1,1000
+ss_13,SS-13,9500,1,750
+ss_17,SS-17,10000,4,550
+ss_18,SS-18,11000,10,550
+ss_19,SS-19,10000,6,550
+ss_25,SS-25,10500,1,800
+df_4,DF-4,5500,1,3000
+df_5,DF-5,12000,1,4000
+poseidon_c3,Poseidon C-3,4600,10,40
+trident_c4,Trident I C-4,7400,8,100
+ss_n_6,SS-N-6,3000,1,1000
+ss_n_8,SS-N-8,7800,1,1500
+ss_n_18,SS-N-18,6500,3,200
+ss_n_20,SS-N-20,8300,10,100
+ss_n_23,SS-N-23,8300,4,100
+polaris_a3tk,Polaris A3TK,4600,2,40
+m20,M20,3000,1,1200
+m4,M4,4000,6,150

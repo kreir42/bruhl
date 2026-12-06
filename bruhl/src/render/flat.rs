@@ -266,13 +266,27 @@ impl Projection {
 
     //project the short chord a->b to the map plane, splitting it at lon = +-PI when it crosses the antimeridian
     //the crossing latitude comes from linearly interpolating the 3D chord to the z = 0, x < 0 half-plane; chords from arc_densify are <~0.07 rad, so the lerp error is below pixel size
-    //on the azimuthal map it is cut where it leaves the disk instead, or split where it passes the antipode with its ends on opposite sides of the rim
+    //on the azimuthal map it is cut where it leaves the disk instead, or split where it passes the antipode with its ends on opposite sides of the rim. on the cylindrical maps it is cut at the map's top and bottom edges, where the map itself ends (Mercator's, short of the poles)
     pub(crate) fn split_chord(self, a: DVec3, b: DVec3, params: ProjectionParams) -> FlatChord {
         let ma = self.unit_to_map(a, params);
         let mb = self.unit_to_map(b, params);
         if self == Projection::AzimuthalEquidistant {
             return azimuthal_chord(a, b, ma, mb, params);
         }
+        let limit = self.y_limit(params);
+        match self.split_at_seam(a, b, ma, mb, params) {
+            FlatChord::One(c) => clip_to_edges(c, limit).map_or(FlatChord::Off, FlatChord::One),
+            FlatChord::Two(c0, c1) => match (clip_to_edges(c0, limit), clip_to_edges(c1, limit)) {
+                (Some(c0), Some(c1)) => FlatChord::Two(c0, c1),
+                (Some(c), None) | (None, Some(c)) => FlatChord::One(c),
+                (None, None) => FlatChord::Off,
+            },
+            FlatChord::Off => FlatChord::Off,
+        }
+    }
+
+    //a cylindrical map's chord, split where it crosses the antimeridian
+    fn split_at_seam(self, a: DVec3, b: DVec3, ma: DVec2, mb: DVec2, params: ProjectionParams) -> FlatChord {
         if (ma.x - mb.x).abs() <= PI {
             return FlatChord::One([ma, mb]);
         }
@@ -304,6 +318,10 @@ impl Projection {
         }
         if self.repeats() && (ma.x - m_mid.x).abs() > PI {
             m_mid.x -= TAU.copysign(m_mid.x - ma.x);
+        }
+        //an arc shorter than PI is lowest at an end, so one with both ends past the same edge of a cylindrical map lies wholly off it: split_chord drops it however it is cut. this keeps an arc over a Mercator pole, whose y runs to infinity there, from refining to the depth cap
+        if self.repeats() && beyond_edge(ma.y, self.y_limit(params)) * beyond_edge(mb.y, self.y_limit(params)) > 0.0 {
+            return;
         }
         let map_dev = (m_mid - (ma + mb) * 0.5).length();
         let d = spherical_distance(a, b);
@@ -422,6 +440,40 @@ pub(crate) enum FlatChord {
     Off,
     One([DVec2; 2]),
     Two([DVec2; 2], [DVec2; 2]),
+}
+
+//1 past a cylindrical map's top edge (y_limit), -1 past its bottom one, 0 on the map
+fn beyond_edge(y: f64, y_limit: f64) -> f64 {
+    if y > y_limit {
+        1.0
+    } else if y < -y_limit {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+//a cylindrical map's projected chord cut at its top and bottom edges, None where it lies wholly past one. cut along the straight chord, which a densified arc's chords follow closely; an end at infinity (a Mercator pole) is cut straight above or below the other
+fn clip_to_edges(c: [DVec2; 2], y_limit: f64) -> Option<[DVec2; 2]> {
+    let [mut p, mut q] = c;
+    for edge in [y_limit, -y_limit] {
+        let past = |m: DVec2| (m.y - edge) * edge.signum() > 0.0;
+        match (past(p), past(q)) {
+            (true, true) => return None,
+            (false, false) => {}
+            (p_past, _) => {
+                let (outside, inside) = if p_past { (p, q) } else { (q, p) };
+                let t = (edge - inside.y) / (outside.y - inside.y);
+                let cut = if t.is_finite() {
+                    DVec2::new(inside.x + (outside.x - inside.x) * t, edge)
+                } else {
+                    DVec2::new(inside.x, edge)
+                };
+                if p_past { p = cut } else { q = cut }
+            }
+        }
+    }
+    Some([p, q])
 }
 
 //Projection::split_chord on the azimuthal map, given the chord's ends a, b and their images ma, mb: the part on the disk, its end where the chord leaves it found by halving the chord, and moved onto the rim exactly; a chord whose images jump across the map passes the antipode, and is drawn from each end out to the rim
@@ -617,6 +669,36 @@ mod tests {
             }
             FlatChord::One(_) | FlatChord::Off => panic!("antimeridian chord must split"),
         }
+    }
+
+    //Mercator stops short of the poles, and so do its lines: a chord across the edge is cut there, one past it dropped, and an arc over the pole refined only on the map
+    #[test]
+    fn mercator_lines_end_at_the_map_edge() {
+        let params = ProjectionParams::default();
+        let edge = params.mercator_edge_y();
+        let edge_lat = params.mercator_max_lat;
+        let inside = lat_lon_to_unit(edge_lat - 0.01, 0.3);
+        let outside = lat_lon_to_unit(edge_lat + 0.01, 0.31);
+        match Projection::Mercator.split_chord(inside, outside, params) {
+            FlatChord::One([a, b]) => {
+                assert!((a.y - Projection::Mercator.lat_to_y(edge_lat - 0.01, params)).abs() < 1e-12 && (b.y - edge).abs() < 1e-12)
+            }
+            _ => panic!("a chord across the edge is cut there"),
+        }
+        assert!(matches!(
+            Projection::Mercator.split_chord(outside, lat_lon_to_unit(FRAC_PI_2, 0.0), params),
+            FlatChord::Off
+        ));
+        let (a, b) = (lat_lon_to_unit(0.9, -1.7), lat_lon_to_unit(0.95, 1.4)); //about 3700 km either side of the north pole
+        let poly = Projection::Mercator.densify_for_map(a, b, FLAT_RENDER_MAX_DEV, 5e-4, params);
+        assert!(poly.len() < 2000, "refined past the edge: {} points", poly.len());
+        let on_map = |p: DVec3| Projection::Mercator.unit_to_map(p, params).y.abs() <= edge;
+        let worst = poly
+            .windows(2)
+            .filter(|w| on_map(w[0]) && on_map(w[1]))
+            .map(|w| max_projected_deviation(Projection::Mercator, w))
+            .fold(0.0, f64::max);
+        assert!(worst <= FLAT_RENDER_MAX_DEV * 1.5, "on the map the arc keeps its tolerance: {worst}");
     }
 
     #[test]

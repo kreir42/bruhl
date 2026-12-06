@@ -1,8 +1,8 @@
 use bruhl::{
     Area, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, BorderClass, Bruhl, Collision, Dash, DecodedImage, Edge, EdgeId, FontId,
     HitTarget, IconId, ImagePlacement, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapBuilder, MapFile, MapMode,
-    MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect,
-    Rotation, Vertex, VertexId, View, Viewport,
+    MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PathId, Pattern, PickOptions,
+    Projection, Rotation, Vertex, VertexId, View, Viewport,
     geo::{lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon},
 };
 #[cfg(test)]
@@ -15,11 +15,15 @@ use std::collections::BTreeMap;
 use std::{collections::VecDeque, sync::Arc};
 use web_time::{Instant, SystemTime, UNIX_EPOCH}; //std's panic on wasm32
 
+mod nuclear_exchange;
+use nuclear_exchange::NuclearExchange;
+
 const PANEL_COUNT: usize = 3;
 
 //the showcases, in the order the controls step through them
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Demo {
+    NuclearExchange,
     WorldMap,
     BordersAndPicking,
     PoliticalMap,
@@ -28,7 +32,8 @@ enum Demo {
 }
 
 impl Demo {
-    const ALL: [Demo; 5] = [
+    const ALL: [Demo; 6] = [
+        Demo::NuclearExchange,
         Demo::WorldMap,
         Demo::BordersAndPicking,
         Demo::PoliticalMap,
@@ -51,6 +56,7 @@ impl Demo {
 
     fn name(self) -> &'static str {
         match self {
+            Demo::NuclearExchange => "Nuclear exchange",
             Demo::WorldMap => "World map",
             Demo::BordersAndPicking => "Borders & picking",
             Demo::PoliticalMap => "Political map",
@@ -63,6 +69,7 @@ impl Demo {
     fn anchor(self, seconds: f64) -> (f64, f64, f64) {
         let phase = |period: f64| seconds / period * std::f64::consts::TAU;
         match self {
+            Demo::NuclearExchange => (0.95, -0.4, 1.9), //where its main view starts, over the North Atlantic, before it is dragged and zoomed
             Demo::WorldMap => (0.4, -0.1 + seconds * PAN_RATE * 0.5, 2.1 + 0.8 * phase(ZOOM_PERIOD).sin()), //starts over the icons, then pans round the world
             Demo::BordersAndPicking => (0.2, std::f64::consts::PI, 2.2), //centered on the antimeridian, still so the cursor picks what it rests on
             Demo::PoliticalMap => (0.3, 0.6 + seconds * PAN_RATE * 0.2, 1.5 - 1.1 * phase(PATTERN_ZOOM_PERIOD).cos()),
@@ -218,7 +225,7 @@ const CITY_DECAL_RAD: f64 = 0.018;
 const UNIT_DECAL_RAD: f64 = 0.025;
 const EQUATOR: LineStyle = LineStyle::dashed([1.0, 1.0, 1.0, 0.7], 1.0, Dash { on_px: 6.0, off_px: 4.0 });
 
-//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current.index()]), one MapView per panel (the panels differ only in projection), the marker and label sets with which of them each panel draws this frame, in draw order, and the frame's overlay arcs, shared by every panel
+//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current.index()]), one MapView per panel, the marker and label sets with which of them each panel draws this frame, in draw order, and each panel's overlay arcs and points this frame
 struct Showcase {
     core: Bruhl,
     modes: Vec<MapMode>,
@@ -228,7 +235,8 @@ struct Showcase {
     shown: [Vec<usize>; PANEL_COUNT],
     labels: Vec<Labels>,
     shown_labels: [Vec<usize>; PANEL_COUNT], //which label sets each panel draws, like shown for the marker sets
-    overlay: Vec<OverlayArc>,
+    arcs: [Vec<OverlayArc>; PANEL_COUNT],
+    points: [Vec<OverlayPoint>; PANEL_COUNT],
 }
 
 const BG_ID: &str = "world"; //the world-map slot in the Bruhl background pool
@@ -259,12 +267,16 @@ impl CallbackTrait for ShowcaseShim {
             shown,
             labels,
             shown_labels,
-            overlay,
+            arcs,
+            points,
         }) = callback_resources.get_mut::<Showcase>()
         {
             core.prepare(device, queue); //bakes the shared faces/texture once; cheap no-op on the later panels of the same frame
             if let Some(view) = views.get_mut(self.index) {
-                let overlays = Overlays { arcs: overlay, points: &[] };
+                let overlays = Overlays {
+                    arcs: &arcs[self.index],
+                    points: &points[self.index],
+                };
                 let sets: Vec<&Markers> = shown[self.index].iter().map(|&i| &markers[i]).collect();
                 let label_sets: Vec<&Labels> = shown_labels[self.index].iter().map(|&i| &labels[i]).collect();
                 view.prepare(
@@ -1724,16 +1736,17 @@ struct ShowcaseApp {
     last_recolor: Instant,
     rng: Rng,
     world_map: Arc<DecodedImage>,
-    poly_map: Arc<Map>,      //Demo::WorldMap's regions
-    province_map: Arc<Map>,  //the province grid, under the other showcases
-    front_line: Vec<EdgeId>, //Demo::BordersAndPicking: the edges restyled every frame
-    routes: Vec<OverlayArc>, //Demo::BordersAndPicking
-    armies: Armies,          //Demo::WorldMap's simulation; its marker sets are the first on the Showcase
-    icons: IconsDemo,        //Demo::WorldMap; its marker set follows the armies'
-    picking: Picking,        //Demo::BordersAndPicking; its marker sets follow the icons'
-    war: War,                //Demo::PoliticalMap
-    labels: LabelsDemo,      //Demo::Labels; its marker and label sets follow the picking showcase's
-    warped: WarpedDemo,      //Demo::WarpedLettering; its marker and label sets follow the labels showcase's
+    poly_map: Arc<Map>,       //Demo::WorldMap's regions
+    province_map: Arc<Map>,   //the province grid, under the other showcases
+    front_line: Vec<EdgeId>,  //Demo::BordersAndPicking: the edges restyled every frame
+    routes: Vec<OverlayArc>,  //Demo::BordersAndPicking
+    nuclear: NuclearExchange, //Demo::NuclearExchange; its marker sets are the first on the Showcase
+    armies: Armies,           //Demo::WorldMap's simulation; its marker sets follow the nuclear exchange's
+    icons: IconsDemo,         //Demo::WorldMap; its marker set follows the armies'
+    picking: Picking,         //Demo::BordersAndPicking; its marker sets follow the icons'
+    war: War,                 //Demo::PoliticalMap
+    labels: LabelsDemo,       //Demo::Labels; its marker and label sets follow the picking showcase's
+    warped: WarpedDemo,       //Demo::WarpedLettering; its marker and label sets follow the labels showcase's
     fps: Fps,
     #[cfg(not(target_arch = "wasm32"))]
     next_frame: Instant, //when the capped frame loop paints next
@@ -1936,6 +1949,12 @@ impl ShowcaseApp {
         let war = War::new(&province_map, &mut modes[Demo::PoliticalMap.index()], font, &mut rng);
         let icon_ids = Icons::add(&mut core);
         let mut markers = Vec::new();
+        let nuclear = NuclearExchange::new(
+            &mut modes[Demo::NuclearExchange.index()],
+            &mut markers,
+            Demo::NuclearExchange.anchor(0.0),
+            &mut rng,
+        );
         let armies = Armies::new(&mut markers, icon_ids, &mut rng);
         let icons = IconsDemo::new(&mut markers, icon_ids);
         let mut picking = Picking::new(&mut markers, &mut rng);
@@ -1966,13 +1985,14 @@ impl ShowcaseApp {
             renderer.callback_resources.insert(Showcase {
                 core,
                 modes,
-                current: Demo::WorldMap,
+                current: Demo::ALL[0],
                 views,
                 markers,
                 shown: Default::default(),
                 labels: label_sets,
                 shown_labels: Default::default(),
-                overlay: Vec::new(),
+                arcs: Default::default(),
+                points: Default::default(),
             });
         }
         Self {
@@ -1986,6 +2006,7 @@ impl ShowcaseApp {
             province_map,
             front_line: countries.front_line,
             routes: route_arcs(),
+            nuclear,
             armies,
             icons,
             picking,
@@ -2062,38 +2083,45 @@ impl eframe::App for ShowcaseApp {
         self.show_controls(ui);
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
-            let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
+            let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
             let rect = painter.clip_rect();
             let ppp = ui.ctx().pixels_per_point();
-            //split the drawing surface into PANEL_COUNT equal columns with a thin gutter
-            let gutter = 2.0;
-            let col_w = (rect.width() - gutter * (PANEL_COUNT as f32 - 1.0)) / PANEL_COUNT as f32;
-            let height = rect.height();
-            let (lat, lon, span) = self.current.anchor(self.start.elapsed().as_secs_f64());
-            let sub_rects: Vec<egui::Rect> = (0..PANEL_COUNT)
-                .map(|i| {
+            let nuclear = self.current == Demo::NuclearExchange;
+            //the panels: the nuclear exchange's main view with its two insets over it, or PANEL_COUNT equal columns with a thin gutter, all on the showcase's anchor
+            let (sub_rects, viewports, names): ([egui::Rect; PANEL_COUNT], [Viewport; PANEL_COUNT], [&str; PANEL_COUNT]) = if nuclear {
+                let panels = NuclearExchange::layout(rect);
+                self.nuclear.input(ui, &response, &panels);
+                (panels, self.nuclear.viewports(), ["", "Mercator", ""])
+            } else {
+                let gutter = 2.0;
+                let col_w = (rect.width() - gutter * (PANEL_COUNT as f32 - 1.0)) / PANEL_COUNT as f32;
+                let (lat, lon, span) = self.current.anchor(self.start.elapsed().as_secs_f64());
+                let columns = std::array::from_fn(|i| {
                     let x0 = rect.min.x + i as f32 * (col_w + gutter);
-                    egui::Rect::from_min_size(egui::pos2(x0, rect.min.y), egui::vec2(col_w, height))
-                })
-                .collect();
-            let viewports: [Viewport; PANEL_COUNT] = std::array::from_fn(|i| {
-                let mut vp = Viewport {
-                    view: VIEWS[i],
-                    ..Viewport::default()
-                };
-                vp.set_anchor(lat, lon, span);
-                vp
-            });
-            //the panel under the cursor, with the cursor and the panel's rect in bruhl's terms; a pick goes through that panel's view, so it matches what the panel draws
+                    egui::Rect::from_min_size(egui::pos2(x0, rect.min.y), egui::vec2(col_w, rect.height()))
+                });
+                let viewports = std::array::from_fn(|i| {
+                    let mut vp = Viewport {
+                        view: VIEWS[i],
+                        ..Viewport::default()
+                    };
+                    vp.set_anchor(lat, lon, span);
+                    vp
+                });
+                (columns, viewports, VIEW_NAMES)
+            };
+            let lon = viewports[0].center_lat_lon().1;
+            //the panel under the cursor, the topmost where they overlap, with the cursor and the panel's rect in bruhl's terms; a pick goes through that panel's view, so it matches what the panel draws
             let under_cursor = response.hover_pos().and_then(|cursor| {
-                let panel = sub_rects.iter().position(|r| r.contains(cursor))?;
-                let rect = Rect {
-                    min: glam::Vec2::new(sub_rects[panel].min.x, sub_rects[panel].min.y),
-                    size: glam::Vec2::new(sub_rects[panel].width(), sub_rects[panel].height()),
+                let panel = if nuclear {
+                    NuclearExchange::panel_at(&sub_rects, cursor)?
+                } else {
+                    sub_rects.iter().position(|r| r.contains(cursor))?
                 };
-                Some((panel, glam::Vec2::new(cursor.x, cursor.y), rect))
+                Some((panel, glam::Vec2::new(cursor.x, cursor.y), nuclear_exchange::bruhl_rect(sub_rects[panel])))
             });
             let mut readout = None;
+            let mut tooltip = None;
             //push the retained draw state before queuing the callbacks. the map lives on the shared core; what to show and in what styles lives on the showcase's own mode, written only where its state changed; only the per-view camera differs across panels
             let mut renderer = self.render_state.renderer.write();
             if let Some(Showcase {
@@ -2105,7 +2133,8 @@ impl eframe::App for ShowcaseApp {
                 shown,
                 labels,
                 shown_labels,
-                overlay,
+                arcs,
+                points,
             }) = renderer.callback_resources.get_mut::<Showcase>()
             {
                 for (view, &vp) in views.iter_mut().zip(&viewports) {
@@ -2115,11 +2144,24 @@ impl eframe::App for ShowcaseApp {
                 core.set_background(BG_ID, self.world_map_frame()); //the static world map; sync dedups by Arc identity, so this re-uploads nothing
                 *current = self.current; //binding a different mode re-syncs each view to it
                 let mode = &mut modes[self.current.index()];
-                overlay.clear();
                 for panel in shown.iter_mut().chain(shown_labels.iter_mut()) {
                     panel.clear();
                 }
+                for panel in arcs.iter_mut() {
+                    panel.clear();
+                }
+                for panel in points.iter_mut() {
+                    panel.clear();
+                }
                 match self.current {
+                    Demo::NuclearExchange => {
+                        core.set_map(self.nuclear.map.clone());
+                        self.nuclear.step(dt as f64, markers, &mut self.rng);
+                        *shown = self.nuclear.shown();
+                        self.nuclear.hover(under_cursor, views, mode, markers);
+                        self.nuclear.overlays(sub_rects[0], arcs, points);
+                        tooltip = self.nuclear.tooltip(); //drawn by its draw_hud, with its readout, clear of the minimap
+                    }
                     Demo::WorldMap => {
                         core.set_map(self.poly_map.clone());
                         //every RECOLOR_PERIOD seconds, fresh random region colors: one 16-byte write per area
@@ -2159,7 +2201,9 @@ impl eframe::App for ShowcaseApp {
                         for &e in &self.front_line {
                             mode.set_edge_style(e, Some(LineStyle::dashed(FRONT_COLOR, pulse, FRONT_DASH)));
                         }
-                        overlay.extend_from_slice(&self.routes);
+                        for panel in arcs.iter_mut() {
+                            panel.extend_from_slice(&self.routes);
+                        }
                         for panel in shown.iter_mut() {
                             *panel = vec![first, first + 1];
                         }
@@ -2218,7 +2262,9 @@ impl eframe::App for ShowcaseApp {
             }
             //draw each panel: dark fill, the bruhl callback scoped to the sub-rect, and a label
             for (i, &sub) in sub_rects.iter().enumerate() {
-                painter.rect_filled(sub, 0.0, PANEL_BG);
+                if !(nuclear && i == 2) {
+                    painter.rect_filled(sub, 0.0, if nuclear { nuclear_exchange::BACKGROUND } else { PANEL_BG }); //the polar map draws its disk alone, over the main view
+                }
                 painter.add(egui_wgpu::Callback::new_paint_callback(
                     sub,
                     ShowcaseShim {
@@ -2229,10 +2275,13 @@ impl eframe::App for ShowcaseApp {
                 painter.text(
                     egui::pos2(sub.center().x, sub.min.y + 8.0),
                     egui::Align2::CENTER_TOP,
-                    VIEW_NAMES[i],
+                    names[i],
                     egui::FontId::proportional(14.0),
                     egui::Color32::from_white_alpha(200),
                 );
+            }
+            if nuclear {
+                self.nuclear.draw_hud(&painter, &sub_rects, response.hover_pos(), tooltip.as_deref());
             }
             if let Some(readout) = &readout {
                 painter.text(

@@ -12,6 +12,8 @@ use glam::{DVec2, DVec3};
 use std::ops::Range;
 
 const RENDER_MAX_DEV: f64 = 5e-4; //max sagitta deviation when tessellating an arc for display
+pub(crate) const OVERLAY_MAX_DEV_PX: f64 = 0.25; //how far a flat view's overlay arc may stray from its true curve, in physical pixels: overlays are tessellated afresh every frame, so for the zoom they are drawn at rather than the deepest one
+const OVERLAY_MAX_SAGITTA: f64 = 1e-2; //a flat view's overlay arc's pieces are at most about 0.28 radians long, so the projected midpoint test can't miss a whole bend of a long arc; the map deviation decides the rest
 
 pub(crate) const EDGE_STYLE: LineStyle = LineStyle::solid([0.78, 0.84, 0.92, 1.0], 1.0); //MapMode's default style for every border class
 pub(crate) const HIDDEN: LineStyle = LineStyle::solid([0.0, 0.0, 0.0, 0.0], 0.0); //an edge whose class is hidden: zero alpha, so the vertex shader collapses it
@@ -329,7 +331,7 @@ pub(crate) fn push_polyline(out: &mut Vec<LineInstance>, points: &[DVec3], s: &[
     }
 }
 
-//densify a great-circle arc and append it to out: unit vectors for the globe view, map-plane positions (split at the antimeridian) for the flat view. the arc length runs from s_start at a, so a polyline's dash phase runs on across its points; returns the arc length at b
+//densify a great-circle arc and append it to out: unit vectors for the globe view, map-plane positions (split at the antimeridian) for the flat view. the arc length runs from s_start at a, so a polyline's dash phase runs on across its points; returns the arc length at b. retained lines: on a flat view as finely as the deepest zoom needs, since they are kept across zooms
 pub(crate) fn push_arc(
     out: &mut Vec<LineInstance>,
     a: DVec3,
@@ -339,9 +341,25 @@ pub(crate) fn push_arc(
     view: View,
     params: ProjectionParams,
 ) -> f64 {
+    push_arc_within(out, a, b, s_start, style, view, params, None)
+}
+
+//push_arc, or for an overlay (overlay_dev Some) a flat view's arc kept within that many map-plane units of its true curve, its pieces bounded by OVERLAY_MAX_SAGITTA rather than the retained lines' RENDER_MAX_DEV
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_arc_within(
+    out: &mut Vec<LineInstance>,
+    a: DVec3,
+    b: DVec3,
+    s_start: f64,
+    style: &LineStyle,
+    view: View,
+    params: ProjectionParams,
+    overlay_dev: Option<f64>,
+) -> f64 {
+    let (flat_max_dev, max_sagitta) = overlay_dev.map_or((FLAT_RENDER_MAX_DEV, RENDER_MAX_DEV), |dev| (dev, OVERLAY_MAX_SAGITTA));
     let poly = match view {
         View::Globe => arc_densify(a, b, RENDER_MAX_DEV), //bound the 3D sagitta: well-behaved under perspective
-        View::Flat(proj) => proj.densify_for_map(a, b, FLAT_RENDER_MAX_DEV, RENDER_MAX_DEV, params), //bound the deviation after projection so the polyline follows the curved projected arc near the poles
+        View::Flat(proj) => proj.densify_for_map(a, b, flat_max_dev, max_sagitta, params), //bound the deviation after projection so the polyline follows the curved projected arc near the poles
     };
     let mut s0 = s_start;
     for seg in poly.windows(2) {
