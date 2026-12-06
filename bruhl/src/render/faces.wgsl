@@ -1,8 +1,7 @@
 //per-fragment face fill: shade the real sphere surface, tinting fragments that lie inside a colored polyarea, and drawing its pattern, if any, over the color
-//membership uses point-in-spherical-polygon on the raw boundary vertices as great-circle arcs, so edges are exact and no densification is needed
+//membership runs on the fill grid (fill_grid.rs): a fragment starts from its cell's anchor's area and flips in or out of its own area at each edge of that area the arc from the anchor crosses, the edges exact great-circle arcs between the raw boundary vertices. its cost follows the edges in its cell, not the length of its area's boundary
 //one instance per area, at instance index = its AreaId: its proxy (a sphere-cap fan on the globe, a lon/lat quad on the cylindrical flat maps, a box round its cap's image on the azimuthal map) bounds where the membership test runs, and an area with neither a visible color nor a visible pattern collapses its proxy before any fragment runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
 
-const EPS: f32 = 1e-10;   //degeneracy guard: an absolute floor on squared lengths for O(1) quantities, and a relative sin^2 floor where lengths scale with the feature size
 const CAP_MARGIN: f32 = 0.02; //angular slack on a cap's proxy so the fan's straight chords still cover the cap rim
 const SMALL_CAP: f32 = 0.2;   //cap angular radius under which the globe proxy is a SMALL_SEGMENTS fan (see cap_vertex). its hub, lifted by 1 / cos(r), stays under 1.03, short of the camera's near plane
 const SMALL_SEGMENTS: u32 = 8u;
@@ -16,13 +15,12 @@ const CROSSHATCH: u32 = 3u;
 const DOTS: u32 = 4u;
 const DOT_RADIUS: f32 = 0.25; //in periods
 const POLE_SIN: f32 = 0.99999; //|sin(lat)| the Mercator ordinate is clamped to, ~89.7 degrees: the marks have faded to their mean color well before
-const TIE: vec3<f32> = vec3<f32>(0.5257, 0.3249, 0.7864); //the direction a point on the boundary is nudged along to settle which side it falls on: off every plane a map's edges are likely to lie in (the equator's, a meridian's)
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>, //normalized device coordinates back to world, for rebuilding a pixel's surface point from its position on screen
     eye: vec3<f32>, //camera world position
-    reference_offset: f32, //angular offset of the exterior reference point off a boundary edge; a quarter of the epsilon set on the Bruhl, so the fill uses the same reference as a Map::area_at pick given that offset
+    reference_offset: f32, //a quarter of the epsilon set on the Bruhl, the slack on a face's bounding cap
     counts: vec4<u32>, //.x = view mode (View::shader_mode); .y = bitcast f32 center longitude (flat mode)
     params: vec4<f32>, //.x = flat-mode projection tunable (see projection.wgsl flat_half_height); .y = pattern period in physical pixels; .zw = viewport size in physical pixels
     proj_rot: vec4<f32>, //the azimuthal map's rotation (see projection.wgsl)
@@ -30,16 +28,17 @@ struct Uniforms {
 
 //the per-view camera uniform, owned by each view's FacesLayer
 @group(0) @binding(0) var<uniform> u: Uniforms;
-//boundary geometry of every baked face, view-independent, shared across views by the FacesProgram. instances index into these
-@group(1) @binding(0) var<storage, read> points: array<vec4<f32>>; //.xyz = unit boundary vertex
-@group(1) @binding(1) var<storage, read> cycles: array<vec2<u32>>;  //.x = start index into points, .y = vertex count
+//the fill grid (fill_grid.rs), view-independent, shared across views by the FacesProgram. points are f32 bits
+@group(1) @binding(0) var<storage, read> grid_edges: array<vec4<u32>>; //two per edge: (v0, left area), (v1, right area), looking along v0->v1; NO_AREA for none
+@group(1) @binding(1) var<storage, read> grid_cells: array<vec4<u32>>; //two per cell: (first, count in cell_edges, the anchor's area, 0), (anchor, 0)
+@group(1) @binding(2) var<storage, read> cell_edges: array<u32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(linear) ndc: vec2<f32>, //normalized device coordinates, only to find where the viewport sits in the framebuffer
 
     @location(1) color: vec4<f32>,
-    @location(2) @interpolate(flat) rng: vec2<u32>, //.x = first cycle index, .y = cycle count for this instance
+    @location(2) @interpolate(flat) area: vec2<u32>, //.x = the area (the instance index), .y = the fill grid's side
     @location(3) @interpolate(flat) pattern_color: vec4<f32>,
     @location(4) @interpolate(flat) pattern: u32,
     @location(5) @interpolate(flat) cap: vec4<f32>, //.xyz = the face's bounding cap center, .w = the squared chord to its rim; 5, past the sphere's squared diameter, bounds nothing
@@ -132,26 +131,27 @@ fn proxy_y(mode: u32, lat: f32, p: f32) -> f32 {
 @vertex
 fn vs_main(
     @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) area: u32,
     @location(0) cap: vec4<f32>,  //.xyz = cap center (unit), .w = cap angular radius (globe)
     @location(1) bbox: vec4<f32>, //lon_min, lon_max, lat_min, lat_max (flat)
-    @location(2) info: vec4<u32>, //.x = first cycle index, .y = cycle count, .z = flags
+    @location(2) info: vec4<u32>, //.x = flags, .y = the fill grid's side
     @location(3) color: vec4<f32>, //from the view's color buffer
     @location(4) pattern_color: vec4<f32>, //from the view's pattern buffer
     @location(5) pattern: u32,
 ) -> VsOut {
     var out: VsOut;
     out.color = color;
-    out.rng = info.xy;
+    out.area = vec2<u32>(area, info.y);
     out.pattern_color = pattern_color;
     out.pattern = pattern;
     //below CAP_FULL_RADIUS (under PI / 2) the cap bounds the face's edges and interior alike (see AreaBounds), so fs_main can reject past it without the membership test. it is widened by the reference offset so rounding never rejects a pixel on its rim
     let chord = 2.0 * sin(0.5 * (cap.w + u.reference_offset));
-    out.cap = vec4<f32>(cap.xyz, select(chord * chord, 5.0, (info.z & GLOBE_FULL) != 0u));
+    out.cap = vec4<f32>(cap.xyz, select(chord * chord, 5.0, (info.x & GLOBE_FULL) != 0u));
     if color.a <= 0.0 && (pattern == 0u || pattern_color.a <= 0.0) {
         out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0); //transparent: collapse the proxy so it rasterizes nothing
         return out;
     }
-    let flags = info.z;
+    let flags = info.x;
     var pos: vec3<f32>;
     if u.counts.x == AZIMUTHAL {
         pos = azimuthal_face_vertex(vi, cap.xyz, cap.w, (flags & GLOBE_FULL) != 0u, u.params.x);
@@ -173,101 +173,52 @@ fn vs_main(
     return out;
 }
 
-//lexicographic order on vertices, so both areas along an edge name its endpoints in the same order
-fn vertex_before(a: vec3<f32>, b: vec3<f32>) -> bool {
-    if a.x != b.x {
-        return a.x < b.x;
+//the fill grid's cell holding p: the cube face of p's largest coordinate (ties to the earlier axis), then its row and column there in the gnomonic projection. mirrors cube_cell in fill_grid.rs
+fn grid_cell(p: vec3<f32>, side: u32) -> u32 {
+    let a = abs(p);
+    var axis = 2u;
+    var uv = vec2<f32>(p.x, p.y);
+    if a.x >= a.y && a.x >= a.z {
+        axis = 0u;
+        uv = vec2<f32>(p.y, p.z);
+    } else if a.y >= a.z {
+        axis = 1u;
+        uv = vec2<f32>(p.z, p.x);
     }
-    if a.y != b.y {
-        return a.y < b.y;
-    }
-    return a.z < b.z;
+    let face = 2u * axis + select(0u, 1u, p[axis] < 0.0);
+    let rc = clamp(floor((uv / a[axis] + 1.0) * 0.5 * f32(side)), vec2<f32>(0.0), vec2<f32>(f32(side - 1u)));
+    return (face * side + u32(rc.y)) * side + u32(rc.x);
 }
 
-//which side of edge a->b's great circle p is on, as the sign of a value that is positive on its left: dot(p, cross(a, b)) taken with the endpoints in vertex_before order and negated back, so the two areas along a shared edge, which run it in opposite directions, get exactly opposite signs, f32 rounding and all. p on the circle, or at an endpoint, takes the side of p nudged along TIE
-fn edge_side(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> f32 {
-    let flip = vertex_before(b, a);
-    let lo = select(a, b, flip);
-    let hi = select(b, a, flip);
-    let n = cross(lo, hi);
-    var s = dot(p, n);
-    if s == 0.0 || all(p == lo) || all(p == hi) {
-        s = dot(TIE, n);
-    }
-    return select(s, -s, flip);
-}
-
-//test whether p lies inside the cycle of count boundary vertices starting at start
-//f32 version of sphere::primitives::point_in_spherical_polygon (parity ray-casting on great circles with half-open side rule), see rust code for more explanations
-//on top of it, a p on the boundary is settled as if nudged along TIE, so of the areas meeting there exactly one holds it: a pixel center on a shared edge (on the flat map, every pixel center on a meridian or the equator) fills one side or the other, never neither
-fn pip(p: vec3<f32>, start: u32, count: u32) -> bool {
-    if count < 3u {
+//whether the short arc q->p crosses edge a-b: q and p on opposite sides of the edge's great circle, its ends on opposite sides of the arc's (an end on it counting as the negative side, alike for every edge meeting there), and the two great circles meeting on both arcs rather than at the antipode. both areas along the edge run this on the same stored edge, so they agree on it to the last bit. mirrors crossed in fill_grid.rs
+fn edge_crossed(q: vec3<f32>, p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> bool {
+    let n_qp = cross(q, p);
+    let n_ab = cross(a, b);
+    if (dot(p, n_ab) > 0.0) == (dot(q, n_ab) > 0.0) || (dot(a, n_qp) > 0.0) == (dot(b, n_qp) > 0.0) {
         return false;
     }
-    //pick an exterior reference r
-    var r = vec3<f32>(0.0, 0.0, 0.0);
-    var best = EPS;
-    for (var i = 0u; i < count; i = i + 1u) {
-        if points[start + i].w != 0.0 {
-            continue; //filament edge (flag baked by bake_faces in faces.rs): both sides are interior, so its right-offset is not exterior
-        }
-        let a = points[start + i].xyz;
-        let b = points[start + (i + 1u) % count].xyz;
-        let cross_ab = cross(a, b);
-        let cls = dot(cross_ab, cross_ab);
-        let mid_un = a + b;
-        let mls = dot(mid_un, mid_un);
-        if cls <= EPS || mls <= EPS {
-            //edge endpoints coincident or antipodal: edge ill-defined, skip
-            continue;
-        }
-        let cand_r = mid_un / sqrt(mls) * cos(u.reference_offset) - cross_ab / sqrt(cls) * sin(u.reference_offset);
-        let n_cand = cross(p, cand_r);
-        let transversality = dot(n_cand, n_cand);
-        if transversality > best {
-            best = transversality;
-            r = cand_r;
-        }
-    }
-    if best <= EPS {
-        return false; //no usable edge, or p coincides with every reference or its antipode
-    }
-    let n_ray = cross(p, r); //normal of the ray's great circle; sign tests below are scale-invariant
-    //count number of crossings
-    var crossings = 0u;
-    for (var i = 0u; i < count; i = i + 1u) {
-        let a = points[start + i].xyz;
-        let b = points[start + (i + 1u) % count].xyz;
-        //half-open side rule: a vertex on the ray's great circle counts as the negative side
-        if ray_side(a, p, n_ray) == ray_side(b, p, n_ray) {
-            continue;
-        }
-        let n_edge = cross(a, b);
-        let i_raw = cross(n_ray, n_edge); //the two great circles meet at +-i_hat
-        //relative degeneracy guard: |i_raw| = |n_ray|*|n_edge|*sin(angle between the two great circles), so it shrinks with the edge length. an absolute floor (EPS) wrongly discards real crossings of a tiny face's short edges. compare sin^2 of that angle instead, which is scale-invariant
-        if dot(i_raw, i_raw) <= EPS * dot(n_ray, n_ray) * dot(n_edge, n_edge) {
-            continue; //edge degenerate or collinear with the ray
-        }
-        let i_hat = normalize(i_raw);
-        let cand = select(i_hat, -i_hat, dot(i_hat, a + b) < 0.0);
-        //cand lies on the arc p->r iff it is past p and short of r. a crossing near p (or its antipode) can't be told past p from p x cand, which vanishes there, so it is past p iff p and r are on opposite sides of the edge's great circle, which edge_side settles alike for both areas along the edge
-        var past_p = dot(cross(p, cand), n_ray) > 0.0;
-        if abs(dot(cand, p)) >= abs(dot(cand, r)) {
-            past_p = (edge_side(p, a, b) > 0.0) != (dot(r, n_edge) > 0.0);
-        }
-        if past_p && dot(cross(cand, r), n_ray) > 0.0 {
-            crossings = crossings + 1u;
-        }
-    }
-    return (crossings & 1u) == 1u;
+    let x = cross(n_qp, n_ab);
+    return (dot(x, q + p) > 0.0) == (dot(x, a + b) > 0.0);
 }
 
-//the half-open rule's side of the ray's great circle for vertex v: the positive side iff v . n_ray > 0. a ray starting at a vertex starts from p nudged along TIE, which puts that vertex on the side of -TIE
-fn ray_side(v: vec3<f32>, p: vec3<f32>, n_ray: vec3<f32>) -> bool {
-    if all(v == p) {
-        return dot(TIE, n_ray) < 0.0;
+//whether p lies in the area: in it at its cell's anchor, flipped at each crossing of the area's boundary between there and p. an edge with the area on both sides (a spur) or neither doesn't count
+fn in_area(p: vec3<f32>, area: u32, side: u32) -> bool {
+    let c = grid_cell(p, side);
+    let head = grid_cells[2u * c];
+    let q = bitcast<vec3<f32>>(grid_cells[2u * c + 1u].xyz);
+    var inside = head.z == area;
+    for (var i = 0u; i < head.y; i = i + 1u) {
+        let e = cell_edges[head.x + i];
+        let e0 = grid_edges[2u * e];
+        let e1 = grid_edges[2u * e + 1u];
+        if (e0.w == area) == (e1.w == area) {
+            continue;
+        }
+        if edge_crossed(q, p, bitcast<vec3<f32>>(e0.xyz), bitcast<vec3<f32>>(e1.xyz)) {
+            inside = !inside;
+        }
     }
-    return dot(v, n_ray) > 0.0;
+    return inside;
 }
 
 @fragment
@@ -309,16 +260,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if dot(off_center, off_center) > in.cap.w {
         discard; //outside the face's bounding cap: the proxy's margin and corners, settled without the membership test
     }
-    //a point is inside the face iff inside every cycle; a whole-sphere face is always inside. every stored cycle encloses an area
-    var inside = true;
-    for (var c = 0u; c < in.rng.y; c = c + 1u) {
-        let rng = cycles[in.rng.x + c];
-        if !pip(p, rng.x, rng.y) {
-            inside = false;
-            break;
-        }
-    }
-    if !inside {
+    if !in_area(p, in.area.x, in.area.y) {
         discard;
     }
     var cover = 0.0;

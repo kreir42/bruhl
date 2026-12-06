@@ -3,6 +3,7 @@ pub mod background;
 pub(crate) mod buffer;
 pub mod camera;
 pub mod faces;
+pub(crate) mod fill_grid;
 pub mod flat;
 pub mod fonts;
 pub mod globe;

@@ -278,8 +278,8 @@ impl Bruhl {
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let map_id = self.map.id();
         if self.faces_built_for != Some(map_id) {
-            let (points, cycles, instances) = bake_faces(&self.map);
-            self.faces.upload_geometry(device, queue, &points, &cycles, &instances);
+            let (grid, instances) = bake_faces(&self.map, self.epsilon * 0.25);
+            self.faces.upload_geometry(device, queue, &grid, &instances);
             self.faces_built_for = Some(map_id);
         }
         self.background.sync(device, queue, &self.backgrounds);
