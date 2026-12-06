@@ -1129,7 +1129,7 @@ fn validate_names_what_a_builder_breaks() {
 //the start of a PNG file: enough for a .bruhl file, which doesn't decode its images
 const PNG_HEAD: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
-//the nested squares with a "terrain" layer grouping both land pieces and the sea, a "realm" layer over it holding only the dry terrain, the sea's own color, a port and a lighthouse, and a Mercator background over part of the globe
+//the nested squares with a "terrain" layer grouping both land pieces and the sea (whose group has no color), a "realm" layer over it holding only the dry terrain, the sea's own color, a port and a lighthouse, and a Mercator background over part of the globe
 fn nested_squares_data() -> MapData {
     let group = |id: &str, color, members: &[&str]| Group {
         id: id.to_owned(),
@@ -1148,15 +1148,12 @@ fn nested_squares_data() -> MapData {
             GroupLayer {
                 id: "terrain".to_owned(),
                 over: None,
-                groups: vec![
-                    group("dry", [0.5, 0.4, 0.2, 1.0], &["land"]),
-                    group("wet", [0.1, 0.2, 0.6, 1.0], &["sea"]),
-                ],
+                groups: vec![group("dry", Some([0.5, 0.4, 0.2, 1.0]), &["land"]), group("wet", None, &["sea"])],
             },
             GroupLayer {
                 id: "realm".to_owned(),
                 over: Some("terrain".to_owned()),
-                groups: vec![group("kingdom", [0.9, 0.1, 0.1, 1.0], &["dry"])],
+                groups: vec![group("kingdom", Some([0.9, 0.1, 0.1, 1.0]), &["dry"])],
             },
         ],
         area_colors: BTreeMap::from([("sea".to_owned(), [0.0, 0.0, 1.0, 1.0])]),
@@ -1203,7 +1200,7 @@ fn bruhl_files_round_trip_in_both_encodings() {
         assert_eq!(file.map.vertices()[5].pos, data.map.vertices[5].pos, "positions are exact");
     }
     let text = String::from_utf8(text).unwrap();
-    assert!(text.starts_with("//bruhl 3\n"), "{}", &text[..40]);
+    assert!(text.starts_with("//bruhl 4\n"), "{}", &text[..40]);
     assert!(
         text.contains("        image: \"iVBORw0KGgoAAAANSUhEUg==\",\n"),
         "an image in base64 on one line: {text}"
@@ -1213,6 +1210,10 @@ fn bruhl_files_round_trip_in_both_encodings() {
         text.lines()
             .any(|l| l.trim() == r#"(id: "dry", color: (0.5, 0.4, 0.2, 1.0), members: ["land"]),"#),
         "one group per line: {text}"
+    );
+    assert!(
+        text.lines().any(|l| l.trim() == r#"(id: "wet", color: None, members: ["sea"]),"#),
+        "a group without a color: {text}"
     );
     assert!(text.contains("    over: {\n        \"realm\": \"terrain\",\n    },\n"), "{text}");
     assert!(
@@ -1234,14 +1235,14 @@ fn bruhl_headers_name_encoding_and_version() {
 fn bruhl_files_reject_what_they_cannot_load() {
     let text = String::from_utf8(nested_squares_data().to_bruhl(Encoding::Text)).unwrap();
     let load = |s: &str| MapData::from_bruhl(s.as_bytes()).err();
-    assert_eq!(load(&text.replacen("//bruhl 3", "//bruhl 99", 1)), Some(MapError::Version(99)));
+    assert_eq!(load(&text.replacen("//bruhl 4", "//bruhl 99", 1)), Some(MapError::Version(99)));
     assert_eq!(
-        load(&text.replacen("//bruhl 3", "//bruhl 2", 1)),
-        Some(MapError::Version(2)),
-        "the version before nested layers and places"
+        load(&text.replacen("//bruhl 4", "//bruhl 3", 1)),
+        Some(MapError::Version(3)),
+        "the version before groups without a color"
     );
     assert!(matches!(load("not a map at all"), Some(MapError::Parse(_))));
-    assert!(matches!(load("//bruhl 3\n(not: ron"), Some(MapError::Parse(_))));
+    assert!(matches!(load("//bruhl 4\n(not: ron"), Some(MapError::Parse(_))));
     let mut binary = nested_squares_data().to_bruhl(Encoding::Binary);
     binary.truncate(binary.len() / 2);
     assert!(matches!(MapData::from_bruhl(&binary), Err(MapError::Parse(_))), "a cut-off binary file");
@@ -1289,6 +1290,14 @@ fn area_style_takes_id_colors_over_group_colors() {
     let (colors, groups) = file.area_style(None);
     assert_eq!(colors[0], [0.0, 0.0, 1.0, 1.0], "an id's color needs no layer");
     assert_eq!((colors[1], groups), ([0.0; 4], vec![0; 4]));
+    let mut data = nested_squares_data();
+    data.area_colors.clear();
+    let (colors, groups) = data.build().area_style(Some("terrain"));
+    assert_eq!(
+        (colors[0], groups[0]),
+        ([0.0; 4], 2),
+        "the sea's group has no color: grouped, and unfilled"
+    );
 }
 
 //a nested layer groups areas through the layer it is over: the land is in the kingdom by its terrain, and the sea, whose terrain no realm holds, in none

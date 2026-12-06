@@ -401,7 +401,7 @@ fn province_map_data() -> MapData {
         .iter()
         .map(|&(id, color)| Group {
             id: id.to_owned(),
-            color,
+            color: Some(color),
             members: Vec::new(),
         })
         .collect();
@@ -415,7 +415,7 @@ fn province_map_data() -> MapData {
                 codes.push(country_of(area));
                 countries.push(Group {
                     id: country,
-                    color: group_color(country_of(area)),
+                    color: Some(group_color(country_of(area))),
                     members: vec![id.clone()],
                 })
             }
@@ -427,7 +427,7 @@ fn province_map_data() -> MapData {
         .iter()
         .map(|&(id, color)| Group {
             id: id.to_owned(),
-            color,
+            color: Some(color),
             members: Vec::new(),
         })
         .collect();

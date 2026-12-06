@@ -171,7 +171,7 @@ fn grid(rows: u32, detail: u32) -> MapData {
         .into_iter()
         .map(|(id, members)| Group {
             id,
-            color: [0.5, 0.5, 0.5, 1.0],
+            color: Some([0.5, 0.5, 0.5, 1.0]),
             members,
         })
         .collect();

@@ -15,7 +15,7 @@ use std::{
     sync::Arc,
 };
 
-const VERSION: u32 = 3; //bump when the content's shape changes incompatibly; other versions are rejected
+const VERSION: u32 = 4; //bump when the content's shape changes incompatibly; other versions are rejected
 const BINARY_MAGIC: &[u8; 8] = b"BRUHLMAP"; //then the version as a little-endian u32, then postcard
 const TEXT_MAGIC: &[u8; 8] = b"//bruhl "; //then the version in decimal and a newline, then RON. a comment, so the rest stays plain RON
 
@@ -328,7 +328,7 @@ impl MapData {
                 if !is_valid_id(&group.id) || !group_ids.insert(group.id.as_str()) {
                     return invalid(format!("{named}: not a valid id, or used twice in the layer"));
                 }
-                if !color_ok(&group.color) {
+                if group.color.is_some_and(|c| !color_ok(&c)) {
                     return invalid(format!("{named} has a color outside 0..=1"));
                 }
                 for id in &group.members {

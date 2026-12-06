@@ -349,7 +349,7 @@ impl Document {
         Some(layers[under].groups[area_group(layers, under, area_id)?].id.clone())
     }
 
-    pub fn add_group(&mut self, layer: usize, id: &str, color: [f32; 4]) -> Result<()> {
+    pub fn add_group(&mut self, layer: usize, id: &str, color: Option<[f32; 4]>) -> Result<()> {
         let id = id.trim();
         check_id("the group id", id)?;
         if self.styling().layers[layer].groups.iter().any(|g| g.id == id) {
@@ -398,8 +398,8 @@ impl Document {
         });
     }
 
-    //a group's color; a drag through many colors is one undo step
-    pub fn set_group_color(&mut self, layer: usize, group: usize, color: [f32; 4]) {
+    //a group's color, or none; a drag through many colors is one undo step
+    pub fn set_group_color(&mut self, layer: usize, group: usize, color: Option<[f32; 4]>) {
         let key = merge_key(1, (layer as u64) << 28 | group as u64);
         self.editor
             .edit_merging(key, |_, s| std::mem::replace(&mut s.layers[layer].groups[group].color, color) != color);
@@ -612,8 +612,8 @@ mod tests {
 
     fn countries(d: &mut Document) {
         d.add_layer("country", None).unwrap();
-        d.add_group(0, "fra", [0.0, 0.0, 1.0, 1.0]).unwrap();
-        d.add_group(0, "esp", [1.0, 0.0, 0.0, 1.0]).unwrap();
+        d.add_group(0, "fra", Some([0.0, 0.0, 1.0, 1.0])).unwrap();
+        d.add_group(0, "esp", Some([1.0, 0.0, 0.0, 1.0])).unwrap();
         d.assign(0, "France", Some(0));
         d.assign(0, "Spain", Some(1));
     }
@@ -660,10 +660,14 @@ mod tests {
         d.editor.undo();
         assert_eq!((d.styling(), d.pieces("France")), (&before, 2));
         for c in [0.1, 0.2, 0.3] {
-            d.set_group_color(0, 0, [c, 0.0, 1.0, 1.0]);
+            d.set_group_color(0, 0, Some([c, 0.0, 1.0, 1.0]));
         }
         d.editor.undo();
         assert_eq!(d.styling(), &before, "a dragged color is one step");
+        d.set_group_color(0, 0, None);
+        assert_eq!(d.styling().layers[0].groups[0].color, None, "a group can go without a color");
+        d.editor.undo();
+        assert_eq!(d.styling(), &before);
     }
 
     #[test]
@@ -674,7 +678,7 @@ mod tests {
         assert!(d.set_id(face_of(&d, "France"), "Île-de-France", false).is_err());
         assert!(d.add_layer("country", None).is_err());
         assert!(d.add_layer("two words", None).is_err());
-        assert!(d.add_group(0, "fra", [0.0; 4]).is_err());
+        assert!(d.add_group(0, "fra", Some([0.0; 4])).is_err());
         assert!(d.rename_group(0, 1, "fra").is_err());
         assert_eq!(d.editor.state_id(), state);
     }
@@ -768,7 +772,7 @@ mod tests {
         let mut d = doc();
         countries(&mut d);
         d.add_layer("alliance", Some(0)).unwrap();
-        d.add_group(1, "west", [0.0, 0.0, 0.8, 1.0]).unwrap();
+        d.add_group(1, "west", Some([0.0, 0.0, 0.8, 1.0])).unwrap();
         let [unnamed] = d.faces_without_id()[..] else {
             panic!("one face without an id")
         };
@@ -799,7 +803,7 @@ mod tests {
         let mut d = doc();
         countries(&mut d);
         d.add_layer("alliance", Some(0)).unwrap();
-        d.add_group(1, "west", [0.0, 0.0, 0.8, 1.0]).unwrap();
+        d.add_group(1, "west", Some([0.0, 0.0, 0.8, 1.0])).unwrap();
         assert_eq!(
             d.member_for_area(1, "France").as_deref(),
             Some("fra"),

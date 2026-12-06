@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Group {
-    pub id: String,           //is_valid_id, unique in its layer
-    pub color: [f32; 4],      //its areas' fill, as MapMode takes it
-    pub members: Vec<String>, //area ids, or in a nested layer the group ids of the layer it is over; a member is in at most one group of a layer
+    pub id: String,              //is_valid_id, unique in its layer
+    pub color: Option<[f32; 4]>, //its areas' fill, as MapMode takes it; None leaves them unfilled, as an area id without its own color is
+    pub members: Vec<String>,    //area ids, or in a nested layer the group ids of the layer it is over; a member is in at most one group of a layer
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -89,7 +89,7 @@ pub fn area_style_of(
         .map(|id| {
             let group = id.and_then(|id| index.get(id).copied());
             let own = id.and_then(|id| area_colors.get(id));
-            let color = own.copied().or_else(|| Some(layers[layer?].groups[group?].color)).unwrap_or([0.0; 4]);
+            let color = own.copied().or_else(|| layers[layer?].groups[group?].color).unwrap_or([0.0; 4]);
             (color, group.map_or(0, |g| g as u32 + 1))
         })
         .unzip()

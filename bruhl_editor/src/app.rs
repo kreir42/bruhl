@@ -64,7 +64,7 @@ fn face_id(editor: &Editor<Styling>, face: FaceId) -> Option<&str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColorBy {
     Ids,          //each id its own color where it has one, else one fixed by its text, so pieces match; borders full between ids
-    Layer(usize), //the layer's groups' colors alone, so editing them shows what each holds; borders between its groups
+    Layer(usize), //the layer's groups' colors alone (one fixed by its id for a group without), so editing them shows what each holds; borders between its groups
 }
 
 //each area's fill and border group. an area without an id is red in either coloring, and so is one in none of the colored-by layer's groups; the selection is drawn over the rest
@@ -76,13 +76,12 @@ fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, V
     let styling = editor.data();
     let (mut colors, groups) = match color_by {
         ColorBy::Layer(l) if l < styling.layers.len() => {
-            let (colors, groups) = area_style_of(&ids, &styling.layers, Some(l), &Default::default());
-            let colors = colors
-                .into_iter()
-                .zip(&groups)
-                .map(|(c, &g)| if g == 0 { MISSING_COLOR } else { c })
-                .collect::<Vec<_>>();
-            (colors, groups)
+            let (_, groups) = area_style_of(&ids, &styling.layers, Some(l), &Default::default());
+            let color = |g: u32| match g.checked_sub(1).map(|g| &styling.layers[l].groups[g as usize]) {
+                Some(group) => group.color.unwrap_or_else(|| id_color(&group.id, 0.8)), //a group without a color is told apart by its id, as an id is
+                None => MISSING_COLOR,
+            };
+            (groups.iter().map(|&g| color(g)).collect::<Vec<_>>(), groups)
         }
         _ => {
             let mut group_of: HashMap<&str, u32> = HashMap::new();
@@ -667,22 +666,11 @@ impl EditorApp {
             }
             let Some(id) = id else { return };
             ui.label("Own color");
-            ui.horizontal(|ui| {
-                let own = self.doc.styling().area_colors.get(&id).copied();
-                let mut on = own.is_some();
-                if ui
-                    .checkbox(&mut on, "")
-                    .on_hover_text("A color for this id alone, over its groups' in a game. Coloring by Ids shows it")
-                    .changed()
-                {
-                    self.doc.set_id_color(&id, on.then(|| id_color(&id, 1.0)));
-                }
-                if let Some(mut color) = own
-                    && rgba_button(ui, &mut color)
-                {
-                    self.doc.set_id_color(&id, Some(color));
-                }
-            });
+            let own = self.doc.styling().area_colors.get(&id).copied();
+            let hover = "A color for this id alone, over its groups' in a game. Coloring by Ids shows it";
+            if let Some(color) = optional_color(ui, own, id_color(&id, 1.0), hover) {
+                self.doc.set_id_color(&id, color);
+            }
             ui.end_row();
         });
     }
@@ -783,8 +771,7 @@ impl EditorApp {
         egui::ScrollArea::vertical().id_salt("groups").max_height(220.0).show(ui, |ui| {
             egui::Grid::new("groups").num_columns(3).show(ui, |ui| {
                 for (g, group) in groups.iter().enumerate() {
-                    let mut color = group.color;
-                    if rgba_button(ui, &mut color) {
+                    if let Some(color) = optional_color(ui, group.color, id_color(&group.id, 1.0), "A color for the group's areas") {
                         self.doc.set_group_color(l, g, color);
                     }
                     if let Some((Renaming::Group(r), text)) = &mut self.rename
@@ -829,7 +816,7 @@ impl EditorApp {
                 .clicked()
             {
                 let id = self.new_group.trim().to_owned();
-                match self.doc.add_group(l, &id, id_color(&id, 1.0)) {
+                match self.doc.add_group(l, &id, None) {
                     Ok(()) => {
                         self.active_group = Some(self.doc.styling().layers[l].groups.len() - 1);
                         self.new_group.clear();
@@ -1370,6 +1357,21 @@ impl eframe::App for EditorApp {
 }
 
 //an rgba color button; true when the color changed
+//an optional color: a checkbox giving it (starting from fallback) or taking it away, then its picker while there is one. Some(the new color or none) when either changed it
+fn optional_color(ui: &mut egui::Ui, color: Option<[f32; 4]>, fallback: [f32; 4], hover: &str) -> Option<Option<[f32; 4]>> {
+    ui.horizontal(|ui| {
+        let mut on = color.is_some();
+        let mut changed = ui.checkbox(&mut on, "").on_hover_text(hover).changed().then(|| on.then_some(fallback));
+        if let Some(mut c) = color
+            && rgba_button(ui, &mut c)
+        {
+            changed = Some(Some(c));
+        }
+        changed
+    })
+    .inner
+}
+
 fn rgba_button(ui: &mut egui::Ui, color: &mut [f32; 4]) -> bool {
     let mut rgba = egui::Rgba::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
     let changed = egui::color_picker::color_edit_button_rgba(ui, &mut rgba, egui::color_picker::Alpha::OnlyBlend).changed();
