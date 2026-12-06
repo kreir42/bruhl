@@ -1,5 +1,5 @@
 use crate::topo::graph::{Face, FaceId, Graph, HalfEdgeId, VertexId};
-use bruhl::geo::{azimuth_at_vertex, point_in_spherical_polygon_eps};
+use bruhl::geo::{azimuth_at_vertex, point_in_ring, point_in_spherical_polygon_eps, spherical_distance};
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 
@@ -36,22 +36,24 @@ impl Graph {
     }
 
     //group cycles by containment signature: a probe just inside each cycle is tested against every cycle's ring; the resulting membership vector is constant across a face and distinct between faces, so cycles sharing a signature bound the same face. returns groups of indices into cycles, in first-seen order
+    //a signature is kept as the rings whose side the probe is on differs from their far side, which is equal exactly when the full vectors are. a probe outside a ring's cap is on its far side without walking the ring, so a map of many small cycles (a coastline's islands) costs about one cap test per pair of cycles rather than a walk of every ring per cycle
     pub(crate) fn group_cycles_by_signature(&self, cycles: &[Vec<HalfEdgeId>]) -> Vec<Vec<usize>> {
-        let rings: Vec<Vec<DVec3>> = cycles
-            .iter()
-            .map(|c| c.iter().map(|&h| self.vertex_position(self.half_edges[h].origin)).collect())
-            .collect();
-        let reps: Vec<DVec3> = cycles.iter().map(|c| self.interior_probe(c[0])).collect();
         let offset = self.probe_offset();
-        let mut groups: Vec<(Vec<bool>, Vec<usize>)> = Vec::new();
-        for (i, &rep) in reps.iter().enumerate() {
-            let signature: Vec<bool> = rings.iter().map(|ring| point_in_spherical_polygon_eps(rep, ring, offset)).collect();
-            match groups.iter_mut().find(|(sig, _)| *sig == signature) {
-                Some((_, idxs)) => idxs.push(i),
-                None => groups.push((signature, vec![i])),
-            }
+        let rings: Vec<ProbeRing> = cycles.iter().map(|c| ProbeRing::new(self, c, offset)).collect();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut by_signature: HashMap<Vec<u32>, usize> = HashMap::new();
+        for (i, cycle) in cycles.iter().enumerate() {
+            let probe = self.interior_probe(cycle[0]);
+            let signature: Vec<u32> = (0..rings.len() as u32)
+                .filter(|&j| rings[j as usize].differs_from_far(probe, offset))
+                .collect();
+            let g = *by_signature.entry(signature).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[g].push(i);
         }
-        groups.into_iter().map(|(_, idxs)| idxs).collect()
+        groups
     }
 
     //walk the next-cycle starting at start, yielding its member half-edges in order
@@ -166,6 +168,50 @@ impl Graph {
         let mid = (a + b).normalize();
         let (sin_off, cos_off) = self.probe_offset().sin_cos();
         mid * cos_off + left_dir * sin_off
+    }
+}
+
+//a cycle's ring prepared for many containment tests: its filament edges found once, and, when its vertices fit in a cap under a hemisphere, that cap. such a cap is convex, so it holds the ring's arcs, and every point outside it is on the ring's far side, the side its center's antipode is on
+struct ProbeRing {
+    points: Vec<DVec3>,
+    filament: Vec<bool>,       //per edge from points[i]: its reverse is in the ring too
+    cap: Option<(DVec3, f64)>, //center, and the least dot product with it of a point inside
+    far: bool,                 //whether points outside the cap are inside the ring; false without a cap
+}
+
+impl ProbeRing {
+    fn new(graph: &Graph, cycle: &[HalfEdgeId], offset: f64) -> Self {
+        let members: HashSet<HalfEdgeId> = cycle.iter().copied().collect();
+        let points: Vec<DVec3> = cycle.iter().map(|&h| graph.vertex_position(graph.half_edges[h].origin)).collect();
+        let filament = cycle.iter().map(|&h| members.contains(&graph.half_edges[h].twin)).collect();
+        let sum: DVec3 = points.iter().copied().sum();
+        let cap = (sum.length() > 1e-9).then(|| sum.normalize()).and_then(|center| {
+            let radius = points.iter().map(|&p| spherical_distance(center, p)).fold(0.0, f64::max) + offset; //padded, so rounding can't drop a point near the boundary
+            (radius < std::f64::consts::FRAC_PI_2).then_some((center, radius.cos()))
+        });
+        let mut ring = Self {
+            points,
+            filament,
+            cap: None,
+            far: false,
+        };
+        if let Some((center, _)) = cap {
+            ring.far = ring.walk(-center, offset);
+            ring.cap = cap;
+        }
+        ring
+    }
+
+    fn walk(&self, p: DVec3, offset: f64) -> bool {
+        point_in_ring(p, &self.points, |i| self.filament[i], offset)
+    }
+
+    //whether p's side of the ring differs from its far side
+    fn differs_from_far(&self, p: DVec3, offset: f64) -> bool {
+        match self.cap {
+            Some((center, min_dot)) if p.dot(center) < min_dot => false,
+            _ => self.walk(p, offset) != self.far,
+        }
     }
 }
 
