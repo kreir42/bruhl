@@ -1,4 +1,4 @@
-//the map canvas the apps draw and edit in: one bruhl view of the editor's map, whose drags orbit or move a vertex (or an app's point), whose scroll zooms and whose clicks drive the active tool, with the hover and ghost overlays. the app styles the map through a callback, hands it the points it draws (set_points), and owns everything around it
+//the map canvas the apps draw and edit in: one bruhl view of the editor's map, whose drags orbit or move a vertex (or an app's point), whose scroll zooms, whose held arrow keys move the map and whose clicks drive the active tool, with the hover and ghost overlays. the app styles the map through a callback, hands it the points it draws (set_points), and owns everything around it
 use crate::{
     editor::{EditData, Editor, Tool},
     input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget},
@@ -14,6 +14,8 @@ use glam::DVec3;
 use std::ops::RangeInclusive;
 
 const ZOOM_SENSITIVITY: f64 = 0.0015;
+const ARROW_PAN: f32 = 0.6; //how far a held arrow key moves the map, in canvas heights per second, so alike on screen at any zoom
+const MAX_ARROW_DT: f32 = 0.1; //seconds: the longest step one frame of a held arrow key takes, so a slow frame doesn't jump
 const BACKDROP: egui::Color32 = egui::Color32::from_rgb(8, 10, 16); //behind the globe and off the flat map
 const MIN_BAND_DEG: f64 = 0.1; //a background image's top latitude stays this far above its bottom, so its band never closes up
 const POINT_Z: i32 = MARKER_Z + 10; //an app's points draw over the vertex sprites
@@ -418,6 +420,24 @@ impl Canvas {
         {
             let (to, delta) = (glam::Vec2::new(to.x, to.y), response.drag_delta());
             self.viewport.drag(to - glam::Vec2::new(delta.x, delta.y), to, brect);
+        }
+        //held arrow keys move the map as a drag from its middle would, the view heading the arrow's way, unless a widget has the keyboard (a text field, or one Tab reached, which arrows move the focus from)
+        let arrows = (!ui.ctx().egui_wants_keyboard_input()).then(|| {
+            ui.input(|i| {
+                let axis = |back, ahead| i.key_down(ahead) as i32 as f32 - i.key_down(back) as i32 as f32;
+                let heading = glam::Vec2::new(
+                    axis(egui::Key::ArrowLeft, egui::Key::ArrowRight),
+                    axis(egui::Key::ArrowUp, egui::Key::ArrowDown),
+                );
+                heading * ARROW_PAN * rect.height() * i.stable_dt.min(MAX_ARROW_DT)
+            })
+        });
+        if let Some(step) = arrows
+            && step != glam::Vec2::ZERO
+        {
+            let middle = glam::Vec2::new(rect.center().x, rect.center().y);
+            self.viewport.drag(middle, middle - step, brect);
+            ui.ctx().request_repaint(); //the apps repaint on input only, and a held key sends none between its repeats
         }
         //scroll zooms about the view's middle, including mid-drag so the user can zoom while moving a vertex
         if response.hovered() || self.drag != DragKind::None {
