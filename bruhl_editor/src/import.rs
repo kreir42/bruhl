@@ -80,9 +80,10 @@ pub fn import(data: &[u8], opts: &ImportOptions) -> Result<Imported> {
     }
     check_sides(&pieces, &features)?;
     let ids = assign_ids(&features, opts, &mut notes);
+    let (vertices, edges) = topo.into_used();
     let builder = MapBuilder {
-        vertices: topo.positions.iter().enumerate().map(|(i, &pos)| Vertex { pos, tag: i as u64 }).collect(),
-        edges: topo.edges,
+        vertices,
+        edges,
         areas: pieces
             .iter()
             .enumerate()
@@ -268,6 +269,33 @@ impl Topology {
         self.positions.push(lat_lon_to_unit(lat.to_radians(), lon.to_radians()));
         self.vertex_of.insert(key, v);
         Ok(v)
+    }
+
+    //the vertices some edge uses, renumbered densely, and the edges on them. the points inside a removed seam (an antimeridian cut's, or the pole a rectangle's top collapses into) are left out, rather than stay behind as stray vertices
+    fn into_used(self) -> (Vec<Vertex>, Vec<Edge>) {
+        let mut index = vec![u32::MAX; self.positions.len()];
+        let mut vertices = Vec::new();
+        let mut renumber = |v: VertexId| {
+            let i = &mut index[v.index()];
+            if *i == u32::MAX {
+                *i = vertices.len() as u32;
+                vertices.push(Vertex {
+                    pos: self.positions[v.index()],
+                    tag: *i as u64,
+                });
+            }
+            VertexId(*i)
+        };
+        let edges = self
+            .edges
+            .into_iter()
+            .map(|e| Edge {
+                v0: renumber(e.v0),
+                v1: renumber(e.v1),
+                ..e
+            })
+            .collect();
+        (vertices, edges)
     }
 
     //the edge between two distinct vertices and whether from -> to walks it backwards
@@ -688,10 +716,11 @@ mod tests {
     #[test]
     fn geojson_antimeridian_seams_are_removed() {
         let json = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"label":"fiji"},"geometry":{"type":"MultiPolygon","coordinates":[
-            [[[170,-10],[180,-10],[180,10],[170,10],[170,-10]]],
-            [[[-180,-10],[-170,-10],[-170,10],[-180,10],[-180,-10]]]]}}]}"#;
+            [[[170,-10],[180,-10],[180,0],[180,10],[170,10],[170,-10]]],
+            [[[-180,-10],[-170,-10],[-170,10],[-180,10],[-180,0],[-180,-10]]]]}}]}"#;
         let (m, imported) = map_of(json, &ImportOptions::default());
         assert_eq!(m.area_count(), 1, "one piece once the seam is gone");
+        assert_eq!(imported.builder.vertices.len(), 6, "the seam's middle point went with it");
         for lon in [175.0, 180.0, -175.0] {
             assert_eq!(id_at(&m, 0.0, lon).as_deref(), Some("fiji"), "lon {lon}");
         }
