@@ -453,7 +453,7 @@ fn a_filled_partition_covers_the_whole_globe() {
     let mut failures = Vec::new();
     for step_deg in [10, 5] {
         let map = lat_lon_grid(step_deg);
-        let areas = map.areas().len();
+        let areas = map.area_count();
         let Some(mut rig) = Rig::new("a_filled_partition_covers_the_whole_globe", map) else {
             return;
         };

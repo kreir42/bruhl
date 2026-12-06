@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn spherical_topojson_tells_a_face_from_its_complement() {
         let (m, imported) = map_of(COMPLEMENT, &ImportOptions::default());
-        assert_eq!(m.areas().len(), 2);
+        assert_eq!(m.area_count(), 2);
         assert_eq!(id_at(&m, 0.0, 0.0).as_deref(), Some("A"));
         assert_eq!(id_at(&m, 0.0, 180.0).as_deref(), Some("ocean"));
         assert_eq!(id_at(&m, 90.0, 0.0).as_deref(), Some("ocean"));
@@ -691,7 +691,7 @@ mod tests {
             [[[170,-10],[180,-10],[180,10],[170,10],[170,-10]]],
             [[[-180,-10],[-170,-10],[-170,10],[-180,10],[-180,-10]]]]}}]}"#;
         let (m, imported) = map_of(json, &ImportOptions::default());
-        assert_eq!(m.areas().len(), 1, "one piece once the seam is gone");
+        assert_eq!(m.area_count(), 1, "one piece once the seam is gone");
         for lon in [175.0, 180.0, -175.0] {
             assert_eq!(id_at(&m, 0.0, lon).as_deref(), Some("fiji"), "lon {lon}");
         }

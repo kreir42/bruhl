@@ -574,7 +574,7 @@ struct CountryStyles {
 }
 
 fn country_styles(map: &Map) -> CountryStyles {
-    let groups: Vec<u32> = (0..map.areas().len() as u32).map(|a| country_of(AreaId(a))).collect();
+    let groups: Vec<u32> = (0..map.area_count() as u32).map(|a| country_of(AreaId(a))).collect();
     let colors = groups.iter().map(|&g| group_color(g)).collect();
     let front_line = (0..map.edges().len() as u32)
         .map(EdgeId)
@@ -614,7 +614,7 @@ impl Political {
 
     //NATIONS seeds on land, grown breadth-first over the province adjacency; land a seed cannot reach becomes a nation of its own
     fn new(map: &Map, rng: &mut Rng) -> Self {
-        let count = map.areas().len();
+        let count = map.area_count();
         let mut owner: Vec<u32> = (0..count)
             .map(|a| if Self::is_water(map, AreaId(a as u32)) { WATER } else { UNOWNED })
             .collect();
@@ -720,7 +720,7 @@ impl War {
     fn new(map: &Map, mode: &mut MapMode, font: FontId, rng: &mut Rng) -> Self {
         let world = Political::new(map, rng);
         world.style(map, mode, nation_names(font));
-        for a in (0..map.areas().len() as u32).map(AreaId) {
+        for a in (0..map.area_count() as u32).map(AreaId) {
             if world.owner[a.index()] != WATER {
                 continue;
             }
@@ -730,7 +730,7 @@ impl War {
             }
         }
         Self {
-            marks: vec![None; map.areas().len()],
+            marks: vec![None; map.area_count()],
             world,
             held: VecDeque::new(),
             last_tick: Instant::now(),
@@ -1354,7 +1354,7 @@ impl LabelsDemo {
         let province = AreaLabelStyle::new(font, [0.08, 0.06, 0.1, 0.9], 9.0, 13.0)
             .with_halo([1.0, 1.0, 1.0, 0.45], 1.5)
             .with_z(MARKER_Z);
-        for a in (0..map.areas().len() as u32).map(AreaId) {
+        for a in (0..map.area_count() as u32).map(AreaId) {
             if world.owner[a.index()] != WATER {
                 mode.set_area_label(a, Some(AreaLabel::new(place_name(a.0 as u64, Script::Latin, 2), province)));
             }
@@ -1461,7 +1461,7 @@ impl Political {
     //a meandering line over land from a random land province's anchor, steps of RIVER_STEP_RAD with the heading drifting: a river runs until it reaches the sea, taking the step into it, a road until it would; None when it ends within half its steps
     fn wander(&self, map: &Map, rng: &mut Rng, steps: usize, to_sea: bool) -> Option<Vec<DVec3>> {
         let land = |p: DVec3| map.area_at(p, PROBE_OFFSET).is_some_and(|a| self.owner[a.index()] != WATER);
-        let start = AreaId(rng.below(map.areas().len()) as u32);
+        let start = AreaId(rng.below(map.area_count()) as u32);
         if self.owner[start.index()] == WATER {
             return None;
         }
@@ -1823,7 +1823,7 @@ impl ShowcaseApp {
         let world = &mut modes[Demo::WorldMap.index()];
         world.set_background(Some(BG_ID));
         world.set_graticule(Some(GRATICULE));
-        world.set_area_colors(&random_area_colors(poly_map.areas().len(), REGION_ALPHA, &mut rng));
+        world.set_area_colors(&random_area_colors(poly_map.area_count(), REGION_ALPHA, &mut rng));
         let countries = country_styles(&province_map);
         let mut core = Bruhl::new(&wgpu.device, wgpu.target_format);
         let font = core
@@ -2024,7 +2024,7 @@ impl eframe::App for ShowcaseApp {
                         core.set_map(self.poly_map.clone());
                         //every RECOLOR_PERIOD seconds, fresh random region colors: one 16-byte write per area
                         if self.last_recolor.elapsed().as_secs_f64() >= RECOLOR_PERIOD {
-                            mode.set_area_colors(&random_area_colors(self.poly_map.areas().len(), REGION_ALPHA, &mut self.rng));
+                            mode.set_area_colors(&random_area_colors(self.poly_map.area_count(), REGION_ALPHA, &mut self.rng));
                             self.last_recolor = Instant::now();
                         }
                         self.armies.step(markers, &mut self.rng);
@@ -2243,8 +2243,8 @@ mod tests {
     #[test]
     fn polyarea_map_builds_one_quad_face_per_cell() {
         let map = build_polyarea_map();
-        assert_eq!(map.areas().len(), 12, "3 lat bands x 4 lon bands");
-        assert!(map.areas().iter().all(|a| a.cycles.len() == 1 && a.cycles[0].len() == 4));
+        assert_eq!(map.area_count(), 12, "3 lat bands x 4 lon bands");
+        assert!((0..map.area_count() as u32).all(|a| map.area_cycles(AreaId(a)).map(<[_]>::len).eq([4])));
     }
 
     //the provinces partition the sphere: every edge has a province on each side, and a province off the poles touches exactly its four grid neighbors
@@ -2253,14 +2253,14 @@ mod tests {
         let map = province_map();
         let rows = 180 / PROVINCE_STEP_DEG - 2;
         let cols = 360 / PROVINCE_STEP_DEG;
-        assert_eq!(map.areas().len(), (rows * cols + 2) as usize);
+        assert_eq!(map.area_count(), (rows * cols + 2) as usize);
         for e in 0..map.edges().len() {
             let sides = map.edge_sides(EdgeId(e as u32));
             assert!(sides.left.is_some() && sides.right.is_some() && sides.left != sides.right, "edge {e}");
         }
         let middle = AreaId(rows / 2 * cols);
         assert_eq!(map.neighbors(middle).len(), 4);
-        let north_cap = AreaId(map.areas().len() as u32 - 1);
+        let north_cap = AreaId(map.area_count() as u32 - 1);
         assert_eq!(map.neighbors(north_cap).len(), cols as usize, "a cap touches its whole row");
         assert_eq!(map.area_at(glam::DVec3::Y, PROBE_OFFSET), Some(north_cap));
         assert_eq!(map.area_id(north_cap), Some("arctic"));
@@ -2288,7 +2288,7 @@ mod tests {
             data == include_bytes!("../provinces.bruhl"),
             "provinces.bruhl is stale: rerun this test with BRUHL_WRITE_ASSETS=1"
         );
-        assert_eq!(provinces().map.areas().len(), province_grid().areas.len());
+        assert_eq!(provinces().map.area_count(), province_grid().areas.len());
     }
 
     //the file's country layer draws the same borders and fills as the countries the other showcases compute, and the zone layer puts its thick borders on the 30 and 60 degree parallels
@@ -2297,7 +2297,7 @@ mod tests {
         let map = province_map();
         let CountryStyles { groups, colors, .. } = country_styles(&map);
         let (file_colors, file_groups) = provinces().area_style(Some("country"));
-        let caps = map.areas().len() - 2;
+        let caps = map.area_count() - 2;
         assert_eq!(file_colors[..caps], colors[..caps]);
         assert!(
             file_colors[caps..].iter().all(|&c| c == ICE_COLOR),
@@ -2336,7 +2336,7 @@ mod tests {
     fn country_groups_classify_the_coarse_grid_as_borders() {
         let map = province_map();
         let CountryStyles { groups, colors, front_line } = country_styles(&map);
-        assert_eq!((groups.len(), colors.len()), (map.areas().len(), map.areas().len()));
+        assert_eq!((groups.len(), colors.len()), (map.area_count(), map.area_count()));
         let class = |e: EdgeId| map.edge_sides(e).class(|a| groups[a.index()]);
         let borders: Vec<EdgeId> = (0..map.edges().len() as u32)
             .map(EdgeId)
@@ -2466,9 +2466,9 @@ mod tests {
         let mut rng = Rng(0x2545f4914f6cdd1d);
         let mut world = Political::new(&map, &mut rng);
         let water = world.owner.iter().filter(|&&o| o == WATER).count();
-        assert!(water > 0 && water < map.areas().len() / 2, "{water} sea provinces");
+        assert!(water > 0 && water < map.area_count() / 2, "{water} sea provinces");
         assert!(world.owner.iter().all(|&o| o == WATER || o < UNOWNED), "all land is owned");
-        for a in 0..map.areas().len() {
+        for a in 0..map.area_count() {
             assert_eq!(world.owner[a] == WATER, Political::is_water(&map, AreaId(a as u32)));
         }
         let before = world.owner.clone();
@@ -2477,7 +2477,7 @@ mod tests {
         let mut mode = MapMode::new();
         world.tick(&map, &mut mode, &mut rng);
         assert_eq!(world.flips, FLIPS_PER_TICK);
-        let changed: Vec<usize> = (0..map.areas().len()).filter(|&a| world.owner[a] != before[a]).collect();
+        let changed: Vec<usize> = (0..map.area_count()).filter(|&a| world.owner[a] != before[a]).collect();
         assert_eq!(changed.len(), FLIPS_PER_TICK);
         for a in changed {
             assert_ne!(before[a], WATER, "the sea never changes hands");

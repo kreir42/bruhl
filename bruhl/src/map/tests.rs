@@ -152,6 +152,12 @@ fn nested_squares() -> (Map, Vec<DVec3>, Vec<Edge>, [u32; 3]) {
 
 //a partition of the sphere into step_deg lat/lon cells between ±(90 - step_deg), plus one cap around each pole
 fn lat_lon_grid(step_deg: f64) -> Map {
+    let (vertices, edges, areas) = lat_lon_grid_parts(step_deg);
+    build(&vertices, edges, areas)
+}
+
+//lat_lon_grid's inputs: its edges' and areas' tags are 0..n in order
+fn lat_lon_grid_parts(step_deg: f64) -> (Vec<DVec3>, Vec<Edge>, Vec<Area>) {
     let rows = (180.0 / step_deg) as u32 - 2; //cell rows between the polar caps
     let cols = (360.0 / step_deg) as u32;
     let v = |r: u32, c: u32| r * cols + c % cols;
@@ -190,15 +196,13 @@ fn lat_lon_grid(step_deg: f64) -> Map {
     let north: Vec<(u32, bool)> = (0..cols).map(|c| (row_edge(rows, c), false)).collect();
     areas.push(area(vec![cycle(&south)], areas.len() as u64));
     areas.push(area(vec![cycle(&north)], areas.len() as u64));
-    build(&vertices, edges, areas)
+    (vertices, edges, areas)
 }
 
 //the O(areas) scan area_at must agree with
 fn area_at_by_scan(m: &Map, p: DVec3, offset: f64) -> Option<AreaId> {
-    m.areas()
-        .iter()
-        .enumerate()
-        .map(|(a, _)| AreaId(a as u32))
+    (0..m.area_count() as u32)
+        .map(AreaId)
         .find(|&a| m.area_rings(a).all(|ring| point_in_spherical_polygon_eps(p, ring, offset)))
 }
 
@@ -209,6 +213,48 @@ fn scattered_points(count: usize) -> impl Iterator<Item = DVec3> {
         let y = 1.0 - 2.0 * (i as f64 + 0.5) / count as f64;
         lat_lon_to_unit(y.asin(), (i as f64 * golden).rem_euclid(2.0 * PI) - PI)
     })
+}
+
+//tags 0..n in order (a .bruhl file's) are looked up with no table; others through a sorted one (lat_lon_grid's vertices are tagged from 50)
+#[test]
+fn dense_and_sparse_tags_both_find_their_elements() {
+    let m = lat_lon_grid(30.0);
+    let (areas, edges, vertices) = (m.area_count() as u64, m.edges().len() as u64, m.vertices().len() as u64);
+    assert!((0..areas).all(|t| m.area_by_tag(t) == Some(AreaId(t as u32))));
+    assert!((0..edges).all(|t| m.edge_by_tag(t) == Some(EdgeId(t as u32))));
+    assert!((0..vertices).all(|t| m.vertex_by_tag(50 + t) == Some(VertexId(t as u32))));
+    assert_eq!(
+        (
+            m.area_by_tag(areas),
+            m.edge_by_tag(u64::MAX),
+            m.vertex_by_tag(49),
+            m.vertex_by_tag(50 + vertices)
+        ),
+        (None, None, None, None)
+    );
+}
+
+//an id's areas are every area carrying it, ascending, and no other: not those whose id it is a prefix of, nor those whose id is a prefix of it
+#[test]
+fn areas_by_id_finds_every_piece_of_an_id() {
+    let (vertices, edges, mut areas) = lat_lon_grid_parts(30.0);
+    let names = ["sea", "a", "ab", "b"];
+    for (a, area) in areas.iter_mut().enumerate() {
+        area.id = (a % 7 != 0).then(|| names[a % 4].to_owned());
+    }
+    let ids: Vec<Option<String>> = areas.iter().map(|a| a.id.clone()).collect();
+    let m = build(&vertices, edges, areas);
+    for (a, id) in ids.iter().enumerate() {
+        assert_eq!(m.area_id(AreaId(a as u32)), id.as_deref());
+    }
+    for name in names.into_iter().chain(["", "aa", "abc", "zz"]) {
+        let want: Vec<AreaId> = (0..ids.len())
+            .filter(|&a| ids[a].as_deref() == Some(name))
+            .map(|a| AreaId(a as u32))
+            .collect();
+        assert_eq!(m.areas_by_id(name), want.as_slice(), "{name:?}");
+    }
+    assert!(m.border_edges(AreaId(9999), AreaId(0)).is_empty(), "an area past the end has no borders");
 }
 
 #[test]
@@ -273,7 +319,7 @@ fn edge_sides_put_one_area_on_both_sides_of_a_spur() {
     };
     assert_eq!(m.edge_sides(EdgeId(woven)), both);
     assert_eq!(m.edge_sides(EdgeId(woven + 1)), both);
-    assert_eq!(m.areas()[0].cycles.len(), 1, "the dangling chain's cycle is dropped");
+    assert_eq!(m.area_cycles(AreaId(0)).len(), 1, "the dangling chain's cycle is dropped");
 }
 
 #[test]
@@ -297,7 +343,7 @@ fn neighbors_are_sorted_and_exclude_self_and_non_adjacent_areas() {
     assert_eq!(m.neighbors(id(11)), &[id(10), id(12)]);
     assert_eq!(m.neighbors(id(12)), &[id(11), id(13)]);
     assert_eq!(m.neighbors(id(13)), &[id(12)]);
-    assert!(Map::default().areas().is_empty());
+    assert_eq!(Map::default().area_count(), 0);
 }
 
 #[test]
@@ -352,9 +398,9 @@ fn build_strips_whole_filament_cycles_but_keeps_embedded_spurs() {
         1,
     );
     let m = build(&[a, b, c, tip], edges, vec![pa]);
-    let stored = &m.areas()[0];
-    assert_eq!(stored.cycles.len(), 1, "the pure-filament cycle is dropped, the spurred ring is kept");
-    assert_eq!(stored.cycles[0].len(), 5, "the kept cycle is the embedded-spur ring, untouched");
+    let stored: Vec<_> = m.area_cycles(AreaId(0)).collect();
+    assert_eq!(stored.len(), 1, "the pure-filament cycle is dropped, the spurred ring is kept");
+    assert_eq!(stored[0].len(), 5, "the kept cycle is the embedded-spur ring, untouched");
 }
 
 #[test]
@@ -448,7 +494,7 @@ fn area_at_on_a_filament_only_map_is_the_whole_sphere_area() {
     let chain = [lat_lon_to_unit(0.0, -0.2), lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.2)];
     let there_and_back = cycle(&[(0, false), (1, false), (1, true), (0, true)]);
     let m = build(&chain, vec![edge(0, 1, 300), edge(1, 2, 301)], vec![area(vec![there_and_back], 7)]);
-    assert!(m.areas()[0].cycles.is_empty());
+    assert_eq!(m.area_cycles(AreaId(0)).len(), 0);
     for p in scattered_points(200) {
         assert_eq!(tag_at(&m, p), Some(7), "at {p:?}");
         assert_eq!(m.area_at(p, OFFSET), area_at_by_scan(&m, p, OFFSET), "at {p:?}");
@@ -580,7 +626,7 @@ fn area_at_and_borders_handle_a_bridged_hole() {
         edges.clone(),
         vec![area(vec![keyhole], 1), area(vec![inside(hole)], 2), area(vec![outside(outer)], 3)],
     );
-    assert_eq!(m.areas()[0].cycles.len(), 1, "the keyhole is kept as one cycle");
+    assert_eq!(m.area_cycles(AreaId(0)).len(), 1, "the keyhole is kept as one cycle");
     //both sides of the bridge, and the far side of the annulus
     for p in [deg(-15.0, -13.0), deg(-13.0, -15.0), deg(15.0, 15.0), deg(0.0, 15.0)] {
         assert_eq!(tag_at(&m, p), Some(1), "{p:?} is in the annulus");
@@ -644,12 +690,12 @@ fn area_at_matches_a_full_scan_on_a_grid_with_polar_caps() {
     }
     assert_eq!(
         m.area_at(DVec3::Y, OFFSET),
-        Some(AreaId(m.areas().len() as u32 - 1)),
+        Some(AreaId(m.area_count() as u32 - 1)),
         "the north pole is in the north cap"
     );
     assert_eq!(
         m.area_at(-DVec3::Y, OFFSET),
-        Some(AreaId(m.areas().len() as u32 - 2)),
+        Some(AreaId(m.area_count() as u32 - 2)),
         "the south pole is in the south cap"
     );
 }
@@ -683,7 +729,7 @@ fn area_at_matches_a_full_scan_on_nested_and_outer_areas() {
 #[test]
 fn area_at_candidates_stay_local_on_a_uniform_map() {
     let m = lat_lon_grid(5.0);
-    assert!(m.areas().len() > 2000);
+    assert!(m.area_count() > 2000);
     m.area_at(DVec3::X, OFFSET); //builds the index
     let index = m.area_index.get().unwrap();
     for p in scattered_points(2000) {
@@ -935,7 +981,7 @@ fn a_region_anchors_deep_in_its_areas() {
         m.area_anchor(block[0]).pos,
         "one area anchors at its own pole"
     );
-    let all: Vec<AreaId> = (0..m.areas().len() as u32).map(AreaId).collect();
+    let all: Vec<AreaId> = (0..m.area_count() as u32).map(AreaId).collect();
     assert_eq!(m.region_anchor(&all).unwrap().clearance, PI);
     assert!(m.region_anchor(&[]).is_none());
 }

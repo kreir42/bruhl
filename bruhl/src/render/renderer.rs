@@ -666,7 +666,7 @@ impl MapView {
 
     //the per-area colors, whole when seen is None, else only the chunks written after the stamp seen
     fn sync_area_colors(&mut self, map: &Map, mode: &MapMode, seen: Option<u64>, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let count = map.areas().len();
+        let count = map.area_count();
         let colors = |run: std::ops::Range<usize>| run.map(|a| mode.area_colors.get(a)).collect::<Vec<_>>();
         match seen {
             None => self.faces.upload_colors(device, queue, &colors(0..count)),
@@ -680,7 +680,7 @@ impl MapView {
 
     //the per-area patterns, like the colors
     fn sync_area_patterns(&mut self, map: &Map, mode: &MapMode, seen: Option<u64>, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let count = map.areas().len();
+        let count = map.area_count();
         let patterns = |run: std::ops::Range<usize>| run.map(|a| PatternInstance::from(mode.area_patterns.get(a))).collect::<Vec<_>>();
         match seen {
             None => self.faces.upload_patterns(device, queue, &patterns(0..count)),
@@ -697,7 +697,7 @@ impl MapView {
         let edge_count = map.edges().len();
         let Some(seen) = seen else {
             let old = std::mem::take(&mut self.area_groups);
-            self.area_groups = (0..map.areas().len()).map(|a| mode.area_groups.get(a)).collect();
+            self.area_groups = (0..map.area_count()).map(|a| mode.area_groups.get(a)).collect();
             let regrouped = if old.len() == self.area_groups.len() {
                 GroupChanges::Some(
                     old.iter()
@@ -726,7 +726,7 @@ impl MapView {
         };
         let mut dirty = Vec::new();
         let mut regrouped = Vec::new();
-        for run in mode.area_groups.changed_since(seen.area_groups, map.areas().len()) {
+        for run in mode.area_groups.changed_since(seen.area_groups, map.area_count()) {
             for a in run {
                 let group = mode.area_groups.get(a);
                 if group == self.area_groups[a] {
@@ -734,7 +734,7 @@ impl MapView {
                 }
                 regrouped.extend([self.area_groups[a], group]);
                 self.area_groups[a] = group;
-                for &(e, _) in map.areas()[a].cycles.iter().flatten() {
+                for &(e, _) in map.area_cycles(AreaId(a as u32)).flatten() {
                     let class = map.edge_sides(e).class(|b| self.area_groups[b.index()]);
                     if class != self.edge_classes[e.index()] {
                         self.edge_classes[e.index()] = class;

@@ -61,7 +61,7 @@ enum ColorBy {
 //each area's fill and border group. an area without an id is red in either coloring; the selection is drawn over the rest
 fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, Vec<u32>) {
     let map = editor.map();
-    let ids: Vec<Option<&str>> = (0..map.areas().len())
+    let ids: Vec<Option<&str>> = (0..map.area_count())
         .map(|a| face_id(editor, editor.area_face(AreaId(a as u32))))
         .collect();
     let styling = editor.data();

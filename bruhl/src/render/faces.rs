@@ -91,8 +91,8 @@ pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceIn
         .zip(ring_filament)
         .map(|(p, &filament)| [p.x as f32, p.y as f32, p.z as f32, if filament { 1.0 } else { 0.0 }])
         .collect();
-    let cycles = ring_spans.iter().map(|span| [span.start, span.end - span.start]).collect();
-    let instances = (0..map.areas().len())
+    let cycles = ring_spans.map(|span| [span.start as u32, span.len() as u32]).collect();
+    let instances = (0..map.area_count())
         .map(|a| {
             let b = map.area_bounds(AreaId(a as u32));
             let (mut flags, mut lat) = (0, [b.lat_min, b.lat_max]);
@@ -111,8 +111,8 @@ pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceIn
             FaceInstance {
                 cap: [c.x, c.y, c.z, b.cap_radius as f32],
                 bbox: [b.lon_min, b.lon_max, lat[0], lat[1]].map(|v| v as f32),
-                cycle_start: span.start,
-                cycle_count: span.end - span.start,
+                cycle_start: span.start as u32,
+                cycle_count: span.len() as u32,
                 flags,
                 _pad: 0,
             }

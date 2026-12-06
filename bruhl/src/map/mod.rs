@@ -108,54 +108,143 @@ impl EdgeSides {
     }
 }
 
+//the starts of variable-length runs in a flat array, plus its end: run i is offsets[i]..offsets[i + 1]. one table of runs (an area's cycles, a cycle's edges, an area's neighbors, a border's edges, an id's bytes) is a flat array and its Offsets, with nothing nested to allocate
 #[derive(Debug)]
-struct Border {
-    edges: Vec<EdgeId>,
-    length: f64, //summed arc length, radians
+struct Offsets(Vec<u32>);
+
+impl Offsets {
+    fn new() -> Self {
+        Self(vec![0])
+    }
+
+    //close the current run where the flat array now ends
+    fn push(&mut self, end: usize) {
+        self.0.push(end as u32);
+    }
+
+    fn len(&self) -> usize {
+        self.0.len() - 1
+    }
+
+    fn range(&self, i: usize) -> Range<usize> {
+        self.0[i] as usize..self.0[i + 1] as usize
+    }
 }
 
-//every area's boundary as contiguous vertex rings, so a membership test walks a slice and the faces pass narrows them for the GPU as they stand
-#[derive(Debug, Default)]
+//finds an element by its tag. nothing is stored when the tags are 0..n in order, as a .bruhl file's are; otherwise (tag, index) pairs sorted by tag
+#[derive(Debug)]
+enum TagIndex {
+    Dense,
+    Sorted(Vec<(u64, u32)>),
+}
+
+impl TagIndex {
+    fn build<T>(items: &[T], tag: impl Fn(&T) -> u64) -> Self {
+        if items.iter().enumerate().all(|(i, item)| tag(item) == i as u64) {
+            return TagIndex::Dense;
+        }
+        let mut pairs: Vec<(u64, u32)> = items.iter().enumerate().map(|(i, item)| (tag(item), i as u32)).collect();
+        pairs.sort_unstable();
+        TagIndex::Sorted(pairs)
+    }
+
+    //the index of the element with this tag, among count
+    fn get(&self, tag: u64, count: usize) -> Option<u32> {
+        match self {
+            TagIndex::Dense => (tag < count as u64).then_some(tag as u32),
+            TagIndex::Sorted(pairs) => pairs.binary_search_by_key(&tag, |&(t, _)| t).ok().map(|i| pairs[i].1),
+        }
+    }
+}
+
+//which directed edges the last marked cycle holds, kept across cycles so telling a cycle's filament edges allocates nothing
+struct CycleMarks {
+    marks: Vec<[u32; 2]>, //per edge and direction (forward, reversed), the last cycle that ran along it
+    cycle: u32,
+}
+
+impl CycleMarks {
+    fn new(edges: usize) -> Self {
+        Self {
+            marks: vec![[u32::MAX; 2]; edges],
+            cycle: 0,
+        }
+    }
+
+    //mark a cycle's directed edges, forgetting the previous cycle's
+    fn mark(&mut self, cycle: &[(EdgeId, bool)]) {
+        self.cycle += 1;
+        for &(e, reversed) in cycle {
+            self.marks[e.index()][reversed as usize] = self.cycle;
+        }
+    }
+
+    //whether the marked cycle also runs along this directed edge's reverse: a filament edge
+    fn is_filament(&self, (e, reversed): (EdgeId, bool)) -> bool {
+        self.marks[e.index()][!reversed as usize] == self.cycle
+    }
+
+    //whether every edge of the marked cycle is a filament edge: it retraces itself, a dangling chain enclosing no area
+    fn all_filament(&self, cycle: &[(EdgeId, bool)]) -> bool {
+        cycle.iter().all(|&d| self.is_filament(d))
+    }
+}
+
+//every area's boundary as contiguous vertex rings, so a membership test walks a slice and the faces pass narrows them for the GPU as they stand. a ring is a stored cycle: its points are the start vertices of the cycle's oriented edges, so points, filament and edges run in parallel
+#[derive(Debug)]
 struct Rings {
     points: Vec<DVec3>,
-    filament: Vec<bool>,    //parallel to points: whether the directed edge leaving that vertex has its reverse in the same ring
-    spans: Vec<Range<u32>>, //per ring, its range in points
-    area_spans: Vec<Range<u32>>, //per area, its range in spans
+    filament: Vec<bool>,        //whether the directed edge leaving that point has its reverse in the same ring
+    edges: Vec<(EdgeId, bool)>, //the oriented edge leaving that point
+    ring_offsets: Offsets,      //per ring, its run of points
+    area_offsets: Offsets,      //per area, its run of rings
 }
 
 impl Rings {
+    //every area's cycles but the whole-filament ones (dangling chains), which enclose no area. their edges still render, from the edge list
     fn build(edges: &[Edge], vertices: &[Vertex], areas: &[Area]) -> Self {
-        let mut rings = Self::default();
+        let mut rings = Self {
+            points: Vec::new(),
+            filament: Vec::new(),
+            edges: Vec::new(),
+            ring_offsets: Offsets::new(),
+            area_offsets: Offsets::new(),
+        };
+        let mut marks = CycleMarks::new(edges.len());
         for area in areas {
-            let first_ring = rings.spans.len() as u32;
             for cycle in &area.cycles {
-                let start = rings.points.len() as u32;
-                let directed: HashSet<(EdgeId, bool)> = cycle.iter().copied().collect();
+                marks.mark(cycle);
+                if marks.all_filament(cycle) {
+                    continue;
+                }
                 for &(e, reversed) in cycle {
                     let edge = &edges[e.index()];
                     rings.points.push(vertices[(if reversed { edge.v1 } else { edge.v0 }).index()].pos);
-                    rings.filament.push(directed.contains(&(e, !reversed)));
+                    rings.filament.push(marks.is_filament((e, reversed)));
                 }
-                rings.spans.push(start..rings.points.len() as u32);
+                rings.edges.extend_from_slice(cycle);
+                rings.ring_offsets.push(rings.points.len());
             }
-            rings.area_spans.push(first_ring..rings.spans.len() as u32);
+            rings.area_offsets.push(rings.ring_offsets.len());
         }
         rings
     }
 
+    //an area's rings, as ring indices
     fn of_area(&self, a: usize) -> Range<usize> {
-        let span = &self.area_spans[a];
-        span.start as usize..span.end as usize
+        self.area_offsets.range(a)
     }
 
     fn ring_points(&self, ring: usize) -> &[DVec3] {
-        let span = &self.spans[ring];
-        &self.points[span.start as usize..span.end as usize]
+        &self.points[self.ring_offsets.range(ring)]
     }
 
     fn ring_filament(&self, ring: usize) -> &[bool] {
-        let span = &self.spans[ring];
-        &self.filament[span.start as usize..span.end as usize]
+        &self.filament[self.ring_offsets.range(ring)]
+    }
+
+    fn ring_edges(&self, ring: usize) -> &[(EdgeId, bool)] {
+        &self.edges[self.ring_offsets.range(ring)]
     }
 
     fn ring_contains(&self, ring: usize, p: DVec3, offset: f64) -> bool {
@@ -172,6 +261,8 @@ pub struct MapBuilder {
     pub areas: Vec<Area>,
 }
 
+const NO_AREA: u32 = u32::MAX; //an empty side in Map::sides
+
 impl MapBuilder {
     //an invalid builder makes a wrong map rather than an error, so build checks only in debug builds: validate first what comes from outside, as from_bruhl does
     pub fn build(self) -> Map {
@@ -180,48 +271,52 @@ impl MapBuilder {
         {
             panic!("MapBuilder::build: {e}");
         }
-        let MapBuilder { vertices, edges, mut areas } = self;
-        //taken before whole-filament cycles are dropped: a dangling chain still has its area on both sides
+        let MapBuilder { vertices, edges, areas } = self;
+        //taken over every cycle, the whole-filament ones too: a dangling chain still has its area on both sides
         let sides = edge_sides(&edges, &areas);
-        //whole-filament cycles (dangling chains) enclose no area. their edges still render, from the edge list
-        for area in &mut areas {
-            area.cycles.retain(|c| !cycle_is_filament(c));
-        }
-        let borders = borders(&vertices, &edges, &sides);
-        let (neighbors, neighbor_spans) = neighbor_table(&borders, areas.len());
         let rings = Rings::build(&edges, &vertices, &areas);
+        let (border_pairs, border_offsets, border_edges, border_lengths) = borders(&vertices, &edges, &sides);
+        let (neighbor_offsets, neighbors, neighbor_borders) = neighbor_table(&border_pairs, areas.len());
         let bounds = (0..areas.len()).map(|a| bounds::area_bounds(&rings, a)).collect();
-        let areas_len = areas.len();
-        let mut area_ids: HashMap<String, Vec<AreaId>> = HashMap::new();
-        for (a, area) in areas.iter().enumerate() {
-            if let Some(id) = &area.id {
-                area_ids.entry(id.clone()).or_default().push(AreaId(a as u32));
-            }
+        let (mut id_text, mut id_offsets) = (String::new(), Offsets::new());
+        for area in &areas {
+            id_text.push_str(area.id.as_deref().unwrap_or(""));
+            id_offsets.push(id_text.len());
         }
+        let id_of = |a: AreaId| &id_text[id_offsets.range(a.index())];
+        let mut by_id: Vec<(u64, AreaId)> = (0..areas.len() as u32)
+            .map(AreaId)
+            .filter(|&a| !id_of(a).is_empty())
+            .map(|a| (id_hash(id_of(a)), a))
+            .collect();
+        by_id.sort_by(|&(ha, a), &(hb, b)| ha.cmp(&hb).then_with(|| id_of(a).cmp(id_of(b))).then(a.cmp(&b)));
+        let (id_hashes, by_id) = by_id.into_iter().unzip();
         Map {
             id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
-            vertex_tags: tag_table(vertices.iter().map(|v| v.tag), VertexId),
-            edge_tags: tag_table(edges.iter().map(|e| e.tag), EdgeId),
-            area_tags: tag_table(areas.iter().map(|a| a.tag), AreaId),
-            area_ids,
+            vertex_by_tag: TagIndex::build(&vertices, |v| v.tag),
+            edge_by_tag: TagIndex::build(&edges, |e| e.tag),
+            area_by_tag: TagIndex::build(&areas, |a| a.tag),
+            area_tags: areas.iter().map(|a| a.tag).collect(),
+            anchors: (0..areas.len()).map(|_| OnceLock::new()).collect(),
+            id_text,
+            id_offsets,
+            id_hashes,
+            by_id,
             vertices,
             edges,
-            areas,
             sides,
-            borders,
+            neighbor_offsets,
             neighbors,
-            neighbor_spans,
+            neighbor_borders,
+            border_offsets,
+            border_edges,
+            border_lengths,
             rings,
-            anchors: (0..areas_len).map(|_| OnceLock::new()).collect(),
             bounds,
             spatial: OnceLock::new(),
             area_index: OnceLock::new(),
         }
     }
-}
-
-fn tag_table<Id>(tags: impl Iterator<Item = u64>, id: impl Fn(u32) -> Id) -> HashMap<u64, Id> {
-    tags.enumerate().map(|(i, tag)| (tag, id(i as u32))).collect()
 }
 
 impl MapBuilder {
@@ -240,7 +335,7 @@ impl MapBuilder {
                 return invalid(format!("edge {i} has coincident or antipodal endpoints"));
             }
         }
-        let mut traversed: HashMap<(EdgeId, bool), usize> = HashMap::new(); //each directed edge's area: one area per side of an edge
+        let mut traversed = vec![[NO_AREA; 2]; self.edges.len()]; //per edge and direction, the area running along it: one area per side of an edge
         for (a, area) in self.areas.iter().enumerate() {
             if let Some(id) = &area.id
                 && !is_valid_id(id)
@@ -254,30 +349,39 @@ impl MapBuilder {
                 if cycle.is_empty() || !cycle_is_closed(cycle, &self.edges) {
                     return invalid(format!("area {a} has a cycle that isn't a closed chain of edges"));
                 }
-                for &directed in cycle {
-                    if let Some(&b) = traversed.get(&directed)
-                        && b != a
-                    {
-                        return invalid(format!("areas {b} and {a} both run along edge {} in the same direction", directed.0.0));
+                for &(e, reversed) in cycle {
+                    let side = &mut traversed[e.index()][reversed as usize];
+                    if *side != NO_AREA && *side != a as u32 {
+                        return invalid(format!("areas {} and {a} both run along edge {} in the same direction", *side, e.0));
                     }
-                    traversed.insert(directed, a);
+                    *side = a as u32;
                 }
             }
         }
         //an area bounded by nothing (dangling chains bound nothing) covers the whole sphere, leaving no room for another
-        if self.areas.len() > 1
-            && let Some(a) = self.areas.iter().position(|a| a.cycles.iter().all(|c| cycle_is_filament(c)))
-        {
-            return invalid(format!("area {a} has no enclosing cycle, so it must be the only area"));
+        if self.areas.len() > 1 {
+            let mut marks = CycleMarks::new(self.edges.len());
+            let bounded_by_nothing = |area: &Area| {
+                area.cycles.iter().all(|c| {
+                    marks.mark(c);
+                    marks.all_filament(c)
+                })
+            };
+            if let Some(a) = self.areas.iter().position(bounded_by_nothing) {
+                return invalid(format!("area {a} has no enclosing cycle, so it must be the only area"));
+            }
         }
-        fn unique(tags: impl Iterator<Item = u64>) -> bool {
-            let mut seen = HashSet::new();
-            tags.into_iter().all(|t| seen.insert(t))
+        fn unique(mut tags: Vec<u64>) -> bool {
+            if tags.iter().enumerate().all(|(i, &t)| t == i as u64) {
+                return true; //dense, as a .bruhl file's are
+            }
+            tags.sort_unstable();
+            tags.windows(2).all(|w| w[0] != w[1])
         }
         for (kind, ok) in [
-            ("vertex", unique(self.vertices.iter().map(|v| v.tag))),
-            ("edge", unique(self.edges.iter().map(|e| e.tag))),
-            ("area", unique(self.areas.iter().map(|a| a.tag))),
+            ("vertex", unique(self.vertices.iter().map(|v| v.tag).collect())),
+            ("edge", unique(self.edges.iter().map(|e| e.tag).collect())),
+            ("area", unique(self.areas.iter().map(|a| a.tag).collect())),
         ] {
             if !ok {
                 return invalid(format!("two {kind}s share a tag"));
@@ -296,83 +400,97 @@ fn cycle_is_closed(cycle: &[(EdgeId, bool)], edges: &[Edge]) -> bool {
     (0..cycle.len()).all(|i| ends(&cycle[i]).1 == ends(&cycle[(i + 1) % cycle.len()]).0)
 }
 
-//a cycle that retraces itself (every oriented edge has its reverse also present) is a dangling filament: it encloses no area
-fn cycle_is_filament(cycle: &[(EdgeId, bool)]) -> bool {
-    let directed: HashSet<(EdgeId, bool)> = cycle.iter().copied().collect();
-    cycle.iter().all(|&(e, reversed)| directed.contains(&(e, !reversed)))
-}
-
-fn edge_sides(edges: &[Edge], areas: &[Area]) -> Vec<EdgeSides> {
-    let mut sides = vec![EdgeSides { left: None, right: None }; edges.len()];
+//per edge, the areas on its (left, right), NO_AREA where none
+fn edge_sides(edges: &[Edge], areas: &[Area]) -> Vec<[u32; 2]> {
+    let mut sides = vec![[NO_AREA; 2]; edges.len()];
     for (a, area) in areas.iter().enumerate() {
-        let a = AreaId(a as u32);
         for &(e, reversed) in area.cycles.iter().flatten() {
-            let s = &mut sides[e.index()];
-            let slot = if reversed { &mut s.right } else { &mut s.left };
-            *slot = Some(a);
+            sides[e.index()][reversed as usize] = a as u32;
         }
     }
     sides
 }
 
-//a border separates two distinct areas; an edge with the same area on both sides is interior, not a border. keyed on the sorted area pair
-fn borders(vertices: &[Vertex], edges: &[Edge], sides: &[EdgeSides]) -> HashMap<(AreaId, AreaId), Border> {
-    let mut borders: HashMap<(AreaId, AreaId), Border> = HashMap::new();
-    for (i, side) in sides.iter().enumerate() {
-        if let EdgeSides {
-            left: Some(a),
-            right: Some(b),
-        } = *side
-            && a != b
-        {
-            let e = &edges[i];
-            let border = borders.entry(sorted_pair(a, b)).or_insert(Border {
-                edges: Vec::new(),
-                length: 0.0,
-            });
-            border.edges.push(EdgeId(i as u32));
-            border.length += spherical_distance(vertices[e.v0.index()].pos, vertices[e.v1.index()].pos);
+type Borders = (Vec<(AreaId, AreaId)>, Offsets, Vec<EdgeId>, Vec<f64>);
+
+//a border separates two distinct areas; an edge with the same area on both sides is interior, not a border. borders come sorted by their area pair (lower id first), each with its edges ascending and its summed arc length in radians
+fn borders(vertices: &[Vertex], edges: &[Edge], sides: &[[u32; 2]]) -> Borders {
+    let mut by_pair: Vec<((AreaId, AreaId), EdgeId)> = sides
+        .iter()
+        .enumerate()
+        .filter(|&(_, &[l, r])| l != NO_AREA && r != NO_AREA && l != r)
+        .map(|(e, &[l, r])| (sorted_pair(AreaId(l), AreaId(r)), EdgeId(e as u32)))
+        .collect();
+    by_pair.sort_unstable();
+    let (mut pairs, mut offsets, mut lengths) = (Vec::new(), Offsets::new(), Vec::new());
+    let border_edges: Vec<EdgeId> = by_pair.iter().map(|&(_, e)| e).collect();
+    for (i, &(pair, e)) in by_pair.iter().enumerate() {
+        if pairs.last() != Some(&pair) {
+            if i > 0 {
+                offsets.push(i);
+            }
+            pairs.push(pair);
+            lengths.push(0.0);
         }
+        let edge = &edges[e.index()];
+        *lengths.last_mut().unwrap() += spherical_distance(vertices[edge.v0.index()].pos, vertices[edge.v1.index()].pos);
     }
-    borders
+    if !by_pair.is_empty() {
+        offsets.push(by_pair.len());
+    }
+    (pairs, offsets, border_edges, lengths)
 }
 
-//each area's neighbors, ascending, in one flat list
-fn neighbor_table(borders: &HashMap<(AreaId, AreaId), Border>, area_count: usize) -> (Vec<AreaId>, Vec<Range<u32>>) {
-    let mut pairs: Vec<(AreaId, AreaId)> = borders.keys().flat_map(|&(a, b)| [(a, b), (b, a)]).collect();
-    pairs.sort_unstable();
-    let neighbors = pairs.iter().map(|&(_, b)| b).collect();
-    let mut spans = Vec::with_capacity(area_count);
+//each area's neighbors, ascending, in one flat array, with the index of the border each shares with it
+fn neighbor_table(border_pairs: &[(AreaId, AreaId)], area_count: usize) -> (Offsets, Vec<AreaId>, Vec<u32>) {
+    let mut directed: Vec<(AreaId, AreaId, u32)> = border_pairs
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &(a, b))| [(a, b, i as u32), (b, a, i as u32)])
+        .collect();
+    directed.sort_unstable();
+    let mut offsets = Offsets::new();
     let mut next = 0;
     for a in 0..area_count {
-        let start = next;
-        while next < pairs.len() && pairs[next].0.index() == a {
+        while next < directed.len() && directed[next].0.index() == a {
             next += 1;
         }
-        spans.push(start as u32..next as u32);
+        offsets.push(next);
     }
-    (neighbors, spans)
+    (offsets, directed.iter().map(|d| d.1).collect(), directed.iter().map(|d| d.2).collect())
+}
+
+//an id's FNV-1a hash: fixed across runs and machines, unlike std's seeded hasher, so the table it orders could be built ahead of time
+fn id_hash(id: &str) -> u64 {
+    id.bytes()
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
 fn sorted_pair(a: AreaId, b: AreaId) -> (AreaId, AreaId) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-//the static map: topology plus everything derived from it once, with no GPU state. immutable and shared as Arc<Map>; an edit builds a new one. game logic can use it headless
+//the static map: topology plus everything derived from it once, with no GPU state. immutable and shared as Arc<Map>; an edit builds a new one. game logic can use it headless. every table is a flat array (runs of variable length through Offsets) and every lookup an index or a binary search, with nothing hashed
 #[derive(Debug)]
 pub struct Map {
     id: u64,
     vertices: Vec<Vertex>,
     edges: Vec<Edge>,
-    areas: Vec<Area>,
-    vertex_tags: HashMap<u64, VertexId>,
-    edge_tags: HashMap<u64, EdgeId>,
-    area_tags: HashMap<u64, AreaId>,
-    area_ids: HashMap<String, Vec<AreaId>>, //per id, its areas ascending
-    sides: Vec<EdgeSides>,
-    borders: HashMap<(AreaId, AreaId), Border>,
-    neighbors: Vec<AreaId>,
-    neighbor_spans: Vec<Range<u32>>, //per area, its range in neighbors
+    area_tags: Vec<u64>, //per area
+    vertex_by_tag: TagIndex,
+    edge_by_tag: TagIndex,
+    area_by_tag: TagIndex,
+    id_text: String,            //every area's id, one after another
+    id_offsets: Offsets,        //per area, its id's run of id_text: empty for none
+    id_hashes: Vec<u64>,        //parallel to by_id: its id's id_hash, so a lookup binary-searches integers and compares text only on a hash match
+    by_id: Vec<AreaId>,         //the areas with an id, sorted by (id_hash, id, area): an id's areas are one ascending run
+    sides: Vec<[u32; 2]>,       //per edge, the areas on its (left, right), NO_AREA where none
+    neighbor_offsets: Offsets,  //per area, its run of neighbors
+    neighbors: Vec<AreaId>,     //ascending within each run
+    neighbor_borders: Vec<u32>, //parallel to neighbors: the border shared with that neighbor
+    border_offsets: Offsets,    //per border, its run of border_edges
+    border_edges: Vec<EdgeId>,  //ascending within each run
+    border_lengths: Vec<f64>,   //per border, its summed arc length, radians
     rings: Rings,
     bounds: Vec<AreaBounds>,
     anchors: Vec<OnceLock<AreaAnchor>>, //per area, computed on its first area_anchor query
@@ -400,9 +518,13 @@ impl Map {
         &self.edges
     }
 
-    //whole-filament cycles are dropped at build, so a stored cycle always encloses area
-    pub fn areas(&self) -> &[Area] {
-        &self.areas
+    pub fn area_count(&self) -> usize {
+        self.area_tags.len()
+    }
+
+    //an area's cycles, each an oriented loop of (edge, reversed) with the interior on the left. whole-filament cycles are dropped at build, so a stored cycle always encloses area
+    pub fn area_cycles(&self, a: AreaId) -> impl ExactSizeIterator<Item = &[(EdgeId, bool)]> {
+        self.rings.of_area(a.index()).map(|ring| self.rings.ring_edges(ring))
     }
 
     pub fn vertex_tag(&self, id: VertexId) -> u64 {
@@ -414,48 +536,70 @@ impl Map {
     }
 
     pub fn area_tag(&self, id: AreaId) -> u64 {
-        self.areas[id.index()].tag
+        self.area_tags[id.index()]
     }
 
     pub fn vertex_by_tag(&self, tag: u64) -> Option<VertexId> {
-        self.vertex_tags.get(&tag).copied()
+        self.vertex_by_tag.get(tag, self.vertices.len()).map(VertexId)
     }
 
     pub fn edge_by_tag(&self, tag: u64) -> Option<EdgeId> {
-        self.edge_tags.get(&tag).copied()
+        self.edge_by_tag.get(tag, self.edges.len()).map(EdgeId)
     }
 
     pub fn area_by_tag(&self, tag: u64) -> Option<AreaId> {
-        self.area_tags.get(&tag).copied()
+        self.area_by_tag.get(tag, self.area_count()).map(AreaId)
     }
 
     pub fn area_id(&self, a: AreaId) -> Option<&str> {
-        self.areas[a.index()].id.as_deref()
+        Some(&self.id_text[self.id_offsets.range(a.index())]).filter(|id| !id.is_empty())
     }
 
     //the areas with this id, ascending: the pieces of what it names. empty when no area has it
     pub fn areas_by_id(&self, id: &str) -> &[AreaId] {
-        self.area_ids.get(id).map_or(&[], Vec::as_slice)
+        let hash = id_hash(id);
+        let start = self.id_hashes.partition_point(|&h| h < hash);
+        let id_of = |a: AreaId| &self.id_text[self.id_offsets.range(a.index())];
+        //within the run of this hash (one id but for a collision), skip the ids sorting before this one and take this one's areas
+        let run = self.id_hashes[start..].iter().take_while(|&&h| h == hash).count();
+        let ids = &self.by_id[start..start + run];
+        let first = ids.partition_point(|&a| id_of(a) < id);
+        let len = ids[first..].iter().take_while(|&&a| id_of(a) == id).count();
+        &ids[first..first + len]
     }
 
     pub fn edge_sides(&self, id: EdgeId) -> EdgeSides {
-        self.sides[id.index()]
+        let side = |a: u32| (a != NO_AREA).then_some(AreaId(a));
+        let [left, right] = self.sides[id.index()];
+        EdgeSides {
+            left: side(left),
+            right: side(right),
+        }
     }
 
     //the areas sharing a border with a, ascending
     pub fn neighbors(&self, a: AreaId) -> &[AreaId] {
-        let span = &self.neighbor_spans[a.index()];
-        &self.neighbors[span.start as usize..span.end as usize]
+        &self.neighbors[self.neighbor_offsets.range(a.index())]
+    }
+
+    //the border a and b share, if they are adjacent: b's place among a's neighbors names it
+    fn border(&self, a: AreaId, b: AreaId) -> Option<usize> {
+        if a.index() >= self.area_count() {
+            return None;
+        }
+        let run = self.neighbor_offsets.range(a.index());
+        let i = self.neighbors[run.clone()].binary_search(&b).ok()?;
+        Some(self.neighbor_borders[run.start + i] as usize)
     }
 
     //the shared border between two areas, ascending; empty if they are not adjacent. order-independent
     pub fn border_edges(&self, a: AreaId, b: AreaId) -> &[EdgeId] {
-        self.borders.get(&sorted_pair(a, b)).map_or(&[], |border| &border.edges)
+        self.border(a, b).map_or(&[], |i| &self.border_edges[self.border_offsets.range(i)])
     }
 
     //total arc length (radians) of the shared border between two areas; 0.0 if not adjacent. order-independent
     pub fn border_length(&self, a: AreaId, b: AreaId) -> f64 {
-        self.borders.get(&sorted_pair(a, b)).map_or(0.0, |border| border.length)
+        self.border(a, b).map_or(0.0, |i| self.border_lengths[i])
     }
 
     pub fn area_bounds(&self, a: AreaId) -> &AreaBounds {
@@ -554,15 +698,20 @@ impl Map {
         self.spatial.get_or_init(|| SpatialIndex::build(&self.vertices, &self.edges))
     }
 
-    //the rings as flat arrays for the faces pass: every ring vertex, its filament flag, and each ring's range
+    //the rings as flat arrays for the faces pass: every ring vertex, its filament flag, and each ring's range of them
     #[cfg(feature = "render")]
-    pub(crate) fn ring_buffers(&self) -> (&[DVec3], &[bool], &[Range<u32>]) {
-        (&self.rings.points, &self.rings.filament, &self.rings.spans)
+    pub(crate) fn ring_buffers(&self) -> (&[DVec3], &[bool], impl Iterator<Item = Range<usize>>) {
+        let rings = &self.rings;
+        (
+            &rings.points,
+            &rings.filament,
+            (0..rings.ring_offsets.len()).map(|r| rings.ring_offsets.range(r)),
+        )
     }
 
     //an area's range in ring_buffers' ring list
     #[cfg(feature = "render")]
-    pub(crate) fn area_ring_span(&self, a: usize) -> Range<u32> {
-        self.rings.area_spans[a].clone()
+    pub(crate) fn area_ring_span(&self, a: usize) -> Range<usize> {
+        self.rings.of_area(a)
     }
 }
