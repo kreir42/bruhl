@@ -4,8 +4,8 @@ use crate::{
 };
 use anyhow::Context;
 use bruhl::{
-    AreaId, Background, BackgroundFrame, BorderClass, DecodedImage, Encoding, ImageBytes, LineStyle, MapMode, MarkerStyle, area_group, area_style_of,
-    geo::unit_to_lat_lon, is_valid_id, layer_over,
+    AreaId, AreaPattern, Background, BackgroundFrame, BorderClass, DecodedImage, Encoding, ImageBytes, LineStyle, MapMode, MarkerStyle, Pattern,
+    area_group, area_groups, area_style_of, geo::unit_to_lat_lon, is_valid_id, layer_over,
 };
 use bruhl_edit::{
     canvas::{self, Canvas, CanvasPoint},
@@ -26,7 +26,7 @@ const PLACE_RADIUS_PX: f32 = 4.0;
 const SELECTED_PLACE_RADIUS_PX: f32 = 6.5;
 const BORDER_STYLE: LineStyle = LineStyle::solid([0.85, 0.9, 0.96, 1.0], 1.5); //between areas of different ids or groups
 const PIECE_BORDER_STYLE: LineStyle = LineStyle::solid([0.85, 0.9, 0.96, 0.3], 1.0); //within one id, or one group
-const MISSING_COLOR: [f32; 4] = [0.85, 0.15, 0.15, 0.75]; //an area without an id, or coloring by a layer, in none of its groups
+const UNGROUPED_PATTERN: AreaPattern = AreaPattern::new(Pattern::Crosshatch, [0.9, 0.9, 0.9, 0.8]); //coloring by a nested layer, an area whose group below is in none of the layer's: grouped there, not here
 const SELECTED_COLOR: [f32; 4] = [1.0, 0.82, 0.25, 0.9];
 const SELECTED_PIECE_COLOR: [f32; 4] = [1.0, 0.82, 0.25, 0.5]; //the other pieces of the selected area's id
 const BRUHL_FILTER: (&str, &[&str]) = ("bruhl map (.bruhl)", &["bruhl"]);
@@ -67,20 +67,29 @@ enum ColorBy {
     Layer(usize), //the layer's groups' colors alone (one fixed by its id for a group without), so editing them shows what each holds; borders between its groups
 }
 
-//each area's fill and border group. an area without an id is red in either coloring, and so is one in none of the colored-by layer's groups; the selection is drawn over the rest
-fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, Vec<u32>) {
+//each area's fill, border group and pattern. an area with nothing to show (no id, or in none of the colored-by layer's groups) is left transparent, so no color of the map's own is mistaken for it; coloring by a nested layer, an area whose group in the layer below is in none of this layer's is crosshatched over that. the selection is drawn over the rest
+fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, Vec<u32>, Vec<Option<AreaPattern>>) {
     let map = editor.map();
     let ids: Vec<Option<&str>> = (0..map.area_count())
         .map(|a| face_id(editor, editor.area_face(AreaId(a as u32))))
         .collect();
     let styling = editor.data();
+    let mut patterns = vec![None; ids.len()];
     let (mut colors, groups) = match color_by {
         ColorBy::Layer(l) if l < styling.layers.len() => {
             let (_, groups) = area_style_of(&ids, &styling.layers, Some(l), &Default::default());
             let color = |g: u32| match g.checked_sub(1).map(|g| &styling.layers[l].groups[g as usize]) {
                 Some(group) => group.color.unwrap_or_else(|| id_color(&group.id, 0.8)), //a group without a color is told apart by its id, as an id is
-                None => MISSING_COLOR,
+                None => [0.0; 4],
             };
+            if let Some(under) = layer_over(&styling.layers, l) {
+                let grouped_under = area_groups(&styling.layers, under);
+                for ((pattern, id), &g) in patterns.iter_mut().zip(&ids).zip(&groups) {
+                    if g == 0 && id.is_some_and(|id| grouped_under.contains_key(id)) {
+                        *pattern = Some(UNGROUPED_PATTERN);
+                    }
+                }
+            }
             (groups.iter().map(|&g| color(g)).collect::<Vec<_>>(), groups)
         }
         _ => {
@@ -93,16 +102,11 @@ fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, V
                         let color = styling.area_colors.get(*id).copied().unwrap_or_else(|| id_color(id, 0.8));
                         (color, *group_of.entry(id).or_insert(next))
                     }
-                    None => (MISSING_COLOR, u32::MAX - a as u32), //a group of its own: full borders all round
+                    None => ([0.0; 4], u32::MAX - a as u32), //a group of its own: full borders all round
                 })
                 .unzip()
         }
     };
-    for (color, id) in colors.iter_mut().zip(&ids) {
-        if id.is_none() {
-            *color = MISSING_COLOR;
-        }
-    }
     if let Some(face) = editor.selected_face {
         let selected_id = face_id(editor, face);
         for (a, id) in ids.iter().enumerate() {
@@ -113,7 +117,7 @@ fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, V
             }
         }
     }
-    (colors, groups)
+    (colors, groups, patterns)
 }
 
 //what waits on unsaved changes being confirmed away
@@ -1270,12 +1274,13 @@ impl EditorApp {
             }
             let key = (editor.map().id(), editor.state_id(), editor.selected_face, color_by, opacity.to_bits());
             if *styled != Some(key) {
-                let (mut colors, groups) = area_styles(editor, color_by);
-                for color in &mut colors {
+                let (mut colors, groups, mut patterns) = area_styles(editor, color_by);
+                for color in colors.iter_mut().chain(patterns.iter_mut().flatten().map(|p| &mut p.color)) {
                     color[3] *= opacity;
                 }
-                mode.set_area_colors(&colors); //both write only what changed
+                mode.set_area_colors(&colors); //all three write only what changed
                 mode.set_area_groups(&groups);
+                mode.set_area_patterns(&patterns);
                 *styled = Some(key);
             }
         });
