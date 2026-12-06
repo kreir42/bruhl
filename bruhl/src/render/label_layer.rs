@@ -9,7 +9,8 @@ use crate::{
             place_on_sphere, segment_at, windowed,
         },
         labels::{
-            AreaLabel, Collision, Halo, Label, LabelId, LabelPlace, LabelStyle, Labels, Sizing, SlotView, SurfaceFit, TextSize, nearest_on_path,
+            AreaLabel, Collision, Halo, Label, LabelId, LabelPlace, LabelStyle, Labels, NamesShown, Sizing, SlotView, SurfaceFit, TextSize,
+            nearest_on_path,
         },
         marker_layer::{SpriteOrder, Upload},
         markers::{MarkerId, MarkerRef, Markers},
@@ -58,6 +59,7 @@ const SLIDE_DIRS: [DVec2; 9] = [
     DVec2::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2),
 ];
 const SLIDES: usize = SLIDE_STEPS.len() * SLIDE_DIRS.len();
+const NORTHWARD_TURN: f64 = 0.26; //radians (15°): painted text along a line this close to a meridian reads northward rather than eastward
 const SEARCH_EVERY: u64 = 4; //a placed name looks for a better place afresh once every this many moves of the view, the names taking turns, and otherwise only keeps its own place fitted to the view
 
 //how a label's glyphs are placed: around its anchor on screen, or along its label line or its path, laid on screen by the placement every frame
@@ -1248,7 +1250,15 @@ fn point_along(points: &[DVec3], lengths: &[f64], d: f64) -> DVec3 {
     slerp(points[k], points[k + 1], t)
 }
 
-//a warped curved or path label's glyphs laid along a polyline of the sphere (its points and the arc length to each) from `from` radians along it, at em_rad radians per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells; width em in all): each spans the great-circle chord between the points its share's ends fall on along the line, so neighbors meet on the line however it bends, its middle on the chord as on its share, and faces along it, shifted down_em off the line (to the right of the way it reads). the text reads left to right on screen, so where it would run leftward there it is laid along the line reversed instead, which a view finds afresh every frame. the glyphs' boxes are as drawn (warped_glyph_box)
+//whether text painted along the surface from first to last, through middle, should be laid the other way to read as a map's lettering: eastward, so its top (to the left of the way it reads) leans north, or along a line within NORTHWARD_TURN of a meridian, where its top would lean east or west, northward, from bottom to top
+fn north_up_reversed(first: DVec3, middle: DVec3, last: DVec3) -> bool {
+    let east = local_east(middle);
+    let north = middle.cross(east);
+    let (e, n) = ((last - first).dot(east), (last - first).dot(north));
+    if e.abs() > n.abs() * NORTHWARD_TURN.tan() { e < 0.0 } else { n < 0.0 }
+}
+
+//a warped curved or path label's glyphs laid along a polyline of the sphere (its points and the arc length to each) from `from` radians along it, at em_rad radians per em, given their middles and the bounds of their shares (em from the text's left end, as LineText::cells; width em in all): each spans the great-circle chord between the points its share's ends fall on along the line, so neighbors meet on the line however it bends, its middle on the chord as on its share, and faces along it, shifted down_em off the line (to the right of the way it reads). the text is painted on the map, so it reads with its top toward north in every view, as a map's lettering does: where that would run it the other way, it is laid along the line reversed (north_up_reversed). the glyphs' boxes are as drawn (warped_glyph_box)
 #[allow(clippy::too_many_arguments)]
 fn lay_warped(
     screen: &Screen,
@@ -1263,9 +1273,11 @@ fn lay_warped(
 ) -> Footprint {
     let total = lengths[lengths.len() - 1];
     let len = width * em_rad;
-    let (first, last) = (point_along(points, lengths, from), point_along(points, lengths, from + len));
-    let start = screen.surface_near(first, None);
-    let backwards = screen.surface_near(last, Some(start)).x < start.x;
+    let backwards = north_up_reversed(
+        point_along(points, lengths, from),
+        point_along(points, lengths, from + len * 0.5),
+        point_along(points, lengths, from + len),
+    );
     let from = if backwards { total - from - len } else { from };
     let at = |d: f64| point_along(points, lengths, if backwards { total - d } else { d });
     let halo = warped_halo(&label.style);
@@ -1630,11 +1642,37 @@ pub(crate) enum GroupChanges {
     Some(Vec<u32>),
 }
 
-//a mode's labeled area or group, as a view keys its name
+//every group and bloc the mode labels
+fn labeled_groups(mode: &MapMode) -> Vec<Named> {
+    let groups = mode.group_labels().map(|(g, ..)| Named::Group(g));
+    groups.chain(mode.bloc_labels().map(|(b, ..)| Named::Bloc(b))).collect()
+}
+
+impl NamesShown {
+    fn of(self, k: Named) -> bool {
+        match k {
+            Named::Area(_) => self.areas,
+            Named::Group(_) => self.groups,
+            Named::Bloc(_) => self.blocs,
+        }
+    }
+}
+
+//the mode's label for a group or a bloc
+fn mode_label(mode: &MapMode, k: Named) -> Option<&AreaLabel> {
+    match k {
+        Named::Group(g) => mode.group_label(g),
+        Named::Bloc(b) => mode.bloc_label(b).map(|(_, l)| l),
+        Named::Area(_) => None,
+    }
+}
+
+//a mode's labeled area, group or bloc, as a view keys its name
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Named {
     Area(u32),
     Group(u32),
+    Bloc(u32),
 }
 
 impl Named {
@@ -1643,6 +1681,7 @@ impl Named {
         match self {
             Named::Area(a) => a as u64,
             Named::Group(g) => g as u64 * 7 + 3,
+            Named::Bloc(b) => b as u64 * 7 + 5,
         }
     }
 }
@@ -1673,12 +1712,14 @@ impl Name {
     }
 }
 
-//one view's realization of a mode's area and group labels: a private Labels set the view keeps in step with the mode, each name placed where its area (or its group's areas, under the view's groups) lies on screen, which the view draws through a layer of its own. the view's generation counts its camera's moves; a name placed under an older one is placed again, a few each frame (see place_names), keeping its last place on the map until then
+//one view's realization of a mode's area, group and bloc labels: a private Labels set the view keeps in step with the mode, each name placed where its area (or its group's or bloc's areas, under the view's groups) lies on screen, which the view draws through a layer of its own. the view's generation counts its camera's moves; a name placed under an older one is placed again, a few each frame (see place_names), keeping its last place on the map until then
 #[derive(Default)]
 pub(crate) struct ModeLabels {
     pub(crate) store: Labels,
     names: BTreeMap<Named, Name>, //in key order, which place_names sorts by last
     generation: u64,
+    shown: NamesShown, //the kinds of name the view draws; the others it doesn't keep
+    reshown: bool,     //whether shown changed since the last sync, which then takes in everything
 }
 
 //what a view last took in of a mode's labels: each array's change stamp
@@ -1689,26 +1730,44 @@ pub(crate) struct LabelsSeen {
 }
 
 impl ModeLabels {
-    //catch up on the mode's labels: everything when seen is None (another mode or map), else the area labels written since, the group labels set or cleared since, and the labels of the groups whose membership changed. groups is the view's group per AreaId. a name whose text, style or areas changed is placed again
+    //the kinds of name the view draws: a change takes in the mode's labels whole at the next sync
+    pub(crate) fn set_shown(&mut self, shown: NamesShown) {
+        if shown != self.shown {
+            self.shown = shown;
+            self.reshown = true;
+        }
+    }
+
+    //catch up on the mode's labels, of the kinds shown: everything when seen is None (another mode or map) or the kinds shown changed, else the area labels written since, the group and bloc labels set or cleared since, and the labels of the groups whose membership changed and of the blocs holding them. groups is the view's group per AreaId. a name whose text, style or areas changed is placed again
     pub(crate) fn sync(&mut self, map: &Map, mode: &MapMode, seen: Option<LabelsSeen>, groups: &[u32], changed: GroupChanges) {
         let count = map.area_count();
-        let Some(seen) = seen else {
+        let shown = self.shown;
+        let Some(seen) = seen.filter(|_| !std::mem::take(&mut self.reshown)) else {
             self.store.clear();
             self.names.clear();
-            for a in 0..count {
+            for a in (0..count).filter(|_| shown.areas) {
                 if let Some(label) = mode.area_label(a) {
                     self.set_name(map, Named::Area(a as u32), label, vec![AreaId(a as u32)]);
                 }
             }
-            let labeled: Vec<u32> = mode.group_labels().map(|(g, ..)| g).collect();
+            let mut labeled = labeled_groups(mode);
+            labeled.retain(|&k| shown.of(k));
             self.sync_groups(map, mode, &labeled, groups);
             return;
         };
-        let mut regroup: Vec<u32> = match changed {
-            GroupChanges::Some(changed) => changed,
-            GroupChanges::All => mode.group_labels().map(|(g, ..)| g).collect(),
+        let mut regroup: Vec<Named> = match changed {
+            GroupChanges::Some(mut changed) => {
+                changed.sort_unstable();
+                let blocs = mode
+                    .bloc_labels()
+                    .filter(|(_, members, _)| members.iter().any(|g| changed.binary_search(g).is_ok()))
+                    .map(|(b, ..)| Named::Bloc(b));
+                let blocs: Vec<Named> = blocs.collect();
+                changed.into_iter().map(Named::Group).chain(blocs).collect()
+            }
+            GroupChanges::All => labeled_groups(mode),
         };
-        for run in mode.area_label_changes(seen.areas, count) {
+        for run in mode.area_label_changes(seen.areas, count).into_iter().filter(|_| shown.areas) {
             for a in run {
                 match mode.area_label(a) {
                     Some(label) => self.set_name(map, Named::Area(a as u32), label, vec![AreaId(a as u32)]),
@@ -1721,31 +1780,56 @@ impl ModeLabels {
                 .names
                 .keys()
                 .copied()
-                .filter(|&k| matches!(k, Named::Group(g) if mode.group_label(g).is_none()))
+                .filter(|&k| match k {
+                    Named::Group(g) => mode.group_label(g).is_none(),
+                    Named::Bloc(b) => mode.bloc_label(b).is_none(),
+                    Named::Area(_) => false,
+                })
                 .collect();
             for k in stale {
                 self.drop_name(k);
             }
-            regroup.extend(mode.group_labels().filter(|&(_, _, stamp)| stamp > seen.groups).map(|(g, ..)| g));
+            regroup.extend(
+                mode.group_labels()
+                    .filter(|&(_, _, stamp)| stamp > seen.groups)
+                    .map(|(g, ..)| Named::Group(g)),
+            );
+            regroup.extend(
+                mode.bloc_labels()
+                    .filter(|&(_, _, stamp)| stamp > seen.groups)
+                    .map(|(b, ..)| Named::Bloc(b)),
+            );
         }
         regroup.sort_unstable();
         regroup.dedup();
-        regroup.retain(|&g| mode.group_label(g).is_some());
+        regroup.retain(|&k| shown.of(k) && mode_label(mode, k).is_some());
         self.sync_groups(map, mode, &regroup, groups);
     }
 
-    //name these groups (each labeled on the mode) over their areas, finding every one's areas in one pass over the groups; a group without areas has no name
-    fn sync_groups(&mut self, map: &Map, mode: &MapMode, labeled: &[u32], groups: &[u32]) {
-        let mut members: HashMap<u32, Vec<AreaId>> = labeled.iter().map(|&g| (g, Vec::new())).collect();
-        for (a, g) in groups.iter().enumerate() {
-            if let Some(m) = members.get_mut(g) {
-                m.push(AreaId(a as u32));
+    //name these groups and blocs (each labeled on the mode) over their areas, finding every one's areas in one pass over the groups; one without areas has no name
+    fn sync_groups(&mut self, map: &Map, mode: &MapMode, labeled: &[Named], groups: &[u32]) {
+        let mut members: Vec<Vec<AreaId>> = vec![Vec::new(); labeled.len()];
+        let mut holders: HashMap<u32, Vec<usize>> = HashMap::new(); //per group, the names among labeled that cover it
+        for (i, &k) in labeled.iter().enumerate() {
+            match k {
+                Named::Group(g) => holders.entry(g).or_default().push(i),
+                Named::Bloc(b) => {
+                    for &g in mode.bloc_label(b).map_or(&[][..], |(gs, _)| gs) {
+                        holders.entry(g).or_default().push(i);
+                    }
+                }
+                Named::Area(_) => {}
             }
         }
-        for (g, areas) in members {
-            match mode.group_label(g) {
-                Some(label) if !areas.is_empty() => self.set_name(map, Named::Group(g), label, areas),
-                _ => self.drop_name(Named::Group(g)),
+        for (a, g) in groups.iter().enumerate() {
+            for &i in holders.get(g).map_or(&[][..], Vec::as_slice) {
+                members[i].push(AreaId(a as u32)); //in AreaId order, so sorted
+            }
+        }
+        for (&k, areas) in labeled.iter().zip(members) {
+            match mode_label(mode, k) {
+                Some(label) if !areas.is_empty() => self.set_name(map, k, label, areas),
+                _ => self.drop_name(k),
             }
         }
     }
@@ -2933,6 +3017,98 @@ mod tests {
         assert!(mirror.label_of(Named::Group(8)).is_none(), "a group without areas draws no label");
     }
 
+    //a bloc's name covers every area of its groups, numbered apart from the groups (bloc 1's turn searches on the first move, so it finds the roomier quad at once), follows their membership, and goes once its label is cleared or its groups hold no area
+    #[test]
+    fn bloc_labels_span_their_groups() {
+        let (_, font) = atlas_with_font();
+        let map = two_quads();
+        let (a0, a1) = (AreaId(0), AreaId(1));
+        let style = AreaLabelStyle::new(font, [1.0; 4], 6.0, 40.0);
+        let mut mode = MapMode::new();
+        mode.set_bloc_label(1, &[1, 4, 1], Some(AreaLabel::new("Pact", style)));
+        let stamp = mode.group_labels_stamp();
+        mode.set_bloc_label(1, &[4, 1], Some(AreaLabel::new("Pact", style)));
+        assert_eq!(mode.group_labels_stamp(), stamp, "the same groups in another order change nothing");
+        mode.set_group_label(1, Some(AreaLabel::new("Realm", style)));
+        let s = screen(&centered(crate::View::Flat(Projection::Equirectangular), 1.4));
+        let seen = |mode: &MapMode| LabelsSeen {
+            areas: mode.area_labels_stamp(),
+            groups: mode.group_labels_stamp(),
+        };
+        let place = |mirror: &mut ModeLabels| mirror.place_names(&map, &mut atlas_with_font().0, &s, SIZE, None, |_| false);
+        let in_area = |m: &ModeLabels, id: LabelId| map.area_at(m.store.get(id).unwrap().anchor, 1e-7);
+        let mut mirror = ModeLabels::default();
+        mirror.sync(&map, &mode, None, &[1, 5], GroupChanges::All);
+        place(&mut mirror);
+        assert_eq!(mirror.names[&Named::Bloc(1)].members, [a0]);
+        assert!(
+            mirror.label_of(Named::Group(1)).is_some() && mirror.label_of(Named::Bloc(1)).is_some(),
+            "two names"
+        );
+        let s0 = seen(&mode);
+        mirror.sync(&map, &mode, Some(s0), &[1, 4], GroupChanges::Some(vec![5, 4]));
+        place(&mut mirror);
+        assert_eq!(mirror.names[&Named::Bloc(1)].members, [a0, a1], "area 1 joined one of its groups");
+        assert_eq!(
+            in_area(&mirror, mirror.label_of(Named::Bloc(1)).unwrap()),
+            Some(a1),
+            "the larger quad, roomier"
+        );
+        mirror.sync(&map, &mode, Some(s0), &[5, 5], GroupChanges::Some(vec![1, 4, 5]));
+        assert!(mirror.label_of(Named::Bloc(1)).is_none(), "its groups hold no area");
+        mirror.sync(&map, &mode, Some(s0), &[4, 4], GroupChanges::Some(vec![4, 5]));
+        place(&mut mirror);
+        assert!(mirror.label_of(Named::Bloc(1)).is_some(), "back once they do");
+        let s1 = seen(&mode);
+        mode.set_bloc_label(1, &[], None);
+        mirror.sync(&map, &mode, Some(s1), &[4, 4], GroupChanges::Some(vec![]));
+        assert!(!mirror.names.contains_key(&Named::Bloc(1)) && mirror.store.is_empty());
+    }
+
+    #[test]
+    fn a_view_keeps_only_the_kinds_of_name_it_shows() {
+        let (_, font) = atlas_with_font();
+        let map = two_quads();
+        let style = AreaLabelStyle::new(font, [1.0; 4], 6.0, 40.0);
+        let mut mode = MapMode::new();
+        mode.set_area_label(AreaId(0), Some(AreaLabel::new("Shire", style)));
+        mode.set_group_label(1, Some(AreaLabel::new("Realm", style)));
+        mode.set_bloc_label(1, &[1, 4], Some(AreaLabel::new("Pact", style)));
+        let seen = |mode: &MapMode| LabelsSeen {
+            areas: mode.area_labels_stamp(),
+            groups: mode.group_labels_stamp(),
+        };
+        let keys = |m: &ModeLabels| m.names.keys().copied().collect::<Vec<_>>();
+        let mut mirror = ModeLabels::default();
+        mirror.set_shown(NamesShown {
+            groups: false,
+            ..NamesShown::ALL
+        });
+        mirror.sync(&map, &mode, None, &[1, 4], GroupChanges::All);
+        assert_eq!(keys(&mirror), [Named::Area(0), Named::Bloc(1)]);
+        let s0 = seen(&mode);
+        mode.set_group_label(4, Some(AreaLabel::new("March", style)));
+        mirror.sync(&map, &mode, Some(s0), &[1, 4], GroupChanges::All);
+        assert_eq!(keys(&mirror), [Named::Area(0), Named::Bloc(1)], "a group label set since stays out");
+        mirror.set_shown(NamesShown::ALL);
+        mirror.sync(&map, &mode, Some(seen(&mode)), &[1, 4], GroupChanges::Some(vec![]));
+        assert_eq!(
+            keys(&mirror),
+            [Named::Area(0), Named::Group(1), Named::Group(4), Named::Bloc(1)],
+            "shown again, every one is taken in"
+        );
+        mirror.set_shown(NamesShown {
+            areas: false,
+            blocs: false,
+            ..NamesShown::ALL
+        });
+        mirror.sync(&map, &mode, Some(seen(&mode)), &[1, 4], GroupChanges::Some(vec![]));
+        assert_eq!(keys(&mirror), [Named::Group(1), Named::Group(4)]);
+        mirror.set_shown(NamesShown::NONE);
+        mirror.sync(&map, &mode, Some(seen(&mode)), &[1, 4], GroupChanges::Some(vec![]));
+        assert!(mirror.names.is_empty() && mirror.store.is_empty());
+    }
+
     //with a deadline already past, each call places one name, never-placed ones first by priority; once the view moves every name is placed again, the others keeping their place meanwhile
     #[test]
     fn names_are_placed_a_few_a_frame() {
@@ -3126,6 +3302,58 @@ mod tests {
             footprint_of(&set, &mut glyphs, &mut atlas, middle, &globe).is_none(),
             "smaller than its least size"
         );
+    }
+
+    //painted text reads with its top toward north in every view, whichever way its path runs, or northward along a meridian: past the pole of a polar map it reads upside down on screen rather than turning over, and it is laid the same way on the surface in every view
+    #[test]
+    fn warped_text_is_north_up_in_every_view() {
+        let (mut atlas, font) = atlas_with_font();
+        let path: Vec<DVec3> = (0..=8).map(|k| deg(60.0, 150.0 + 5.0 * k as f64)).collect();
+        let reversed: Vec<DVec3> = path.iter().rev().copied().collect();
+        let style = LabelStyle::warped(font, 0.03, [1.0; 4]);
+        let mut set = Labels::new();
+        let ahead = set.add(Label::along(path, "Northward", style));
+        let back = set.add(Label::along(reversed, "Northward", style));
+        let mut glyphs = LabelGlyphs::default();
+        let mut facing = Viewport {
+            view: crate::View::Globe,
+            ..Viewport::default()
+        };
+        facing.set_anchor(60f64.to_radians(), 170f64.to_radians(), 1.5);
+        let mut polar = Viewport::flat(crate::Camera2D::default(), Projection::AzimuthalEquidistant);
+        polar.set_anchor(FRAC_PI_2, 0.0, 2.0); //lon 0 down, so the path, near lon 180, lies past the pole
+        let mut laid = Vec::new();
+        for viewport in [facing, polar] {
+            for id in [ahead, back] {
+                let g = footprint_of(&set, &mut glyphs, &mut atlas, id, &viewport).expect("shows").glyphs;
+                assert!(g.iter().all(|g| g.anchor.cross(g.tangent).y > 0.0), "its top toward north");
+                laid.push(g.iter().map(|g| g.anchor).collect::<Vec<_>>());
+            }
+        }
+        let s = screen(&facing);
+        assert!(
+            s.project(laid[0][1]).unwrap().x > s.project(laid[0][0]).unwrap().x,
+            "left to right where north is up"
+        );
+        let p = screen(&polar);
+        assert!(
+            p.project(laid[2][1]).unwrap().x < p.project(laid[2][0]).unwrap().x,
+            "right to left past the pole"
+        );
+        let apart = laid
+            .iter()
+            .flat_map(|l| l.iter().zip(&laid[0]).map(|(a, b)| spherical_distance(*a, *b)))
+            .fold(0.0, f64::max);
+        assert!(apart < 1e-9, "the same on the surface whichever way and in whichever view: {apart}");
+        let meridian: Vec<DVec3> = (0..=8).map(|k| deg(40.0 + 4.0 * k as f64, 170.0 + 0.5 * k as f64)).collect();
+        let reversed: Vec<DVec3> = meridian.iter().rev().copied().collect();
+        for path in [meridian, reversed] {
+            let id = set.add(Label::along(path, "Northward", style));
+            for viewport in [facing, polar] {
+                let g = footprint_of(&set, &mut glyphs, &mut atlas, id, &viewport).expect("shows").glyphs;
+                assert!(g.windows(2).all(|w| w[1].anchor.y > w[0].anchor.y), "reads northward along a meridian");
+            }
+        }
     }
 
     //a warped path label lies along its path on the surface, its glyphs spaced by their advances in radians whatever the view, reading left to right on screen whichever way the path runs, down off it by its offset in em

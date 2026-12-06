@@ -28,7 +28,7 @@ pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
 pub use fonts::{FontId, InvalidFont};
 pub use icons::{AtlasFull, IconId};
 pub use labels::{
-    AREA_NAME_Z, AreaLabel, AreaLabelStyle, Collision, Halo, LABEL_Z, Label, LabelId, LabelPlace, LabelStyle, Labels, MARKER_Z, TextSize,
+    AREA_NAME_Z, AreaLabel, AreaLabelStyle, Collision, Halo, LABEL_Z, Label, LabelId, LabelPlace, LabelStyle, Labels, MARKER_Z, NamesShown, TextSize,
 };
 pub use lines::{Dash, LineStyle, OverlayArc};
 pub use markers::{Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, PathId, Rotation};

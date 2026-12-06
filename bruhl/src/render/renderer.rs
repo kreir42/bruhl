@@ -12,7 +12,7 @@ use crate::{
         graticule::graticule_lines,
         icons::{AtlasFull, IconAtlas, IconId},
         label_layer::{GroupChanges, LabelGlyphs, LabelLayer, LabelsSeen, ModeLabels, place},
-        labels::{AreaLabel, Labels},
+        labels::{AreaLabel, Labels, NamesShown},
         lines::{self, EDGE_STYLE, HIDDEN, LineInstance, OVERLAY_MAX_DEV_PX, push_arc_within, tessellate_arcs},
         marker_layer::{MarkerLayer, SpriteOrder},
         sprites::{SpriteInstance, SpriteRun},
@@ -59,19 +59,20 @@ pub struct Bruhl {
 
 //one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colors, patterns, groups and labels, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
 pub struct MapMode {
-    id: u64,                                       //process-unique; a MapView re-syncs everything when a different mode is bound
-    background: Option<String>,                    //which background pool id to draw, or None for no image
-    background_color: [f32; 4],                    //the unlit globe/flat-map surface
-    graticule: Option<LineStyle>,                  //None hides the graticule
-    border_styles: [Option<LineStyle>; 3],         //per BorderClass, indexed by its discriminant; None hides the class
-    area_colors: Tracked<[f32; 4]>,                //per AreaId; transparent by default, so nothing is filled until the embedder colors an area
-    area_patterns: Tracked<Option<AreaPattern>>,   //per AreaId; none by default
-    pattern_period_px: f32,                        //the patterns' period on screen, logical pixels
-    area_groups: Tracked<u32>,                     //per AreaId; all in group 0 by default, so every border between two areas is WithinGroup
-    edge_styles: Tracked<Option<LineStyle>>,       //per EdgeId; None takes the style of the edge's class
-    area_labels: Tracked<Option<AreaLabel>>,       //per AreaId; none by default
+    id: u64,                                                  //process-unique; a MapView re-syncs everything when a different mode is bound
+    background: Option<String>,                               //which background pool id to draw, or None for no image
+    background_color: [f32; 4],                               //the unlit globe/flat-map surface
+    graticule: Option<LineStyle>,                             //None hides the graticule
+    border_styles: [Option<LineStyle>; 3],                    //per BorderClass, indexed by its discriminant; None hides the class
+    area_colors: Tracked<[f32; 4]>, //per AreaId; transparent by default, so nothing is filled until the embedder colors an area
+    area_patterns: Tracked<Option<AreaPattern>>, //per AreaId; none by default
+    pattern_period_px: f32,         //the patterns' period on screen, logical pixels
+    area_groups: Tracked<u32>,      //per AreaId; all in group 0 by default, so every border between two areas is WithinGroup
+    edge_styles: Tracked<Option<LineStyle>>, //per EdgeId; None takes the style of the edge's class
+    area_labels: Tracked<Option<AreaLabel>>, //per AreaId; none by default
     group_labels: BTreeMap<u32, (AreaLabel, u64)>, //per labeled group, its label and the stamp of its latest change
-    group_labels_stamp: u64,                       //the latest stamp handed to a group label, set or cleared
+    group_labels_stamp: u64,        //the latest stamp handed to a group or bloc label, set or cleared
+    bloc_labels: BTreeMap<u32, (Arc<[u32]>, AreaLabel, u64)>, //per labeled bloc, its groups (sorted, deduplicated), its label and the stamp of its latest change
 }
 
 //one view of a shared Bruhl under a given MapMode, drawing the Markers and Labels sets it is handed: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line buffers + its area colors), one marker layer per marker set, one label layer per label set plus one for the mode's area and group labels, and the view-dependent edge tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
@@ -310,6 +311,7 @@ impl Default for MapMode {
             area_labels: Tracked::new(None),
             group_labels: BTreeMap::new(),
             group_labels_stamp: 0,
+            bloc_labels: BTreeMap::new(),
         }
     }
 }
@@ -420,6 +422,28 @@ impl MapMode {
         }
     }
 
+    //a bloc's label (an alliance's name over its member countries), or None for none, the default: fitted over the areas of all of its groups as a group label is over one group's, and found again when any of those groups' areas change. blocs are numbered apart from groups, so bloc 1 and group 1 are two labels
+    pub fn set_bloc_label(&mut self, bloc: u32, groups: &[u32], label: Option<AreaLabel>) {
+        let label = label.map(|l| {
+            let mut groups = groups.to_vec();
+            groups.sort_unstable();
+            groups.dedup(); //a group listed twice would count its areas twice
+            (Arc::<[u32]>::from(groups), l)
+        });
+        if self.bloc_labels.get(&bloc).map(|(g, l, _)| (g, l)) == label.as_ref().map(|(g, l)| (g, l)) {
+            return;
+        }
+        self.group_labels_stamp += 1;
+        match label {
+            Some((groups, label)) => {
+                self.bloc_labels.insert(bloc, (groups, label, self.group_labels_stamp));
+            }
+            None => {
+                self.bloc_labels.remove(&bloc);
+            }
+        }
+    }
+
     pub(crate) fn area_label(&self, a: usize) -> Option<&AreaLabel> {
         self.area_labels.get_ref(a).as_ref()
     }
@@ -435,6 +459,15 @@ impl MapMode {
     //every group label with the stamp of its latest change
     pub(crate) fn group_labels(&self) -> impl Iterator<Item = (u32, &AreaLabel, u64)> {
         self.group_labels.iter().map(|(&g, (l, stamp))| (g, l, *stamp))
+    }
+
+    pub(crate) fn bloc_label(&self, bloc: u32) -> Option<(&[u32], &AreaLabel)> {
+        self.bloc_labels.get(&bloc).map(|(g, l, _)| (&g[..], l))
+    }
+
+    //every bloc label with its groups and the stamp of its latest change
+    pub(crate) fn bloc_labels(&self) -> impl Iterator<Item = (u32, &[u32], u64)> {
+        self.bloc_labels.iter().map(|(&b, (g, _, stamp))| (b, &g[..], *stamp))
     }
 
     pub(crate) fn area_labels_stamp(&self) -> u64 {
@@ -502,6 +535,11 @@ impl MapView {
     //how long each prepare may spend placing the mode's area and group names again after the camera or size changed: None (the default) places them all in the frame of the change, so they always fit the view; Some(budget) places them in order (never placed, then by priority, then the longest waiting) until the budget runs out, at least one a frame, the rest keeping their last place meanwhile, which bounds a frame's cost on maps with many names. each view has its own budget
     pub fn set_name_budget(&mut self, budget: Option<Duration>) {
         self.name_budget = budget;
+    }
+
+    //which of the mode's names this view draws: its area, group and bloc labels, all by default. the others it neither places nor keeps, so they cost it nothing
+    pub fn set_names_shown(&mut self, shown: NamesShown) {
+        self.mode_labels.set_shown(shown);
     }
 
     //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, so it matches what the view draws: the topmost marker this view's placement shows, else the nearest path, else the nearest edge, else the area (see pick::pick). map, mode and markers should be what this view draws: the mode decides which edges are hidden and so unpickable, and a Hit::Marker or Hit::Path names its set by its index in markers

@@ -26,6 +26,6 @@ pub use pick::{Hit, HitTarget, PickOptions, Rect, SphereHit, cursor_to_surface, 
 pub use render::{
     AREA_NAME_Z, AreaLabel, AreaLabelStyle, AreaPattern, AtlasFull, BackgroundFrame, Bruhl, Camera, Camera2D, Collision, Dash, DecodedImage, FontId,
     Halo, IconId, ImageError, InvalidFont, LABEL_Z, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, MAX_DISTANCE, MIN_DISTANCE,
-    MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT, PathId,
-    Pattern, Projection, ProjectionParams, Rotation, TextSize, View, Viewport, mercator_max_lat,
+    MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT,
+    PathId, Pattern, Projection, ProjectionParams, Rotation, TextSize, View, Viewport, mercator_max_lat,
 };

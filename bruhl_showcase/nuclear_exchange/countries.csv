@@ -1,51 +1,51 @@
-id,side
-us,west
-canada,west
-uk,west
-france,west
-west_germany,west
-italy,west
-belgium,west
-netherlands,west
-luxembourg,west
-denmark,west
-norway,west
-iceland,west
-portugal,west
-spain,west
-greece,west
-turkey,west
-japan,west
-south_korea,west
-taiwan,west
-philippines,west
-thailand,west
-australia,west
-new_zealand,west
-israel,west
-egypt,west
-china,west
-andorra,west
-morocco,west
-panama,west
-ussr,east
-poland,east
-east_germany,east
-czechoslovakia,east
-hungary,east
-romania,east
-bulgaria,east
-mongolia,east
-vietnam,east
-laos,east
-cambodia,east
-north_korea,east
-cuba,east
-afghanistan,east
-angola,east
-mozambique,east
-ethiopia,east
-libya,east
-south_yemen,east
-nicaragua,east
-syria,east
+id,side,name,name_ru
+us,west,United States,Соединённые Штаты
+canada,west,Canada,Канада
+uk,west,United Kingdom,Великобритания
+france,west,France,Франция
+west_germany,west,West Germany,ФРГ
+italy,west,Italy,Италия
+belgium,west,Belgium,Бельгия
+netherlands,west,Netherlands,Нидерланды
+luxembourg,west,Luxembourg,Люксембург
+denmark,west,Denmark,Дания
+norway,west,Norway,Норвегия
+iceland,west,Iceland,Исландия
+portugal,west,Portugal,Португалия
+spain,west,Spain,Испания
+greece,west,Greece,Греция
+turkey,west,Turkey,Турция
+japan,west,Japan,Япония
+south_korea,west,South Korea,Южная Корея
+taiwan,west,Taiwan,Тайвань
+philippines,west,Philippines,Филиппины
+thailand,west,Thailand,Таиланд
+australia,west,Australia,Австралия
+new_zealand,west,New Zealand,Новая Зеландия
+israel,west,Israel,Израиль
+egypt,west,Egypt,Египет
+china,west,China,Китай
+andorra,west,Andorra,Андорра
+morocco,west,Morocco,Марокко
+panama,west,Panama,Панама
+ussr,east,Soviet Union,Советский Союз
+poland,east,Poland,Польша
+east_germany,east,East Germany,ГДР
+czechoslovakia,east,Czechoslovakia,Чехословакия
+hungary,east,Hungary,Венгрия
+romania,east,Romania,Румыния
+bulgaria,east,Bulgaria,Болгария
+mongolia,east,Mongolia,Монголия
+vietnam,east,Vietnam,Вьетнам
+laos,east,Laos,Лаос
+cambodia,east,Cambodia,Камбоджа
+north_korea,east,North Korea,Северная Корея
+cuba,east,Cuba,Куба
+afghanistan,east,Afghanistan,Афганистан
+angola,east,Angola,Ангола
+mozambique,east,Mozambique,Мозамбик
+ethiopia,east,Ethiopia,Эфиопия
+libya,east,Libya,Ливия
+south_yemen,east,South Yemen,Южный Йемен
+nicaragua,east,Nicaragua,Никарагуа
+syria,east,Syria,Сирия

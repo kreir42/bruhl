@@ -1,8 +1,8 @@
 use bruhl::{
     Area, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, BorderClass, Bruhl, Collision, Dash, DecodedImage, Edge, EdgeId, FontId,
     HitTarget, IconId, ImagePlacement, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapBuilder, MapFile, MapMode,
-    MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PathId, Pattern, PickOptions,
-    Projection, Rotation, Vertex, VertexId, View, Viewport,
+    MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, Overlays, PathId, Pattern,
+    PickOptions, Projection, Rotation, Vertex, VertexId, View, Viewport,
     geo::{lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon},
 };
 #[cfg(test)]
@@ -16,7 +16,7 @@ use std::{collections::VecDeque, sync::Arc};
 use web_time::{Instant, SystemTime, UNIX_EPOCH}; //std's panic on wasm32
 
 mod nuclear_exchange;
-use nuclear_exchange::NuclearExchange;
+use nuclear_exchange::{LauncherIcons, NuclearExchange};
 
 const PANEL_COUNT: usize = 3;
 
@@ -1740,12 +1740,12 @@ struct ShowcaseApp {
     province_map: Arc<Map>,   //the province grid, under the other showcases
     front_line: Vec<EdgeId>,  //Demo::BordersAndPicking: the edges restyled every frame
     routes: Vec<OverlayArc>,  //Demo::BordersAndPicking
-    nuclear: NuclearExchange, //Demo::NuclearExchange; its marker sets are the first on the Showcase
+    nuclear: NuclearExchange, //Demo::NuclearExchange; its marker and label sets are the first on the Showcase
     armies: Armies,           //Demo::WorldMap's simulation; its marker sets follow the nuclear exchange's
     icons: IconsDemo,         //Demo::WorldMap; its marker set follows the armies'
     picking: Picking,         //Demo::BordersAndPicking; its marker sets follow the icons'
     war: War,                 //Demo::PoliticalMap
-    labels: LabelsDemo,       //Demo::Labels; its marker and label sets follow the picking showcase's
+    labels: LabelsDemo,       //Demo::Labels; its marker sets follow the picking showcase's, its label set the nuclear exchange's
     warped: WarpedDemo,       //Demo::WarpedLettering; its marker and label sets follow the labels showcase's
     fps: Fps,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1949,9 +1949,13 @@ impl ShowcaseApp {
         let war = War::new(&province_map, &mut modes[Demo::PoliticalMap.index()], font, &mut rng);
         let icon_ids = Icons::add(&mut core);
         let mut markers = Vec::new();
+        let mut label_sets = Vec::new();
         let nuclear = NuclearExchange::new(
             &mut modes[Demo::NuclearExchange.index()],
             &mut markers,
+            &mut label_sets,
+            LauncherIcons::add(&mut core),
+            font,
             Demo::NuclearExchange.anchor(0.0),
             &mut rng,
         );
@@ -1959,7 +1963,6 @@ impl ShowcaseApp {
         let icons = IconsDemo::new(&mut markers, icon_ids);
         let mut picking = Picking::new(&mut markers, &mut rng);
         picking.style(&mut modes[Demo::BordersAndPicking.index()], &province_map);
-        let mut label_sets = Vec::new();
         let (lat, lon, _) = labels_anchor(0.0);
         let labels = LabelsDemo::new(
             &province_map,
@@ -2137,9 +2140,14 @@ impl eframe::App for ShowcaseApp {
                 points,
             }) = renderer.callback_resources.get_mut::<Showcase>()
             {
-                for (view, &vp) in views.iter_mut().zip(&viewports) {
+                let names_shown = match self.current {
+                    Demo::NuclearExchange => NuclearExchange::NAMES_SHOWN,
+                    _ => [NamesShown::ALL; PANEL_COUNT],
+                };
+                for ((view, &vp), names) in views.iter_mut().zip(&viewports).zip(names_shown) {
                     view.set_viewport(vp);
                     view.set_pixels_per_point(ppp);
+                    view.set_names_shown(names);
                 }
                 core.set_background(BG_ID, self.world_map_frame()); //the static world map; sync dedups by Arc identity, so this re-uploads nothing
                 *current = self.current; //binding a different mode re-syncs each view to it
@@ -2158,6 +2166,8 @@ impl eframe::App for ShowcaseApp {
                         core.set_map(self.nuclear.map.clone());
                         self.nuclear.step(dt as f64, markers, &mut self.rng);
                         *shown = self.nuclear.shown();
+                        *shown_labels = self.nuclear.shown_labels();
+                        self.nuclear.name_by_zoom(mode, labels, markers, nuclear_exchange::bruhl_rect(sub_rects[0]));
                         self.nuclear.hover(under_cursor, views, mode, markers);
                         self.nuclear.overlays(sub_rects[0], arcs, points);
                         tooltip = self.nuclear.tooltip(); //drawn by its draw_hud, with its readout, clear of the minimap
