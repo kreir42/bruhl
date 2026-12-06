@@ -288,6 +288,7 @@ dependencies = [
  "bruhl",
  "egui",
  "egui-wgpu",
+ "epaint_default_fonts",
  "glam",
  "kiddo",
  "serde",

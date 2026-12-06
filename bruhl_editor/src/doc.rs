@@ -1,7 +1,7 @@
-//the map being edited: an Editor over its graph, whose faces' labels are the areas' ids, carrying the group layers, per-id colors and background images as undoable data. a .bruhl file is the graph baked into a map, with those
+//the map being edited: an Editor over its graph, whose faces' labels are the areas' ids, carrying the group layers, per-id colors, places and background images as undoable data. a .bruhl file is the graph baked into a map, with those
 use crate::import::{Imported, slugify};
 use anyhow::{Result, anyhow, bail};
-use bruhl::{Background, Encoding, Group, GroupLayer, ImagePlacement, MapData, image_format, is_valid_id};
+use bruhl::{Background, Encoding, Group, GroupLayer, ImagePlacement, MapData, Place, PlaceKind, area_group, image_format, is_valid_id, layer_over};
 use bruhl_edit::{
     convert::{Purpose, from_builder, to_builder},
     editor::{EditData, Editor},
@@ -12,44 +12,62 @@ use std::{
     path::PathBuf,
 };
 
-//the group layers and per-id colors, keyed by area id, and the background images. every id named is some face's: after_edit drops the ones an edit took off the map, in the same undo step. an image's bytes are shared, so an undo step doesn't copy them
+//the group layers and per-id colors, keyed by area id (a nested layer by the group ids of the layer it is over), the places and their kinds, and the background images. every area id named is some face's: after_edit drops the ones an edit took off the map, in the same undo step. an image's bytes are shared, so an undo step doesn't copy them
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Styling {
     pub layers: Vec<GroupLayer>,
     pub area_colors: BTreeMap<String, [f32; 4]>,
+    pub place_kinds: Vec<PlaceKind>,
+    pub places: Vec<Place>, //each of one of place_kinds
     pub backgrounds: Vec<Background>,
 }
 
 impl Styling {
-    //every id the styling names
+    //the layers whose groups hold area ids, not other groups
+    fn area_layers_mut(&mut self) -> impl Iterator<Item = &mut GroupLayer> {
+        self.layers.iter_mut().filter(|l| l.over.is_none())
+    }
+
+    //every area id the styling names
     pub fn named_ids(&self) -> BTreeSet<&str> {
-        let grouped = self.layers.iter().flat_map(|l| &l.groups).flat_map(|g| &g.areas);
+        let area_layers = self.layers.iter().filter(|l| l.over.is_none());
+        let grouped = area_layers.flat_map(|l| &l.groups).flat_map(|g| &g.members);
         grouped.chain(self.area_colors.keys()).map(String::as_str).collect()
     }
 
     fn retain_ids(&mut self, keep: impl Fn(&str) -> bool) {
-        for group in self.layers.iter_mut().flat_map(|l| &mut l.groups) {
-            group.areas.retain(|a| keep(a));
+        for group in self.area_layers_mut().flat_map(|l| &mut l.groups) {
+            group.members.retain(|a| keep(a));
         }
         self.area_colors.retain(|id, _| keep(id));
     }
 
     //old becomes new wherever it is named. where new is already grouped in a layer, or has its own color, that stays and old's goes
     fn rename_id(&mut self, old: &str, new: &str) {
-        for layer in &mut self.layers {
-            let has_new = layer.group_of(new).is_some();
-            for group in &mut layer.groups {
-                if has_new {
-                    group.areas.retain(|a| a != old);
-                } else if let Some(a) = group.areas.iter_mut().find(|a| *a == old) {
-                    *a = new.to_owned();
-                }
-            }
+        for layer in self.area_layers_mut() {
+            rename_member(layer, old, new);
         }
         if let Some(color) = self.area_colors.remove(old) {
             self.area_colors.entry(new.to_owned()).or_insert(color);
         }
     }
+}
+
+//a member renamed in a layer's groups; where new is already grouped, that stays and old goes
+fn rename_member(layer: &mut GroupLayer, old: &str, new: &str) {
+    let has_new = layer.group_of(new).is_some();
+    for group in &mut layer.groups {
+        if has_new {
+            group.members.retain(|m| m != old);
+        } else if let Some(m) = group.members.iter_mut().find(|m| *m == old) {
+            *m = new.to_owned();
+        }
+    }
+}
+
+//the undo-merging key of a dragged value: what is dragged, and which one of them
+fn merge_key(what: u8, which: u64) -> u64 {
+    (what as u64) << 56 | which & ((1 << 56) - 1)
 }
 
 impl EditData for Styling {
@@ -66,6 +84,15 @@ fn face_ids(graph: &Graph) -> HashSet<&str> {
 
 fn label_named(graph: &Graph, name: &str) -> Option<LabelId> {
     graph.labels.iter().find(|(_, l)| l.name == name).map(|(id, _)| id)
+}
+
+//base, or where taken says it is, base with the first free number: "relief", "relief-2"... a base already ending in -1 counts on from it: "city-1", "city-2"...
+fn free_id(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    let stem = base.strip_suffix("-1").unwrap_or(base);
+    (1..)
+        .map(|n| if n == 1 { base.to_owned() } else { format!("{stem}-{n}") })
+        .find(|id| !taken(id))
+        .expect("some suffix is free")
 }
 
 fn check_id(what: &str, id: &str) -> Result<()> {
@@ -147,6 +174,8 @@ impl Document {
             Styling {
                 layers: file.layers,
                 area_colors: file.area_colors,
+                place_kinds: file.place_kinds,
+                places: file.places,
                 backgrounds: file.backgrounds,
             },
         );
@@ -166,6 +195,8 @@ impl Document {
             map: to_builder(&self.editor.graph, Purpose::File),
             layers: styling.layers.clone(),
             area_colors: styling.area_colors.clone(),
+            place_kinds: styling.place_kinds.clone(),
+            places: styling.places.clone(),
             backgrounds: styling.backgrounds.clone(),
         };
         data.validate()?;
@@ -253,15 +284,18 @@ impl Document {
         self.editor.edit(|_, styling| edit(styling))
     }
 
-    pub fn add_layer(&mut self, id: &str) -> Result<()> {
+    //a new layer, last, grouping area ids, or over another layer, grouping its groups (alliances over countries)
+    pub fn add_layer(&mut self, id: &str, over: Option<usize>) -> Result<()> {
         let id = id.trim();
         check_id("the layer id", id)?;
         if self.styling().layers.iter().any(|l| l.id == id) {
             bail!("there is already a layer {id:?}");
         }
+        let over = over.map(|l| self.styling().layers[l].id.clone());
         self.style(|s| {
             s.layers.push(GroupLayer {
                 id: id.to_owned(),
+                over,
                 groups: Vec::new(),
             });
             true
@@ -269,21 +303,50 @@ impl Document {
         Ok(())
     }
 
+    //a layer's new id, which the layers over it follow
     pub fn rename_layer(&mut self, layer: usize, id: &str) -> Result<()> {
         let id = id.trim();
         check_id("the layer id", id)?;
         if self.styling().layers.iter().enumerate().any(|(i, l)| l.id == id && i != layer) {
             bail!("there is already a layer {id:?}");
         }
-        self.style(|s| std::mem::replace(&mut s.layers[layer].id, id.to_owned()) != id);
+        self.style(|s| {
+            let old = std::mem::replace(&mut s.layers[layer].id, id.to_owned());
+            for over in s.layers.iter_mut().filter_map(|l| l.over.as_mut()).filter(|o| **o == old) {
+                *over = id.to_owned();
+            }
+            old != id
+        });
         Ok(())
     }
 
-    pub fn remove_layer(&mut self, layer: usize) {
+    //the layers nested over a layer
+    pub fn layers_over(&self, layer: usize) -> Vec<usize> {
+        let layers = &self.styling().layers;
+        (0..layers.len()).filter(|&l| layer_over(layers, l) == Some(layer)).collect()
+    }
+
+    //remove a layer; refused while another is over it
+    pub fn remove_layer(&mut self, layer: usize) -> Result<()> {
+        if let Some(&over) = self.layers_over(layer).first() {
+            let layers = &self.styling().layers;
+            bail!("layer {:?} is over {:?}: delete it first", layers[over].id, layers[layer].id);
+        }
         self.style(|s| {
             s.layers.remove(layer);
             true
         });
+        Ok(())
+    }
+
+    //what a layer's groups hold for an area id: the id itself, or in a nested layer the area's group in the layer it is over (its country, for an alliance). None where that chain breaks
+    pub fn member_for_area(&self, layer: usize, area_id: &str) -> Option<String> {
+        let layers = &self.styling().layers;
+        if layers[layer].over.is_none() {
+            return Some(area_id.to_owned());
+        }
+        let under = layer_over(layers, layer)?;
+        Some(layers[under].groups[area_group(layers, under, area_id)?].id.clone())
     }
 
     pub fn add_group(&mut self, layer: usize, id: &str, color: [f32; 4]) -> Result<()> {
@@ -296,7 +359,7 @@ impl Document {
             s.layers[layer].groups.push(Group {
                 id: id.to_owned(),
                 color,
-                areas: Vec::new(),
+                members: Vec::new(),
             });
             true
         });
@@ -310,35 +373,49 @@ impl Document {
         if groups.iter().enumerate().any(|(i, g)| g.id == id && i != group) {
             bail!("layer {:?} already has a group {id:?}", self.styling().layers[layer].id);
         }
-        self.style(|s| std::mem::replace(&mut s.layers[layer].groups[group].id, id.to_owned()) != id);
+        let over = self.layers_over(layer);
+        self.style(|s| {
+            let old = std::mem::replace(&mut s.layers[layer].groups[group].id, id.to_owned());
+            for &l in &over {
+                rename_member(&mut s.layers[l], &old, id);
+            }
+            old != id
+        });
         Ok(())
     }
 
+    //remove a group, and its membership in the layers over its layer
     pub fn remove_group(&mut self, layer: usize, group: usize) {
+        let over = self.layers_over(layer);
         self.style(|s| {
-            s.layers[layer].groups.remove(group);
+            let gone = s.layers[layer].groups.remove(group).id;
+            for &l in &over {
+                for g in &mut s.layers[l].groups {
+                    g.members.retain(|m| *m != gone);
+                }
+            }
             true
         });
     }
 
     //a group's color; a drag through many colors is one undo step
     pub fn set_group_color(&mut self, layer: usize, group: usize, color: [f32; 4]) {
-        let key = 1 << 62 | (layer as u64) << 32 | group as u64;
+        let key = merge_key(1, (layer as u64) << 28 | group as u64);
         self.editor
             .edit_merging(key, |_, s| std::mem::replace(&mut s.layers[layer].groups[group].color, color) != color);
     }
 
-    //put an id in a group of a layer (leaving any other group of it), or in none
-    pub fn assign(&mut self, layer: usize, id: &str, group: Option<usize>) {
-        if self.styling().layers[layer].group_of(id) == group {
+    //put a member (an area id, or in a nested layer a group id of the layer it is over; see member_for_area) in a group of a layer, leaving any other group of it, or in none
+    pub fn assign(&mut self, layer: usize, member: &str, group: Option<usize>) {
+        if self.styling().layers[layer].group_of(member) == group {
             return;
         }
         self.style(|s| {
             for g in &mut s.layers[layer].groups {
-                g.areas.retain(|a| a != id);
+                g.members.retain(|m| m != member);
             }
             if let Some(g) = group {
-                s.layers[layer].groups[g].areas.push(id.to_owned());
+                s.layers[layer].groups[g].members.push(member.to_owned());
             }
             true
         });
@@ -346,10 +423,99 @@ impl Document {
 
     //an id's own color, which wins over its groups', or none; a drag through many colors is one undo step
     pub fn set_id_color(&mut self, id: &str, color: Option<[f32; 4]>) {
-        let key = 2 << 62 | id.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)) >> 2;
+        let key = merge_key(2, id.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)));
         self.editor.edit_merging(key, |_, s| match color {
             Some(c) => s.area_colors.insert(id.to_owned(), c) != Some(c),
             None => s.area_colors.remove(id).is_some(),
+        });
+    }
+
+    pub fn add_place_kind(&mut self, id: &str, color: [f32; 4]) -> Result<()> {
+        let id = id.trim();
+        check_id("the place kind id", id)?;
+        if self.styling().place_kinds.iter().any(|k| k.id == id) {
+            bail!("there is already a place kind {id:?}");
+        }
+        self.style(|s| {
+            s.place_kinds.push(PlaceKind { id: id.to_owned(), color });
+            true
+        });
+        Ok(())
+    }
+
+    //a place kind's new id, which its places follow
+    pub fn rename_place_kind(&mut self, kind: usize, id: &str) -> Result<()> {
+        let id = id.trim();
+        check_id("the place kind id", id)?;
+        if self.styling().place_kinds.iter().enumerate().any(|(i, k)| k.id == id && i != kind) {
+            bail!("there is already a place kind {id:?}");
+        }
+        self.style(|s| {
+            let old = std::mem::replace(&mut s.place_kinds[kind].id, id.to_owned());
+            for place in s.places.iter_mut().filter(|p| p.kind == old) {
+                place.kind = id.to_owned();
+            }
+            old != id
+        });
+        Ok(())
+    }
+
+    //remove a place kind and its places
+    pub fn remove_place_kind(&mut self, kind: usize) {
+        self.style(|s| {
+            let gone = s.place_kinds.remove(kind).id;
+            s.places.retain(|p| p.kind != gone);
+            true
+        });
+    }
+
+    //a place kind's color; a drag through many colors is one undo step
+    pub fn set_place_kind_color(&mut self, kind: usize, color: [f32; 4]) {
+        let key = merge_key(4, kind as u64);
+        self.editor
+            .edit_merging(key, |_, s| std::mem::replace(&mut s.place_kinds[kind].color, color) != color);
+    }
+
+    //a new place of a kind at (lat, lon) radians, under an id made from the kind's that no other place has. returns its index
+    pub fn add_place(&mut self, kind: usize, lat: f64, lon: f64) -> usize {
+        let kind = self.styling().place_kinds[kind].id.clone();
+        let id = free_id(&format!("{kind}-1"), |id| self.styling().places.iter().any(|p| p.id == id));
+        self.style(|s| {
+            s.places.push(Place { id, kind, lat, lon });
+            true
+        });
+        self.styling().places.len() - 1
+    }
+
+    pub fn rename_place(&mut self, place: usize, id: &str) -> Result<()> {
+        let id = id.trim();
+        check_id("the place id", id)?;
+        if self.styling().places.iter().enumerate().any(|(i, p)| p.id == id && i != place) {
+            bail!("there is already a place {id:?}");
+        }
+        self.style(|s| std::mem::replace(&mut s.places[place].id, id.to_owned()) != id);
+        Ok(())
+    }
+
+    pub fn set_place_kind(&mut self, place: usize, kind: usize) {
+        let kind = self.styling().place_kinds[kind].id.clone();
+        self.style(|s| std::mem::replace(&mut s.places[place].kind, kind.clone()) != kind);
+    }
+
+    //where a place is, (lat, lon) radians; one undo step per call, so a drag commits once on release
+    pub fn move_place(&mut self, place: usize, lat: f64, lon: f64) {
+        self.style(|s| {
+            let p = &mut s.places[place];
+            let moved = (p.lat, p.lon) != (lat, lon);
+            (p.lat, p.lon) = (lat, lon);
+            moved
+        });
+    }
+
+    pub fn remove_place(&mut self, place: usize) {
+        self.style(|s| {
+            s.places.remove(place);
+            true
         });
     }
 
@@ -359,11 +525,7 @@ impl Document {
             bail!("a background must be a PNG or JPEG image");
         }
         let base = slugify(name).unwrap_or_else(|| "background".to_owned());
-        let taken = |id: &str| self.styling().backgrounds.iter().any(|b| b.id == id);
-        let id = (1..)
-            .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
-            .find(|id| !taken(id))
-            .expect("some suffix is free");
+        let id = free_id(&base, |id| self.styling().backgrounds.iter().any(|b| b.id == id));
         self.style(|s| {
             s.backgrounds.push(Background {
                 id: id.clone(),
@@ -394,7 +556,7 @@ impl Document {
 
     //where a background lies on the sphere; a slider dragged through many values is one undo step
     pub fn set_background_placement(&mut self, background: usize, placement: ImagePlacement) {
-        let key = 3 << 62 | background as u64;
+        let key = merge_key(3, background as u64);
         self.editor.edit_merging(key, |_, s| {
             std::mem::replace(&mut s.backgrounds[background].placement, placement) != placement
         });
@@ -422,7 +584,7 @@ mod tests {
     }
 
     fn countries(d: &mut Document) {
-        d.add_layer("country").unwrap();
+        d.add_layer("country", None).unwrap();
         d.add_group(0, "fra", [0.0, 0.0, 1.0, 1.0]).unwrap();
         d.add_group(0, "esp", [1.0, 0.0, 0.0, 1.0]).unwrap();
         d.assign(0, "France", Some(0));
@@ -440,7 +602,7 @@ mod tests {
         );
         d.set_id(face_of(&d, "France"), "paris", true).unwrap();
         assert_eq!(d.pieces("paris"), 2, "whole renames both pieces");
-        assert_eq!(d.styling().layers[0].groups[0].areas, ["paris"], "and the id in its group");
+        assert_eq!(d.styling().layers[0].groups[0].members, ["paris"], "and the id in its group");
         let piece = face_of(&d, "paris");
         d.set_id(piece, "corsica", false).unwrap();
         assert_eq!((d.pieces("paris"), d.pieces("corsica")), (1, 1), "otherwise the piece leaves alone");
@@ -450,8 +612,8 @@ mod tests {
         assert_eq!(d.pieces("paris"), 3);
         assert_eq!(
             (
-                d.styling().layers[0].groups[0].areas.as_slice(),
-                d.styling().layers[0].groups[1].areas.len()
+                d.styling().layers[0].groups[0].members.as_slice(),
+                d.styling().layers[0].groups[1].members.len()
             ),
             (["paris".to_owned()].as_slice(), 0),
             "merged into an id that has a group: it keeps its own"
@@ -467,7 +629,7 @@ mod tests {
         countries(&mut d);
         let before = d.styling().clone();
         d.set_id(face_of(&d, "France"), "", true).unwrap();
-        assert!(d.styling().layers[0].groups[0].areas.is_empty());
+        assert!(d.styling().layers[0].groups[0].members.is_empty());
         d.editor.undo();
         assert_eq!((d.styling(), d.pieces("France")), (&before, 2));
         for c in [0.1, 0.2, 0.3] {
@@ -483,8 +645,8 @@ mod tests {
         countries(&mut d);
         let state = d.editor.state_id();
         assert!(d.set_id(face_of(&d, "France"), "Île-de-France", false).is_err());
-        assert!(d.add_layer("country").is_err());
-        assert!(d.add_layer("two words").is_err());
+        assert!(d.add_layer("country", None).is_err());
+        assert!(d.add_layer("two words", None).is_err());
         assert!(d.add_group(0, "fra", [0.0; 4]).is_err());
         assert!(d.rename_group(0, 1, "fra").is_err());
         assert_eq!(d.editor.state_id(), state);
@@ -562,10 +724,100 @@ mod tests {
             .reimport(import(without_spain.as_bytes(), &ImportOptions::default()).unwrap(), "label")
             .unwrap();
         assert_eq!(gone, ["Spain"]);
-        assert_eq!(d.styling().layers[0].groups[0].areas, ["France"]);
-        assert!(d.styling().layers[0].groups[1].areas.is_empty());
+        assert_eq!(d.styling().layers[0].groups[0].members, ["France"]);
+        assert!(d.styling().layers[0].groups[1].members.is_empty());
         assert_eq!(d.pieces("Portugal"), 1);
         d.editor.undo();
-        assert_eq!((d.pieces("Spain"), d.styling().layers[0].groups[1].areas.len()), (1, 1), "one undo step");
+        assert_eq!(
+            (d.pieces("Spain"), d.styling().layers[0].groups[1].members.len()),
+            (1, 1),
+            "one undo step"
+        );
+    }
+
+    //an alliance layer over the countries: it holds country ids, which follow the countries' renames and removals, and its country layer can't go while it is there
+    #[test]
+    fn a_nested_layer_groups_groups_and_follows_them() {
+        let mut d = doc();
+        countries(&mut d);
+        d.add_layer("alliance", Some(0)).unwrap();
+        d.add_group(1, "west", [0.0, 0.0, 0.8, 1.0]).unwrap();
+        assert_eq!(
+            d.member_for_area(1, "France").as_deref(),
+            Some("fra"),
+            "an alliance holds the area's country"
+        );
+        assert_eq!(d.member_for_area(0, "France").as_deref(), Some("France"));
+        d.assign(1, "fra", Some(0));
+        d.assign(1, "esp", Some(0));
+        d.rename_group(0, 0, "france").unwrap();
+        assert_eq!(
+            d.styling().layers[1].groups[0].members,
+            ["france", "esp"],
+            "a country's rename reaches its alliance"
+        );
+        d.remove_group(0, 1);
+        assert_eq!(d.styling().layers[1].groups[0].members, ["france"], "and so does its removal");
+        d.set_id(face_of(&d, "France"), "paris", true).unwrap();
+        assert_eq!(
+            (
+                d.styling().layers[0].groups[0].members.as_slice(),
+                d.styling().layers[1].groups[0].members.len()
+            ),
+            (["paris".to_owned()].as_slice(), 1),
+            "an area id's rename reaches the countries but not the alliances, which hold none"
+        );
+        assert!(d.remove_layer(0).is_err(), "the alliances are over the countries");
+        d.rename_layer(0, "nation").unwrap();
+        assert_eq!(d.styling().layers[1].over.as_deref(), Some("nation"));
+        let saved = Document::open(&d.to_bruhl().unwrap(), PathBuf::from("x.bruhl")).unwrap();
+        assert_eq!(saved.styling().layers, d.styling().layers);
+        let file = bruhl::MapFile::from_bruhl(&d.to_bruhl().unwrap()).unwrap();
+        assert_eq!(file.area_group("alliance", "paris").map(|g| g.id.as_str()), Some("west"));
+        d.remove_layer(1).unwrap();
+        d.remove_layer(0).unwrap();
+        assert!(d.styling().layers.is_empty());
+    }
+
+    //places get free ids from their kind's, follow its renames and go with it, move as one undo step, and are saved and opened again as they were
+    #[test]
+    fn places_are_added_moved_renamed_and_saved() {
+        let mut d = doc();
+        d.add_place_kind("city", [1.0; 4]).unwrap();
+        d.add_place_kind("silo", [1.0, 0.0, 0.0, 1.0]).unwrap();
+        assert!(d.add_place_kind("city", [1.0; 4]).is_err());
+        assert_eq!(d.add_place(0, 0.1, 0.2), 0);
+        d.add_place(0, 0.3, 0.4);
+        d.add_place(1, -0.1, -0.2);
+        let ids: Vec<&str> = d.styling().places.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["city-1", "city-2", "silo-1"]);
+        assert!(d.rename_place(1, "city-1").is_err(), "taken");
+        assert!(d.rename_place(1, "Москва").is_err(), "not an id");
+        d.rename_place(1, "moscow").unwrap();
+        assert_eq!(d.add_place(0, 0.0, 0.0), 3);
+        assert_eq!(d.styling().places[3].id, "city-2", "a free id again");
+        let before = d.styling().clone();
+        d.move_place(1, 0.97, 0.65);
+        assert_eq!((d.styling().places[1].lat, d.styling().places[1].lon), (0.97, 0.65));
+        d.editor.undo();
+        assert_eq!(d.styling(), &before, "a move is one step");
+        d.set_place_kind(0, 1);
+        d.rename_place_kind(1, "icbm").unwrap();
+        assert_eq!(d.styling().places[0].kind, "icbm", "a kind's rename reaches its places");
+        for encoding in [Encoding::Binary, Encoding::Text] {
+            d.encoding = encoding;
+            let opened = Document::open(&d.to_bruhl().unwrap(), PathBuf::from("x.bruhl")).unwrap();
+            let by_id = |s: &Styling| {
+                let mut places = s.places.clone();
+                places.sort_by(|a, b| a.id.cmp(&b.id));
+                (s.place_kinds.clone(), places)
+            };
+            assert_eq!(by_id(opened.styling()), by_id(d.styling()), "the file keeps them, by kind");
+        }
+        d.remove_place_kind(1);
+        let ids: Vec<&str> = d.styling().places.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["moscow", "city-2"], "a kind goes with its places");
+        d.remove_place(0);
+        assert_eq!(d.styling().places.len(), 1);
     }
 }

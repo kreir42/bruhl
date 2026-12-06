@@ -5,6 +5,7 @@ mod blob;
 mod bounds;
 mod file;
 mod layers;
+mod places;
 mod spatial;
 #[cfg(test)]
 mod tests;
@@ -19,7 +20,8 @@ pub use bounds::AreaBounds;
 use bytemuck::{Pod, Zeroable};
 pub use file::{Encoding, MapData, MapError, MapFile, bruhl_header};
 use glam::DVec3;
-pub use layers::{Group, GroupLayer, area_style, area_style_of};
+pub use layers::{Group, GroupLayer, area_group, area_groups, area_style, area_style_of, layer_over};
+pub use places::{Place, PlaceKind};
 use serde::{Deserialize, Serialize};
 use spatial::SpatialIndex;
 use std::{

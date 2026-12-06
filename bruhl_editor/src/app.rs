@@ -4,11 +4,11 @@ use crate::{
 };
 use anyhow::Context;
 use bruhl::{
-    AreaId, Background, BackgroundFrame, BorderClass, DecodedImage, Encoding, ImageBytes, LineStyle, MapMode, area_style_of, geo::unit_to_lat_lon,
-    is_valid_id,
+    AreaId, Background, BackgroundFrame, BorderClass, DecodedImage, Encoding, ImageBytes, LineStyle, MapMode, MarkerStyle, area_group, area_style_of,
+    geo::unit_to_lat_lon, is_valid_id, layer_over,
 };
 use bruhl_edit::{
-    canvas::{self, Canvas},
+    canvas::{self, Canvas, CanvasPoint},
     editor::{Editor, Tool},
     topo::graph::FaceId,
 };
@@ -21,6 +21,9 @@ use std::{
 
 pub const TITLE: &str = "bruhl editor";
 const SELECT_TOOL: &str = "Select"; //the shared Label tool: here it picks the area whose id, groups and color the panel edits
+const TOOLS: [(Tool, egui::Key); 5] = [canvas::TOOLS[0], canvas::TOOLS[1], canvas::TOOLS[2], canvas::TOOLS[3], canvas::PLACE_TOOL];
+const PLACE_RADIUS_PX: f32 = 4.0;
+const SELECTED_PLACE_RADIUS_PX: f32 = 6.5;
 const BORDER_STYLE: LineStyle = LineStyle::solid([0.85, 0.9, 0.96, 1.0], 1.5); //between areas of different ids or groups
 const PIECE_BORDER_STYLE: LineStyle = LineStyle::solid([0.85, 0.9, 0.96, 0.3], 1.0); //within one id, or one group
 const MISSING_COLOR: [f32; 4] = [0.85, 0.15, 0.15, 0.75]; //an area without an id
@@ -72,7 +75,7 @@ fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, V
         .collect();
     let styling = editor.data();
     let (mut colors, groups) = match color_by {
-        ColorBy::Layer(l) if l < styling.layers.len() => area_style_of(&ids, Some(&styling.layers[l]), &styling.area_colors),
+        ColorBy::Layer(l) if l < styling.layers.len() => area_style_of(&ids, &styling.layers, Some(l), &styling.area_colors),
         _ => {
             let mut group_of: HashMap<&str, u32> = HashMap::new();
             ids.iter()
@@ -144,11 +147,12 @@ impl Command {
     }
 }
 
-//what is being renamed in place: the colored-by layer, one of its groups, or a background
+//what is being renamed in place: the colored-by layer, one of its groups, a place kind, or a background
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Renaming {
     Layer,
     Group(usize),
+    PlaceKind(usize),
     Background(usize),
 }
 
@@ -177,11 +181,22 @@ pub struct EditorApp {
     styled: Option<(u64, u64, Option<FaceId>, ColorBy, u32)>, //the (map id, document state, selection, coloring, fill opacity's bits) the mode's colors and groups were last pushed for
     fill_opacity: f32,                                        //scales every area fill's alpha, so a background shows through to trace over
     hovered: Option<FaceId>,
-    id_text: String,                    //the selected face's id being edited
-    id_for: Option<FaceId>,             //the face id_text was loaded from, so a new selection reloads it
-    whole: bool,                        //apply an id edit to every piece of the selected face's id
-    new_layer: String,                  //the new layer's id being typed
-    new_group: String,                  //the new group's id being typed
+    id_text: String,               //the selected face's id being edited
+    id_for: Option<FaceId>,        //the face id_text was loaded from, so a new selection reloads it
+    whole: bool,                   //apply an id edit to every piece of the selected face's id
+    new_layer: String,             //the new layer's id being typed
+    new_layer_over: Option<usize>, //the layer the new layer is to be over, if any
+    new_group: String,             //the new group's id being typed
+    new_kind: String,              //the new place kind's id being typed
+    active_kind: Option<usize>,    //the place kind a Place-tool click on empty ground adds
+    selected_place: Option<usize>, //the place the panel edits, by index into the places
+    place_text: String,            //the selected place's id being edited
+    place_for: Option<usize>,      //the place place_text was loaded from, so a new selection reloads it
+    focus_place: bool,             //give the place id field the keyboard next frame, after adding a place
+    show_places: bool,
+    show_place_ids: bool,
+    pointed: Option<(u64, u64, Option<usize>, bool, bool)>, //the (map id, document state, selected place, shown, ids shown) the canvas's points were last set for
+    hovered_place: Option<usize>,
     rename: Option<(Renaming, String)>, //an id being renamed in place, and the text typed so far
     active_group: Option<usize>,        //in the colored-by layer: the group a click with "Assign on click" puts areas in
     assign_on_click: bool,
@@ -220,7 +235,18 @@ impl EditorApp {
             id_for: None,
             whole: true,
             new_layer: String::new(),
+            new_layer_over: None,
             new_group: String::new(),
+            new_kind: String::new(),
+            active_kind: None,
+            selected_place: None,
+            place_text: String::new(),
+            place_for: None,
+            focus_place: false,
+            show_places: true,
+            show_place_ids: true,
+            pointed: None,
+            hovered_place: None,
             rename: None,
             active_group: None,
             assign_on_click: false,
@@ -270,6 +296,10 @@ impl EditorApp {
         self.color_by = ColorBy::Ids;
         self.active_group = None;
         self.id_for = None;
+        self.active_kind = (!self.doc.styling().place_kinds.is_empty()).then_some(0);
+        self.selected_place = None;
+        self.place_for = None;
+        self.new_layer_over = None;
     }
 
     //run an action, first asking about unsaved changes it would lose
@@ -384,7 +414,26 @@ impl EditorApp {
                 self.command(ctx, command);
             }
         }
-        canvas::handle_shortcuts(ctx, &mut self.doc.editor);
+        canvas::handle_shortcuts(ctx, &mut self.doc.editor, &TOOLS);
+        //Delete removes the selected place, with the Place tool
+        let delete = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
+        if delete
+            && self.doc.editor.tool == Tool::Place
+            && let Some(p) = self.selected_place()
+        {
+            self.doc.remove_place(p);
+            self.selected_place = None;
+        }
+    }
+
+    //the selected place, if it is still one
+    fn selected_place(&self) -> Option<usize> {
+        self.selected_place.filter(|&p| p < self.doc.styling().places.len())
+    }
+
+    //the active place kind, if it is still one
+    fn active_kind(&self) -> Option<usize> {
+        self.active_kind.filter(|&k| k < self.doc.styling().place_kinds.len())
     }
 
     fn show_menu(&mut self, ui: &mut egui::Ui) {
@@ -416,7 +465,7 @@ impl EditorApp {
                 ui.separator();
                 canvas::undo_buttons(ui, &mut self.doc.editor);
                 ui.separator();
-                canvas::tool_buttons(ui, &mut self.doc.editor, SELECT_TOOL);
+                canvas::tool_buttons(ui, &mut self.doc.editor, &TOOLS, SELECT_TOOL);
             });
         });
     }
@@ -436,9 +485,17 @@ impl EditorApp {
                         None => ui.colored_label(ui.visuals().error_fg_color, "no id"),
                     };
                 }
+                if let Some(place) = self.hovered_place.and_then(|p| self.doc.styling().places.get(p)) {
+                    ui.separator();
+                    ui.label(format!("{} ({})", place.id, place.kind));
+                }
                 if self.doc.editor.tool == Tool::Add && self.doc.editor.add_previous().is_some() {
                     ui.separator();
                     ui.label("chaining: click to extend, Esc to end");
+                }
+                if self.doc.editor.tool == Tool::Place {
+                    ui.separator();
+                    ui.weak("click to add a place or pick one, drag one to move it, Delete to remove the picked one");
                 }
             });
         });
@@ -454,6 +511,8 @@ impl EditorApp {
                 self.selection_panel(ui);
                 ui.add_space(12.0);
                 self.layers_panel(ui);
+                ui.add_space(12.0);
+                self.places_panel(ui);
                 ui.add_space(12.0);
                 self.backgrounds_panel(ui);
                 if !self.doc.notes.is_empty() {
@@ -549,19 +608,34 @@ impl EditorApp {
         ui.add_space(6.0);
         egui::Grid::new("membership").num_columns(2).show(ui, |ui| {
             for l in 0..self.doc.styling().layers.len() {
-                let layer = &self.doc.styling().layers[l];
-                let before = layer.group_of(&id);
+                //a nested layer groups the area's group in the layer it is over, so choosing here regroups that whole group
+                let member = self.doc.member_for_area(l, &id);
+                let layers = &self.doc.styling().layers;
+                let layer = &layers[l];
+                let before = area_group(layers, l, &id);
                 let mut group = before;
                 let name = |g: Option<usize>| g.map_or("(none)".to_owned(), |g| layer.groups[g].id.clone());
-                ui.label(&layer.id);
-                egui::ComboBox::from_id_salt(("member", l)).selected_text(name(group)).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut group, None, "(none)");
-                    for (g, each) in layer.groups.iter().enumerate() {
-                        ui.selectable_value(&mut group, Some(g), &each.id);
-                    }
-                });
-                if group != before {
-                    self.doc.assign(l, &id, group);
+                match (&layer.over, &member) {
+                    (Some(_), Some(member)) => ui.label(format!("{} (by {member})", layer.id)),
+                    _ => ui.label(&layer.id),
+                };
+                ui.add_enabled_ui(member.is_some(), |ui| {
+                    egui::ComboBox::from_id_salt(("member", l)).selected_text(name(group)).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut group, None, "(none)");
+                        for (g, each) in layer.groups.iter().enumerate() {
+                            ui.selectable_value(&mut group, Some(g), &each.id);
+                        }
+                    });
+                })
+                .response
+                .on_disabled_hover_text(format!(
+                    "Its groups hold {} groups: put the area in one first",
+                    layer.over.as_deref().unwrap_or_default()
+                ));
+                if group != before
+                    && let Some(member) = member
+                {
+                    self.doc.assign(l, &member, group);
                 }
                 ui.end_row();
             }
@@ -617,15 +691,31 @@ impl EditorApp {
                     .hint_text("new layer id")
                     .desired_width(120.0),
             );
+            let layers = &self.doc.styling().layers;
+            if self.new_layer_over.is_some_and(|l| l >= layers.len()) {
+                self.new_layer_over = None;
+            }
+            let over_name = |l: Option<usize>| l.map_or("areas".to_owned(), |l| layers[l].id.clone());
+            egui::ComboBox::from_id_salt("new_layer_over")
+                .selected_text(format!("of {}", over_name(self.new_layer_over)))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.new_layer_over, None, "of areas");
+                    for (l, layer) in layers.iter().enumerate() {
+                        ui.selectable_value(&mut self.new_layer_over, Some(l), format!("of {} groups", layer.id));
+                    }
+                })
+                .response
+                .on_hover_text("What the new layer's groups hold: area ids, or the groups of another layer (alliances of countries)");
             if ui
                 .add_enabled(!self.new_layer.trim().is_empty(), egui::Button::new("Add layer"))
                 .clicked()
             {
-                match self.doc.add_layer(&self.new_layer) {
+                match self.doc.add_layer(&self.new_layer, self.new_layer_over) {
                     Ok(()) => {
                         self.color_by = ColorBy::Layer(self.doc.styling().layers.len() - 1);
                         self.active_group = None;
                         self.new_layer.clear();
+                        self.new_layer_over = None;
                     }
                     Err(e) => self.show_error(e),
                 }
@@ -646,12 +736,20 @@ impl EditorApp {
                 }
             }
             if ui.button("Delete layer").clicked() {
-                self.doc.remove_layer(l);
-                self.color_by = ColorBy::Ids;
-                self.active_group = None;
+                match self.doc.remove_layer(l) {
+                    Ok(()) => {
+                        self.color_by = ColorBy::Ids;
+                        self.active_group = None;
+                    }
+                    Err(e) => self.show_error(e),
+                }
             }
         });
         let Some(l) = self.layer() else { return };
+        let under = layer_over(&self.doc.styling().layers, l).map(|u| self.doc.styling().layers[u].id.clone());
+        if let Some(under) = &under {
+            ui.weak(format!("Its groups hold {under} groups"));
+        }
         ui.add_space(6.0);
         let groups = self.doc.styling().layers[l].groups.clone();
         let mut remove = None;
@@ -667,7 +765,7 @@ impl EditorApp {
                     {
                         renamed = rename_field(ui, text).map(|t| (Renaming::Group(g), t)).or(renamed.take());
                     } else {
-                        let text = format!("{} ({})", group.id, group.areas.len());
+                        let text = format!("{} ({})", group.id, group.members.len());
                         let response = ui
                             .selectable_label(self.active_group == Some(g), text)
                             .on_hover_text("The group Assign on click puts areas in. Double-click to rename");
@@ -717,10 +815,209 @@ impl EditorApp {
             Some(group) => format!("Assign on click to {}", group.id),
             None => "Assign on click (pick a group)".to_owned(),
         };
+        let what = match &under {
+            Some(under) => format!("the area's {under} group"),
+            None => "the area's id".to_owned(),
+        };
         ui.add_enabled_ui(self.active_group.is_some(), |ui| {
             ui.checkbox(&mut self.assign_on_click, label)
-                .on_hover_text(format!("With the {SELECT_TOOL} tool, a click puts the area's id in the group"));
+                .on_hover_text(format!("With the {SELECT_TOOL} tool, a click puts {what} in the group"));
         });
+    }
+
+    //the place kinds, the active one, and the selected place
+    fn places_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Places");
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.show_places, "Show");
+            ui.add_enabled(self.show_places, egui::Checkbox::new(&mut self.show_place_ids, "Ids"));
+        });
+        let kinds = self.doc.styling().place_kinds.clone();
+        let (mut renamed, mut remove) = (None, None);
+        egui::Grid::new("place_kinds").num_columns(3).show(ui, |ui| {
+            for (k, kind) in kinds.iter().enumerate() {
+                let mut color = kind.color;
+                if rgba_button(ui, &mut color) {
+                    self.doc.set_place_kind_color(k, color);
+                }
+                if let Some((Renaming::PlaceKind(r), text)) = &mut self.rename
+                    && *r == k
+                {
+                    renamed = rename_field(ui, text).map(|t| (Renaming::PlaceKind(k), t));
+                } else {
+                    let count = self.doc.styling().places.iter().filter(|p| p.kind == kind.id).count();
+                    let response = ui
+                        .selectable_label(self.active_kind() == Some(k), format!("{} ({count})", kind.id))
+                        .on_hover_text("The kind a Place-tool click adds. Double-click to rename");
+                    if response.clicked() {
+                        self.active_kind = Some(k);
+                    }
+                    if response.double_clicked() {
+                        self.rename = Some((Renaming::PlaceKind(k), kind.id.clone()));
+                    }
+                }
+                if ui.small_button("×").on_hover_text("Delete the kind and its places").clicked() {
+                    remove = Some(k);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some((target, text)) = renamed {
+            self.apply_rename(target, text);
+        }
+        if let Some(k) = remove {
+            self.doc.remove_place_kind(k);
+            self.active_kind = None;
+            self.rename = None;
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_kind)
+                    .hint_text("new kind id (city, silo...)")
+                    .desired_width(160.0),
+            );
+            if ui.add_enabled(!self.new_kind.trim().is_empty(), egui::Button::new("Add kind")).clicked() {
+                let id = self.new_kind.trim().to_owned();
+                match self.doc.add_place_kind(&id, id_color(&id, 1.0)) {
+                    Ok(()) => {
+                        self.active_kind = Some(self.doc.styling().place_kinds.len() - 1);
+                        self.new_kind.clear();
+                    }
+                    Err(e) => self.show_error(e),
+                }
+            }
+        });
+        //the active kind's places, to jump to
+        if let Some(k) = self.active_kind() {
+            let kind = &self.doc.styling().place_kinds[k].id;
+            let of_kind: Vec<(usize, String)> = (self.doc.styling().places.iter().enumerate())
+                .filter(|(_, p)| p.kind == *kind)
+                .map(|(i, p)| (i, p.id.clone()))
+                .collect();
+            if !of_kind.is_empty() {
+                egui::ScrollArea::vertical().id_salt("places").max_height(140.0).show(ui, |ui| {
+                    for (p, id) in of_kind {
+                        if ui.selectable_label(self.selected_place() == Some(p), id).clicked() {
+                            self.select_place(Some(p), true);
+                        }
+                    }
+                });
+            }
+        }
+        ui.add_space(6.0);
+        let Some(p) = self.selected_place() else {
+            ui.weak(format!("Pick a place with the {} tool", Tool::Place.name()));
+            return;
+        };
+        if self.place_for != Some(p) {
+            self.place_text = self.doc.styling().places[p].id.clone();
+            self.place_for = Some(p);
+        }
+        let place = self.doc.styling().places[p].clone();
+        let typed = self.place_text.trim().to_owned();
+        let valid = is_valid_id(&typed);
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            ui.label("Id");
+            let response = ui.add(egui::TextEdit::singleline(&mut self.place_text).desired_width(160.0));
+            if std::mem::take(&mut self.focus_place) {
+                response.request_focus();
+                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(self.place_text.len()));
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+                    state.cursor.set_char_range(Some(all));
+                    state.store(ui.ctx(), response.id);
+                }
+            }
+            apply = valid && typed != place.id && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            apply |= ui.add_enabled(valid && typed != place.id, egui::Button::new("Apply")).clicked();
+        });
+        if !valid {
+            ui.colored_label(ui.visuals().error_fg_color, "Ids use only ASCII letters, digits, _ and -");
+        }
+        if apply {
+            if let Err(e) = self.doc.rename_place(p, &typed) {
+                self.show_error(e);
+            }
+            self.place_text = self.doc.styling().places[p].id.clone();
+        }
+        egui::Grid::new("place").num_columns(2).show(ui, |ui| {
+            ui.label("Kind");
+            let mut kind = kinds.iter().position(|k| k.id == place.kind);
+            egui::ComboBox::from_id_salt("place_kind").selected_text(&place.kind).show_ui(ui, |ui| {
+                for (k, each) in kinds.iter().enumerate() {
+                    ui.selectable_value(&mut kind, Some(k), &each.id);
+                }
+            });
+            if let Some(k) = kind
+                && kinds[k].id != place.kind
+            {
+                self.doc.set_place_kind(p, k);
+            }
+            ui.end_row();
+            let (mut lat, mut lon) = (place.lat.to_degrees(), place.lon.to_degrees());
+            ui.label("Latitude °");
+            let lat_changed = ui
+                .add(egui::DragValue::new(&mut lat).range(-90.0..=90.0).speed(0.01).max_decimals(4))
+                .changed();
+            ui.end_row();
+            ui.label("Longitude °");
+            let lon_changed = ui
+                .add(egui::DragValue::new(&mut lon).range(-180.0..=180.0).speed(0.01).max_decimals(4))
+                .changed();
+            ui.end_row();
+            if lat_changed || lon_changed {
+                self.doc.move_place(p, lat.to_radians(), lon.to_radians());
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Go to").clicked() {
+                self.canvas.center_on(place.lat, place.lon);
+            }
+            if ui.button("Delete").on_hover_text("Delete, with the Place tool").clicked() {
+                self.doc.remove_place(p);
+                self.selected_place = None;
+            }
+        });
+    }
+
+    //select a place (or none). center turns the view to it
+    fn select_place(&mut self, place: Option<usize>, center: bool) {
+        self.selected_place = place;
+        if center && let Some(place) = place.and_then(|p| self.doc.styling().places.get(p)) {
+            self.canvas.center_on(place.lat, place.lon);
+        }
+    }
+
+    //the places as the canvas draws them, each tagged with its index, when they or how they show changed
+    fn sync_points(&mut self) {
+        let key = (
+            self.doc.editor.map().id(),
+            self.doc.editor.state_id(),
+            self.selected_place(),
+            self.show_places,
+            self.show_place_ids,
+        );
+        if self.pointed == Some(key) {
+            return;
+        }
+        self.pointed = Some(key);
+        let styling = self.doc.styling();
+        let color: HashMap<&str, [f32; 4]> = styling.place_kinds.iter().map(|k| (k.id.as_str(), k.color)).collect();
+        let selected = self.selected_place();
+        let points = styling.places.iter().enumerate().filter(|_| self.show_places).map(|(p, place)| {
+            let style = match selected == Some(p) {
+                true => MarkerStyle::disk(SELECTED_COLOR, SELECTED_PLACE_RADIUS_PX),
+                false => MarkerStyle::disk(color.get(place.kind.as_str()).copied().unwrap_or([1.0; 4]), PLACE_RADIUS_PX),
+            };
+            CanvasPoint {
+                pos: place.pos(),
+                style,
+                label: (self.show_place_ids || selected == Some(p)).then(|| place.id.clone()),
+                tag: p as u64,
+            }
+        });
+        self.canvas.set_points(points.collect::<Vec<_>>());
     }
 
     //end an in-place rename: Some(text) renames, None leaves it as it was
@@ -730,6 +1027,7 @@ impl EditorApp {
         let result = match (target, self.layer()) {
             (Renaming::Layer, Some(l)) => self.doc.rename_layer(l, &text),
             (Renaming::Group(g), Some(l)) => self.doc.rename_group(l, g, &text),
+            (Renaming::PlaceKind(k), _) => self.doc.rename_place_kind(k, &text),
             (Renaming::Background(b), _) => self.doc.rename_background(b, &text),
             (_, None) => Ok(()), //its layer went meanwhile
         };
@@ -946,6 +1244,7 @@ impl EditorApp {
 
     //the map: the tools edit it, and the Select tool picks the area the panel edits, or puts it in the active group
     fn show_map(&mut self, ui: &mut egui::Ui) {
+        self.sync_points();
         let background = self.background_frame();
         let (color_by, styled) = (self.color_by, &mut self.styled);
         let opacity = if background.is_some() { self.fill_opacity } else { 1.0 }; //nothing to show through otherwise
@@ -976,10 +1275,41 @@ impl EditorApp {
             && self.assign_on_click
             && let (Some(l), Some(g), Some(face)) = (self.layer(), self.active_group, self.doc.editor.selected_face)
         {
+            let layers = &self.doc.styling().layers;
+            let under = layer_over(layers, l).map(|u| layers[u].id.clone());
             match self.doc.face_id(face).map(str::to_owned) {
-                Some(id) => self.doc.assign(l, &id, Some(g)),
+                Some(id) => match self.doc.member_for_area(l, &id) {
+                    Some(member) => self.doc.assign(l, &member, Some(g)),
+                    None => self.show_error(anyhow::anyhow!(
+                        "The area is in no {} group, which this layer's groups hold: put it in one first",
+                        under.unwrap_or_default()
+                    )),
+                },
                 None => self.show_error(anyhow::anyhow!("Give the area an id first: groups hold ids")),
             }
+        }
+        //the Place tool: pick a place, add one of the active kind, or move one
+        self.hovered_place = response.hovered_point.map(|t| t as usize);
+        if let Some(p) = response.clicked_point {
+            self.select_place(Some(p as usize), false);
+        }
+        if let Some(pos) = response.clicked_empty {
+            match self.active_kind() {
+                Some(k) => {
+                    let (lat, lon) = unit_to_lat_lon(pos);
+                    let p = self.doc.add_place(k, lat, lon);
+                    self.select_place(Some(p), false);
+                    self.focus_place = true;
+                }
+                None => self.show_error(anyhow::anyhow!(
+                    "Add a place kind first (city, silo...) and pick it: a place is of a kind"
+                )),
+            }
+        }
+        if let Some((p, pos)) = response.moved_point {
+            let (lat, lon) = unit_to_lat_lon(pos);
+            self.doc.move_place(p as usize, lat, lon);
+            self.select_place(Some(p as usize), false);
         }
     }
 

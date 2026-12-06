@@ -6,7 +6,7 @@ use bruhl::{
     geo::{lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon},
 };
 #[cfg(test)]
-use bruhl::{Background, Group, GroupLayer, MapData}; //province_map_data's
+use bruhl::{Background, Group, GroupLayer, MapData, Place, PlaceKind}; //province_map_data's
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use glam::DVec3;
@@ -86,7 +86,7 @@ const HOVERED_COLOR: [f32; 4] = [1.0, 0.8, 0.25, 0.9];
 const NEIGHBOR_COLOR: [f32; 4] = [0.3, 0.7, 0.9, 0.6];
 const HOVER_BORDER: LineStyle = LineStyle::solid([1.0, 0.45, 0.1, 1.0], 2.5);
 const GRATICULE: LineStyle = LineStyle::dashed([1.0, 1.0, 1.0, 0.45], 1.0, Dash { on_px: 4.0, off_px: 4.0 });
-//Demo::BordersAndPicking: the provinces file's layers in turn, then its relief background under the countries, every province border thin, the 30-degree "country" borders thick, a dashed front line whose width pulses, and dashed great-circle routes drawn as overlays; cities and armies over it, and whatever the cursor picks highlighted, a province with its neighbors and the borders it shares with them
+//Demo::BordersAndPicking: the provinces file's layers in turn (countries, climate zones, and blocs of countries), then its relief background under the countries, every province border thin, the 30-degree "country" borders thick, a dashed front line whose width pulses, and dashed great-circle routes drawn as overlays; the file's cities and capitals and armies over it, and whatever the cursor picks highlighted, a province with its neighbors and the borders it shares with them
 const COUNTRY_DEG: u32 = 30;
 const POLAR_CAPS: [u32; 2] = [u32::MAX, u32::MAX - 1]; //the polar caps' countries, in the caps' area order
 const PROVINCE_BORDER: LineStyle = LineStyle::solid([0.05, 0.05, 0.08, 0.35], 0.75);
@@ -145,7 +145,16 @@ const CITY_MAX_PX: f32 = 16.0;
 const ROUTE_LEGS: usize = 3;
 const ROUTE_DASH: Dash = Dash { on_px: 4.0, off_px: 3.0 };
 const SCOUTED_FACTION: usize = 0; //the faction whose view the Mercator panel shows
-const PICK_CITIES: usize = 30;
+#[cfg(test)]
+const PICK_CITIES: usize = 30; //the provinces file's places, the first CAPITALS of them capitals
+#[cfg(test)]
+const CAPITALS: usize = 4;
+#[cfg(test)]
+const CITY_SEED: u64 = 0x5eed_c17e5; //the provinces file's places are random, but the same every time it is written
+#[cfg(test)]
+const BLOCS: [(&str, [f32; 4]); 2] = [("west", [0.25, 0.45, 0.85, 1.0]), ("east", [0.85, 0.3, 0.25, 1.0])]; //the provinces file's blocs of countries, west and east of the 180-degree meridian's opposite
+#[cfg(test)]
+const CAPITAL_COLOR: [f32; 4] = [1.0, 0.85, 0.45, 1.0];
 const PICK_ARMIES: usize = 24;
 const HALO: MarkerStyle = MarkerStyle::disk([1.0, 1.0, 1.0, 0.18], 16.0);
 const PICKED_MARKER: [f32; 4] = [1.0, 0.45, 0.1, 1.0];
@@ -382,7 +391,7 @@ fn province_map() -> Arc<Map> {
     provinces().map.clone()
 }
 
-//what provinces.bruhl holds, generated only by the test that checks the file (this and the items it alone uses are cfg(test)): the grid, each province with an id of its own, grouped by country and by climate zone, and the polar caps colored as ice over both
+//what provinces.bruhl holds, generated only by the test that checks the file (this and the items it alone uses are cfg(test)): the grid, each province with an id of its own, grouped by country and by climate zone, the countries grouped into two blocs, the polar caps colored as ice over every layer, and cities and capitals scattered at random
 #[cfg(test)]
 fn province_map_data() -> MapData {
     let map = province_grid();
@@ -393,36 +402,78 @@ fn province_map_data() -> MapData {
         .map(|&(id, color)| Group {
             id: id.to_owned(),
             color,
-            areas: Vec::new(),
+            members: Vec::new(),
         })
         .collect();
+    let mut codes = Vec::new(); //each country's country_of
     for (a, id) in ids.iter().enumerate() {
         let area = AreaId(a as u32);
         let country = country_id(area);
         match countries.iter_mut().find(|g| g.id == country) {
-            Some(group) => group.areas.push(id.clone()),
-            None => countries.push(Group {
-                id: country,
-                color: group_color(country_of(area)),
-                areas: vec![id.clone()],
-            }),
+            Some(group) => group.members.push(id.clone()),
+            None => {
+                codes.push(country_of(area));
+                countries.push(Group {
+                    id: country,
+                    color: group_color(country_of(area)),
+                    members: vec![id.clone()],
+                })
+            }
         }
-        zones[zone_of(area)].areas.push(id.clone());
+        zones[zone_of(area)].members.push(id.clone());
     }
+    //each country west or east by its column of the grid; the caps in neither
+    let mut blocs: Vec<Group> = BLOCS
+        .iter()
+        .map(|&(id, color)| Group {
+            id: id.to_owned(),
+            color,
+            members: Vec::new(),
+        })
+        .collect();
+    for (country, &c) in countries.iter().zip(&codes) {
+        if !is_polar_cap(c) {
+            let west = (c % 100) * COUNTRY_DEG < 180;
+            blocs[if west { 0 } else { 1 }].members.push(country.id.clone());
+        }
+    }
+    let mut rng = Rng(CITY_SEED);
+    let places = (0..PICK_CITIES)
+        .map(|i| {
+            let (lat, lon) = unit_to_lat_lon(random_unit(&mut rng));
+            let kind = if i < CAPITALS { "capital" } else { "city" };
+            Place {
+                id: format!("{kind}-{}", i + 1),
+                kind: kind.to_owned(),
+                lat,
+                lon,
+            }
+        })
+        .collect();
+    let place_kind = |id: &str, color| PlaceKind { id: id.to_owned(), color };
     let area_colors: BTreeMap<String, [f32; 4]> = ["antarctic", "arctic"].map(|cap| (cap.to_owned(), ICE_COLOR)).into();
     MapData {
         map,
         layers: vec![
             GroupLayer {
                 id: "country".to_owned(),
+                over: None,
                 groups: countries,
             },
             GroupLayer {
                 id: "zone".to_owned(),
+                over: None,
                 groups: zones,
+            },
+            GroupLayer {
+                id: "bloc".to_owned(),
+                over: Some("country".to_owned()),
+                groups: blocs,
             },
         ],
         area_colors,
+        place_kinds: vec![place_kind("capital", CAPITAL_COLOR), place_kind("city", CITY_COLOR)],
+        places,
         backgrounds: vec![Background {
             id: RELIEF.to_owned(),
             placement: ImagePlacement::default(),
@@ -1106,7 +1157,7 @@ impl Armies {
     }
 }
 
-//Demo::BordersAndPicking's scene over the provinces file: its layers in turn (countries, then climate zones), each styled into the mode in one call, with the thick borders between the layer's groups; cities, each drawn over a halo that is not pickable, so a pick on the halo falls through to the province under it, and armies standing on their routes. whatever the cursor picks is highlighted (a province with its neighbors and shared borders), and put back when the cursor moves on
+//Demo::BordersAndPicking's scene over the provinces file: its layers in turn (countries, climate zones, then blocs of countries, a layer nested over the countries), each styled into the mode in one call, with the thick borders between the layer's groups; the file's places, cities and capitals each drawn in its kind's color over a halo that is not pickable, so a pick on the halo falls through to the province under it, and armies standing on their routes. whatever the cursor picks is highlighted (a province with its neighbors and shared borders), and put back when the cursor moves on
 struct Picking {
     first_set: usize,                            //the cities' index among the showcase's marker sets; the armies' set is the next one
     hovered: Option<(HitTarget, Option<Saved>)>, //the hit names its set as in [cities, armies], with the style its highlight replaced
@@ -1123,13 +1174,15 @@ enum Saved {
 }
 
 impl Picking {
-    //the cities' and armies' sets, appended to sets
+    //the cities' and armies' sets, appended to sets. the cities are the provinces file's places, each tagged with its index there
     fn new(sets: &mut Vec<Markers>, rng: &mut Rng) -> Self {
         let first_set = sets.len();
+        let file = provinces();
         let mut cities = Markers::new();
-        for i in 0..PICK_CITIES {
-            let pos = random_unit(rng);
-            let capital = i < FACTION_COLORS.len();
+        for (i, place) in file.places.iter().enumerate() {
+            let pos = place.pos();
+            let capital = place.kind == "capital";
+            let color = file.place_kind(&place.kind).map_or(CITY_COLOR, |k| k.color);
             cities.add(Marker {
                 z: MARKER_Z - 1,
                 pickable: false,
@@ -1138,7 +1191,7 @@ impl Picking {
             cities.add(Marker {
                 z: MARKER_Z + capital as i32,
                 tag: i as u64,
-                ..Marker::new(pos, MarkerStyle::disk(CITY_COLOR, if capital { CAPITAL_RADIUS } else { CITY_RADIUS }))
+                ..Marker::new(pos, MarkerStyle::disk(color, if capital { CAPITAL_RADIUS } else { CITY_RADIUS }))
             });
         }
         let mut armies = Markers::new();
@@ -1254,7 +1307,11 @@ impl Picking {
         let layer = self.layer_id();
         let what = match self.hovered.map(|(t, _)| t) {
             None => return "hover a city, an army, its route, a border or a province; a city's halo is not pickable".to_owned(),
-            Some(HitTarget::Marker { set: 0, id }) => format!("city {}", sets[0].get(id).map_or(0, |m| m.tag)),
+            Some(HitTarget::Marker { set: 0, id }) => {
+                let place = &file.places[sets[0].get(id).map_or(0, |m| m.tag as usize)];
+                let area = map.area_at(place.pos(), PROBE_OFFSET).and_then(|a| map.area_id(a)).unwrap_or("-");
+                format!("{} ({}) in province {area}", place.id, place.kind)
+            }
             Some(HitTarget::Marker { id, .. }) => format!("army {}", sets[1].get(id).map_or(0, |m| m.tag)),
             Some(HitTarget::Path { .. }) => "an army's route".to_owned(),
             Some(HitTarget::Edge(e)) => {
@@ -2315,8 +2372,8 @@ mod tests {
         );
         let country = provinces().layer("country").unwrap();
         let group = &country.groups[country.group_of(map.area_id(middle).unwrap()).unwrap()];
-        assert_eq!(group.areas.len(), 36, "a whole 30-degree country is 6 by 6 provinces");
-        assert!(group.areas.iter().all(|id| country_of(map.areas_by_id(id)[0]) == country_of(middle)));
+        assert_eq!(group.members.len(), 36, "a whole 30-degree country is 6 by 6 provinces");
+        assert!(group.members.iter().all(|id| country_of(map.areas_by_id(id)[0]) == country_of(middle)));
     }
 
     //provinces.bruhl is what province_map_data makes, so the asset can't drift from its generator. BRUHL_WRITE_ASSETS=1 writes it afresh instead
@@ -2360,6 +2417,15 @@ mod tests {
             4 * cols,
             "the ±30 and ±60 degree parallels; the caps are polar like their neighbors"
         );
+        let (_, blocs) = provinces().area_style(Some("bloc"));
+        let rows = 180 / PROVINCE_STEP_DEG as usize - 2;
+        assert_eq!(
+            between(&blocs),
+            2 * rows + 2 * cols,
+            "the blocs, by their countries, meet on the prime and 180-degree meridians, and the caps are in neither"
+        );
+        let city = &provinces().places[CAPITALS];
+        assert_eq!((city.kind.as_str(), provinces().places.len()), ("city", PICK_CITIES));
     }
 
     //hovering highlights the province, its neighbors and only the borders the province itself has

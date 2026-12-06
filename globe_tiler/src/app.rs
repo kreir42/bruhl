@@ -304,7 +304,7 @@ impl eframe::App for GlobeTilerApp {
             self.on_opened(opened);
         }
         if self.label_dialog.is_none() {
-            canvas::handle_shortcuts(ui.ctx(), &mut self.editor);
+            canvas::handle_shortcuts(ui.ctx(), &mut self.editor, &canvas::TOOLS);
         }
         if let Some(action) = ui::show_toolbar(ui, &mut self.editor) {
             self.handle_menu_action(ui.ctx(), action);

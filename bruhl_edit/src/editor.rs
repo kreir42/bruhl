@@ -21,6 +21,7 @@ pub enum Tool {
     Remove,
     Move,
     Label, //TODO
+    Place, //an app's points (bruhl_editor's places): the canvas reports clicks and drags on them, and the editor does nothing
 }
 
 impl Tool {
@@ -30,6 +31,7 @@ impl Tool {
             Tool::Remove => "Remove",
             Tool::Move => "Move",
             Tool::Label => "Label",
+            Tool::Place => "Place",
         }
     }
 }
@@ -320,7 +322,7 @@ impl<D: EditData> Editor<D> {
         self.step(|ed| match ed.tool {
             Tool::Add => ed.add_click(snap),
             Tool::Remove => ed.remove_click(snap),
-            Tool::Move | Tool::Label => {}
+            Tool::Move | Tool::Label | Tool::Place => {}
         });
     }
 

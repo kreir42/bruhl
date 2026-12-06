@@ -1,26 +1,44 @@
-//the map canvas the apps draw and edit in: one bruhl view of the editor's map, whose drags orbit or move a vertex, whose scroll zooms and whose clicks drive the active tool, with the hover and ghost overlays. the app styles the map through a callback, and owns everything around it
+//the map canvas the apps draw and edit in: one bruhl view of the editor's map, whose drags orbit or move a vertex (or an app's point), whose scroll zooms and whose clicks drive the active tool, with the hover and ghost overlays. the app styles the map through a callback, hands it the points it draws (set_points), and owns everything around it
 use crate::{
     editor::{EditData, Editor, Tool},
     input::{DEFAULT_SNAP_RADIUS_PX, DEFAULT_SNAP_RADIUS_RAD, SnapTarget},
     scene::{EDGE_STYLE, GRATICULE_STYLE, VERTEX_RADIUS, arcs, vertices},
 };
 use bruhl::{
-    AreaId, BorderClass, Bruhl, Hit, HitTarget, ImagePlacement, ImageProjection, MapMode, MapView, Markers, OverlayArc, OverlayPoint, Overlays,
-    PickOptions, Projection, SphereHit, View, Viewport, cursor_to_surface, geo::unit_to_lat_lon, mercator_max_lat, pixel_radius_to_rad,
+    AreaId, BorderClass, Bruhl, FontId, Hit, HitTarget, ImagePlacement, ImageProjection, LabelPlace, LabelStyle, Labels, MARKER_Z, MapMode, MapView,
+    Marker, MarkerId, MarkerRef, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PickOptions, Projection, SphereHit, View, Viewport,
+    cursor_to_surface, geo::unit_to_lat_lon, mercator_max_lat, pixel_radius_to_rad,
 };
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
+use glam::DVec3;
 use std::ops::RangeInclusive;
 
 const ZOOM_SENSITIVITY: f64 = 0.0015;
 const BACKDROP: egui::Color32 = egui::Color32::from_rgb(8, 10, 16); //behind the globe and off the flat map
 const MIN_BAND_DEG: f64 = 0.1; //a background image's top latitude stays this far above its bottom, so its band never closes up
+const POINT_Z: i32 = MARKER_Z + 10; //an app's points draw over the vertex sprites
+const POINT_PICK_MARGIN_PX: f32 = 4.0; //a point is picked this far past its sprite's edge
+const POINT_LABEL_STYLE_PX: f32 = 13.0; //a point label's em, logical pixels
+const POINT_LABEL_GAP_PX: f32 = 3.0; //between a point's sprite and its label
 
-//the shared Bruhl, with the canvas's one mode and one view, which draws one marker set: the vertex sprites
+//a point an app draws on the canvas, such as a city: its sprite, an optional label beside it, and the app's tag for it, which the canvas reports picks and drags by
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasPoint {
+    pub pos: DVec3,
+    pub style: MarkerStyle,
+    pub label: Option<String>,
+    pub tag: u64,
+}
+
+//the shared Bruhl, with the canvas's one mode and one view, which draws two marker sets, the vertex sprites and the app's points, and the points' labels
 struct MapRenderer {
     core: Bruhl,
     mode: MapMode,
     view: MapView,
     vertices: Markers,
+    points: Markers,
+    point_labels: Labels,
+    font: Option<FontId>,   //the point labels' font, added to the core the first time a point has a label
     tinted: Option<AreaId>, //the area the mode currently tints for the selection, so a new pick can clear it
 }
 
@@ -73,7 +91,13 @@ impl CallbackTrait for BruhlShim {
         //the viewport egui_wgpu sets for the callback, whole pixels, which the face fill relies on to rebuild each pixel's place
         let px = egui::epaint::ViewportInPixels::from_points(&self.rect, screen_descriptor.pixels_per_point, screen_descriptor.size_in_pixels);
         if let Some(MapRenderer {
-            core, mode, view, vertices, ..
+            core,
+            mode,
+            view,
+            vertices,
+            points,
+            point_labels,
+            ..
         }) = callback_resources.get_mut::<MapRenderer>()
         {
             core.prepare(device, queue);
@@ -84,8 +108,8 @@ impl CallbackTrait for BruhlShim {
             view.prepare(
                 core,
                 mode,
-                &[vertices],
-                &[],
+                &[vertices, points],
+                &[point_labels],
                 device,
                 queue,
                 glam::Vec2::new(px.width_px as f32, px.height_px as f32),
@@ -103,21 +127,30 @@ impl CallbackTrait for BruhlShim {
 }
 
 //what the in-progress left-drag is doing, decided once at drag start
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 enum DragKind {
     #[default]
     None,
     Orbit,      //rotate the camera
     MoveVertex, //drag the vertex grabbed at drag start
-    Canceled,   //a Move drag canceled by Esc: neither moves nor orbits until release
+    MovePoint {
+        marker: MarkerId,
+        tag: u64,
+        from: DVec3,
+    }, //drag the app's point grabbed at drag start, with the Place tool
+    Canceled,   //a Move or Place drag canceled by Esc: neither moves nor orbits until release
 }
 
 //what happened on the canvas this frame that the app may act on
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CanvasResponse {
-    pub hovered_area: Option<AreaId>, //the area under the cursor, with the Label tool; tagged with its graph face
-    pub selected: bool,               //a Label-tool click picked a face (or none), already set as the editor's selection
-    pub double_clicked: bool,         //a Label-tool double-click on a face, which is selected
+    pub hovered_area: Option<AreaId>,      //the area under the cursor, with the Label tool; tagged with its graph face
+    pub selected: bool,                    //a Label-tool click picked a face (or none), already set as the editor's selection
+    pub double_clicked: bool,              //a Label-tool double-click on a face, which is selected
+    pub hovered_point: Option<u64>,        //the tag of the app's point under the cursor, with the Place tool
+    pub clicked_point: Option<u64>,        //a Place-tool click on a point, by tag
+    pub clicked_empty: Option<DVec3>,      //a Place-tool click on the surface off every point, where
+    pub moved_point: Option<(u64, DVec3)>, //a Place-tool drag of a point, released on the surface: its tag and where. the canvas shows it there until the app's next set_points
 }
 
 pub struct Canvas {
@@ -143,6 +176,9 @@ impl Canvas {
             mode,
             view,
             vertices: Markers::new(),
+            points: Markers::new(),
+            point_labels: Labels::new(),
+            font: None,
             tinted: None,
         });
         Self {
@@ -167,6 +203,89 @@ impl Canvas {
         Some(f(&mut r.core, &mut r.mode))
     }
 
+    //the app's points, in place of the last ones: call when they change, since it rebuilds every sprite and label. a point's label sits beside it where it fits
+    pub fn set_points(&self, points: impl IntoIterator<Item = CanvasPoint>) {
+        let mut renderer = self.render_state.renderer.write();
+        let Some(r) = renderer.callback_resources.get_mut::<MapRenderer>() else {
+            return;
+        };
+        r.points.clear();
+        r.point_labels.clear();
+        let fallbacks: std::sync::Arc<[LabelPlace]> = LabelPlace::around(POINT_LABEL_GAP_PX).into();
+        for point in points {
+            let radius = match point.style.size {
+                bruhl::MarkerSize::Px(r) => r,
+                _ => 0.0,
+            };
+            let marker = r.points.add(Marker {
+                z: POINT_Z,
+                tag: point.tag,
+                ..Marker::new(point.pos, point.style)
+            });
+            let Some(text) = point.label else { continue };
+            let font = *r.font.get_or_insert_with(|| {
+                r.core
+                    .add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
+                    .expect("egui's default font parses")
+            });
+            let style = LabelStyle::new(font, POINT_LABEL_STYLE_PX, [1.0; 4]).with_halo([0.0, 0.0, 0.0, 0.85], 2.0);
+            let first = LabelPlace::around(POINT_LABEL_GAP_PX + radius)[0];
+            r.point_labels.add(bruhl::Label {
+                offset: first.offset,
+                align: first.align,
+                fallbacks: fallbacks.clone(),
+                attached: Some(MarkerRef::new(&r.points, marker)),
+                ..bruhl::Label::new(point.pos, text, style)
+            });
+        }
+    }
+
+    //the app's point under the cursor, if any: its marker and tag
+    fn pick_point<D: EditData>(&self, editor: &Editor<D>, cursor: egui::Pos2, rect: bruhl::Rect) -> Option<(MarkerId, u64)> {
+        let mut renderer = self.render_state.renderer.write();
+        let r = renderer.callback_resources.get_mut::<MapRenderer>()?;
+        r.sync_map(editor);
+        r.view.set_viewport(self.viewport);
+        let options = PickOptions {
+            markers: true,
+            paths: false,
+            edges: false,
+            areas: false,
+            marker_margin_px: POINT_PICK_MARGIN_PX,
+            ..PickOptions::default()
+        };
+        let hit = r
+            .view
+            .pick(glam::Vec2::new(cursor.x, cursor.y), rect, &editor.map(), &r.mode, &[&r.points], options)?;
+        match hit.target {
+            HitTarget::Marker { id, .. } => Some((id, r.points.get(id)?.tag)),
+            _ => None,
+        }
+    }
+
+    //where a point's sprite is now
+    fn point_pos(&self, marker: MarkerId) -> Option<DVec3> {
+        let renderer = self.render_state.renderer.read();
+        Some(renderer.callback_resources.get::<MapRenderer>()?.points.get(marker)?.pos)
+    }
+
+    //put a point's sprite and label at pos, mid-drag or back where it was
+    fn place_point(&self, marker: MarkerId, pos: DVec3) {
+        let mut renderer = self.render_state.renderer.write();
+        let Some(r) = renderer.callback_resources.get_mut::<MapRenderer>() else {
+            return;
+        };
+        r.points.set_pos(marker, pos);
+        let label = r
+            .point_labels
+            .iter()
+            .find(|(_, l)| l.attached.is_some_and(|a| a.id == marker))
+            .map(|(id, _)| id);
+        if let Some(label) = label {
+            r.point_labels.set_anchor(label, pos);
+        }
+    }
+
     //turn the view to put a point (lat, lon radians) in its middle, keeping the zoom
     pub fn center_on(&mut self, lat: f64, lon: f64) {
         let span = self.viewport.angular_span();
@@ -187,7 +306,7 @@ impl Canvas {
             (Tool::Move, DragKind::MoveVertex) => Some(editor.move_destination_snap(self.last_hit?.point, ctrl, snap_radius)), //dragging a vertex: snap the destination (vertex > edge), excluding the vertex's own geometry; Ctrl disables
             (Tool::Move, _) => picked(hover_pick(false)), //hovering in Move mode: only vertices are draggable, so highlight the vertex under the cursor (if any)
             (Tool::Remove, _) => picked(hover_pick(true)).or(Some(SnapTarget::Empty(self.last_hit?.point))),
-            (Tool::Label, _) => None,
+            (Tool::Label | Tool::Place, _) => None,
             (Tool::Add, _) if ctrl => Some(SnapTarget::Empty(self.last_hit?.point)), //Add suppresses snapping while Ctrl is held
             (Tool::Add, _) => Some(editor.resolve_snap(self.last_hit?.point, snap_radius)),
         }
@@ -255,6 +374,9 @@ impl Canvas {
         let ctrl = ui.input(|i| i.modifiers.ctrl);
         //decide the gesture once, at drag start. grab from where the press began, not the live cursor: egui only recognizes the drag after the pointer leaves the click threshold (~6px)
         if response.drag_started_by(egui::PointerButton::Primary) {
+            let point = (tool == Tool::Place)
+                .then(|| self.pick_point(editor, ui.input(|i| i.pointer.press_origin())?, brect))
+                .flatten();
             let grab = (tool == Tool::Move)
                 .then(|| {
                     let p = ui.input(|i| i.pointer.press_origin())?;
@@ -267,14 +389,27 @@ impl Canvas {
             if let Some(v) = grab {
                 editor.begin_move(v);
                 self.drag = DragKind::MoveVertex;
+            } else if let Some((marker, tag)) = point {
+                let from = self.point_pos(marker).unwrap_or(DVec3::X);
+                self.drag = DragKind::MovePoint { marker, tag, from };
             } else {
                 self.drag = DragKind::Orbit;
             }
         }
         //Esc cancels an in-progress move; it must not start orbiting for the rest of this drag
-        if self.drag == DragKind::MoveVertex && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if self.drag == DragKind::MoveVertex && escape {
             editor.escape();
             self.drag = DragKind::Canceled;
+        }
+        //a point follows the cursor while it is on the surface; Esc puts it back
+        if let DragKind::MovePoint { marker, from, .. } = self.drag {
+            if escape {
+                self.place_point(marker, from);
+                self.drag = DragKind::Canceled;
+            } else if let Some(hit) = self.last_hit {
+                self.place_point(marker, hit.point);
+            }
         }
         //left-drag moves the map under the cursor: orbits the globe, pans a cylindrical map, rolls the azimuthal one
         if self.drag == DragKind::Orbit
@@ -309,12 +444,27 @@ impl Canvas {
             }
             out.double_clicked = response.double_clicked() && editor.selected_face.is_some();
         }
+        //Place tool: the point under the cursor; a click picks it, or reports where on the surface it fell
+        if tool == Tool::Place {
+            let hovered = cursor.and_then(|p| self.pick_point(editor, p, brect));
+            out.hovered_point = hovered.map(|(_, tag)| tag);
+            if response.clicked() {
+                out.clicked_point = out.hovered_point;
+                out.clicked_empty = self.last_hit.filter(|_| hovered.is_none()).map(|h| h.point);
+            }
+        }
         //on release, a move drag commits at the destination snap (or cancels if released off the globe)
         if response.drag_stopped_by(egui::PointerButton::Primary) {
             if self.drag == DragKind::MoveVertex {
                 match snap {
                     Some(s) => editor.commit_move(s, snap_radius),
                     None => editor.escape(),
+                }
+            }
+            if let DragKind::MovePoint { marker, tag, from } = self.drag {
+                match self.last_hit {
+                    Some(hit) => out.moved_point = Some((tag, hit.point)),
+                    None => self.place_point(marker, from), //released off the globe
                 }
             }
             self.drag = DragKind::None;
@@ -388,7 +538,7 @@ pub fn cursor_readout(hit: Option<SphereHit>) -> String {
     }
 }
 
-//the tools, in toolbar order, with the key that switches to each. the Label tool picks faces; an app names it for what its faces carry
+//the tools every app has, in toolbar order, with the key that switches to each. the Label tool picks faces; an app names it for what its faces carry
 pub const TOOLS: [(Tool, egui::Key); 4] = [
     (Tool::Add, egui::Key::A),
     (Tool::Remove, egui::Key::R),
@@ -396,9 +546,12 @@ pub const TOOLS: [(Tool, egui::Key); 4] = [
     (Tool::Label, egui::Key::L),
 ];
 
-//one selectable button per tool, the active one highlighted, then the active tool's options. label_tool names the Label tool
-pub fn tool_buttons<D: EditData>(ui: &mut egui::Ui, editor: &mut Editor<D>, label_tool: &str) {
-    for (tool, key) in TOOLS {
+//the Place tool, for an app that draws points (set_points)
+pub const PLACE_TOOL: (Tool, egui::Key) = (Tool::Place, egui::Key::P);
+
+//one selectable button per tool of the app's (TOOLS, then maybe PLACE_TOOL), the active one highlighted, then the active tool's options. label_tool names the Label tool
+pub fn tool_buttons<D: EditData>(ui: &mut egui::Ui, editor: &mut Editor<D>, tools: &[(Tool, egui::Key)], label_tool: &str) {
+    for &(tool, key) in tools {
         let name = if tool == Tool::Label { label_tool } else { tool.name() };
         if ui.selectable_label(editor.tool == tool, format!("{name} ({})", key.name())).clicked() {
             editor.set_tool(tool);
@@ -429,8 +582,8 @@ pub fn undo_buttons<D: EditData>(ui: &mut egui::Ui, editor: &mut Editor<D>) {
     }
 }
 
-//single-key tool switches, Esc to end an Add chain or cancel a Move drag, and Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y to undo and redo. none fire while a text field has the keyboard, so it keeps its own undo
-pub fn handle_shortcuts<D: EditData>(ctx: &egui::Context, editor: &mut Editor<D>) {
+//single-key switches to the app's tools, Esc to end an Add chain or cancel a Move drag, and Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y to undo and redo. none fire while a text field has the keyboard, so it keeps its own undo
+pub fn handle_shortcuts<D: EditData>(ctx: &egui::Context, editor: &mut Editor<D>, tools: &[(Tool, egui::Key)]) {
     if ctx.egui_wants_keyboard_input() {
         return;
     }
@@ -446,7 +599,7 @@ pub fn handle_shortcuts<D: EditData>(ctx: &egui::Context, editor: &mut Editor<D>
         if i.modifiers.any() {
             return; //a plain key only, so Ctrl+S and the like don't switch tools
         }
-        for (tool, key) in TOOLS {
+        for &(tool, key) in tools {
             if i.key_pressed(key) {
                 editor.set_tool(tool);
             }

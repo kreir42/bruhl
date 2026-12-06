@@ -3,7 +3,7 @@ use crate::sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, point_in_
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     f64::consts::{PI, SQRT_2},
 };
 
@@ -1129,23 +1129,48 @@ fn validate_names_what_a_builder_breaks() {
 //the start of a PNG file: enough for a .bruhl file, which doesn't decode its images
 const PNG_HEAD: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
-//the nested squares with a "terrain" layer grouping both land pieces and the sea, the sea's own color, and a Mercator background over part of the globe
+//the nested squares with a "terrain" layer grouping both land pieces and the sea, a "realm" layer over it holding only the dry terrain, the sea's own color, a port and a lighthouse, and a Mercator background over part of the globe
 fn nested_squares_data() -> MapData {
-    let group = |id: &str, color, areas: &[&str]| Group {
+    let group = |id: &str, color, members: &[&str]| Group {
         id: id.to_owned(),
         color,
-        areas: areas.iter().map(|a| a.to_string()).collect(),
+        members: members.iter().map(|a| a.to_string()).collect(),
+    };
+    let place = |id: &str, kind: &str, lat: f64, lon: f64| Place {
+        id: id.to_owned(),
+        kind: kind.to_owned(),
+        lat,
+        lon,
     };
     MapData {
         map: nested_squares_with_ids(),
-        layers: vec![GroupLayer {
-            id: "terrain".to_owned(),
-            groups: vec![
-                group("dry", [0.5, 0.4, 0.2, 1.0], &["land"]),
-                group("wet", [0.1, 0.2, 0.6, 1.0], &["sea"]),
-            ],
-        }],
+        layers: vec![
+            GroupLayer {
+                id: "terrain".to_owned(),
+                over: None,
+                groups: vec![
+                    group("dry", [0.5, 0.4, 0.2, 1.0], &["land"]),
+                    group("wet", [0.1, 0.2, 0.6, 1.0], &["sea"]),
+                ],
+            },
+            GroupLayer {
+                id: "realm".to_owned(),
+                over: Some("terrain".to_owned()),
+                groups: vec![group("kingdom", [0.9, 0.1, 0.1, 1.0], &["dry"])],
+            },
+        ],
         area_colors: BTreeMap::from([("sea".to_owned(), [0.0, 0.0, 1.0, 1.0])]),
+        place_kinds: vec![
+            PlaceKind {
+                id: "city".to_owned(),
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+            PlaceKind {
+                id: "light".to_owned(),
+                color: [1.0, 1.0, 0.0, 1.0],
+            },
+        ],
+        places: vec![place("port", "city", 0.03, 0.02), place("beacon", "light", -0.25, -1.5)],
         backgrounds: vec![Background {
             id: "relief".to_owned(),
             placement: ImagePlacement {
@@ -1170,6 +1195,7 @@ fn bruhl_files_round_trip_in_both_encodings() {
         assert_eq!(loaded.to_bruhl(Encoding::Text), text);
         assert_eq!(loaded.layers, data.layers);
         assert_eq!(loaded.area_colors, data.area_colors);
+        assert_eq!((&loaded.place_kinds, &loaded.places), (&data.place_kinds, &data.places));
         assert_eq!(loaded.backgrounds, data.backgrounds);
         assert_eq!(loaded.map.areas[2].id, None);
         let file = MapFile::from_bruhl(bytes).unwrap();
@@ -1177,7 +1203,7 @@ fn bruhl_files_round_trip_in_both_encodings() {
         assert_eq!(file.map.vertices()[5].pos, data.map.vertices[5].pos, "positions are exact");
     }
     let text = String::from_utf8(text).unwrap();
-    assert!(text.starts_with("//bruhl 2\n"), "{}", &text[..40]);
+    assert!(text.starts_with("//bruhl 3\n"), "{}", &text[..40]);
     assert!(
         text.contains("        image: \"iVBORw0KGgoAAAANSUhEUg==\",\n"),
         "an image in base64 on one line: {text}"
@@ -1185,8 +1211,13 @@ fn bruhl_files_round_trip_in_both_encodings() {
     assert!(text.contains("    layers: {\n        \"terrain\": [\n"), "{text}");
     assert!(
         text.lines()
-            .any(|l| l.trim() == r#"(id: "dry", color: (0.5, 0.4, 0.2, 1.0), areas: ["land"]),"#),
+            .any(|l| l.trim() == r#"(id: "dry", color: (0.5, 0.4, 0.2, 1.0), members: ["land"]),"#),
         "one group per line: {text}"
+    );
+    assert!(text.contains("    over: {\n        \"realm\": \"terrain\",\n    },\n"), "{text}");
+    assert!(
+        text.lines().any(|l| l.trim() == r#"(id: "port", lat: 0.03, lon: 0.02),"#),
+        "one place per line: {text}"
     );
 }
 
@@ -1203,21 +1234,33 @@ fn bruhl_headers_name_encoding_and_version() {
 fn bruhl_files_reject_what_they_cannot_load() {
     let text = String::from_utf8(nested_squares_data().to_bruhl(Encoding::Text)).unwrap();
     let load = |s: &str| MapData::from_bruhl(s.as_bytes()).err();
-    assert_eq!(load(&text.replacen("//bruhl 2", "//bruhl 99", 1)), Some(MapError::Version(99)));
+    assert_eq!(load(&text.replacen("//bruhl 3", "//bruhl 99", 1)), Some(MapError::Version(99)));
     assert_eq!(
-        load(&text.replacen("//bruhl 2", "//bruhl 1", 1)),
-        Some(MapError::Version(1)),
-        "the version before backgrounds"
+        load(&text.replacen("//bruhl 3", "//bruhl 2", 1)),
+        Some(MapError::Version(2)),
+        "the version before nested layers and places"
     );
     assert!(matches!(load("not a map at all"), Some(MapError::Parse(_))));
-    assert!(matches!(load("//bruhl 2\n(not: ron"), Some(MapError::Parse(_))));
+    assert!(matches!(load("//bruhl 3\n(not: ron"), Some(MapError::Parse(_))));
     let mut binary = nested_squares_data().to_bruhl(Encoding::Binary);
     binary.truncate(binary.len() / 2);
     assert!(matches!(MapData::from_bruhl(&binary), Err(MapError::Parse(_))), "a cut-off binary file");
     for (from, to, why) in [
         ("\"land\"", "\"two words\"", "an area id that isn't one"),
-        ("areas: [\"land\"]", "areas: [\"lake\"]", "a group naming an id no area has"),
-        ("areas: [\"sea\"]", "areas: [\"land\"]", "an id in two groups of a layer"),
+        ("members: [\"land\"]", "members: [\"lake\"]", "a group naming an id no area has"),
+        ("members: [\"sea\"]", "members: [\"land\"]", "an id in two groups of a layer"),
+        ("members: [\"dry\"]", "members: [\"land\"]", "a nested layer's group holding an area id"),
+        ("\"realm\": \"terrain\"", "\"realm\": \"realm\"", "a layer over itself"),
+        ("\"realm\": \"terrain\"", "\"realm\": \"climate\"", "a layer over one that isn't there"),
+        (
+            "\"realm\": \"terrain\"",
+            "\"empire\": \"terrain\"",
+            "over naming a layer that isn't there",
+        ),
+        ("\"light\": (1.0", "\"city\": (1.0", "two place kinds sharing an id"),
+        ("id: \"beacon\"", "id: \"port\"", "two places sharing an id"),
+        ("\"light\": [", "\"tower\": [", "places of a kind the file hasn't"),
+        ("lat: -0.25", "lat: -2.0", "a place past a pole"),
         ("id: \"wet\"", "id: \"dry\"", "two groups of a layer sharing an id"),
         ("\"terrain\": [", "\"two words\": [", "a layer id that isn't one"),
         ("(0.0, 0.0, 1.0, 1.0)", "(0.0, 0.0, 2.0, 1.0)", "a color past 1"),
@@ -1248,10 +1291,37 @@ fn area_style_takes_id_colors_over_group_colors() {
     assert_eq!((colors[1], groups), ([0.0; 4], vec![0; 4]));
 }
 
-//bruhl's include_map! test embeds this fixture
+//a nested layer groups areas through the layer it is over: the land is in the kingdom by its terrain, and the sea, whose terrain no realm holds, in none
+#[test]
+fn nested_layers_group_areas_through_the_layer_they_are_over() {
+    let file = nested_squares_data().build();
+    let (colors, groups) = file.area_style(Some("realm"));
+    assert_eq!(
+        colors,
+        [[0.0, 0.0, 1.0, 1.0], [0.9, 0.1, 0.1, 1.0], [0.0; 4], [0.9, 0.1, 0.1, 1.0]],
+        "sea (its own color), land, no id, land"
+    );
+    assert_eq!(groups, [0, 1, 0, 1]);
+    assert_eq!(file.area_group("realm", "land").map(|g| g.id.as_str()), Some("kingdom"));
+    assert_eq!(file.area_group("realm", "sea"), None);
+    assert_eq!(file.area_group("terrain", "sea").map(|g| g.id.as_str()), Some("wet"));
+    assert_eq!(area_groups(&file.layers, 1), HashMap::from([("land", 0)]));
+    let port = file.place("port").unwrap();
+    assert_eq!((port.kind.as_str(), file.place_kind("city").map(|k| k.color)), ("city", Some([1.0; 4])));
+    assert_eq!(
+        file.map.area_at(port.pos(), OFFSET).and_then(|a| file.map.area_id(a)),
+        Some("land"),
+        "a game finds a place's area"
+    );
+}
+
+//bruhl's include_map! test embeds this fixture. BRUHL_WRITE_ASSETS=1 rewrites it
 #[test]
 fn the_nested_squares_fixture_is_current() {
     let want = nested_squares_data().to_bruhl(Encoding::Text);
+    if std::env::var_os("BRUHL_WRITE_ASSETS").is_some() {
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/map/nested_squares.bruhl"), &want).unwrap();
+    }
     assert_eq!(
         include_bytes!("nested_squares.bruhl").as_slice(),
         want.as_slice(),

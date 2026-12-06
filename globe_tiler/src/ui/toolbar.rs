@@ -41,7 +41,7 @@ pub fn show_toolbar(ui: &mut egui::Ui, editor: &mut Editor) -> Option<MenuAction
             ui.separator();
             canvas::undo_buttons(ui, editor);
             ui.separator();
-            canvas::tool_buttons(ui, editor, "Label");
+            canvas::tool_buttons(ui, editor, &canvas::TOOLS, "Label");
         });
     });
     action

@@ -169,16 +169,17 @@ fn grid(rows: u32, detail: u32) -> MapData {
     }
     let groups = countries
         .into_iter()
-        .map(|(id, areas)| Group {
+        .map(|(id, members)| Group {
             id,
             color: [0.5, 0.5, 0.5, 1.0],
-            areas,
+            members,
         })
         .collect();
     MapData {
         map: b,
         layers: vec![GroupLayer {
             id: "country".to_owned(),
+            over: None,
             groups,
         }],
         ..MapData::default()
