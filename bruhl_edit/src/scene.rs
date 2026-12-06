@@ -224,7 +224,7 @@ mod project_tests {
         g.add_edge(b, c).unwrap();
         g.add_edge(c, a).unwrap();
         let map = project(&g).map;
-        assert_eq!(map.areas().len(), 2, "a closed triangle splits the sphere into inside and outside");
+        assert_eq!(map.area_count(), 2, "a closed triangle splits the sphere into inside and outside");
         //the baked Area the editor would pick agrees with the DCEL face_at
         let inside = lat_lon_to_unit(0.0, 0.0);
         let tag = g.face_at(inside).data().as_ffi();

@@ -774,7 +774,7 @@ mod tests {
         let drawn = ed.state_id();
         assert!(ed.undo(), "the closing click");
         assert_eq!((ed.graph.edges.len(), ed.graph.face_count()), (2, 1));
-        assert_eq!(ed.map().areas().len(), 1, "the baked map follows an undo");
+        assert_eq!(ed.map().area_count(), 1, "the baked map follows an undo");
         assert_eq!(ed.add_previous(), None, "undo ends a chain");
         assert!(ed.redo());
         assert_eq!((ed.graph.edges.len(), ed.graph.face_count(), ed.state_id()), (3, 2, drawn));

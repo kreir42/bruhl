@@ -34,7 +34,7 @@ impl GroupLayer {
 
 //per area of map, its id
 fn area_ids(map: &Map) -> Vec<Option<&str>> {
-    (0..map.areas().len()).map(|a| map.area_id(AreaId(a as u32))).collect()
+    (0..map.area_count()).map(|a| map.area_id(AreaId(a as u32))).collect()
 }
 
 //each area's fill and border group from a layer and per-id colors, as MapMode's set_area_colors and set_area_groups take them. an id's own color wins over its group's; an area with neither is transparent. group i is i + 1, and every area in no group shares group 0, MapMode's default, so the borders among them draw as within a group

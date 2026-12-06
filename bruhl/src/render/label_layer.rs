@@ -1691,7 +1691,7 @@ pub(crate) struct LabelsSeen {
 impl ModeLabels {
     //catch up on the mode's labels: everything when seen is None (another mode or map), else the area labels written since, the group labels set or cleared since, and the labels of the groups whose membership changed. groups is the view's group per AreaId. a name whose text, style or areas changed is placed again
     pub(crate) fn sync(&mut self, map: &Map, mode: &MapMode, seen: Option<LabelsSeen>, groups: &[u32], changed: GroupChanges) {
-        let count = map.areas().len();
+        let count = map.area_count();
         let Some(seen) = seen else {
             self.store.clear();
             self.names.clear();
@@ -3742,7 +3742,7 @@ mod tests {
             .with_halo([0.0, 0.0, 0.0, 0.7], 2.0)
             .with_priority(200)
             .curved();
-        for a in 0..map.areas().len() as u32 {
+        for a in 0..map.area_count() as u32 {
             mode.set_area_label(AreaId(a), Some(AreaLabel::new(probe_text(a as u64, 2 + a as usize % 2), province)));
         }
         for g in 0..=*groups.iter().max().unwrap() {
