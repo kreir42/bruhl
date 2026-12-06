@@ -405,6 +405,33 @@ impl Document {
             .edit_merging(key, |_, s| std::mem::replace(&mut s.layers[layer].groups[group].color, color) != color);
     }
 
+    //put an area in a group of a layer, or in none, by what the layer's groups hold for it (see member_for_area). an area without an id gets one in the same undo step, named for the group ("turkey-1", "turkey-2"...), so a group can hold parts nobody cared to name
+    pub fn group_area(&mut self, layer: usize, face: FaceId, group: Option<usize>) -> Result<()> {
+        let layers = &self.styling().layers;
+        let unchained = || {
+            let under = layer_over(layers, layer).map_or("", |u| layers[u].id.as_str());
+            anyhow!("The area is in no {under} group, which this layer's groups hold: put it in one first")
+        };
+        if let Some(id) = self.face_id(face) {
+            let member = self.member_for_area(layer, id).ok_or_else(unchained)?;
+            self.assign(layer, &member, group);
+            return Ok(());
+        }
+        let Some(group) = group else { return Ok(()) }; //without an id it is in no group already
+        if layers[layer].over.is_some() {
+            return Err(unchained());
+        }
+        let graph = &self.editor.graph;
+        let id = free_id(&format!("{}-1", layers[layer].groups[group].id), |id| label_named(graph, id).is_some());
+        self.editor.edit(|graph, styling| {
+            let label = graph.add_label(&id);
+            let _ = graph.set_face_label(face, Some(label));
+            styling.layers[layer].groups[group].members.push(id.clone());
+            true
+        });
+        Ok(())
+    }
+
     //put a member (an area id, or in a nested layer a group id of the layer it is over; see member_for_area) in a group of a layer, leaving any other group of it, or in none
     pub fn assign(&mut self, layer: usize, member: &str, group: Option<usize>) {
         if self.styling().layers[layer].group_of(member) == group {
@@ -732,6 +759,37 @@ mod tests {
             (d.pieces("Spain"), d.styling().layers[0].groups[1].members.len()),
             (1, 1),
             "one undo step"
+        );
+    }
+
+    //an area without an id joins a group of an area layer under an id named for the group, counting on past the ids taken, in one undo step; a nested layer still wants the area in a group of the layer it is over
+    #[test]
+    fn an_area_without_an_id_joins_a_group_under_one_named_for_it() {
+        let mut d = doc();
+        countries(&mut d);
+        d.add_layer("alliance", Some(0)).unwrap();
+        d.add_group(1, "west", [0.0, 0.0, 0.8, 1.0]).unwrap();
+        let [unnamed] = d.faces_without_id()[..] else {
+            panic!("one face without an id")
+        };
+        assert!(
+            d.group_area(1, unnamed, Some(0)).is_err(),
+            "an alliance holds countries, and it is in none"
+        );
+        assert_eq!(d.face_id(unnamed), None, "so it stays without an id");
+        d.set_id(face_of(&d, "Spain"), "fra-1", false).unwrap();
+        d.group_area(0, unnamed, Some(0)).unwrap();
+        assert_eq!(d.face_id(unnamed), Some("fra-2"), "fra-1 is taken");
+        assert_eq!(d.styling().layers[0].groups[0].members, ["France", "fra-2"]);
+        d.group_area(0, unnamed, Some(1)).unwrap();
+        assert_eq!(d.face_id(unnamed), Some("fra-2"), "an id once given stays, as any other");
+        assert_eq!(d.styling().layers[0].group_of("fra-2"), Some(1));
+        d.editor.undo();
+        d.editor.undo();
+        assert_eq!(
+            (d.face_id(unnamed), d.styling().layers[0].group_of("fra-2")),
+            (None, None),
+            "the id and the membership go back in one step"
         );
     }
 
