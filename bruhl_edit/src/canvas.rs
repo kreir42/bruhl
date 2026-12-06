@@ -32,7 +32,7 @@ pub struct CanvasPoint {
     pub tag: u64,
 }
 
-//the shared Bruhl, with the canvas's one mode and one view, which draws two marker sets, the vertex sprites and the app's points, and the points' labels
+//the shared Bruhl, with the canvas's one mode and one view, which draws two marker sets, the vertex sprites (with a tool that edits the geometry) and the app's points, and the points' labels
 struct MapRenderer {
     core: Bruhl,
     mode: MapMode,
@@ -79,6 +79,7 @@ struct BruhlShim {
     rect: egui::Rect, //where the map draws, in points
     arc_overlay: Vec<OverlayArc>,
     vertex_overlay: Vec<OverlayPoint>,
+    show_vertices: bool, //the vertex sprites draw only with a tool that edits the geometry, so they don't clutter the map otherwise
 }
 
 impl CallbackTrait for BruhlShim {
@@ -107,10 +108,12 @@ impl CallbackTrait for BruhlShim {
                 arcs: &self.arc_overlay,
                 points: &self.vertex_overlay,
             };
+            //a set left out drops its layer in the view, and comes back whole: a cost on a tool switch, not per frame
+            let sets: &[&Markers] = if self.show_vertices { &[vertices, points] } else { &[points] };
             view.prepare(
                 core,
                 mode,
-                &[vertices, points],
+                sets,
                 &[point_labels],
                 device,
                 queue,
@@ -541,6 +544,7 @@ impl Canvas {
                 rect,
                 arc_overlay,
                 vertex_overlay,
+                show_vertices: editor.tool.edits_geometry(),
             },
         ));
         out

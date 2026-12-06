@@ -34,6 +34,11 @@ impl Tool {
             Tool::Place => "Place",
         }
     }
+
+    //whether the tool works on the vertices and edges, so the canvas shows the vertices
+    pub fn edits_geometry(self) -> bool {
+        matches!(self, Tool::Add | Tool::Remove | Tool::Move)
+    }
 }
 
 //what the add tool's live preview would draw this frame if the user left-clicks
