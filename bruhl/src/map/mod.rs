@@ -1,6 +1,8 @@
 mod anchor;
 mod area_index;
 mod bounds;
+mod file;
+mod layers;
 mod spatial;
 #[cfg(test)]
 mod tests;
@@ -9,7 +11,9 @@ use crate::sphere::primitives::{arc_is_well_defined, is_unit, point_in_ring, sph
 pub use anchor::AreaAnchor;
 use area_index::AreaIndex;
 pub use bounds::AreaBounds;
+pub use file::{Encoding, MapData, MapError, MapFile, bruhl_header, is_current_bruhl};
 use glam::DVec3;
+pub use layers::{Group, GroupLayer, area_style, area_style_of};
 use serde::{Deserialize, Serialize};
 use spatial::SpatialIndex;
 use std::{
@@ -55,11 +59,18 @@ pub struct Edge {
     pub tag: u64,
 }
 
-//a labeled region. each cycle is an oriented loop of (edge, reversed); reversed flips the edge's v0->v1 sense so the region's interior is on the left. cycles are unordered (no outer/hole split): a point is inside iff inside every cycle. tag is the embedder's own id for it
+//a connected region. each cycle is an oriented loop of (edge, reversed); reversed flips the edge's v0->v1 sense so the region's interior is on the left. cycles are unordered (no outer/hole split): a point is inside iff inside every cycle. tag is the embedder's own id for it. id is the game's stable name for what the area is a piece of: areas may share one (a province and its islands), and game data and display names are keyed by it
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Area {
     pub cycles: Vec<Vec<(EdgeId, bool)>>,
     pub tag: u64,
+    #[serde(default)] //skipping None would misalign postcard, which isn't self-describing
+    pub id: Option<String>, //always is_valid_id
+}
+
+//whether s can be an area id: non-empty ASCII letters, digits, '_' and '-', so it keys CSV, JSON, RON and code alike without quoting or escaping
+pub fn is_valid_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 //the areas on either side of an edge, looking along v0->v1. None where no cycle traverses the edge in that direction; the same area on both sides marks a spur or a bridge
@@ -153,7 +164,7 @@ impl Rings {
     }
 }
 
-//the inputs of a Map. every point is a unit vector and every edge has non-coincident, non-antipodal endpoints; tags are unique per element kind. an area's cycles are closed chains of edges with the interior on the left
+//the inputs of a Map. every point is a unit vector and every edge has non-coincident, non-antipodal endpoints; tags are unique per element kind. an area's cycles are closed chains of edges with the interior on the left. validate checks all of it
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MapBuilder {
     pub vertices: Vec<Vertex>,
@@ -162,43 +173,37 @@ pub struct MapBuilder {
 }
 
 impl MapBuilder {
+    //an invalid builder makes a wrong map rather than an error, so build checks only in debug builds: validate first what comes from outside, as from_bruhl does
     pub fn build(self) -> Map {
+        if cfg!(debug_assertions)
+            && let Err(e) = self.validate()
+        {
+            panic!("MapBuilder::build: {e}");
+        }
         let MapBuilder { vertices, edges, mut areas } = self;
-        debug_assert!(
-            vertices.iter().all(|v| is_unit(v.pos)),
-            "MapBuilder::build: a vertex is not a unit vector"
-        );
-        debug_assert!(
-            edges
-                .iter()
-                .all(|e| arc_is_well_defined(vertices[e.v0.index()].pos, vertices[e.v1.index()].pos)),
-            "MapBuilder::build: an edge has coincident or antipodal endpoints"
-        );
-        debug_assert!(
-            areas.iter().flat_map(|a| &a.cycles).all(|c| cycle_is_closed(c, &edges)),
-            "MapBuilder::build: a cycle is not a closed chain of edges"
-        );
         //taken before whole-filament cycles are dropped: a dangling chain still has its area on both sides
         let sides = edge_sides(&edges, &areas);
         //whole-filament cycles (dangling chains) enclose no area. their edges still render, from the edge list
         for area in &mut areas {
             area.cycles.retain(|c| !cycle_is_filament(c));
         }
-        //an area bounded by nothing covers the whole sphere, leaving no room for another
-        debug_assert!(
-            areas.len() == 1 || areas.iter().all(|a| !a.cycles.is_empty()),
-            "MapBuilder::build: an area with no enclosing cycle must be the only area"
-        );
         let borders = borders(&vertices, &edges, &sides);
         let (neighbors, neighbor_spans) = neighbor_table(&borders, areas.len());
         let rings = Rings::build(&edges, &vertices, &areas);
         let bounds = (0..areas.len()).map(|a| bounds::area_bounds(&rings, a)).collect();
         let areas_len = areas.len();
+        let mut area_ids: HashMap<String, Vec<AreaId>> = HashMap::new();
+        for (a, area) in areas.iter().enumerate() {
+            if let Some(id) = &area.id {
+                area_ids.entry(id.clone()).or_default().push(AreaId(a as u32));
+            }
+        }
         Map {
             id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
-            vertex_tags: tag_table(vertices.iter().map(|v| v.tag), VertexId, "vertex"),
-            edge_tags: tag_table(edges.iter().map(|e| e.tag), EdgeId, "edge"),
-            area_tags: tag_table(areas.iter().map(|a| a.tag), AreaId, "area"),
+            vertex_tags: tag_table(vertices.iter().map(|v| v.tag), VertexId),
+            edge_tags: tag_table(edges.iter().map(|e| e.tag), EdgeId),
+            area_tags: tag_table(areas.iter().map(|a| a.tag), AreaId),
+            area_ids,
             vertices,
             edges,
             areas,
@@ -215,14 +220,71 @@ impl MapBuilder {
     }
 }
 
-fn tag_table<Id>(tags: impl Iterator<Item = u64>, id: impl Fn(u32) -> Id, kind: &str) -> HashMap<u64, Id> {
-    let (mut count, mut table) = (0, HashMap::new());
-    for tag in tags {
-        table.insert(tag, id(count));
-        count += 1;
+fn tag_table<Id>(tags: impl Iterator<Item = u64>, id: impl Fn(u32) -> Id) -> HashMap<u64, Id> {
+    tags.enumerate().map(|(i, tag)| (tag, id(i as u32))).collect()
+}
+
+impl MapBuilder {
+    //check everything build relies on, naming the first element that breaks it
+    pub fn validate(&self) -> Result<(), MapError> {
+        let invalid = |msg: String| Err(MapError::Invalid(msg));
+        if let Some(i) = self.vertices.iter().position(|v| !is_unit(v.pos)) {
+            return invalid(format!("vertex {i} is not a unit vector"));
+        }
+        let vertex_count = self.vertices.len();
+        for (i, e) in self.edges.iter().enumerate() {
+            if e.v0.index() >= vertex_count || e.v1.index() >= vertex_count {
+                return invalid(format!("edge {i} names a vertex past the {vertex_count} there are"));
+            }
+            if !arc_is_well_defined(self.vertices[e.v0.index()].pos, self.vertices[e.v1.index()].pos) {
+                return invalid(format!("edge {i} has coincident or antipodal endpoints"));
+            }
+        }
+        let mut traversed: HashMap<(EdgeId, bool), usize> = HashMap::new(); //each directed edge's area: one area per side of an edge
+        for (a, area) in self.areas.iter().enumerate() {
+            if let Some(id) = &area.id
+                && !is_valid_id(id)
+            {
+                return invalid(format!("area {a}'s id {id:?} isn't non-empty ASCII letters, digits, '_' or '-'"));
+            }
+            for cycle in &area.cycles {
+                if let Some(&(e, _)) = cycle.iter().find(|(e, _)| e.index() >= self.edges.len()) {
+                    return invalid(format!("area {a} names edge {} past the {} there are", e.0, self.edges.len()));
+                }
+                if cycle.is_empty() || !cycle_is_closed(cycle, &self.edges) {
+                    return invalid(format!("area {a} has a cycle that isn't a closed chain of edges"));
+                }
+                for &directed in cycle {
+                    if let Some(&b) = traversed.get(&directed)
+                        && b != a
+                    {
+                        return invalid(format!("areas {b} and {a} both run along edge {} in the same direction", directed.0.0));
+                    }
+                    traversed.insert(directed, a);
+                }
+            }
+        }
+        //an area bounded by nothing (dangling chains bound nothing) covers the whole sphere, leaving no room for another
+        if self.areas.len() > 1
+            && let Some(a) = self.areas.iter().position(|a| a.cycles.iter().all(|c| cycle_is_filament(c)))
+        {
+            return invalid(format!("area {a} has no enclosing cycle, so it must be the only area"));
+        }
+        fn unique(tags: impl Iterator<Item = u64>) -> bool {
+            let mut seen = HashSet::new();
+            tags.into_iter().all(|t| seen.insert(t))
+        }
+        for (kind, ok) in [
+            ("vertex", unique(self.vertices.iter().map(|v| v.tag))),
+            ("edge", unique(self.edges.iter().map(|e| e.tag))),
+            ("area", unique(self.areas.iter().map(|a| a.tag))),
+        ] {
+            if !ok {
+                return invalid(format!("two {kind}s share a tag"));
+            }
+        }
+        Ok(())
     }
-    debug_assert_eq!(table.len(), count as usize, "MapBuilder::build: duplicate {kind} tag");
-    table
 }
 
 //each oriented edge must start where the previous one ended
@@ -247,10 +309,6 @@ fn edge_sides(edges: &[Edge], areas: &[Area]) -> Vec<EdgeSides> {
         for &(e, reversed) in area.cycles.iter().flatten() {
             let s = &mut sides[e.index()];
             let slot = if reversed { &mut s.right } else { &mut s.left };
-            debug_assert!(
-                slot.is_none_or(|b| b == a),
-                "MapBuilder::build: two areas traverse edge {e:?} in the same direction"
-            );
             *slot = Some(a);
         }
     }
@@ -310,6 +368,7 @@ pub struct Map {
     vertex_tags: HashMap<u64, VertexId>,
     edge_tags: HashMap<u64, EdgeId>,
     area_tags: HashMap<u64, AreaId>,
+    area_ids: HashMap<String, Vec<AreaId>>, //per id, its areas ascending
     sides: Vec<EdgeSides>,
     borders: HashMap<(AreaId, AreaId), Border>,
     neighbors: Vec<AreaId>,
@@ -368,6 +427,15 @@ impl Map {
 
     pub fn area_by_tag(&self, tag: u64) -> Option<AreaId> {
         self.area_tags.get(&tag).copied()
+    }
+
+    pub fn area_id(&self, a: AreaId) -> Option<&str> {
+        self.areas[a.index()].id.as_deref()
+    }
+
+    //the areas with this id, ascending: the pieces of what it names. empty when no area has it
+    pub fn areas_by_id(&self, id: &str) -> &[AreaId] {
+        self.area_ids.get(id).map_or(&[], Vec::as_slice)
     }
 
     pub fn edge_sides(&self, id: EdgeId) -> EdgeSides {

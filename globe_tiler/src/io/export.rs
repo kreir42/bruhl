@@ -2,9 +2,9 @@
 //antimeridian and pole cutting is hand-rolled: crossings are computed exactly on the sphere, then each ring is cut into chains and re-stitched along the [-180,180]x[-90,90] rectangle boundary
 //accepted degeneracies: a vertex exactly on the antimeridian or at a pole, an edge lying along the antimeridian, a pole exactly on a border
 
-use crate::topo::graph::{FaceId, Graph, HalfEdgeId, LabelId};
 use anyhow::Context;
 use bruhl::geo::{arc_densify, point_in_spherical_polygon_eps, unit_to_lat_lon};
+use bruhl_edit::topo::graph::{FaceId, Graph, HalfEdgeId, LabelId};
 use geojson::{Feature, FeatureCollection, GeoJson, Geometry, GeometryValue, JsonObject, JsonValue, Position};
 use glam::DVec3;
 use std::{

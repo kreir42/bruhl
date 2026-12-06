@@ -3,9 +3,9 @@
 //TODO antimeridian/pole cutting
 
 use super::export::{CommonExportOptions, face_border_he_rings, faces_by_label, project_deg, round_coord, shoelace};
-use crate::topo::graph::{FaceId, Graph, HalfEdgeId, VertexId};
 use anyhow::Context;
 use bruhl::geo::arc_densify;
+use bruhl_edit::topo::graph::{FaceId, Graph, HalfEdgeId, VertexId};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -384,8 +384,8 @@ fn border_junctions(graph: &Graph) -> HashSet<VertexId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::topo::graph::LabelId;
     use bruhl::geo::lat_lon_to_unit;
+    use bruhl_edit::topo::graph::LabelId;
     use glam::DVec3;
     use std::f64::consts::PI;
 

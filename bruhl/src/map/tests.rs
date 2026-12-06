@@ -3,6 +3,7 @@ use crate::sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, point_in_
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    collections::BTreeMap,
     f64::consts::{PI, SQRT_2},
 };
 
@@ -47,7 +48,7 @@ fn cycle(oriented: &[(u32, bool)]) -> Vec<(EdgeId, bool)> {
 }
 
 fn area(cycles: Vec<Vec<(EdgeId, bool)>>, tag: u64) -> Area {
-    Area { cycles, tag }
+    Area { cycles, tag, id: None }
 }
 
 fn build(positions: &[DVec3], edges: Vec<Edge>, areas: Vec<Area>) -> Map {
@@ -847,7 +848,7 @@ fn build_asserts_well_defined_edges() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "not a closed chain")]
+#[should_panic(expected = "isn't a closed chain")]
 fn build_asserts_closed_cycles() {
     let (mut vertices, mut edges) = (Vec::new(), Vec::new());
     let sq = push_square(&mut vertices, &mut edges, 10.0, 0.0, 100);
@@ -856,7 +857,7 @@ fn build_asserts_closed_cycles() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "duplicate area tag")]
+#[should_panic(expected = "two areas share a tag")]
 fn build_asserts_unique_tags() {
     let (mut vertices, mut edges) = (Vec::new(), Vec::new());
     let sq = push_square(&mut vertices, &mut edges, 10.0, 0.0, 100);
@@ -1014,4 +1015,177 @@ fn edge_chains_run_between_ends_and_junctions_and_close_rings() {
         "closed: {ring:?}"
     );
     assert!(m.edge_chains(&[]).is_empty());
+}
+
+//nested_squares' builder, with the island and the holed area as pieces of one id and the outer face as another
+fn nested_squares_with_ids() -> MapBuilder {
+    let (mut vertices, mut edges) = (Vec::new(), Vec::new());
+    let big = push_square(&mut vertices, &mut edges, 20.0, 0.0, 100);
+    let hole = push_square(&mut vertices, &mut edges, 10.0, 0.0, 200);
+    let island = push_square(&mut vertices, &mut edges, 4.0, 0.0, 300);
+    let with_id = |mut a: Area, id: Option<&str>| {
+        a.id = id.map(str::to_owned);
+        a
+    };
+    MapBuilder {
+        vertices: verts(&vertices),
+        edges,
+        areas: vec![
+            with_id(area(vec![outside(big)], 10), Some("sea")),
+            with_id(area(vec![inside(big), outside(hole)], 11), Some("land")),
+            area(vec![inside(hole), outside(island)], 12),
+            with_id(area(vec![inside(island)], 13), Some("land")),
+        ],
+    }
+}
+
+#[test]
+fn ids_are_slugs() {
+    for id in ["paris_basin", "FRA", "ile-de-france", "a", "0"] {
+        assert!(is_valid_id(id), "{id}");
+    }
+    for id in ["", "Île-de-France", "two words", "a.b", "côte"] {
+        assert!(!is_valid_id(id), "{id}");
+    }
+}
+
+#[test]
+fn areas_sharing_an_id_are_its_pieces() {
+    let m = nested_squares_with_ids().build();
+    let by_tag = |tag| m.area_by_tag(tag).unwrap();
+    assert_eq!(m.areas_by_id("land"), [by_tag(11), by_tag(13)], "both pieces, ascending");
+    assert_eq!(m.areas_by_id("sea"), [by_tag(10)]);
+    assert!(m.areas_by_id("lake").is_empty(), "no area has it");
+    assert_eq!(m.area_id(by_tag(13)), Some("land"));
+    assert_eq!(m.area_id(by_tag(12)), None, "an area may have no id");
+}
+
+#[test]
+fn validate_names_what_a_builder_breaks() {
+    assert_eq!(nested_squares_with_ids().validate(), Ok(()));
+    let broken = |f: &dyn Fn(&mut MapBuilder)| {
+        let mut b = nested_squares_with_ids();
+        f(&mut b);
+        match b.validate() {
+            Err(MapError::Invalid(msg)) => msg,
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    };
+    assert!(broken(&|b| b.areas[1].id = Some("Île".into())).contains("id"));
+    assert!(broken(&|b| b.areas[3].cycles = b.areas[1].cycles.clone()).contains("same direction"));
+    assert!(broken(&|b| b.areas[3].tag = 10).contains("share a tag"));
+    assert!(broken(&|b| b.areas[3].cycles[0].pop().map_or((), drop)).contains("closed chain"));
+    assert!(broken(&|b| b.edges[0].v1 = VertexId(999)).contains("names a vertex"));
+    assert!(broken(&|b| b.vertices[0].pos *= 2.0).contains("unit vector"));
+    assert!(broken(&|b| b.areas[2].cycles.clear()).contains("no enclosing cycle"));
+}
+
+//the nested squares with a "terrain" layer grouping both land pieces and the sea, and the sea's own color
+fn nested_squares_data() -> MapData {
+    let group = |id: &str, color, areas: &[&str]| Group {
+        id: id.to_owned(),
+        color,
+        areas: areas.iter().map(|a| a.to_string()).collect(),
+    };
+    MapData {
+        map: nested_squares_with_ids(),
+        layers: vec![GroupLayer {
+            id: "terrain".to_owned(),
+            groups: vec![
+                group("dry", [0.5, 0.4, 0.2, 1.0], &["land"]),
+                group("wet", [0.1, 0.2, 0.6, 1.0], &["sea"]),
+            ],
+        }],
+        area_colors: BTreeMap::from([("sea".to_owned(), [0.0, 0.0, 1.0, 1.0])]),
+    }
+}
+
+#[test]
+fn bruhl_files_round_trip_in_both_encodings() {
+    let data = nested_squares_data();
+    let (binary, text) = (data.to_bruhl(Encoding::Binary), data.to_bruhl(Encoding::Text));
+    assert!(binary.len() * 3 < text.len(), "binary {} bytes, text {}", binary.len(), text.len());
+    for bytes in [&binary, &text] {
+        let loaded = MapData::from_bruhl(bytes).unwrap();
+        assert_eq!(loaded.to_bruhl(Encoding::Binary), binary, "a save of the load is the same file");
+        assert_eq!(loaded.to_bruhl(Encoding::Text), text);
+        assert_eq!(loaded.layers, data.layers);
+        assert_eq!(loaded.area_colors, data.area_colors);
+        assert_eq!(loaded.map.areas[2].id, None);
+        let file = MapFile::from_bruhl(bytes).unwrap();
+        assert_eq!(file.map.areas_by_id("land").len(), 2);
+        assert_eq!(file.map.vertices()[5].pos, data.map.vertices[5].pos, "positions are exact");
+    }
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.starts_with("//bruhl 1\n"), "{}", &text[..40]);
+    assert!(text.contains("    layers: {\n        \"terrain\": [\n"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.trim() == r#"(id: "dry", color: (0.5, 0.4, 0.2, 1.0), areas: ["land"]),"#),
+        "one group per line: {text}"
+    );
+}
+
+#[test]
+fn bruhl_headers_are_read_at_compile_time() {
+    const BINARY: &[u8] = b"BRUHLMAP\x01\x00\x00\x00rest";
+    const _: () = assert!(is_current_bruhl(BINARY));
+    assert_eq!(bruhl_header(b"//bruhl 12\n("), Some((Encoding::Text, 12, 11)));
+    for bad in [&b"//bruhl \n("[..], b"//bruhl 1", b"BRUHLMAP\x01", b"(map: ())", b""] {
+        assert_eq!(bruhl_header(bad), None, "{bad:?}");
+    }
+    assert!(!is_current_bruhl(b"BRUHLMAP\x02\x00\x00\x00"));
+}
+
+#[test]
+fn bruhl_files_reject_what_they_cannot_load() {
+    let text = String::from_utf8(nested_squares_data().to_bruhl(Encoding::Text)).unwrap();
+    let load = |s: &str| MapData::from_bruhl(s.as_bytes()).err();
+    assert_eq!(load(&text.replacen("//bruhl 1", "//bruhl 99", 1)), Some(MapError::Version(99)));
+    assert!(matches!(load("not a map at all"), Some(MapError::Parse(_))));
+    assert!(matches!(load("//bruhl 1\n(not: ron"), Some(MapError::Parse(_))));
+    let mut binary = nested_squares_data().to_bruhl(Encoding::Binary);
+    binary.truncate(binary.len() / 2);
+    assert!(matches!(MapData::from_bruhl(&binary), Err(MapError::Parse(_))), "a cut-off binary file");
+    for (from, to, why) in [
+        ("\"land\"", "\"two words\"", "an area id that isn't one"),
+        ("areas: [\"land\"]", "areas: [\"lake\"]", "a group naming an id no area has"),
+        ("areas: [\"sea\"]", "areas: [\"land\"]", "an id in two groups of a layer"),
+        ("id: \"wet\"", "id: \"dry\"", "two groups of a layer sharing an id"),
+        ("\"terrain\": [", "\"two words\": [", "a layer id that isn't one"),
+        ("(0.0, 0.0, 1.0, 1.0)", "(0.0, 0.0, 2.0, 1.0)", "a color past 1"),
+    ] {
+        let broken = text.replacen(from, to, 1);
+        assert_ne!(broken, text, "{why}: the edit applies");
+        assert!(matches!(load(&broken), Some(MapError::Invalid(_))), "{why}: {:?}", load(&broken));
+    }
+}
+
+#[test]
+fn area_style_takes_id_colors_over_group_colors() {
+    let file = nested_squares_data().build();
+    let (colors, groups) = file.area_style(Some("terrain"));
+    assert_eq!(
+        colors,
+        [[0.0, 0.0, 1.0, 1.0], [0.5, 0.4, 0.2, 1.0], [0.0; 4], [0.5, 0.4, 0.2, 1.0]],
+        "sea, land, no id, land"
+    );
+    assert_eq!(groups, [2, 1, 0, 1], "group i is i + 1, no group is 0");
+    let (colors, groups) = file.area_style(None);
+    assert_eq!(colors[0], [0.0, 0.0, 1.0, 1.0], "an id's color needs no layer");
+    assert_eq!((colors[1], groups), ([0.0; 4], vec![0; 4]));
+}
+
+//include_map! embeds a file at compile time (a stale header would fail the build) and builds it once on first use
+#[test]
+fn include_map_embeds_a_bruhl_file() {
+    let file: &'static MapFile = crate::include_map!("nested_squares.bruhl");
+    assert_eq!(file.map.areas_by_id("land").len(), 2);
+    assert_eq!(file.layer("terrain").map(|l| l.groups.len()), Some(2));
+    let want = nested_squares_data().to_bruhl(Encoding::Text);
+    assert_eq!(
+        include_bytes!("nested_squares.bruhl").as_slice(),
+        want.as_slice(),
+        "the fixture is nested_squares_data's text: rewrite it when the format changes"
+    );
 }

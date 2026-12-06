@@ -1,8 +1,9 @@
-use crate::topo::graph::{EdgeId, Graph, VertexId, VertexKind};
-use bruhl::{Area, Dash, Edge, LineStyle, Map, MapBuilder, Marker, MarkerStyle, OverlayArc, OverlayPoint, Vertex};
+use crate::{
+    convert::{Purpose, to_builder},
+    topo::graph::{EdgeId, Graph, VertexId, VertexKind},
+};
+use bruhl::{Dash, LineStyle, Map, Marker, MarkerStyle, OverlayArc, OverlayPoint};
 use glam::DVec3;
-use slotmap::Key;
-use std::collections::HashMap;
 
 //editor styles (rgba; widths and sprite radii in logical pixels). hover/ghost are drawn in the per-frame overlay on top of the static map
 pub const EDGE_STYLE: LineStyle = LineStyle::solid([0.78, 0.84, 0.92, 1.0], 1.5);
@@ -26,55 +27,9 @@ pub struct Projected {
 
 //turn the DCEL into bruhl's runtime model: shared vertices + edges + one Area per face. tags carry the graph ids so a picking query maps a hit back to the topology
 pub fn project(graph: &Graph) -> Projected {
-    //stable index for every vertex/edge, so cycles can reference them positionally
-    let vertex_idx: HashMap<VertexId, u32> = graph.vertices.keys().enumerate().map(|(i, v)| (v, i as u32)).collect();
-    let edge_idx: HashMap<EdgeId, u32> = graph.edges.keys().enumerate().map(|(i, e)| (e, i as u32)).collect();
-    let vertices: Vec<Vertex> = graph
+    let builder = to_builder(graph, Purpose::View);
+    let vertex_markers = builder
         .vertices
-        .keys()
-        .map(|v| Vertex {
-            pos: graph.vertex_position(v),
-            tag: v.data().as_ffi(),
-        })
-        .collect();
-    let edges: Vec<Edge> = graph
-        .edges
-        .keys()
-        .map(|e| {
-            let (v0, v1) = graph.edge_vertices(e);
-            Edge {
-                v0: bruhl::VertexId(vertex_idx[&v0]),
-                v1: bruhl::VertexId(vertex_idx[&v1]),
-                tag: e.data().as_ffi(),
-            }
-        })
-        .collect();
-    //each face's boundary cycles, oriented straight from the half-edges (interior on the left). a half-edge equal to its edge's second stored half-edge runs against the Edge's v0->v1 sense, so it is reversed
-    let areas: Vec<Area> = graph
-        .faces
-        .iter()
-        .map(|(f, face)| {
-            let cycles = face
-                .boundaries
-                .iter()
-                .map(|&start| {
-                    graph
-                        .cycle(start)
-                        .map(|h| {
-                            let e = graph.half_edges[h].edge;
-                            let reversed = graph.edges[e].half_edges[1] == h;
-                            (bruhl::EdgeId(edge_idx[&e]), reversed)
-                        })
-                        .collect()
-                })
-                .collect();
-            Area {
-                cycles,
-                tag: f.data().as_ffi(),
-            }
-        })
-        .collect();
-    let vertex_markers = vertices
         .iter()
         .zip(graph.vertices.values())
         .map(|(v, vertex)| Marker {
@@ -93,7 +48,7 @@ pub fn project(graph: &Graph) -> Projected {
         })
         .collect();
     Projected {
-        map: MapBuilder { vertices, edges, areas }.build(),
+        map: builder.build(),
         vertex_markers,
     }
 }
@@ -198,6 +153,7 @@ pub mod vertices {
 mod project_tests {
     use super::*;
     use bruhl::{MarkerSize, geo::lat_lon_to_unit};
+    use slotmap::Key;
 
     #[test]
     fn project_bakes_one_edge_per_edge_and_one_marker_per_vertex_with_graph_tags() {

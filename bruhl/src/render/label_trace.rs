@@ -1664,6 +1664,7 @@ mod tests {
             b.areas.push(Area {
                 cycles: vec![(e..e + n).map(|i| (EdgeId(i), false)).collect()],
                 tag: q as u64,
+                id: None,
             });
         }
         b.build()

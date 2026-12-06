@@ -1,4 +1,5 @@
 use crate::{
+    history::{DEFAULT_BUDGET, History},
     input::SnapTarget,
     scene::project,
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
@@ -58,8 +59,21 @@ struct MoveDrag {
     own_crossings: Vec<VertexId>, //derived crossings lying on those real edges
 }
 
-pub struct Editor {
-    pub graph: Graph,
+//app data that undo covers along with the graph, e.g. bruhl_editor's groups and colors. after_edit runs after each edit that changed the graph, in the same undo step, so the data can follow it (drop ids no face has any more)
+pub trait EditData: Clone + Default {
+    fn after_edit(&mut self, _graph: &Graph) {}
+}
+
+impl EditData for () {}
+
+pub struct Editor<D: EditData = ()> {
+    pub graph: Graph, //read it freely, but change it through the editor's methods, so every change is one undo step
+    data: D,
+    history: History<(Graph, D)>,
+    state_id: u64, //names the current graph and data: a new edit takes a fresh one, undo and redo restore theirs, so an app compares it with the id it saved
+    next_id: u64,
+    changed: bool,          //set by whatever changes the graph during one step, which step() turns into an undo entry
+    merge_key: Option<u64>, //the key of the edit_merging that made the last undo step, which the same key's next edits join
     pub tool: Tool,
     pub always_cascade: bool,          //remove tool option: if true, never bridge a degree-2 vertex, always cascade
     pub selected_face: Option<FaceId>, //label tool: the face the user last picked
@@ -70,9 +84,9 @@ pub struct Editor {
     vertex_markers: Vec<Marker>, //the vertex sprites, re-derived with the map; the app refills its Markers set from them when the map changes
 }
 
-impl Default for Editor {
+impl<D: EditData> Default for Editor<D> {
     fn default() -> Self {
-        Self::new()
+        Self::with_data(Graph::with_epsilon(DEFAULT_EPSILON), D::default())
     }
 }
 
@@ -83,18 +97,26 @@ impl Editor {
 
     //construct an editor over a fresh map with a chosen minimum feature size
     pub fn with_epsilon(epsilon: f64) -> Self {
-        Self::over(Graph::with_epsilon(epsilon))
+        Self::with_data(Graph::with_epsilon(epsilon), ())
     }
 
     //construct an editor over a graph loaded from a project file (io::load rebuilds the graph's own vertex index), resetting tool/selection state and baking the initial map
     pub fn from_project(graph: Graph) -> Self {
-        Self::over(graph)
+        Self::with_data(graph, ())
     }
+}
 
-    //shared constructor: bake the initial map so picking and rendering work before the first edit
-    fn over(graph: Graph) -> Self {
+impl<D: EditData> Editor<D> {
+    //an editor over a graph and its app data, with no history: bake the initial map so picking and rendering work before the first edit
+    pub fn with_data(graph: Graph, data: D) -> Self {
         let mut ed = Self {
             graph,
+            data,
+            history: History::new(DEFAULT_BUDGET),
+            state_id: 0,
+            next_id: 1,
+            changed: false,
+            merge_key: None,
             tool: Tool::Add,
             always_cascade: false,
             selected_face: None,
@@ -110,6 +132,130 @@ impl Editor {
 
     pub fn add_previous(&self) -> Option<VertexId> {
         self.add_prev
+    }
+
+    pub fn data(&self) -> &D {
+        &self.data
+    }
+
+    //names the current state; see state_id's field
+    pub fn state_id(&self) -> u64 {
+        self.state_id
+    }
+
+    //run one user action as one undo step: snapshot first, and keep the snapshot only if the action changed something
+    fn step(&mut self, action: impl FnOnce(&mut Self)) {
+        let before = (self.graph.clone(), self.data.clone());
+        self.changed = false;
+        action(self);
+        if std::mem::take(&mut self.changed) {
+            self.data.after_edit(&self.graph);
+            self.history.push(before, self.state_id, self.graph.approx_bytes());
+            self.new_state();
+            self.merge_key = None;
+        }
+        self.sync();
+    }
+
+    fn new_state(&mut self) {
+        self.state_id = self.next_id;
+        self.next_id += 1;
+    }
+
+    //edit, but joining the undo step the previous edit made when that was an edit_merging with the same key: a color dragged through a hundred values is one step
+    pub fn edit_merging(&mut self, key: u64, edit: impl FnOnce(&mut Graph, &mut D) -> bool) -> bool {
+        if self.merge_key != Some(key) {
+            let changed = self.edit(edit);
+            if changed {
+                self.merge_key = Some(key);
+            }
+            return changed;
+        }
+        let changed = edit(&mut self.graph, &mut self.data);
+        if changed {
+            self.apply_change();
+            self.changed = false;
+            self.data.after_edit(&self.graph);
+            self.new_state();
+            self.sync();
+        }
+        changed
+    }
+
+    //an app-level edit of the graph and data as one undo step, e.g. renaming an id across faces and groups. edit returns whether it changed anything; one that returns false must have left both as they were
+    pub fn edit(&mut self, edit: impl FnOnce(&mut Graph, &mut D) -> bool) -> bool {
+        let mut changed = false;
+        self.step(|ed| {
+            changed = edit(&mut ed.graph, &mut ed.data);
+            ed.changed = changed;
+            ed.apply_change();
+        });
+        changed
+    }
+
+    //swap in a whole new graph (e.g. a re-import) as one undo step, keeping the data, which after_edit then fits to it
+    pub fn replace_graph(&mut self, graph: Graph) {
+        self.step(|ed| {
+            ed.graph = graph;
+            ed.graph.take_change();
+            ed.changed = true;
+            ed.geometry_dirty = true;
+            ed.end_gestures();
+        });
+    }
+
+    //a fresh start: this graph and data, no history
+    pub fn reset(&mut self, graph: Graph, data: D) {
+        let tool = self.tool;
+        *self = Self::with_data(graph, data);
+        self.tool = tool;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let current = (self.graph.clone(), self.data.clone());
+        let bytes = self.graph.approx_bytes();
+        let Some(((graph, data), id)) = self.history.undo(current, self.state_id, bytes) else {
+            return false;
+        };
+        self.restore(graph, data, id);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let current = (self.graph.clone(), self.data.clone());
+        let bytes = self.graph.approx_bytes();
+        let Some(((graph, data), id)) = self.history.redo(current, self.state_id, bytes) else {
+            return false;
+        };
+        self.restore(graph, data, id);
+        true
+    }
+
+    fn restore(&mut self, graph: Graph, data: D, id: u64) {
+        self.merge_key = None;
+        self.graph = graph;
+        self.data = data;
+        self.state_id = id;
+        self.geometry_dirty = true;
+        self.end_gestures();
+        self.sync();
+    }
+
+    //drop what points into a graph that just changed under the tools: a chain's last vertex, a drag, a selection whose face is gone
+    fn end_gestures(&mut self) {
+        self.add_prev = None;
+        self.move_drag = None;
+        if self.selected_face.is_some_and(|f| !self.graph.faces.contains_key(f)) {
+            self.selected_face = None;
+        }
     }
 
     //re-bake the graph into a new runtime map, if an edit changed the geometry. called at the end of every edit, so the map the renderer and cursor picking read is always current
@@ -171,12 +317,11 @@ impl Editor {
 
     //a left-click resolved to a snap target, dispatched by the active tool, then the map is re-baked if the edit changed the geometry. the Label tool picks with select_area instead
     pub fn on_click(&mut self, snap: SnapTarget) {
-        match self.tool {
-            Tool::Add => self.add_click(snap),
-            Tool::Remove => self.remove_click(snap),
+        self.step(|ed| match ed.tool {
+            Tool::Add => ed.add_click(snap),
+            Tool::Remove => ed.remove_click(snap),
             Tool::Move | Tool::Label => {}
-        }
-        self.sync();
+        });
     }
 
     //a MapView pick as a snap target, mapped back to graph ids through the tags: a sprite of vertices (each tagged like its vertex), or an edge at its nearest point to the cursor's surface point. None for any other hit
@@ -197,13 +342,22 @@ impl Editor {
 
     //label tool: select the face of the picked area of the current map, or none
     pub fn select_area(&mut self, area: Option<AreaId>) {
-        self.selected_face = area.map(|area| FaceId::from(KeyData::from_ffi(self.map.area_tag(area))));
+        self.selected_face = area.map(|area| self.area_face(area));
+    }
+
+    //the graph face an area of the current map was baked from
+    pub fn area_face(&self, area: AreaId) -> FaceId {
+        FaceId::from(KeyData::from_ffi(self.map.area_tag(area)))
+    }
+
+    //the area of the current map a face was baked into
+    pub fn face_area(&self, face: FaceId) -> Option<AreaId> {
+        self.map.area_by_tag(face.data().as_ffi())
     }
 
     //the area of the current map the Label tool tints, and its tint; None with no pick. every other area stays at the MapMode's transparent default
     pub fn tinted_area(&self) -> Option<(AreaId, [f32; 4])> {
-        let area = self.map.area_by_tag(self.selected_face?.data().as_ffi())?;
-        Some((area, FACE_HIGHLIGHT_COLOR))
+        Some((self.face_area(self.selected_face?)?, FACE_HIGHLIGHT_COLOR))
     }
 
     //the selected face's label name, or None when no face is selected or the selected face is unlabeled
@@ -216,15 +370,21 @@ impl Editor {
     pub fn set_selected_face_label(&mut self, name: &str) {
         let Some(f) = self.selected_face else { return };
         let name = name.trim();
-        let existing = self.graph.faces.get(f).and_then(|face| face.label);
-        if name.is_empty() {
-            let _ = self.graph.set_face_label(f, None);
-        } else if let Some(lid) = existing {
-            self.graph.labels[lid].name = name.to_owned();
-        } else {
-            let lid = self.graph.add_label(name);
-            let _ = self.graph.set_face_label(f, Some(lid));
+        if self.selected_face_label().unwrap_or_default() == name {
+            return;
         }
+        self.step(|ed| {
+            let existing = ed.graph.faces.get(f).and_then(|face| face.label);
+            if name.is_empty() {
+                let _ = ed.graph.set_face_label(f, None);
+            } else if let Some(lid) = existing {
+                ed.graph.labels[lid].name = name.to_owned();
+            } else {
+                let lid = ed.graph.add_label(name);
+                let _ = ed.graph.set_face_label(f, Some(lid));
+            }
+            ed.changed = true;
+        });
     }
 
     //state machine for add tool
@@ -458,8 +618,7 @@ impl Editor {
 
     //commit the drag on release, then re-bake the map
     pub fn commit_move(&mut self, snap: SnapTarget, snap_radius: f64) {
-        self.commit_move_impl(snap, snap_radius);
-        self.sync();
+        self.step(|ed| ed.commit_move_impl(snap, snap_radius));
     }
 
     //apply the drag as a pure geometric move when nothing structural changes, else rebuild the vertex's edges at the destination. a refused rebuild leaves the graph as it was, then clears the drag state
@@ -475,6 +634,7 @@ impl Editor {
             && self.graph.try_move_vertex(md.vertex, p)
         {
             self.geometry_dirty = true;
+            self.changed = true;
             return;
         }
         //a reconnect is only known to be refused once the edges it replaces are gone, and each step changes what the next one sees, so the rebuild runs against a checkpoint that a refusal restores whole, ids and labels included
@@ -539,6 +699,7 @@ impl Editor {
             return;
         }
         self.geometry_dirty = true;
+        self.changed = true;
     }
 
     fn place_vertex(&mut self, pos: DVec3) -> Result<VertexId, TopoError> {
@@ -592,6 +753,114 @@ mod tests {
         let mut n: Vec<_> = ed.graph.incident_edges(v).iter().map(|&e| ed.graph.edge_other_end(e, v)).collect();
         n.sort_unstable();
         n
+    }
+
+    //a closed triangle drawn with the Add tool, one click per corner and a last one back on the first: four undo steps
+    fn draw_triangle<D: EditData>(ed: &mut Editor<D>) {
+        ed.set_tool(Tool::Add);
+        let corners = [lat_lon_to_unit(0.1, 0.0), lat_lon_to_unit(-0.05, -0.08), lat_lon_to_unit(-0.05, 0.08)];
+        for p in corners.into_iter().chain([corners[0]]) {
+            let snap = ed.resolve_snap(p, 0.04);
+            ed.on_click(snap);
+        }
+    }
+
+    #[test]
+    fn undo_takes_back_each_click_and_redo_brings_it_back() {
+        let mut ed = Editor::new();
+        let empty = ed.state_id();
+        draw_triangle(&mut ed);
+        assert_eq!((ed.graph.vertices.len(), ed.graph.edges.len(), ed.graph.face_count()), (3, 3, 2));
+        let drawn = ed.state_id();
+        assert!(ed.undo(), "the closing click");
+        assert_eq!((ed.graph.edges.len(), ed.graph.face_count()), (2, 1));
+        assert_eq!(ed.map().areas().len(), 1, "the baked map follows an undo");
+        assert_eq!(ed.add_previous(), None, "undo ends a chain");
+        assert!(ed.redo());
+        assert_eq!((ed.graph.edges.len(), ed.graph.face_count(), ed.state_id()), (3, 2, drawn));
+        while ed.undo() {}
+        assert_eq!(
+            (ed.graph.vertices.len(), ed.state_id()),
+            (0, empty),
+            "back to the empty map, under its own id"
+        );
+        assert!(!ed.can_undo() && ed.can_redo());
+    }
+
+    #[test]
+    fn clicks_that_change_nothing_leave_no_undo_step() {
+        let mut ed = Editor::new();
+        ed.set_tool(Tool::Remove);
+        ed.on_click(SnapTarget::Empty(lat_lon_to_unit(0.0, 0.0)));
+        ed.set_tool(Tool::Label);
+        ed.select_area(Some(bruhl::AreaId(0)));
+        ed.set_selected_face_label("");
+        assert!(!ed.can_undo());
+        ed.set_selected_face_label("ocean");
+        ed.set_selected_face_label("ocean");
+        assert!(ed.undo() && !ed.can_undo(), "one label step");
+        assert_eq!(ed.selected_face_label(), None);
+    }
+
+    //app data rides along with the graph: undo restores both, and after_edit runs in the same step as the edit that called for it
+    #[test]
+    fn app_data_is_undone_with_the_graph() {
+        #[derive(Clone, Default, PartialEq, Debug)]
+        struct Counts {
+            edits: u32,
+            note: String,
+        }
+        impl EditData for Counts {
+            fn after_edit(&mut self, _graph: &Graph) {
+                self.edits += 1;
+            }
+        }
+        let mut ed: Editor<Counts> = Editor::default();
+        draw_triangle(&mut ed);
+        assert_eq!(ed.data().edits, 4);
+        assert!(ed.edit(|_, data| {
+            data.note = "hello".into();
+            true
+        }));
+        assert!(!ed.edit(|_, _| false), "an edit that changes nothing");
+        assert_eq!(
+            ed.data(),
+            &Counts {
+                edits: 5,
+                note: "hello".into()
+            }
+        );
+        for c in ["w", "wo", "wor", "world"] {
+            ed.edit_merging(7, |_, data| {
+                data.note = c.into();
+                true
+            });
+        }
+        assert_eq!(ed.data().note, "world");
+        ed.undo();
+        assert_eq!(
+            ed.data(),
+            &Counts {
+                edits: 5,
+                note: "hello".into()
+            },
+            "four merged edits are one step"
+        );
+        ed.undo();
+        assert_eq!(
+            ed.data(),
+            &Counts {
+                edits: 4,
+                note: String::new()
+            },
+            "after_edit's count went back with the rest"
+        );
+        ed.undo();
+        assert_eq!((ed.data().edits, ed.graph.edges.len()), (3, 2));
+        ed.replace_graph(Graph::new());
+        assert_eq!((ed.graph.vertices.len(), ed.data().edits, ed.can_redo()), (0, 4, false));
+        ed.undo();
+        assert_eq!(ed.graph.vertices.len(), 3);
     }
 
     #[test]

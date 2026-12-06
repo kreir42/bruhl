@@ -55,7 +55,7 @@ impl Graph {
     }
 
     //walk the next-cycle starting at start, yielding its member half-edges in order
-    pub(crate) fn cycle(&self, start: HalfEdgeId) -> impl Iterator<Item = HalfEdgeId> + '_ {
+    pub fn cycle(&self, start: HalfEdgeId) -> impl Iterator<Item = HalfEdgeId> + '_ {
         std::iter::successors(Some(start), move |&h| Some(self.half_edges[h].next).filter(|&n| n != start))
     }
 
