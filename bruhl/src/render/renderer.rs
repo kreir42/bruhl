@@ -1,5 +1,5 @@
 use crate::{
-    map::{AreaId, BorderClass, EdgeId, Map},
+    map::{AreaId, BorderClass, EdgeId, Map, MapFile},
     pick::{Hit, PickOptions, Rect, Screen, pick},
     render::{
         BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer,
@@ -292,6 +292,13 @@ impl Default for MapMode {
 impl MapMode {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    //style the mode the way a .bruhl file says, by one of its layers (or none): every area's color and border group in one call
+    pub fn set_file_style(&mut self, file: &MapFile, layer: Option<&str>) {
+        let (colors, groups) = file.area_style(layer);
+        self.set_area_colors(&colors);
+        self.set_area_groups(&groups);
     }
 
     //which background pool id to draw, or None to draw only the plain shaded globe. the id must have been added to the Bruhl with set_background
@@ -734,7 +741,7 @@ impl MapView {
                 }
                 regrouped.extend([self.area_groups[a], group]);
                 self.area_groups[a] = group;
-                for &(e, _) in map.area_cycles(AreaId(a as u32)).flatten() {
+                for e in map.area_cycles(AreaId(a as u32)).flatten().map(|d| d.edge()) {
                     let class = map.edge_sides(e).class(|b| self.area_groups[b.index()]);
                     if class != self.edge_classes[e.index()] {
                         self.edge_classes[e.index()] = class;

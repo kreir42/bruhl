@@ -1,0 +1,11 @@
+[package]
+name = "bruhl_macros"
+version = "0.1.0"
+edition = "2024"
+
+#bruhl's include_map!, re-exported by bruhl: a proc macro so it can build and validate the map at compile time
+[lib]
+proc-macro = true
+
+[dependencies]
+bruhl_map = { path = "../bruhl_map" } #builds and bakes the map, as the bruhl the game links would

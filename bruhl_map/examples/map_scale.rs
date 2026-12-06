@@ -1,6 +1,6 @@
-//how loading a .bruhl and the Map's lazy indexes scale with map size: time and heap per phase, and the cost of the per-call lookups, on lat/lon grids of growing size whose borders are split into `detail` edges each
-//cargo run --release -p bruhl --no-default-features --example map_scale [max areas]
-use bruhl::{Area, AreaId, Edge, EdgeId, Encoding, Group, GroupLayer, MapBuilder, MapData, Vertex, VertexId, geo::lat_lon_to_unit};
+//how loading a .bruhl, or a baked map as include_map! embeds it, and the Map's lazy indexes scale with map size: time and heap per phase, and the cost of the per-call lookups, on lat/lon grids of growing size whose borders are split into `detail` edges each
+//cargo run --release -p bruhl_map --example map_scale [max areas]
+use bruhl_map::{Area, AreaId, Edge, EdgeId, Encoding, Group, GroupLayer, Map, MapBuilder, MapData, MapFile, Vertex, VertexId, geo::lat_lon_to_unit};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     collections::BTreeMap,
@@ -185,32 +185,89 @@ fn grid(rows: u32, detail: u32) -> MapData {
     }
 }
 
+//the lazy indexes' first queries and the per-call lookups on a loaded map, with the heap it holds after them over base
+struct Queries {
+    area_index: f64, //seconds
+    spatial: f64,
+    anchors: f64,
+    lazy: usize,        //bytes
+    per_call: [f64; 5], //ns: area_by_tag, border_edges, areas_by_id, neighbors, area_at
+}
+
+fn queries(map: &Map, base: usize) -> Queries {
+    let areas = map.area_count();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let points: Vec<_> = (0..10_000)
+        .map(|_| lat_lon_to_unit((rng.unit() * 2.0 - 1.0).asin(), (rng.unit() * 2.0 - 1.0) * std::f64::consts::PI))
+        .collect();
+    let (area_index, _) = time(1, || map.area_at(points[0], 1e-6));
+    let (spatial, _) = time(1, || map.nearest_edge(points[0], 1e-3));
+    let (anchors, _) = time(1, || {
+        (0..areas).for_each(|a| {
+            black_box(map.area_anchor(AreaId(a as u32)));
+        })
+    });
+    let lazy = LIVE.load(Relaxed) - base;
+    //per call, averaged over n random queries
+    let n = 100_000;
+    let per = |f: &mut dyn FnMut(usize)| {
+        let start = Instant::now();
+        for i in 0..n {
+            f(i);
+        }
+        start.elapsed().as_secs_f64() * 1e9 / n as f64
+    };
+    let picks: Vec<AreaId> = (0..n).map(|_| AreaId((rng.next() % areas as u64) as u32)).collect();
+    let ids: Vec<String> = picks.iter().map(|&a| map.area_id(a).unwrap().to_owned()).collect();
+    let per_call = [
+        per(&mut |i| {
+            black_box(map.area_by_tag(picks[i].0 as u64));
+        }),
+        per(&mut |i| {
+            let a = picks[i];
+            let b = map.neighbors(a)[i % map.neighbors(a).len()];
+            black_box(map.border_edges(a, b));
+        }),
+        per(&mut |i| {
+            black_box(map.areas_by_id(&ids[i]));
+        }),
+        per(&mut |i| {
+            black_box(map.neighbors(picks[i]));
+        }),
+        per(&mut |i| {
+            black_box(map.area_at(points[i % points.len()], 1e-6));
+        }),
+    ];
+    Queries {
+        area_index,
+        spatial,
+        anchors,
+        lazy,
+        per_call,
+    }
+}
+
+impl Queries {
+    fn row(&self) -> String {
+        let [tag, border, by_id, nbrs, at] = self.per_call;
+        format!(
+            "{:>7.1} {:>7.1} {:>7.1} {:>7.1} | {tag:>5.0} {border:>5.0} {by_id:>5.0} {nbrs:>5.0} {at:>6.0}",
+            self.area_index * 1e3,
+            self.spatial * 1e3,
+            self.anchors * 1e3,
+            mb(self.lazy)
+        )
+    }
+}
+
+const QUERY_HEADER: &str = " areaix spatial anchors MB+lazy |   tag border by id  nbrs     at";
+
 fn main() {
     let max: usize = std::env::args().nth(1).map_or(250_000, |s| s.parse().expect("max areas: a number"));
-    println!(
-        "{:>7} {:>6} {:>8} {:>8} {:>8} | {:>7} {:>7} {:>7} {:>7} {:>7} | {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} | {:>5} {:>5} {:>5} {:>5} {:>6}",
-        "areas",
-        "detail",
-        "verts",
-        "edges",
-        "file KB",
-        "parse",
-        "valid.",
-        "build",
-        "total",
-        "per1k",
-        "map MB",
-        "peak MB",
-        "areaix",
-        "spatial",
-        "anchors",
-        "MB+lazy",
-        "tag",
-        "border",
-        "by id",
-        "nbrs",
-        "at"
-    );
+    let mut loaded_rows = vec![format!(
+        "  areas detail    verts    edges  file KB |   parse  valid.   build   total   per1k |  map MB peak MB |{QUERY_HEADER}"
+    )];
+    let mut baked_rows = vec![format!("  areas detail  blob KB |    bake    load  map KB |{QUERY_HEADER}")];
     for (target, detail) in [(2_500, 1), (2_500, 4), (25_000, 1), (25_000, 4), (100_000, 1), (100_000, 4), (250_000, 1)] {
         if target > max {
             continue;
@@ -233,52 +290,12 @@ fn main() {
         let base = LIVE.load(Relaxed);
         PEAK.store(base, Relaxed);
         let start = Instant::now();
-        let file = bruhl::MapFile::from_bruhl(&bytes).unwrap();
+        let file = MapFile::from_bruhl(&bytes).unwrap();
         let total = start.elapsed().as_secs_f64();
         let (held, peak) = (LIVE.load(Relaxed) - base, PEAK.load(Relaxed) - base);
-        let map = &file.map;
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        let points: Vec<_> = (0..10_000)
-            .map(|_| lat_lon_to_unit((rng.unit() * 2.0 - 1.0).asin(), (rng.unit() * 2.0 - 1.0) * std::f64::consts::PI))
-            .collect();
-        let (area_index, _) = time(1, || map.area_at(points[0], 1e-6));
-        let (spatial, _) = time(1, || map.nearest_edge(points[0], 1e-3));
-        let (anchors, _) = time(1, || {
-            (0..areas).for_each(|a| {
-                black_box(map.area_anchor(AreaId(a as u32)));
-            })
-        });
-        let lazy = LIVE.load(Relaxed) - base;
-        //per call, averaged over n random queries
-        let n = 100_000;
-        let per = |f: &mut dyn FnMut(usize)| {
-            let start = Instant::now();
-            for i in 0..n {
-                f(i);
-            }
-            start.elapsed().as_secs_f64() * 1e9 / n as f64
-        };
-        let picks: Vec<AreaId> = (0..n).map(|_| AreaId((rng.next() % areas as u64) as u32)).collect();
-        let ids: Vec<String> = picks.iter().map(|&a| map.area_id(a).unwrap().to_owned()).collect();
-        let tag = per(&mut |i| {
-            black_box(map.area_by_tag(picks[i].0 as u64));
-        });
-        let border = per(&mut |i| {
-            let a = picks[i];
-            let b = map.neighbors(a)[i % map.neighbors(a).len()];
-            black_box(map.border_edges(a, b));
-        });
-        let by_id = per(&mut |i| {
-            black_box(map.areas_by_id(&ids[i]));
-        });
-        let nbrs = per(&mut |i| {
-            black_box(map.neighbors(picks[i]));
-        });
-        let at = per(&mut |i| {
-            black_box(map.area_at(points[i % points.len()], 1e-6));
-        });
-        println!(
-            "{areas:>7} {detail:>6} {vertices:>8} {edges:>8} {:>8.0} | {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.2} | {:>7.1} {:>7.1} | {:>7.1} {:>7.1} {:>7.1} {:>7.1} | {tag:>5.0} {border:>5.0} {by_id:>5.0} {nbrs:>5.0} {at:>6.0}",
+        let q = queries(&file.map, base);
+        loaded_rows.push(format!(
+            "{areas:>7} {detail:>6} {vertices:>8} {edges:>8} {:>8.0} | {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>7.2} | {:>7.1} {:>7.1} | {}",
             bytes.len() as f64 / 1024.0,
             ms(parse),
             ms(validate),
@@ -287,18 +304,43 @@ fn main() {
             ms(total) / areas as f64 * 1e3,
             mb(held),
             mb(peak),
-            ms(area_index),
-            ms(spatial),
-            ms(anchors),
-            mb(lazy),
-        );
+            q.row()
+        ));
+        //what include_map! embeds, in words so it is aligned as Aligned aligns it. a fresh file, so its lazy state is unbuilt
+        let file = MapFile::from_bruhl(&bytes).unwrap();
+        let (bake, blob) = time(reps, || file.to_blob());
         drop(file);
+        let mut words = vec![0u64; blob.len().div_ceil(8)].into_boxed_slice();
+        bytemuck::cast_slice_mut::<u64, u8>(&mut words)[..blob.len()].copy_from_slice(&blob);
+        let words: *mut [u64] = Box::into_raw(words);
+        //SAFETY: freed only at the end of this iteration, once nothing borrows it
+        let static_blob: &'static [u8] = unsafe { &bytemuck::cast_slice::<u64, u8>(&*words)[..blob.len()] };
+        let (load, _) = time(reps, || MapFile::from_blob(static_blob).unwrap());
+        let base = LIVE.load(Relaxed);
+        let file = MapFile::from_blob(static_blob).unwrap();
+        let held = LIVE.load(Relaxed) - base;
+        let q = queries(&file.map, base);
+        baked_rows.push(format!(
+            "{areas:>7} {detail:>6} {:>8.0} | {:>7.1} {:>7.3} {:>7.1} | {}",
+            blob.len() as f64 / 1024.0,
+            ms(bake),
+            ms(load),
+            held as f64 / 1024.0,
+            q.row()
+        ));
+        drop(file);
+        //SAFETY: from words leaked above, and nothing borrows them now the file is dropped
+        drop(unsafe { Box::from_raw(words) });
     }
+    println!("loaded from a .bruhl file (MapFile::from_bruhl):");
+    loaded_rows.iter().for_each(|r| println!("{r}"));
+    println!("\nbaked (MapFile::to_blob, then from_blob on its bytes, as include_map! embeds them):");
+    baked_rows.iter().for_each(|r| println!("{r}"));
     println!(
-        "times in ms (best of a few runs): parse = postcard to MapData, valid. = MapData::validate, build = MapData::build (MapBuilder::build and its Arc), total = one MapFile::from_bruhl, per1k = total per 1000 areas"
+        "\ntimes in ms (best of a few runs): parse = postcard to MapData, valid. = MapData::validate, build = MapData::build (MapBuilder::build and its Arc), total = one MapFile::from_bruhl, per1k = total per 1000 areas; bake = to_blob of a built file, load = from_blob"
     );
     println!(
-        "map MB = heap a loaded MapFile holds; peak MB = the most heap its load used at once; areaix, spatial = the first area_at and nearest_edge, which build their indexes; anchors = every area's label anchor; MB+lazy = the heap after those"
+        "map MB/KB = heap a loaded MapFile holds; peak MB = the most heap its load used at once; areaix, spatial = the first area_at and nearest_edge, which build their indexes; anchors = every area's label anchor; MB+lazy = the heap after those"
     );
     println!("lookups in ns per call: area_by_tag, border_edges, areas_by_id, neighbors, area_at");
 }

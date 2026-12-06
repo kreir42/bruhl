@@ -2,9 +2,11 @@
 
 An OSS Rust map engine for interactable globes and flat world maps.
 
-The workspace holds 5 crates:
+The workspace holds 7 crates:
 
-- **`bruhl`**: the engine. Its GPU-free model works headless. It loads `.bruhl` map files with `MapFile::from_bruhl`, or embeds one in the binary with `bruhl::include_map!("world.bruhl")`. A `.bruhl` holds the map, group layers over its area ids (countries, regions, climate zones) and per-id colors. `MapFile::style_mode` styles a `MapMode` by one layer in a single call. It is binary (postcard) or text (RON, readable and diffable). The default `render` feature adds raw `wgpu` rendering: globe and flat projections, filled and patterned areas, styled borders, a graticule, background images, markers and paths, labels along curves and paths, and unified cursor picking.
+- **`bruhl`**: the engine. Its GPU-free model works headless. It loads `.bruhl` map files with `MapFile::from_bruhl`, or embeds one in the binary with `bruhl::include_map!("world.bruhl")`, which validates and builds the map at compile time, so a broken file fails the build and the first use borrows the built map from the binary with nothing to parse. A `.bruhl` holds the map, group layers over its area ids (countries, regions, climate zones) and per-id colors. `MapMode::set_file_style` styles a mode by one layer in a single call. It is binary (postcard) or text (RON, readable and diffable). The default `render` feature adds raw `wgpu` rendering: globe and flat projections, filled and patterned areas, styled borders, a graticule, background images, markers and paths, labels along curves and paths, and unified cursor picking.
+- **`bruhl_map`**: bruhl's GPU-free model on its own (the `Map`, `.bruhl` files, sphere math), which bruhl re-exports.
+- **`bruhl_macros`**: `include_map!`, which bruhl re-exports.
 - **`bruhl_showcase`**: a demo of the `bruhl` API, showing globe, equirectangular and Mercator views side by side. **[Try it in your browser](https://kreir42.github.io/bruhl/showcase/)** (needs WebGPU: recent Chrome, Edge, Safari, or Firefox on Windows/macOS or on Linux with dom.webgou.enabled).
 - **`bruhl_edit`**: the common editing code for globe_tiler and bruhl_editor: the sphere's topology (vertices, great-circle edges, faces found from them), the editing tools with snapshot undo/redo, and the egui map canvas that draws and picks through bruhl.
 - **`globe_tiler`**: a graphical editor for partitioning a sphere into non-overlapping labeled polyareas (e.g. countries, with holes and islands). Place vertices, connect them with great-circle edges, label the resulting closed regions, and export as GeoJSON or TopoJSON. **[Try it in your browser](https://kreir42.github.io/bruhl/)**.

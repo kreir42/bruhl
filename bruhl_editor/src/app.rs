@@ -55,7 +55,7 @@ fn face_id(editor: &Editor<Styling>, face: FaceId) -> Option<&str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColorBy {
     Ids,          //each id its own color, so pieces match; borders full between ids
-    Layer(usize), //the layer's groups and the ids' own colors, as a game styles it with MapFile::style_mode
+    Layer(usize), //the layer's groups and the ids' own colors, as a game styles it with MapMode::set_file_style
 }
 
 //each area's fill and border group. an area without an id is red in either coloring; the selection is drawn over the rest

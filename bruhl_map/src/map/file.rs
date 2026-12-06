@@ -1,6 +1,8 @@
-//the .bruhl file: a map, its group layers and per-id colors, under a header naming its encoding and version. binary (postcard) is compact and quick to load; text (RON) is readable and diffs well. both encode the same serde structs, so they can't drift apart. a game embeds one with include_map!, or loads its bytes with MapFile::from_bruhl
+//the .bruhl file: a map, its group layers and per-id colors, under a header naming its encoding and version. binary (postcard) is compact and quick to load; text (RON) is readable and diffs well. both encode the same serde structs, so they can't drift apart. a game embeds one with include_map! (baked at compile time: to_blob, from_blob), or loads its bytes with MapFile::from_bruhl
 use super::{
-    Map, MapBuilder, is_valid_id,
+    Map, MapBuilder,
+    blob::{BlobReader, BlobWriter},
+    is_valid_id,
     layers::{Group, GroupLayer},
 };
 use serde::{Deserialize, Serialize};
@@ -40,7 +42,7 @@ impl fmt::Display for MapError {
 
 impl std::error::Error for MapError {}
 
-//a .bruhl file's encoding and version from its header, None without one. const so include_map! checks an embedded file at compile time
+//a .bruhl file's encoding and version from its header, and where the body starts; None without one
 pub const fn bruhl_header(data: &[u8]) -> Option<(Encoding, u32, usize)> {
     const fn starts_with(data: &[u8], magic: &[u8; 8]) -> bool {
         if data.len() < magic.len() {
@@ -74,11 +76,6 @@ pub const fn bruhl_header(data: &[u8]) -> Option<(Encoding, u32, usize)> {
         return None;
     }
     Some((Encoding::Text, version, i + 1))
-}
-
-//whether data starts with the header of a .bruhl file this build reads; include_map!'s compile-time check
-pub const fn is_current_bruhl(data: &[u8]) -> bool {
-    matches!(bruhl_header(data), Some((_, VERSION, _)))
 }
 
 //what a .bruhl file holds, editable: the map's inputs, its group layers and the colors of single area ids
@@ -258,6 +255,28 @@ impl MapFile {
         Ok(MapData::from_bruhl(data)?.build())
     }
 
+    //the file baked: its built map's tables as they lie in memory, then its layers and colors (postcard). what include_map! embeds, read back with from_blob
+    pub fn to_blob(&self) -> Vec<u8> {
+        let extras = postcard::to_stdvec(&(&self.layers, &self.area_colors)).expect("layers always serialize");
+        let mut w = BlobWriter::default();
+        self.map.put_tables(&mut w);
+        w.put_bytes(&extras);
+        w.finish()
+    }
+
+    //a file from to_blob's bytes, its map borrowing them with nothing parsed or built: only the layers and colors are decoded. data must be aligned as Aligned aligns it
+    pub fn from_blob(data: &'static [u8]) -> Result<Self, MapError> {
+        let mut r = BlobReader::new(data)?;
+        let map = Map::take_tables(&mut r)?;
+        let (layers, area_colors) = postcard::from_bytes(r.take_raw()?).map_err(|e| MapError::Parse(format!("baked map's layers: {e}")))?;
+        r.finish()?;
+        Ok(Self {
+            map: Arc::new(map),
+            layers,
+            area_colors,
+        })
+    }
+
     pub fn layer(&self, id: &str) -> Option<&GroupLayer> {
         self.layers.iter().find(|l| l.id == id)
     }
@@ -266,29 +285,4 @@ impl MapFile {
     pub fn area_style(&self, layer: Option<&str>) -> (Vec<[f32; 4]>, Vec<u32>) {
         super::layers::area_style(&self.map, layer.and_then(|l| self.layer(l)), &self.area_colors)
     }
-
-    //write area_style into a mode: one call styles a mode the way the file says
-    #[cfg(feature = "render")]
-    pub fn style_mode(&self, mode: &mut crate::MapMode, layer: Option<&str>) {
-        let (colors, groups) = self.area_style(layer);
-        mode.set_area_colors(&colors);
-        mode.set_area_groups(&groups);
-    }
-}
-
-//embed a .bruhl file (binary or text) in the binary: `let world: &'static MapFile = bruhl::include_map!("world.bruhl");`. the path is relative to the calling file, as include_bytes!'s is. a file with no .bruhl header, or of another version, fails to compile; the rest is parsed, validated and built on first use, which panics on a damaged file
-#[macro_export]
-macro_rules! include_map {
-    ($path:literal) => {{
-        const DATA: &[u8] = include_bytes!($path);
-        const _: () = assert!(
-            $crate::is_current_bruhl(DATA),
-            concat!("include_map!: ", $path, " isn't a .bruhl file of the version this bruhl reads")
-        );
-        static FILE: ::std::sync::LazyLock<$crate::MapFile> = ::std::sync::LazyLock::new(|| match $crate::MapFile::from_bruhl(DATA) {
-            Ok(file) => file,
-            Err(e) => panic!("include_map!({}): {e}", $path),
-        });
-        &*FILE
-    }};
 }

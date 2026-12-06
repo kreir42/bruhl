@@ -163,7 +163,10 @@ impl Side {
 impl Map {
     //an area's label anchor: its pole of inaccessibility and clearance, computed on first use and kept
     pub fn area_anchor(&self, a: AreaId) -> AreaAnchor {
-        *self.anchors[a.index()].get_or_init(|| pole(&self.rings, a.index(), &self.bounds[a.index()]))
+        let anchors = self
+            .anchors
+            .get_or_init(|| (0..self.area_count()).map(|_| std::sync::OnceLock::new()).collect());
+        *anchors[a.index()].get_or_init(|| pole(&self.rings, a.index(), &self.bounds[a.index()]))
     }
 
     //the label anchor of a group of areas (a country of provinces): of its areas' own anchors, the one farthest from the group's boundary, i.e. from every edge of a member without a member on its other side, with that distance as its clearance. a group covering the sphere has clearance π. candidates are tried deepest in the group first (by steps across member borders from that boundary), and each stops measuring once it is no farther than the best so far. None for no areas
@@ -173,7 +176,7 @@ impl Map {
         let mut depth: Vec<Option<u32>> = vec![None; areas.len()];
         let mut queue = VecDeque::new();
         for (i, &a) in areas.iter().enumerate() {
-            for &(e, _) in self.area_cycles(a).flatten() {
+            for e in self.area_cycles(a).flatten().map(|d| d.edge()) {
                 let sides = self.edge_sides(e);
                 if ![sides.left, sides.right].iter().all(|s| s.is_some_and(|s| member.contains(&s))) {
                     boundary.push(e);
@@ -230,18 +233,18 @@ impl Map {
     }
 
     //whether p lies in one of these areas (sorted)
-    #[cfg(feature = "render")]
-    pub(crate) fn region_contains(&self, members: &[AreaId], p: DVec3) -> bool {
+    #[doc(hidden)] //for bruhl's renderer
+    pub fn region_contains(&self, members: &[AreaId], p: DVec3) -> bool {
         self.area_at(p, OUTER_PROBE_OFFSET).is_some_and(|a| members.binary_search(&a).is_ok())
     }
 
     //the boundary of a group of areas (sorted, without repeats): each edge of a member's cycle without a member on its other side, as an arc in the cycle's direction, the member on its left
-    #[cfg(feature = "render")]
-    pub(crate) fn region_boundary(&self, members: &[AreaId]) -> Vec<(DVec3, DVec3)> {
+    #[doc(hidden)] //for bruhl's renderer
+    pub fn region_boundary(&self, members: &[AreaId]) -> Vec<(DVec3, DVec3)> {
         let member = |a: Option<AreaId>| a.is_some_and(|a| members.binary_search(&a).is_ok());
         let mut arcs = Vec::new();
         for &a in members {
-            for &(e, reversed) in self.area_cycles(a).flatten() {
+            for (e, reversed) in self.area_cycles(a).flatten().map(|d| (d.edge(), d.reversed())) {
                 let sides = self.edge_sides(e);
                 if member(sides.left) && member(sides.right) {
                     continue;

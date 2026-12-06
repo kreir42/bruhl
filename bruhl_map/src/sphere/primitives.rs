@@ -7,12 +7,12 @@ use glam::DVec3;
 const UNIT_TOL: f64 = 1e-9; //tolerance on |p|^2 - 1 for a vector to count as a point on the unit sphere; f64 normalization error is ~1e-16, so this only catches real misuse
 
 //true if p is a unit vector, within UNIT_TOL. backs the debug_asserts at bruhl's public entry points
-pub(crate) fn is_unit(p: DVec3) -> bool {
+pub fn is_unit(p: DVec3) -> bool {
     (p.length_squared() - 1.0).abs() <= UNIT_TOL
 }
 
 //true if the shorter great-circle arc a->b is well-defined: its endpoints are neither coincident nor antipodal. the same |a x b| ~ 0 test the arc primitives guard on, so an arc that passes never takes their degenerate fallbacks
-pub(crate) fn arc_is_well_defined(a: DVec3, b: DVec3) -> bool {
+pub fn arc_is_well_defined(a: DVec3, b: DVec3) -> bool {
     a.cross(b).length_squared() > f64::EPSILON * f64::EPSILON
 }
 
@@ -220,7 +220,7 @@ pub fn point_in_spherical_polygon_eps(p: DVec3, boundary: &[DVec3], offset: f64)
 }
 
 //the point_in_spherical_polygon_eps test with the filament classification supplied by the caller, so a caller that precomputed it (Map's baked rings) allocates nothing per query. is_filament(i) says whether the reverse of edge boundary[i] -> boundary[i + 1] also appears in the boundary
-pub(crate) fn point_in_ring(p: DVec3, boundary: &[DVec3], is_filament: impl Fn(usize) -> bool, offset: f64) -> bool {
+pub fn point_in_ring(p: DVec3, boundary: &[DVec3], is_filament: impl Fn(usize) -> bool, offset: f64) -> bool {
     debug_assert!(is_unit(p), "point_in_ring: {p:?} is not a unit vector");
     let n = boundary.len();
     if n < 3 {

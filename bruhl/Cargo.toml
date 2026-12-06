@@ -9,11 +9,10 @@ render = ["dep:wgpu", "dep:bytemuck", "dep:slotmap", "dep:ab_glyph", "dep:ttf-pa
 
 [dependencies]
 ab_glyph = { version = "0.2.32", default-features = false, features = ["std"], optional = true }
+bruhl_macros = { path = "../bruhl_macros" } #include_map!
+bruhl_map = { path = "../bruhl_map" } #the GPU-free model, re-exported
 bytemuck = { version = "1.25.0", features = ["derive"], optional = true }
 glam = { version = "0.33.0", features = ["serde"] }
-kiddo = "5.3.1"
-postcard = { version = "1.2.0", default-features = false, features = ["use-std"] } #the binary .bruhl encoding: compact, quick to load, with a frozen wire format
-ron = "0.12.1" #the text .bruhl encoding: readable, diffable; the version globe_tiler saves its projects with
 serde = { version = "1.0.228", features = ["derive"] }
 slotmap = { version = "1.1.1", optional = true }
 tracing = "0.1.44"
