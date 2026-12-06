@@ -1,8 +1,8 @@
 use crate::{
-    map::{AreaId, BorderClass, EdgeId, Map, MapFile},
+    map::{AreaId, Background, BorderClass, EdgeId, Map, MapFile},
     pick::{Hit, PickOptions, Rect, Screen, pick},
     render::{
-        BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, LineLayer,
+        BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, ImageError, LineLayer,
         LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, Projection, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport,
         buffer::join_runs,
         default_light_dir,
@@ -48,17 +48,18 @@ pub struct Bruhl {
     text: TextProgram,
     //retained model
     map: Arc<Map>,
-    epsilon: f64,                               //minimum feature size, the single tolerance derived values come from
-    backgrounds: HashMap<u32, BackgroundFrame>, //reference image pool keyed by id; a MapMode draws one by id, and several modes/views can share one upload
-    icons: IconAtlas,                           //the marker icons, packed into the sprite program's atlas texture
-    glyphs: GlyphAtlas,                         //the fonts and every glyph laid out so far, packed into the text program's atlas texture
+    epsilon: f64,                                  //minimum feature size, the single tolerance derived values come from
+    backgrounds: HashMap<String, BackgroundFrame>, //background image pool keyed by id; a MapMode draws one by id, and several modes/views can share one upload
+    max_texture_side: u32,                         //the device's largest 2D texture, which a background image must fit
+    icons: IconAtlas,                              //the marker icons, packed into the sprite program's atlas texture
+    glyphs: GlyphAtlas,                            //the fonts and every glyph laid out so far, packed into the text program's atlas texture
     faces_built_for: Option<u64>, //the map id the faces program's geometry and instances were baked from; color-independent, so a recolor never re-bakes
 }
 
 //one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colors, patterns, groups and labels, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
 pub struct MapMode {
     id: u64,                                       //process-unique; a MapView re-syncs everything when a different mode is bound
-    background: Option<u32>,                       //which background pool id to draw, or None for no reference image
+    background: Option<String>,                    //which background pool id to draw, or None for no image
     background_color: [f32; 4],                    //the unlit globe/flat-map surface
     graticule: Option<LineStyle>,                  //None hides the graticule
     border_styles: [Option<LineStyle>; 3],         //per BorderClass, indexed by its discriminant; None hides the class
@@ -101,7 +102,7 @@ pub struct MapView {
     //per-frame transient counts carried from prepare to paint
     overlay_line_count: u32,
     overlay_sprite_count: u32,
-    background_id: Option<u32>, //the background pool id this frame's prepare staged, or None if the mode drew no image
+    background_id: Option<String>, //the background pool id this frame's prepare staged, or None if the mode drew no image
 }
 
 //what a MapView's retained styles last took in from a mode: which mode and map, each per-element array's change stamp, and the border-class styles they were resolved against
@@ -204,6 +205,7 @@ impl Bruhl {
             map: Arc::new(Map::default()),
             epsilon: DEFAULT_EPSILON,
             backgrounds: HashMap::new(),
+            max_texture_side: device.limits().max_texture_dimension_2d,
             icons: IconAtlas::new(device.limits().max_texture_dimension_2d),
             glyphs,
             faces_built_for: None,
@@ -219,14 +221,37 @@ impl Bruhl {
         &self.map
     }
 
-    //add or replace a reference image in the pool under id; a MapMode draws it by selecting that id. the GPU texture is (re)uploaded by prepare, and shared by every mode/view that names the id
-    pub fn set_background(&mut self, id: u32, background: BackgroundFrame) {
-        self.backgrounds.insert(id, background);
+    //add or replace a background image in the pool under id; a MapMode draws it by selecting that id. the GPU texture is (re)uploaded by prepare when the image's Arc changes, and shared by every mode/view that names the id. the image must fit max_texture_side
+    pub fn set_background(&mut self, id: &str, background: BackgroundFrame) {
+        match self.backgrounds.get_mut(id) {
+            Some(pooled) => *pooled = background,
+            None => {
+                self.backgrounds.insert(id.to_owned(), background);
+            }
+        }
     }
 
-    //drop a reference image from the pool; its GPU texture is released on the next prepare. a no-op if the id was never added
-    pub fn remove_background(&mut self, id: u32) {
-        self.backgrounds.remove(&id);
+    //decode a .bruhl file's background image and pool it under the background's id, for a MapMode to draw with set_background. decoding a large image takes a while (tenths of a second for 4k×2k), so load only those a game shows
+    pub fn load_background(&mut self, background: &Background) -> Result<(), ImageError> {
+        let image = DecodedImage::decode(&background.image, self.max_texture_side)?;
+        self.set_background(
+            &background.id,
+            BackgroundFrame {
+                image: Arc::new(image),
+                placement: background.placement,
+            },
+        );
+        Ok(())
+    }
+
+    //drop a background image from the pool; its GPU texture is released on the next prepare. a no-op if the id was never added
+    pub fn remove_background(&mut self, id: &str) {
+        self.backgrounds.remove(id);
+    }
+
+    //pixels across the widest image the device takes as a texture: DecodedImage::decode's max_side for a background
+    pub fn max_texture_side(&self) -> u32 {
+        self.max_texture_side
     }
 
     //add an icon for markers to draw (MarkerStyle::icon), packed into the shared atlas texture and uploaded by the next prepare. mask, an image of the icon's size, marks the part a marker's MarkerStyle::secondary recolors, weighted per texel by its red channel times its alpha; without one the whole icon tints by MarkerStyle::color. refused when it cannot fit even an atlas of the device's largest texture size. adding an icon that does not fit the atlas's free space repacks every icon, growing the atlas if need be, after which each view rebuilds its marker sprites once
@@ -301,9 +326,11 @@ impl MapMode {
         self.set_area_groups(&groups);
     }
 
-    //which background pool id to draw, or None to draw only the plain shaded globe. the id must have been added to the Bruhl with set_background
-    pub fn set_background(&mut self, id: Option<u32>) {
-        self.background = id;
+    //which background pool id to draw, or None to draw only the plain shaded globe. an id not in the Bruhl's pool (set_background, load_background) draws nothing until it is
+    pub fn set_background(&mut self, id: Option<&str>) {
+        if self.background.as_deref() != id {
+            self.background = id.map(str::to_owned);
+        }
     }
 
     //the graticule line style, or None to hide it. each view rebuilds its graticule lines only when this (or its view/params) changes
@@ -559,12 +586,14 @@ impl MapView {
         }
         self.sync_labels(core, labels, markers, screen.as_ref(), size, device, queue);
         self.globe.prepare(queue, &cam, mode.background_color);
-        self.background_id = None;
-        if let Some(id) = mode.background
-            && let Some(bg) = core.backgrounds.get(&id)
-        {
-            self.background.prepare(queue, &cam, bg);
-            self.background_id = Some(id);
+        match mode.background.as_deref().and_then(|id| Some((id, core.backgrounds.get(id)?))) {
+            Some((id, bg)) => {
+                self.background.prepare(queue, &cam, bg);
+                if self.background_id.as_deref() != Some(id) {
+                    self.background_id = Some(id.to_owned()); //only on a change: no allocation per frame
+                }
+            }
+            None => self.background_id = None,
         }
         self.faces.prepare(queue, &cam, core.reference_offset(), mode.pattern_period_px);
         let graticule_key = mode.graticule.map(|style| (view, params, style));
@@ -793,7 +822,7 @@ impl MapView {
     pub fn paint(&self, core: &Bruhl, render_pass: &mut wgpu::RenderPass<'static>) {
         let view = self.viewport.view;
         self.globe.paint(render_pass, &core.globe);
-        if let Some(id) = self.background_id {
+        if let Some(id) = &self.background_id {
             self.background.paint(render_pass, &core.background, id);
         }
         //the colors index the core's instances by AreaId, so they must have been sized for the map the core baked

@@ -1,6 +1,7 @@
-//the .bruhl file: a map, its group layers and per-id colors, under a header naming its encoding and version. binary (postcard) is compact and quick to load; text (RON) is readable and diffs well. both encode the same serde structs, so they can't drift apart. a game embeds one with include_map! (baked at compile time: to_blob, from_blob), or loads its bytes with MapFile::from_bruhl
+//the .bruhl file: a map, its group layers, per-id colors and background images, under a header naming its encoding and version. binary (postcard) is compact and quick to load; text (RON) is readable and diffs well. both encode the same serde structs, so they can't drift apart. a game embeds one with include_map! (baked at compile time: to_blob, from_blob), or loads its bytes with MapFile::from_bruhl
 use super::{
     Map, MapBuilder,
+    background::{Background, ImageBytes, ImagePlacement, image_format},
     blob::{BlobReader, BlobWriter},
     is_valid_id,
     layers::{Group, GroupLayer},
@@ -12,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-const VERSION: u32 = 1; //bump when the content's shape changes incompatibly; other versions are rejected
+const VERSION: u32 = 2; //bump when the content's shape changes incompatibly; other versions are rejected
 const BINARY_MAGIC: &[u8; 8] = b"BRUHLMAP"; //then the version as a little-endian u32, then postcard
 const TEXT_MAGIC: &[u8; 8] = b"//bruhl "; //then the version in decimal and a newline, then RON. a comment, so the rest stays plain RON
 
@@ -78,20 +79,22 @@ pub const fn bruhl_header(data: &[u8]) -> Option<(Encoding, u32, usize)> {
     Some((Encoding::Text, version, i + 1))
 }
 
-//what a .bruhl file holds, editable: the map's inputs, its group layers and the colors of single area ids
+//what a .bruhl file holds, editable: the map's inputs, its group layers, the colors of single area ids and the background images
 #[derive(Clone, Debug, Default)]
 pub struct MapData {
     pub map: MapBuilder,
     pub layers: Vec<GroupLayer>,
     pub area_colors: BTreeMap<String, [f32; 4]>, //by area id; wins over the id's group color
+    pub backgrounds: Vec<Background>,
 }
 
-//a loaded .bruhl file: the built map, and the layers and colors to style it with (see area_style)
+//a loaded .bruhl file: the built map, the layers and colors to style it with (see area_style), and the background images to draw under it (see Bruhl::load_background)
 #[derive(Clone, Debug)]
 pub struct MapFile {
     pub map: Arc<Map>,
     pub layers: Vec<GroupLayer>,
     pub area_colors: BTreeMap<String, [f32; 4]>,
+    pub backgrounds: Vec<Background>, //a baked file's images borrow from its blob
 }
 
 //the file's body. layers are a map from layer id to its groups, so the text puts one group per line
@@ -101,6 +104,7 @@ struct Body {
     #[serde(deserialize_with = "ordered_layers::deserialize")]
     layers: Vec<GroupLayer>,
     area_colors: BTreeMap<String, [f32; 4]>,
+    backgrounds: Vec<Background>,
 }
 
 //Body's borrowing twin, so saving serializes in place
@@ -111,6 +115,7 @@ struct BodyRef<'a> {
     #[serde(serialize_with = "ordered_layers::serialize")]
     layers: &'a [GroupLayer],
     area_colors: &'a BTreeMap<String, [f32; 4]>,
+    backgrounds: &'a [Background],
 }
 
 //layers as a map from id to groups, kept in the user's order rather than sorted. a repeated id is kept, for validate to name
@@ -151,12 +156,13 @@ mod ordered_layers {
 }
 
 impl MapData {
-    //the file's bytes in either encoding. text puts one vertex, edge, area, group or color per line
+    //the file's bytes in either encoding. text puts one vertex, edge, area, group or color per line, and a background's image in base64 on one line
     pub fn to_bruhl(&self, encoding: Encoding) -> Vec<u8> {
         let body = BodyRef {
             map: &self.map,
             layers: &self.layers,
             area_colors: &self.area_colors,
+            backgrounds: &self.backgrounds,
         };
         match encoding {
             Encoding::Binary => {
@@ -194,12 +200,13 @@ impl MapData {
             map: body.map,
             layers: body.layers,
             area_colors: body.area_colors,
+            backgrounds: body.backgrounds,
         };
         data.validate()?;
         Ok(data)
     }
 
-    //the map's checks (MapBuilder::validate), then the layers' and colors': ids are valid and unique where they must be, every id named is some area's, an id is in at most one group per layer, and colors are finite and in 0..=1
+    //the map's checks (MapBuilder::validate), then the layers', colors' and backgrounds': ids are valid and unique where they must be, every id named is some area's, an id is in at most one group per layer, colors are finite and in 0..=1, and a background is placed within the poles and looks like a PNG or JPEG (whether it decodes is only found when a game loads it)
     pub fn validate(&self) -> Result<(), MapError> {
         self.map.validate()?;
         let invalid = |msg: String| Err(MapError::Invalid(msg));
@@ -237,6 +244,19 @@ impl MapData {
                 return invalid(format!("area id {id:?} has a color outside 0..=1"));
             }
         }
+        let mut background_ids = HashSet::new();
+        for background in &self.backgrounds {
+            let named = format!("background {:?}", background.id);
+            if !is_valid_id(&background.id) || !background_ids.insert(background.id.as_str()) {
+                return invalid(format!("{named}: not a valid id, or used twice"));
+            }
+            if let Some(problem) = background.placement.problem() {
+                return invalid(format!("{named} has {problem}"));
+            }
+            if image_format(&background.image).is_none() {
+                return invalid(format!("{named} is neither a PNG nor a JPEG file"));
+            }
+        }
         Ok(())
     }
 
@@ -245,6 +265,7 @@ impl MapData {
             map: Arc::new(self.map.build()),
             layers: self.layers,
             area_colors: self.area_colors,
+            backgrounds: self.backgrounds,
         }
     }
 }
@@ -255,30 +276,50 @@ impl MapFile {
         Ok(MapData::from_bruhl(data)?.build())
     }
 
-    //the file baked: its built map's tables as they lie in memory, then its layers and colors (postcard). what include_map! embeds, read back with from_blob
+    //the file baked: its built map's tables as they lie in memory, then its layers, colors and background ids and placements (postcard), then each background's image. what include_map! embeds, read back with from_blob
     pub fn to_blob(&self) -> Vec<u8> {
-        let extras = postcard::to_stdvec(&(&self.layers, &self.area_colors)).expect("layers always serialize");
+        let placed: Vec<(&str, ImagePlacement)> = self.backgrounds.iter().map(|b| (b.id.as_str(), b.placement)).collect();
+        let extras = postcard::to_stdvec(&(&self.layers, &self.area_colors, placed)).expect("layers always serialize");
         let mut w = BlobWriter::default();
         self.map.put_tables(&mut w);
         w.put_bytes(&extras);
+        for background in &self.backgrounds {
+            w.put_bytes(&background.image);
+        }
         w.finish()
     }
 
-    //a file from to_blob's bytes, its map borrowing them with nothing parsed or built: only the layers and colors are decoded. data must be aligned as Aligned aligns it
+    //a file from to_blob's bytes, its map and images borrowing them with nothing parsed or built: only the layers, colors and placements are decoded. data must be aligned as Aligned aligns it
     pub fn from_blob(data: &'static [u8]) -> Result<Self, MapError> {
         let mut r = BlobReader::new(data)?;
         let map = Map::take_tables(&mut r)?;
-        let (layers, area_colors) = postcard::from_bytes(r.take_raw()?).map_err(|e| MapError::Parse(format!("baked map's layers: {e}")))?;
+        let (layers, area_colors, placed): (_, _, Vec<(String, ImagePlacement)>) =
+            postcard::from_bytes(r.take_raw()?).map_err(|e| MapError::Parse(format!("baked map's layers: {e}")))?;
+        let backgrounds = placed
+            .into_iter()
+            .map(|(id, placement)| {
+                Ok(Background {
+                    id,
+                    placement,
+                    image: ImageBytes::Baked(r.take_raw()?),
+                })
+            })
+            .collect::<Result<_, MapError>>()?;
         r.finish()?;
         Ok(Self {
             map: Arc::new(map),
             layers,
             area_colors,
+            backgrounds,
         })
     }
 
     pub fn layer(&self, id: &str) -> Option<&GroupLayer> {
         self.layers.iter().find(|l| l.id == id)
+    }
+
+    pub fn background(&self, id: &str) -> Option<&Background> {
+        self.backgrounds.iter().find(|b| b.id == id)
     }
 
     //each area's fill and border group from a layer of this file (or none) and its per-id colors; see area_style

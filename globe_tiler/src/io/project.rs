@@ -1,14 +1,14 @@
 use anyhow::{Context, Result, bail};
-use bruhl::Projection;
+use bruhl::{ImagePlacement, ImageProjection};
 use bruhl_edit::topo::graph::Graph;
 use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: u32 = 1; //bump when the on-disk shape of a saved map changes incompatibly; older files are rejected
 
-//wrapping configuration for the background image, edited live in the side panel
+//wrapping configuration for the background image, edited live in the side panel as the ImagePlacement it converts to
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BackgroundConfig {
-    pub projection: Projection,
+    pub projection: ImageProjection,
     pub top_lat_deg: f64,    //latitude of the image's top row
     pub bottom_lat_deg: f64, //latitude of the image's bottom row
     pub lon_offset_deg: f64, //central-meridian shift, positive rotates the map east
@@ -17,10 +17,32 @@ pub struct BackgroundConfig {
 impl Default for BackgroundConfig {
     fn default() -> Self {
         Self {
-            projection: Projection::Equirectangular,
+            projection: ImageProjection::Equirectangular,
             top_lat_deg: 90.0,
             bottom_lat_deg: -90.0,
             lon_offset_deg: 0.0,
+        }
+    }
+}
+
+impl From<BackgroundConfig> for ImagePlacement {
+    fn from(c: BackgroundConfig) -> Self {
+        Self {
+            projection: c.projection,
+            top_lat: c.top_lat_deg.to_radians(),
+            bottom_lat: c.bottom_lat_deg.to_radians(),
+            lon_offset: c.lon_offset_deg.to_radians(),
+        }
+    }
+}
+
+impl From<ImagePlacement> for BackgroundConfig {
+    fn from(p: ImagePlacement) -> Self {
+        Self {
+            projection: p.projection,
+            top_lat_deg: p.top_lat.to_degrees(),
+            bottom_lat_deg: p.bottom_lat.to_degrees(),
+            lon_offset_deg: p.lon_offset.to_degrees(),
         }
     }
 }
@@ -128,7 +150,7 @@ mod tests {
         let bg = BackgroundImage {
             data: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3], //arbitrary bytes, not a real image: io doesn't decode
             config: BackgroundConfig {
-                projection: Projection::Equirectangular,
+                projection: ImageProjection::Mercator,
                 top_lat_deg: 85.0,
                 bottom_lat_deg: -85.0,
                 lon_offset_deg: 12.5,

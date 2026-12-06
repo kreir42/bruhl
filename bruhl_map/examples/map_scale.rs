@@ -181,7 +181,7 @@ fn grid(rows: u32, detail: u32) -> MapData {
             id: "country".to_owned(),
             groups,
         }],
-        area_colors: BTreeMap::new(),
+        ..MapData::default()
     }
 }
 

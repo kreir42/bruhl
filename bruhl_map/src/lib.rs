@@ -1,10 +1,11 @@
-//bruhl's GPU-free model: the Map (areas, shared edges, adjacency, bounds, spatial queries, label anchors, area ids), its .bruhl file, group layers, and the sphere math as geo. bruhl re-exports all of it; use it alone for headless game logic or tools
+//bruhl's GPU-free model: the Map (areas, shared edges, adjacency, bounds, spatial queries, label anchors, area ids), its .bruhl file, group layers, background images, and the sphere math as geo. bruhl re-exports all of it; use it alone for headless game logic or tools
 mod map;
 mod sphere;
 
 pub use map::{
-    Aligned, Area, AreaAnchor, AreaBounds, AreaId, BorderClass, DirectedEdge, Edge, EdgeId, EdgeSides, Encoding, Group, GroupLayer, MAX_EDGES, Map,
-    MapBuilder, MapData, MapError, MapFile, Vertex, VertexId, area_style, area_style_of, bruhl_header, is_valid_id,
+    Aligned, Area, AreaAnchor, AreaBounds, AreaId, Background, BorderClass, DirectedEdge, Edge, EdgeId, EdgeSides, Encoding, Group, GroupLayer,
+    ImageBytes, ImagePlacement, ImageProjection, MAX_EDGES, Map, MapBuilder, MapData, MapError, MapFile, Vertex, VertexId, area_style, area_style_of,
+    bruhl_header, image_format, is_valid_id,
 };
 pub use sphere::primitives as geo;
 

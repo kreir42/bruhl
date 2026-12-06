@@ -1126,7 +1126,10 @@ fn validate_names_what_a_builder_breaks() {
     assert!(broken(&|b| b.areas[2].cycles.clear()).contains("no enclosing cycle"));
 }
 
-//the nested squares with a "terrain" layer grouping both land pieces and the sea, and the sea's own color
+//the start of a PNG file: enough for a .bruhl file, which doesn't decode its images
+const PNG_HEAD: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+//the nested squares with a "terrain" layer grouping both land pieces and the sea, the sea's own color, and a Mercator background over part of the globe
 fn nested_squares_data() -> MapData {
     let group = |id: &str, color, areas: &[&str]| Group {
         id: id.to_owned(),
@@ -1143,6 +1146,16 @@ fn nested_squares_data() -> MapData {
             ],
         }],
         area_colors: BTreeMap::from([("sea".to_owned(), [0.0, 0.0, 1.0, 1.0])]),
+        backgrounds: vec![Background {
+            id: "relief".to_owned(),
+            placement: ImagePlacement {
+                projection: ImageProjection::Mercator,
+                top_lat: 1.25,
+                bottom_lat: -1.0,
+                lon_offset: 0.5,
+            },
+            image: PNG_HEAD.to_vec().into(),
+        }],
     }
 }
 
@@ -1157,13 +1170,18 @@ fn bruhl_files_round_trip_in_both_encodings() {
         assert_eq!(loaded.to_bruhl(Encoding::Text), text);
         assert_eq!(loaded.layers, data.layers);
         assert_eq!(loaded.area_colors, data.area_colors);
+        assert_eq!(loaded.backgrounds, data.backgrounds);
         assert_eq!(loaded.map.areas[2].id, None);
         let file = MapFile::from_bruhl(bytes).unwrap();
         assert_eq!(file.map.areas_by_id("land").len(), 2);
         assert_eq!(file.map.vertices()[5].pos, data.map.vertices[5].pos, "positions are exact");
     }
     let text = String::from_utf8(text).unwrap();
-    assert!(text.starts_with("//bruhl 1\n"), "{}", &text[..40]);
+    assert!(text.starts_with("//bruhl 2\n"), "{}", &text[..40]);
+    assert!(
+        text.contains("        image: \"iVBORw0KGgoAAAANSUhEUg==\",\n"),
+        "an image in base64 on one line: {text}"
+    );
     assert!(text.contains("    layers: {\n        \"terrain\": [\n"), "{text}");
     assert!(
         text.lines()
@@ -1185,9 +1203,14 @@ fn bruhl_headers_name_encoding_and_version() {
 fn bruhl_files_reject_what_they_cannot_load() {
     let text = String::from_utf8(nested_squares_data().to_bruhl(Encoding::Text)).unwrap();
     let load = |s: &str| MapData::from_bruhl(s.as_bytes()).err();
-    assert_eq!(load(&text.replacen("//bruhl 1", "//bruhl 99", 1)), Some(MapError::Version(99)));
+    assert_eq!(load(&text.replacen("//bruhl 2", "//bruhl 99", 1)), Some(MapError::Version(99)));
+    assert_eq!(
+        load(&text.replacen("//bruhl 2", "//bruhl 1", 1)),
+        Some(MapError::Version(1)),
+        "the version before backgrounds"
+    );
     assert!(matches!(load("not a map at all"), Some(MapError::Parse(_))));
-    assert!(matches!(load("//bruhl 1\n(not: ron"), Some(MapError::Parse(_))));
+    assert!(matches!(load("//bruhl 2\n(not: ron"), Some(MapError::Parse(_))));
     let mut binary = nested_squares_data().to_bruhl(Encoding::Binary);
     binary.truncate(binary.len() / 2);
     assert!(matches!(MapData::from_bruhl(&binary), Err(MapError::Parse(_))), "a cut-off binary file");
@@ -1198,6 +1221,11 @@ fn bruhl_files_reject_what_they_cannot_load() {
         ("id: \"wet\"", "id: \"dry\"", "two groups of a layer sharing an id"),
         ("\"terrain\": [", "\"two words\": [", "a layer id that isn't one"),
         ("(0.0, 0.0, 1.0, 1.0)", "(0.0, 0.0, 2.0, 1.0)", "a color past 1"),
+        ("id: \"relief\"", "id: \"two words\"", "a background id that isn't one"),
+        ("top_lat: 1.25", "top_lat: -1.25", "a background whose top is below its bottom"),
+        ("top_lat: 1.25", "top_lat: 1.5707963267948966", "a Mercator background reaching a pole"),
+        ("bottom_lat: -1.0", "bottom_lat: -2.0", "a background past a pole"),
+        ("\"iVBORw0KGgoAAAANSUhEUg==\"", "\"R0lGODlh\"", "a background image that's a GIF"),
     ] {
         let broken = text.replacen(from, to, 1);
         assert_ne!(broken, text, "{why}: the edit applies");
@@ -1291,7 +1319,7 @@ fn assert_same_map(built: &Map, baked: &Map) {
     assert_ne!(baked.id(), built.id(), "a baked map is a map of its own");
 }
 
-//a baked map borrows its tables from the blob and answers as the map it was baked from: holes and islands, spurs and dropped filament cycles, ids shared by pieces, sparse and dense tags, an empty map, and the file's layers and colors
+//a baked map borrows its tables from the blob and answers as the map it was baked from: holes and islands, spurs and dropped filament cycles, ids shared by pieces, sparse and dense tags, an empty map, and the file's layers, colors and backgrounds
 #[test]
 fn a_baked_map_answers_as_the_built_one() {
     let spur = {
@@ -1328,19 +1356,13 @@ fn a_baked_map_answers_as_the_built_one() {
         nested_squares_data(),
         MapData {
             map: spur,
-            layers: Vec::new(),
-            area_colors: BTreeMap::new(),
+            ..MapData::default()
         },
         MapData {
             map: grid,
-            layers: Vec::new(),
-            area_colors: BTreeMap::new(),
+            ..MapData::default()
         },
-        MapData {
-            map: MapBuilder::default(),
-            layers: Vec::new(),
-            area_colors: BTreeMap::new(),
-        },
+        MapData::default(),
     ];
     for data in files {
         let built = data.build();
@@ -1348,6 +1370,13 @@ fn a_baked_map_answers_as_the_built_one() {
         let baked = MapFile::from_blob(blob).unwrap();
         assert_same_map(&built.map, &baked.map);
         assert_eq!((&baked.layers, &baked.area_colors), (&built.layers, &built.area_colors));
+        assert_eq!(baked.backgrounds, built.backgrounds);
+        for background in &baked.backgrounds {
+            assert!(
+                matches!(background.image, ImageBytes::Baked(image) if blob.as_ptr_range().contains(&image.as_ptr())),
+                "an image is borrowed from the blob"
+            );
+        }
         if !built.map.vertices().is_empty() {
             let at = baked.map.vertices().as_ptr() as *const u8;
             assert!(blob.as_ptr_range().contains(&at), "borrowed from the blob, not copied");

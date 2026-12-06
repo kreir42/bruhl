@@ -1,18 +1,18 @@
 use bruhl::{
     Area, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, BorderClass, Bruhl, Collision, Dash, DecodedImage, Edge, EdgeId, FontId,
-    HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapBuilder, MapFile, MapMode, MapView, Marker,
-    MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect, Rotation, Vertex,
-    VertexId, View, Viewport,
+    HitTarget, IconId, ImagePlacement, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapBuilder, MapFile, MapMode,
+    MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayArc, Overlays, PathId, Pattern, PickOptions, Projection, Rect,
+    Rotation, Vertex, VertexId, View, Viewport,
     geo::{lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon},
 };
 #[cfg(test)]
-use bruhl::{Group, GroupLayer, MapData}; //province_map_data's
+use bruhl::{Background, Group, GroupLayer, MapData}; //province_map_data's
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use glam::DVec3;
 #[cfg(test)]
 use std::collections::BTreeMap;
-use std::{collections::VecDeque, f64::consts::FRAC_PI_2, sync::Arc};
+use std::{collections::VecDeque, sync::Arc};
 use web_time::{Instant, SystemTime, UNIX_EPOCH}; //std's panic on wasm32
 
 const PANEL_COUNT: usize = 3;
@@ -86,12 +86,16 @@ const HOVERED_COLOR: [f32; 4] = [1.0, 0.8, 0.25, 0.9];
 const NEIGHBOR_COLOR: [f32; 4] = [0.3, 0.7, 0.9, 0.6];
 const HOVER_BORDER: LineStyle = LineStyle::solid([1.0, 0.45, 0.1, 1.0], 2.5);
 const GRATICULE: LineStyle = LineStyle::dashed([1.0, 1.0, 1.0, 0.45], 1.0, Dash { on_px: 4.0, off_px: 4.0 });
-//Demo::BordersAndPicking: every province border thin, the 30-degree "country" borders thick, a dashed front line whose width pulses, and dashed great-circle routes drawn as overlays; cities and armies over it, and whatever the cursor picks highlighted, a province with its neighbors and the borders it shares with them
+//Demo::BordersAndPicking: the provinces file's layers in turn, then its relief background under the countries, every province border thin, the 30-degree "country" borders thick, a dashed front line whose width pulses, and dashed great-circle routes drawn as overlays; cities and armies over it, and whatever the cursor picks highlighted, a province with its neighbors and the borders it shares with them
 const COUNTRY_DEG: u32 = 30;
 const POLAR_CAPS: [u32; 2] = [u32::MAX, u32::MAX - 1]; //the polar caps' countries, in the caps' area order
 const PROVINCE_BORDER: LineStyle = LineStyle::solid([0.05, 0.05, 0.08, 0.35], 0.75);
 const COUNTRY_BORDER: LineStyle = LineStyle::solid([0.08, 0.06, 0.1, 1.0], 2.5);
-const LAYER_PERIOD: f64 = 6.0; //seconds Borders & picking shows each of the provinces file's layers
+const LAYER_PERIOD: f64 = 6.0; //seconds Borders & picking shows each of the provinces file's layers, and its relief
+const RELIEF: &str = "relief"; //the provinces file's background: shaded hills tinted by climate zone, a game's terrain map
+const RELIEF_LAYER: &str = "country"; //the layer whose borders Borders & picking draws over the relief
+#[cfg(test)]
+const RELIEF_SIZE: (u32, u32) = (360, 180); //texels: one per degree
 #[cfg(test)]
 const ZONES: [(&str, [f32; 4]); 3] = [
     ("polar", [0.62, 0.7, 0.82, 1.0]),
@@ -218,7 +222,7 @@ struct Showcase {
     overlay: Vec<OverlayArc>,
 }
 
-const BG_ID: u32 = 0; //the world-map slot in the Bruhl background pool
+const BG_ID: &str = "world"; //the world-map slot in the Bruhl background pool
 
 //per-frame callback for one panel
 struct ShowcaseShim {
@@ -419,7 +423,31 @@ fn province_map_data() -> MapData {
             },
         ],
         area_colors,
+        backgrounds: vec![Background {
+            id: RELIEF.to_owned(),
+            placement: ImagePlacement::default(),
+            image: relief_png().into(),
+        }],
     }
+}
+
+//the provinces file's relief, an equirectangular PNG of the whole globe: each 30-degree band of latitude in its climate zone's color, shaded by a few sine ridges whose wavelengths divide the circle, so it wraps without a seam
+#[cfg(test)]
+fn relief_png() -> Vec<u8> {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let (w, h) = RELIEF_SIZE;
+    let image = image::RgbImage::from_fn(w, h, |x, y| {
+        let lat = FRAC_PI_2 - (y as f64 + 0.5) / h as f64 * PI;
+        let lon = (x as f64 + 0.5) / w as f64 * TAU - PI;
+        let band = ((lat.to_degrees() + 90.0) / 30.0) as usize;
+        let zone = [0, 1, 2, 2, 1, 0][band.min(5)]; //zone_of's
+        let ridges = (3.0 * lon + 2.0 * lat).sin() + 0.6 * (7.0 * lon - 5.0 * lat + 1.0).sin() + 0.35 * (19.0 * lon + 13.0 * lat + 2.0).sin();
+        let shade = 0.6 + 0.3 * ridges / 1.95;
+        image::Rgb(ZONES[zone].1.map(|c| (c as f64 * shade * 255.0).round() as u8)[..3].try_into().unwrap())
+    });
+    let mut png = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    png
 }
 
 //a province's climate zone, as an index into ZONES: by its country's band of latitude
@@ -1083,7 +1111,7 @@ struct Picking {
     first_set: usize,                            //the cities' index among the showcase's marker sets; the armies' set is the next one
     hovered: Option<(HitTarget, Option<Saved>)>, //the hit names its set as in [cities, armies], with the style its highlight replaced
     pick_time: f64,                              //seconds the last pick took
-    layer: usize,                                //the provinces file's layer shown
+    layer: usize,                                //the provinces file's layer shown, or its relief past the last
     shown_since: Instant,
     base: (Vec<[f32; 4]>, Vec<u32>), //the layer's area colors and groups, under the highlight
 }
@@ -1138,12 +1166,25 @@ impl Picking {
         }
     }
 
-    //style the mode by the shown layer: one call writes every area's color and group, and the mode reclassifies the borders from the groups. a highlight goes back over it
+    //the layer whose groups the borders are drawn by: the shown one, or the countries over the relief
+    fn layer_id(&self) -> &'static str {
+        provinces().layers.get(self.layer).map_or(RELIEF_LAYER, |l| l.id.as_str())
+    }
+
+    //style the mode by the shown layer: one call writes every area's color and group, and the mode reclassifies the borders from the groups. past the last layer, the file's relief instead of fills, under the country borders. a highlight goes back over it
     fn style(&mut self, mode: &mut MapMode, map: &Map) {
         let file = provinces();
-        let layer = &file.layers[self.layer].id;
-        mode.set_file_style(file, Some(layer));
+        let layer = self.layer_id();
         self.base = file.area_style(Some(layer));
+        if self.layer < file.layers.len() {
+            mode.set_file_style(file, Some(layer));
+            mode.set_background(None);
+        } else {
+            self.base.0.fill(TRANSPARENT);
+            mode.set_area_colors(&self.base.0);
+            mode.set_area_groups(&self.base.1);
+            mode.set_background(Some(RELIEF)); //the Bruhl loaded it from the file
+        }
         mode.set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
         mode.set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));
         if let Some((HitTarget::Area(a), _)) = self.hovered {
@@ -1154,7 +1195,7 @@ impl Picking {
     //every LAYER_PERIOD, the next layer
     fn step(&mut self, mode: &mut MapMode, map: &Map) {
         if self.shown_since.elapsed().as_secs_f64() >= LAYER_PERIOD {
-            self.layer = (self.layer + 1) % provinces().layers.len();
+            self.layer = (self.layer + 1) % (provinces().layers.len() + 1);
             self.shown_since = Instant::now();
             self.style(mode, map);
         }
@@ -1210,7 +1251,7 @@ impl Picking {
     //what the highlight is on, for the readout
     fn describe(&self, sets: &[Markers], map: &Map) -> String {
         let file = provinces();
-        let layer = file.layers[self.layer].id.as_str();
+        let layer = self.layer_id();
         let what = match self.hovered.map(|(t, _)| t) {
             None => return "hover a city, an army, its route, a border or a province; a city's halo is not pickable".to_owned(),
             Some(HitTarget::Marker { set: 0, id }) => format!("city {}", sets[0].get(id).map_or(0, |m| m.tag)),
@@ -1237,7 +1278,11 @@ impl Picking {
                 )
             }
         };
-        format!("{layer} layer; {what}, picked in {:.1} µs", self.pick_time * 1e6)
+        let shown = match file.layers.get(self.layer) {
+            Some(_) => format!("{layer} layer"),
+            None => format!("the file's {RELIEF} background, {layer} borders"),
+        };
+        format!("{shown}; {what}, picked in {:.1} µs", self.pick_time * 1e6)
     }
 }
 
@@ -1826,6 +1871,8 @@ impl ShowcaseApp {
         world.set_area_colors(&random_area_colors(poly_map.area_count(), REGION_ALPHA, &mut rng));
         let countries = country_styles(&province_map);
         let mut core = Bruhl::new(&wgpu.device, wgpu.target_format);
+        let relief = provinces().background(RELIEF).expect("provinces.bruhl has its relief");
+        core.load_background(relief).expect("the relief decodes"); //Borders & picking's, drawn by its id
         let font = core
             .add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
             .expect("the embedded font parses");
@@ -1898,13 +1945,9 @@ impl ShowcaseApp {
 
     //the world map covers the whole globe, equirectangular, no longitude offset
     fn world_map_frame(&self) -> BackgroundFrame {
-        let top_lat = FRAC_PI_2 as f32;
         BackgroundFrame {
-            top_lat,
-            bottom_lat: -top_lat,
-            lon_offset: 0.0,
             image: self.world_map.clone(),
-            projection: Projection::Equirectangular,
+            placement: ImagePlacement::default(),
         }
     }
 
@@ -2215,6 +2258,7 @@ fn main() {
 mod tests {
     use super::*;
     use bruhl::geo::point_in_spherical_polygon_eps;
+    use std::f64::consts::FRAC_PI_2;
 
     //the Demo::Regions quads must be wound interior-on-the-left so bake_faces fills the small region, not the whole sphere. verify with the same predicate bruhl's outer-face detection uses: the quad's own center is inside its ring, and its antipode (the far side) is outside
     #[test]

@@ -1,8 +1,10 @@
-use super::flat::{Projection, View};
 use super::globe::LIMB_VERTEX_COUNT;
-use crate::render::renderer::CameraFrame;
+use crate::{
+    map::{ImagePlacement, ImageProjection},
+    render::renderer::CameraFrame,
+};
 use bytemuck::{Pod, Zeroable};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("background.wgsl")); //shared projection math prepended to this pass's own source
 pub(crate) const MIPMAP_SHADER_SOURCE: &str = include_str!("mipmap.wgsl");
@@ -12,11 +14,55 @@ fn mip_level_count(width: u32, height: u32) -> u32 {
     u32::BITS - width.max(height).max(1).leading_zeros()
 }
 
-//a decoded RGBA8 image (a background reference image, or an icon for Bruhl::add_icon), ready to upload. a background is shared (Arc) so the per-frame callback clones cheaply
+//a decoded RGBA8 image (a background image, or an icon for Bruhl::add_icon), ready to upload. a background is shared (Arc) so the per-frame callback clones cheaply
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>, //row-major, 4 bytes per pixel, tightly packed
+}
+
+//why an image file didn't decode
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageError {
+    TooLarge { width: u32, height: u32, max_side: u32 }, //over the GPU's texture size limit, found from the header before decoding
+    Decode(String),                                      //not a PNG or JPEG, or a damaged one
+}
+
+impl fmt::Display for ImageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ImageError::TooLarge { width, height, max_side } => write!(
+                f,
+                "the image is {width}×{height} px, over the GPU's texture limit of {max_side}×{max_side} px: downscale it"
+            ),
+            ImageError::Decode(e) => write!(f, "the image doesn't decode: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ImageError {}
+
+impl DecodedImage {
+    //a PNG or JPEG file's pixels. one wider or taller than max_side (Bruhl::max_texture_side) is refused from its header, before decoding allocates
+    pub fn decode(data: &[u8], max_side: u32) -> Result<Self, ImageError> {
+        let failed = |e: image::ImageError| ImageError::Decode(e.to_string());
+        let reader = || image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format();
+        let (width, height) = reader()
+            .map_err(|e| ImageError::Decode(e.to_string()))?
+            .into_dimensions()
+            .map_err(failed)?;
+        if width > max_side || height > max_side {
+            return Err(ImageError::TooLarge { width, height, max_side });
+        }
+        let mut reader = reader().map_err(|e| ImageError::Decode(e.to_string()))?;
+        reader.no_limits(); //the size is bounded above, and with it the allocation
+        let rgba = reader.decode().map_err(failed)?.into_rgba8();
+        Ok(Self {
+            width,
+            height,
+            rgba: rgba.into_raw(),
+        })
+    }
 }
 
 //the texture format an RGBA8 image uploads as: sRGB-aware iff the render target is, so the image reproduces 1:1
@@ -58,9 +104,9 @@ pub(crate) struct BackgroundProgram {
     uniform_bgl: wgpu::BindGroupLayout, //group 0: per-view camera uniform
     tex_bgl: wgpu::BindGroupLayout,     //group 1: shared texture + sampler; also the mip blit's only group
     sampler: wgpu::Sampler,
-    mip_pipeline: wgpu::RenderPipeline, //draws each mip level from the one above it at upload
-    image_format: wgpu::TextureFormat,  //sRGB-aware iff the render target is, so the image reproduces 1:1
-    pool: HashMap<u32, TextureBundle>,  //background id -> uploaded texture; kept in sync with Bruhl's background pool
+    mip_pipeline: wgpu::RenderPipeline,   //draws each mip level from the one above it at upload
+    image_format: wgpu::TextureFormat,    //sRGB-aware iff the render target is, so the image reproduces 1:1
+    pool: HashMap<String, TextureBundle>, //background id -> uploaded texture; kept in sync with Bruhl's background pool
 }
 
 impl BackgroundProgram {
@@ -287,25 +333,22 @@ impl BackgroundProgram {
     }
 
     //reconcile the GPU texture pool with Bruhl's background pool: upload ids that are new or whose image Arc changed, drop ids no longer present. called once per frame by the core before any view draws
-    pub(crate) fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pool: &HashMap<u32, BackgroundFrame>) {
+    pub(crate) fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pool: &HashMap<String, BackgroundFrame>) {
         self.pool.retain(|id, _| pool.contains_key(id));
         for (id, frame) in pool {
             let stale = self.pool.get(id).is_none_or(|b| !Arc::ptr_eq(&b.image, &frame.image));
             if stale {
                 let bundle = self.upload(device, queue, frame.image.clone());
-                self.pool.insert(*id, bundle);
+                self.pool.insert(id.clone(), bundle);
             }
         }
     }
 }
 
-//a pooled reference image and its placement. the texture is re-uploaded only when the Arc pointer changes. the camera uniforms come from the shared CameraFrame
+//a pooled background image and its placement, independent of the view's projection. the texture is re-uploaded only when the Arc pointer changes. the camera uniforms come from the shared CameraFrame
 pub struct BackgroundFrame {
     pub image: Arc<DecodedImage>,
-    pub top_lat: f32,
-    pub bottom_lat: f32,
-    pub lon_offset: f32,
-    pub projection: Projection, //the source image's own projection, independent of the view's
+    pub placement: ImagePlacement,
 }
 
 //one view's background-pass state: its camera uniform + the group-0 bind group. the shared texture lives in the BackgroundProgram
@@ -338,15 +381,25 @@ impl BackgroundLayer {
 
     //write this view's per-frame camera uniform
     pub(crate) fn prepare(&self, queue: &wgpu::Queue, cam: &CameraFrame, frame: &BackgroundFrame) {
+        let ImagePlacement {
+            projection,
+            top_lat,
+            bottom_lat,
+            lon_offset,
+        } = frame.placement;
+        let top_lat = top_lat as f32;
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             eye: cam.eye.into(),
             mode: cam.view.shader_mode(),
-            top_lat: frame.top_lat,
-            bottom_lat: frame.bottom_lat,
-            lon_offset: frame.lon_offset,
+            top_lat,
+            bottom_lat: (bottom_lat as f32).min(top_lat - 1e-4), //a band of no height would divide by zero in the shader
+            lon_offset: lon_offset as f32,
             center_lon: cam.center_lon,
-            image_mode: View::Flat(frame.projection).shader_mode(), //reuses the view mode numbering
+            image_mode: match projection {
+                ImageProjection::Equirectangular => 1, //the view mode numbering
+                ImageProjection::Mercator => 2,
+            },
             proj_param: cam.proj_param,
             _pad: [0; 2],
             proj_rot: cam.proj_rot,
@@ -354,13 +407,44 @@ impl BackgroundLayer {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &BackgroundProgram, id: u32) {
-        let Some(bundle) = program.pool.get(&id) else {
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &BackgroundProgram, id: &str) {
+        let Some(bundle) = program.pool.get(id) else {
             return;
         };
         render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
         render_pass.set_bind_group(1, &bundle.bind_group, &[]);
         render_pass.draw(0..LIMB_VERTEX_COUNT, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    #[test]
+    fn decoding_checks_size_before_pixels() {
+        let image = DecodedImage::decode(&png(6, 3), 6).unwrap();
+        assert_eq!((image.width, image.height, &image.rgba[..4]), (6, 3, &[10, 20, 30, 255][..]));
+        assert_eq!(
+            DecodedImage::decode(&png(6, 3), 5).err(),
+            Some(ImageError::TooLarge {
+                width: 6,
+                height: 3,
+                max_side: 5
+            })
+        );
+        let mut cut = png(6, 3);
+        cut.truncate(cut.len() / 2);
+        assert!(matches!(DecodedImage::decode(&cut, 64), Err(ImageError::Decode(_))));
+        assert!(matches!(DecodedImage::decode(b"GIF89a", 64), Err(ImageError::Decode(_))));
     }
 }

@@ -5,7 +5,7 @@ edition = "2024"
 
 [features]
 default = ["render"]
-render = ["dep:wgpu", "dep:bytemuck", "dep:slotmap", "dep:ab_glyph", "dep:ttf-parser", "dep:web-time"]
+render = ["dep:wgpu", "dep:bytemuck", "dep:slotmap", "dep:ab_glyph", "dep:ttf-parser", "dep:web-time", "dep:image"]
 
 [dependencies]
 ab_glyph = { version = "0.2.32", default-features = false, features = ["std"], optional = true }
@@ -13,6 +13,7 @@ bruhl_macros = { path = "../bruhl_macros" } #include_map!
 bruhl_map = { path = "../bruhl_map" } #the GPU-free model, re-exported
 bytemuck = { version = "1.25.0", features = ["derive"], optional = true }
 glam = { version = "0.33.0", features = ["serde"] }
+image = { version = "0.25.5", default-features = false, features = ["png", "jpeg"], optional = true } #decodes a .bruhl file's background images (Bruhl::load_background); the version and formats the editors and showcase already decode with
 serde = { version = "1.0.228", features = ["derive"] }
 slotmap = { version = "1.1.1", optional = true }
 tracing = "0.1.44"

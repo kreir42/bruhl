@@ -1,4 +1,4 @@
-//bruhl 1
+//bruhl 2
 #![enable(unwrap_newtypes)]
 #![enable(implicit_some)]
 (
@@ -47,4 +47,11 @@
     area_colors: {
         "sea": (0.0, 0.0, 1.0, 1.0),
     },
+    backgrounds: [
+        (
+            id: "relief",
+            placement: (projection: Mercator, top_lat: 1.25, bottom_lat: -1.0, lon_offset: 0.5),
+            image: "iVBORw0KGgoAAAANSUhEUg==",
+        ),
+    ],
 )

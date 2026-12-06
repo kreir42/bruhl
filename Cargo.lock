@@ -323,6 +323,7 @@ dependencies = [
 name = "bruhl_map"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bytemuck",
  "glam",
  "kiddo",
@@ -1167,7 +1168,6 @@ dependencies = [
  "egui",
  "geojson",
  "glam",
- "image",
  "js-sys",
  "kiddo",
  "log",

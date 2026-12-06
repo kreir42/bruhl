@@ -5,7 +5,7 @@ use glam::DVec3;
 use std::mem::size_of;
 
 const MAGIC: &[u8; 8] = b"BRUHLBAK";
-const BLOB_VERSION: u32 = 1;
+const BLOB_VERSION: u32 = 2;
 const HEADER: usize = 16; //magic, version, section count
 const ENTRY: usize = 12; //per section: its offset and length in bytes, and its element size
 const ALIGN: usize = 8; //every section starts on it, so f64 tables cast in place; the whole blob must too

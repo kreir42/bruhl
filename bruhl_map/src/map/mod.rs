@@ -1,5 +1,6 @@
 mod anchor;
 mod area_index;
+mod background;
 mod blob;
 mod bounds;
 mod file;
@@ -11,6 +12,7 @@ mod tests;
 use crate::sphere::primitives::{arc_is_well_defined, is_unit, point_in_ring, spherical_distance};
 pub use anchor::AreaAnchor;
 use area_index::AreaIndex;
+pub use background::{Background, ImageBytes, ImagePlacement, ImageProjection, image_format};
 pub use blob::Aligned;
 use blob::{BlobReader, BlobWriter};
 pub use bounds::AreaBounds;
