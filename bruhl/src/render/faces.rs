@@ -3,6 +3,7 @@ use crate::{
     render::{
         Projection, View,
         buffer::{GrowableBuffer, join_runs},
+        fill_grid::FillGrid,
         globe::LIMB_VERTEX_COUNT,
         renderer::CameraFrame,
     },
@@ -82,16 +83,9 @@ impl PatternInstance {
     }
 }
 
-//narrow every area's fill geometry for the faces pass: the concatenated boundary ring vertices (xyz + filament flag), the (start, count) per cycle into them, and one FaceInstance per area, in AreaId order (proxy bounds + cycle range). view- and mode-independent: membership runs on unit-sphere points in both views and the color comes from each view's own buffer, so this is keyed only on the map
-//each vertex's .w marks whether the directed edge leaving it is a filament edge (its reverse is also in the cycle: a spur woven into a real ring, or the bridge joining a hole to its outer ring). pip excludes those from its exterior-reference search, and the flag spares the shader an O(count) reverse-scan per edge per fragment, every frame
-pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceInstance>) {
-    let (ring_points, ring_filament, ring_spans) = map.ring_buffers();
-    let points = ring_points
-        .iter()
-        .zip(ring_filament)
-        .map(|(p, &filament)| [p.x as f32, p.y as f32, p.z as f32, if filament { 1.0 } else { 0.0 }])
-        .collect();
-    let cycles = ring_spans.map(|span| [span.start as u32, span.len() as u32]).collect();
+//every area's fill geometry for the faces pass: the grid its membership test runs on (see fill_grid), and one FaceInstance per area, in AreaId order, bounding where the test runs. view- and mode-independent: membership runs on unit-sphere points in every view and the color comes from each view's own buffer, so this is keyed only on the map. offset is the probe nudge Map::area_at takes, for the anchors the grid looks up
+pub(crate) fn bake_faces(map: &Map, offset: f64) -> (FillGrid, Vec<FaceInstance>) {
+    let grid = FillGrid::build(map, offset);
     let instances = (0..map.area_count())
         .map(|a| {
             let b = map.area_bounds(AreaId(a as u32));
@@ -106,19 +100,17 @@ pub(crate) fn bake_faces(map: &Map) -> (Vec<[f32; 4]>, Vec<[u32; 2]>, Vec<FaceIn
             if b.lon_max - b.lon_min > PI {
                 flags |= FLAT_WIDE;
             }
-            let span = map.area_ring_span(a);
             let c = b.cap_center.as_vec3();
             FaceInstance {
                 cap: [c.x, c.y, c.z, b.cap_radius as f32],
                 bbox: [b.lon_min, b.lon_max, lat[0], lat[1]].map(|v| v as f32),
-                cycle_start: span.start as u32,
-                cycle_count: span.len() as u32,
                 flags,
-                _pad: 0,
+                grid_side: grid.side,
+                _pad: [0; 2],
             }
         })
         .collect();
-    (points, cycles, instances)
+    (grid, instances)
 }
 
 #[repr(C)]
@@ -133,58 +125,50 @@ struct Uniforms {
     proj_rot: [f32; 4], //the azimuthal map's rotation (see projection.wgsl)
 }
 
-//one area's proxy bounds + range into the shared cycles buffer, at instance index = its AreaId. its color arrives from the view's color buffer at the same instance index. matches the instance attributes in faces.wgsl
+//one area's proxy bounds, at instance index = its AreaId, which is also the area the fill grid's test asks about. its color arrives from the view's color buffer at the same instance index. matches the instance attributes in faces.wgsl
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub(crate) struct FaceInstance {
     pub cap: [f32; 4],  //.012 = cap center (unit vector), .3 = cap angular radius (globe proxy)
     pub bbox: [f32; 4], //lon_min, lon_max, lat_min, lat_max (flat proxy)
-    pub cycle_start: u32,
-    pub cycle_count: u32,
     pub flags: u32,
-    _pad: u32,
+    pub grid_side: u32, //the fill grid's cells along a cube face's side, the same for every area
+    _pad: [u32; 2],
 }
 
-//shared GPU program for the faces pass: the pipeline, the baked boundary geometry and one instance per area
+//shared GPU program for the faces pass: the pipeline, the baked fill grid and one instance per area
 pub(crate) struct FacesProgram {
     pipeline: wgpu::RenderPipeline,
     uniform_bgl: wgpu::BindGroupLayout,  //group 0: per-view camera uniform
-    storage_bgl: wgpu::BindGroupLayout,  //group 1: shared boundary storage
-    points_buffer: GrowableBuffer,       //all baked boundary vertices; edits-only, sized to an exact fit
-    cycles_buffer: GrowableBuffer,       //all baked boundary cycles; edits-only, sized to an exact fit
+    storage_bgl: wgpu::BindGroupLayout,  //group 1: the shared fill grid
+    grid_buffers: [GrowableBuffer; 3],   //the fill grid's edges, cells and cell_edges; edits-only, sized to an exact fit
     storage_bind_group: wgpu::BindGroup, //group 1, rebuilt when upload_geometry reallocates a storage buffer
     instance_buffer: GrowableBuffer,     //one FaceInstance per area, in AreaId order; edits-only, sized to an exact fit
     instance_count: u32,
 }
 
 //rebuild the shared group-1 bind group from the current storage buffers. called at construction and whenever upload_geometry may have reallocated a storage buffer (an overflow swaps the wgpu::Buffer, invalidating the old bind group)
-fn make_storage_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    points: &GrowableBuffer,
-    cycles: &GrowableBuffer,
-) -> wgpu::BindGroup {
+fn make_storage_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, grid: &[GrowableBuffer; 3]) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry> = grid
+        .iter()
+        .enumerate()
+        .map(|(i, b)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: b.buffer().as_entire_binding(),
+        })
+        .collect();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("faces.storage_bind_group"),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: points.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: cycles.buffer().as_entire_binding(),
-            },
-        ],
+        entries: &entries,
     })
 }
 
 impl FacesProgram {
     pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         //the proxy geometry is generated in the vertex shader; fs_main ray-casts the true sphere per fragment
-        let points_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, 1.0, "faces.points");
-        let cycles_buffer = GrowableBuffer::new(device, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, 1.0, "faces.cycles");
+        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let grid_buffers = ["faces.grid_edges", "faces.grid_cells", "faces.cell_edges"].map(|label| GrowableBuffer::new(device, storage, 1.0, label));
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("faces.uniform_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -198,32 +182,23 @@ impl FacesProgram {
                 count: None,
             }],
         });
+        let storage_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..3)
+            .map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            })
+            .collect();
         let storage_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("faces.storage_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &storage_entries,
         });
-        let storage_bind_group = make_storage_bind_group(device, &storage_bgl, &points_buffer, &cycles_buffer);
+        let storage_bind_group = make_storage_bind_group(device, &storage_bgl, &grid_buffers);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("faces.shader"),
@@ -290,26 +265,20 @@ impl FacesProgram {
             pipeline,
             uniform_bgl,
             storage_bgl,
-            points_buffer,
-            cycles_buffer,
+            grid_buffers,
             storage_bind_group,
             instance_buffer: GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "faces.instances"),
             instance_count: 0,
         }
     }
 
-    //replace the baked face geometry and the per-area instances
-    pub(crate) fn upload_geometry(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        points: &[[f32; 4]],
-        cycles: &[[u32; 2]],
-        instances: &[FaceInstance],
-    ) {
-        self.points_buffer.upload(device, queue, points);
-        self.cycles_buffer.upload(device, queue, cycles);
-        self.storage_bind_group = make_storage_bind_group(device, &self.storage_bgl, &self.points_buffer, &self.cycles_buffer);
+    //replace the baked fill grid and the per-area instances
+    pub(crate) fn upload_geometry(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &FillGrid, instances: &[FaceInstance]) {
+        let [edges, cells, cell_edges] = &mut self.grid_buffers;
+        edges.upload(device, queue, &grid.edges);
+        cells.upload(device, queue, &grid.cells);
+        cell_edges.upload(device, queue, &grid.cell_edges);
+        self.storage_bind_group = make_storage_bind_group(device, &self.storage_bgl, &self.grid_buffers);
         self.instance_count = self.instance_buffer.upload(device, queue, instances);
     }
 }
@@ -527,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn expands_each_area_into_one_ring() {
+    fn bakes_each_area_into_an_instance_and_the_grid() {
         let a = lat_lon_to_unit(0.1, -0.1); //NW
         let b = lat_lon_to_unit(0.1, 0.1); //NE
         let c = lat_lon_to_unit(-0.1, 0.1); //SE
@@ -541,24 +510,17 @@ mod tests {
                 area(&[(3, false), (4, false), (0, true)], 2),
             ],
         );
-        let (points, cycles, meta) = bake_faces(&m);
+        let (grid, meta) = bake_faces(&m, 1e-7);
         assert_eq!(meta.len(), 2, "two areas, two instances");
-        let m1 = meta[0];
-        assert_eq!(m1.cycle_count, 1, "triangle abc has one boundary cycle");
-        let rng = cycles[m1.cycle_start as usize];
-        assert_eq!(rng, [0, 3], "one cycle of three vertices starting at index 0");
-        //the ring walks a->c->b (start vertex of each oriented edge a-c, c-b, b-a)
-        let got: Vec<DVec3> = points[rng[0] as usize..(rng[0] + rng[1]) as usize]
-            .iter()
-            .map(|p| DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64))
-            .collect();
-        for (g, want) in got.iter().zip([a, c, b]) {
-            assert!((*g - want).length() < 1e-6, "ring vertex {g:?} != {want:?}");
-        }
-        //the two triangles bake into disjoint cycle ranges
-        let m2 = meta[1];
-        assert_ne!(m1.cycle_start, m2.cycle_start, "the two faces own distinct cycle ranges");
+        assert!(meta.iter().all(|m| m.grid_side == grid.side), "every instance carries the grid's side");
+        //edge a-c has the first triangle on its left looking along a->c, the second on its right
+        assert_eq!((grid.edges[0][3], grid.edges[1][3]), (0, 1));
+        let centroid = |p: [DVec3; 3]| (p[0] + p[1] + p[2]).normalize();
+        assert_eq!(grid.area_at(centroid([a, b, c])), Some(0));
+        assert_eq!(grid.area_at(centroid([a, c, d])), Some(1));
+        assert_eq!(grid.area_at(-a), None, "no area covers the far side");
         //the cap center points outward toward the faces' shared region near (lat 0, lon 0) ~ +X
+        let m1 = meta[0];
         assert!(DVec3::new(m1.cap[0] as f64, m1.cap[1] as f64, m1.cap[2] as f64).dot(DVec3::X) > 0.9);
         assert_eq!(m1.flags, 0, "a small face needs neither full-disk nor full-map fallback");
     }
@@ -577,7 +539,7 @@ mod tests {
         ];
         let edges = vec![edge(0, 1, 500), edge(1, 2, 501), edge(2, 3, 502), edge(3, 0, 503)];
         let m = build(&ring, edges, vec![area(&[(0, false), (1, false), (2, false), (3, false)], 1)]);
-        let (_pts, _cyc, meta) = bake_faces(&m);
+        let (_grid, meta) = bake_faces(&m, 1e-7);
         let bbox_lat_max = meta[0].bbox[3] as f64;
         assert!(
             bbox_lat_max > lat1 + 1e-3,
@@ -614,7 +576,7 @@ mod tests {
                 area(&[(2, true), (1, true), (0, true)], 2),
             ],
         );
-        let (_pts, _cyc, meta) = bake_faces(&m);
+        let (_grid, meta) = bake_faces(&m, 1e-7);
         //exactly the outer face (whichever orientation it is) reaches its own antipode, so only it falls back to the full-screen proxies
         let full = meta.iter().filter(|m| m.flags & (GLOBE_FULL | FLAT_WIDE) != 0).count();
         assert_eq!(full, 1, "exactly one face is the outer one");
@@ -632,20 +594,20 @@ mod tests {
                 id: None,
             }],
         );
-        let (points, cycles, meta) = bake_faces(&m);
-        assert!(points.is_empty() && cycles.is_empty());
+        let (grid, meta) = bake_faces(&m, 1e-7);
+        assert!(grid.edges.is_empty() && grid.cell_edges.is_empty());
+        assert!(grid.cells.chunks(2).all(|c| c[0][2] == 0), "every anchor is in the one area");
         assert_eq!(meta[0].flags, GLOBE_FULL | FLAT_WIDE);
         assert_eq!(
             meta[0].bbox[2..],
             [-FRAC_PI_2 as f32, FRAC_PI_2 as f32],
             "its flat proxy spans the map's height"
         );
-        assert_eq!(meta[0].cycle_count, 0);
     }
 
-    //each filament edge (a spur woven into a real ring) has .w = 1.0, so faces.wgsl can skip it as an exterior-reference candidate without rescanning the ring per fragment. the real ring edges stay 0.0
+    //a spur woven into a ring has its area on both sides, so crossing it changes nothing. the ring runs clockwise round the triangle, so its area is everything outside it, the spur's sides included
     #[test]
-    fn flags_filament_edges_in_the_w_lane() {
+    fn a_spur_leaves_membership_alone() {
         let positions = [
             lat_lon_to_unit(0.1, -0.1),
             lat_lon_to_unit(0.1, 0.1),
@@ -653,16 +615,18 @@ mod tests {
             lat_lon_to_unit(0.0, 0.5), //spur tip
         ];
         let edges = vec![edge(0, 1, 400), edge(1, 2, 401), edge(2, 0, 402), edge(0, 3, 403)];
-        //the ring with the spur woven in at a: a->tip->a->b->c->a. the two spur edges (3,false)/(3,true) are filament edges
+        //the ring with the spur woven in at a: a->tip->a->b->c->a
         let m = build(
             &positions,
             edges,
             vec![area(&[(3, false), (3, true), (0, false), (1, false), (2, false)], 1)],
         );
-        let (points, cycles, _meta) = bake_faces(&m);
-        let [start, count] = cycles[0];
-        let flags: Vec<f32> = (0..count).map(|i| points[(start + i) as usize][3]).collect();
-        //ring is a->tip->a->b->c (start vertex of each oriented edge); edges 0 (a->tip) and 1 (tip->a) are the spur, rest are real
-        assert_eq!(flags, vec![1.0, 1.0, 0.0, 0.0, 0.0], "only the two spur edges are flagged");
+        let (grid, _meta) = bake_faces(&m, 1e-7);
+        assert_eq!((grid.edges[6][3], grid.edges[7][3]), (0, 0), "the spur has its area on both sides");
+        assert_eq!(m.area_at(lat_lon_to_unit(0.0, 0.0), 1e-7), None);
+        assert_eq!(grid.area_at(lat_lon_to_unit(0.0, 0.0)), None, "in the triangle");
+        for lat in [0.01, -0.01] {
+            assert_eq!(grid.area_at(lat_lon_to_unit(lat, 0.3)), Some(0), "lat {lat}, beside the spur");
+        }
     }
 }

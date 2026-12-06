@@ -863,21 +863,4 @@ impl Map {
     fn spatial(&self) -> &SpatialIndex {
         self.spatial.get_or_init(|| SpatialIndex::build(&self.vertices, &self.edges))
     }
-
-    //the rings as flat arrays for the faces pass: every ring vertex, its filament flag, and each ring's range of them
-    #[doc(hidden)] //for bruhl's renderer
-    pub fn ring_buffers(&self) -> (&[DVec3], &[bool], impl Iterator<Item = Range<usize>>) {
-        let rings = &self.rings;
-        (
-            &rings.points,
-            &rings.filament,
-            (0..rings.ring_offsets.len()).map(|r| rings.ring_offsets.range(r)),
-        )
-    }
-
-    //an area's range in ring_buffers' ring list
-    #[doc(hidden)] //for bruhl's renderer
-    pub fn area_ring_span(&self, a: usize) -> Range<usize> {
-        self.rings.of_area(a)
-    }
 }
