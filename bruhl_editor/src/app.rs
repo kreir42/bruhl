@@ -167,6 +167,16 @@ fn rename_field(ui: &mut egui::Ui, text: &mut String) -> Option<Option<String>> 
     None
 }
 
+//give a text field the keyboard, with its whole text selected so typing replaces it
+fn take_focus(ui: &egui::Ui, response: &egui::Response, text: &str) {
+    response.request_focus();
+    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), response.id);
+    }
+}
+
 enum Modal {
     Import,                     //the import options, before picking the file
     Report { summary: String }, //what an import made; its notes are listed under it
@@ -183,6 +193,7 @@ pub struct EditorApp {
     hovered: Option<FaceId>,
     id_text: String,               //the selected face's id being edited
     id_for: Option<FaceId>,        //the face id_text was loaded from, so a new selection reloads it
+    focus_id: bool,                //give the id field the keyboard next frame, after a double-click on an area without an id
     whole: bool,                   //apply an id edit to every piece of the selected face's id
     new_layer: String,             //the new layer's id being typed
     new_layer_over: Option<usize>, //the layer the new layer is to be over, if any
@@ -233,6 +244,7 @@ impl EditorApp {
             hovered: None,
             id_text: String::new(),
             id_for: None,
+            focus_id: false,
             whole: true,
             new_layer: String::new(),
             new_layer_over: None,
@@ -576,6 +588,10 @@ impl EditorApp {
         ui.horizontal(|ui| {
             ui.label("Id");
             let response = ui.text_edit_singleline(&mut self.id_text);
+            if std::mem::take(&mut self.focus_id) {
+                take_focus(ui, &response, &self.id_text);
+                response.scroll_to_me(None);
+            }
             apply = valid && changed && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         });
         if !valid {
@@ -922,12 +938,7 @@ impl EditorApp {
             ui.label("Id");
             let response = ui.add(egui::TextEdit::singleline(&mut self.place_text).desired_width(160.0));
             if std::mem::take(&mut self.focus_place) {
-                response.request_focus();
-                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(self.place_text.len()));
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
-                    state.cursor.set_char_range(Some(all));
-                    state.store(ui.ctx(), response.id);
-                }
+                take_focus(ui, &response, &self.place_text);
             }
             apply = valid && typed != place.id && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             apply |= ui.add_enabled(valid && typed != place.id, egui::Button::new("Apply")).clicked();
@@ -1271,6 +1282,12 @@ impl EditorApp {
             }
         });
         self.hovered = response.hovered_area.map(|a| self.doc.editor.area_face(a));
+        //a double-click on an area without an id opens its id for typing
+        if response.double_clicked
+            && let Some(face) = self.doc.editor.selected_face
+        {
+            self.focus_id = self.doc.face_id(face).is_none();
+        }
         if response.selected
             && self.assign_on_click
             && let (Some(l), Some(g), Some(face)) = (self.layer(), self.active_group, self.doc.editor.selected_face)
