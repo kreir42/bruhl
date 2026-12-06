@@ -3,7 +3,7 @@ use crate::render::renderer::CameraFrame;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
-//the globe, background and faces passes share a fragment-generating proxy: a camera-facing fan disk sized to the sphere's silhouette. each fragment shader ray-casts the analytic sphere, so the disk only decides which pixels run. its vertices come from silhouette_vertex in projection.wgsl
+//the globe and background passes share a fragment-generating proxy: a camera-facing fan disk sized to the sphere's silhouette, in the limb plane. each fragment shader ray-casts the analytic sphere, so the disk only decides which pixels run. its vertices come from silhouette_vertex in projection.wgsl. the faces pass draws a quad in the same plane round each area's visible cap (faces.wgsl globe_cap_box)
 pub(crate) const LIMB_SEGMENTS: u32 = 64; //fan resolution; mirrored in projection.wgsl
 #[cfg(test)]
 const LIMB_SAFETY: f64 = 1.01; //disk enlargement so the fan's straight edges still cover the limb circle; mirrored in projection.wgsl (only the tests read it on the Rust side)
