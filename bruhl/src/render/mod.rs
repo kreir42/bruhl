@@ -20,7 +20,7 @@ pub mod text;
 pub(crate) mod tracked;
 pub mod viewport;
 
-pub use background::{BackgroundFrame, DecodedImage};
+pub use background::{BackgroundFrame, DecodedImage, ImageError};
 pub use camera::{Camera, MAX_DISTANCE, MIN_DISTANCE, PITCH_LIMIT};
 pub use faces::{AreaPattern, Pattern};
 pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};

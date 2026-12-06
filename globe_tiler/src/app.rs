@@ -8,7 +8,7 @@ use crate::{
     ui,
     ui::MenuAction,
 };
-use bruhl::{BackgroundFrame, DecodedImage, Projection, mercator_max_lat};
+use bruhl::{BackgroundFrame, DecodedImage};
 use bruhl_edit::{
     canvas::{self, Canvas},
     editor::{Editor, Tool},
@@ -16,7 +16,7 @@ use bruhl_edit::{
 use eframe::egui;
 use std::sync::Arc;
 
-const BACKGROUND_ID: u32 = 0; //the single reference-image slot in the Bruhl pool this editor uses
+const BACKGROUND_ID: &str = "reference"; //the single reference-image slot in the Bruhl pool this editor uses
 
 const PROJECT_FILES: Filter = Filter {
     name: "Globe Tiler (.ron)",
@@ -60,27 +60,6 @@ pub struct GlobeTilerApp {
     files: Files,
 }
 
-//decode an embedded image file into RGBA8 for upload. reads the header first and rejects anything larger than max_texture_size on either axis
-fn decode_background(data: &[u8], max_texture_size: u32) -> anyhow::Result<DecodedImage> {
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(data))
-        .with_guessed_format()?
-        .into_dimensions()?; //header only: no pixel allocation yet
-    if w > max_texture_size || h > max_texture_size {
-        anyhow::bail!(
-            "Image is too large: {w}×{h} px. The maximum supported size is {max_texture_size}×{max_texture_size} px (your GPU's texture limit). Please downscale the image and try again."
-        );
-    }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-    reader.no_limits(); //dimensions are bounded above, so the decode allocation is bounded
-    let img = reader.decode()?.to_rgba8();
-    let (width, height) = img.dimensions();
-    Ok(DecodedImage {
-        width,
-        height,
-        rgba: img.into_raw(),
-    })
-}
-
 impl GlobeTilerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let wgpu = cc.wgpu_render_state.clone().expect("eframe was started without the wgpu backend");
@@ -100,7 +79,7 @@ impl GlobeTilerApp {
 
     //decode picked/loaded image bytes into a BackgroundState and make it the current background
     fn set_background(&mut self, source: BackgroundImage) {
-        match decode_background(&source.data, self.max_texture_size) {
+        match DecodedImage::decode(&source.data, self.max_texture_size) {
             Ok(rgba) => {
                 self.background = Some(BackgroundState {
                     source,
@@ -108,7 +87,7 @@ impl GlobeTilerApp {
                 });
                 self.show_background = true;
             }
-            Err(e) => self.show_error("failed to load background image".into(), e),
+            Err(e) => self.show_error("failed to load background image".into(), e.into()),
         }
     }
 
@@ -282,26 +261,10 @@ impl GlobeTilerApp {
                     Some(bg) => {
                         ui.checkbox(&mut self.show_background, "Show background");
                         ui.separator();
-                        let cfg = &mut bg.source.config;
-                        egui::ComboBox::from_label("Image projection")
-                            .selected_text(match cfg.projection {
-                                Projection::Equirectangular | Projection::AzimuthalEquidistant => "Equirectangular", //the image wrap reads an azimuthal source as equirectangular
-                                Projection::Mercator => "Mercator",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut cfg.projection, Projection::Equirectangular, "Equirectangular");
-                                ui.selectable_value(&mut cfg.projection, Projection::Mercator, "Mercator");
-                            });
-                        //Mercator pushes the poles to infinity: cap the latitude band so the shader's v stays finite
-                        let lat_limit = match cfg.projection {
-                            Projection::Equirectangular | Projection::AzimuthalEquidistant => 90.0,
-                            Projection::Mercator => mercator_max_lat().to_degrees(),
-                        };
-                        cfg.top_lat_deg = cfg.top_lat_deg.clamp(-lat_limit, lat_limit);
-                        cfg.bottom_lat_deg = cfg.bottom_lat_deg.clamp(-lat_limit, lat_limit);
-                        ui.add(egui::Slider::new(&mut cfg.top_lat_deg, -lat_limit..=lat_limit).text("Top latitude °"));
-                        ui.add(egui::Slider::new(&mut cfg.bottom_lat_deg, -lat_limit..=lat_limit).text("Bottom latitude °"));
-                        ui.add(egui::Slider::new(&mut cfg.lon_offset_deg, -180.0..=180.0).text("Longitude offset °"));
+                        let mut placement = bg.source.config.into();
+                        if canvas::placement_panel(ui, &mut placement) {
+                            bg.source.config = placement.into();
+                        }
                         ui.separator();
                         if ui.button("Remove background").clicked() {
                             remove = true;
@@ -385,19 +348,10 @@ impl eframe::App for GlobeTilerApp {
 
         //the wrapped reference image, when enabled, composites over the globe; fragments outside its latitude band are discarded so the globe shows there
         let background = match (self.show_background, &self.background) {
-            (true, Some(bg)) => {
-                let cfg = &bg.source.config;
-                let top_lat = cfg.top_lat_deg.to_radians() as f32;
-                //guard a degenerate band (top == bottom) so the shader's v denominator stays non-zero; TODO? debug_assert instead?
-                let bottom_lat = (cfg.bottom_lat_deg.to_radians() as f32).min(top_lat - 1e-4);
-                Some(BackgroundFrame {
-                    top_lat,
-                    bottom_lat,
-                    lon_offset: cfg.lon_offset_deg.to_radians() as f32,
-                    image: bg.rgba.clone(),
-                    projection: cfg.projection,
-                })
-            }
+            (true, Some(bg)) => Some(BackgroundFrame {
+                image: bg.rgba.clone(),
+                placement: bg.source.config.into(),
+            }),
             _ => None,
         };
         egui::CentralPanel::default().show_inside(ui, |ui| {

@@ -27,7 +27,7 @@ pub enum Projection {
     #[default]
     Equirectangular,
     Mercator,
-    //azimuthal equidistant about any center, at any rotation (see ProjectionParams): a point's distance and direction from the center are true on the map. a view projection only, never a background image's
+    //azimuthal equidistant about any center, at any rotation (see ProjectionParams): a point's distance and direction from the center are true on the map. a view projection only: a background image's is an ImageProjection
     AzimuthalEquidistant,
 }
 

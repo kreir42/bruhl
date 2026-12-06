@@ -5,13 +5,15 @@ use crate::{
     scene::{EDGE_STYLE, GRATICULE_STYLE, VERTEX_RADIUS, arcs, vertices},
 };
 use bruhl::{
-    AreaId, BorderClass, Bruhl, Hit, HitTarget, MapMode, MapView, Markers, OverlayArc, OverlayPoint, Overlays, PickOptions, Projection, SphereHit,
-    View, Viewport, cursor_to_surface, geo::unit_to_lat_lon, pixel_radius_to_rad,
+    AreaId, BorderClass, Bruhl, Hit, HitTarget, ImagePlacement, ImageProjection, MapMode, MapView, Markers, OverlayArc, OverlayPoint, Overlays,
+    PickOptions, Projection, SphereHit, View, Viewport, cursor_to_surface, geo::unit_to_lat_lon, mercator_max_lat, pixel_radius_to_rad,
 };
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
+use std::ops::RangeInclusive;
 
 const ZOOM_SENSITIVITY: f64 = 0.0015;
 const BACKDROP: egui::Color32 = egui::Color32::from_rgb(8, 10, 16); //behind the globe and off the flat map
+const MIN_BAND_DEG: f64 = 0.1; //a background image's top latitude stays this far above its bottom, so its band never closes up
 
 //the shared Bruhl, with the canvas's one mode and one view, which draws one marker set: the vertex sprites
 struct MapRenderer {
@@ -531,4 +533,53 @@ pub fn projection_panel(ui: &mut egui::Ui, viewport: &mut Viewport) {
             }
         }
     }
+}
+
+//a background image's placement: its projection, its band of latitude and its longitude offset, edited in degrees. returns whether it changed. a field is written only when its own slider moves, so the round trip through degrees changes nothing by itself
+pub fn placement_panel(ui: &mut egui::Ui, placement: &mut ImagePlacement) -> bool {
+    let name = |projection| match projection {
+        ImageProjection::Equirectangular => "Equirectangular",
+        ImageProjection::Mercator => "Mercator",
+    };
+    let mut projection = placement.projection;
+    egui::ComboBox::from_label("Image projection")
+        .selected_text(name(projection))
+        .show_ui(ui, |ui| {
+            for each in [ImageProjection::Equirectangular, ImageProjection::Mercator] {
+                ui.selectable_value(&mut projection, each, name(each));
+            }
+        });
+    let mut changed = projection != placement.projection;
+    placement.projection = projection;
+    //Mercator never reaches the poles: its band stops where a Mercator view does
+    let limit = match projection {
+        ImageProjection::Equirectangular => std::f64::consts::FRAC_PI_2,
+        ImageProjection::Mercator => mercator_max_lat(),
+    };
+    let min_band = MIN_BAND_DEG.to_radians();
+    let top = placement.top_lat.clamp(-limit + min_band, limit);
+    let bottom = placement.bottom_lat.clamp(-limit, top - min_band);
+    if (top, bottom) != (placement.top_lat, placement.bottom_lat) {
+        (placement.top_lat, placement.bottom_lat) = (top, bottom);
+        changed = true;
+    }
+    let mut slider = |ui: &mut egui::Ui, radians: &mut f64, range: RangeInclusive<f64>, text: &str| {
+        let mut degrees = radians.to_degrees();
+        let (lo, hi) = (range.start().to_degrees(), range.end().to_degrees());
+        if ui.add(egui::Slider::new(&mut degrees, lo..=hi).text(text)).changed() {
+            *radians = degrees.to_radians().clamp(*range.start(), *range.end());
+            changed = true;
+        }
+    };
+    let bottom = placement.bottom_lat;
+    slider(ui, &mut placement.top_lat, bottom + min_band..=limit, "Top latitude °");
+    let top = placement.top_lat;
+    slider(ui, &mut placement.bottom_lat, -limit..=top - min_band, "Bottom latitude °");
+    slider(
+        ui,
+        &mut placement.lon_offset,
+        -std::f64::consts::PI..=std::f64::consts::PI,
+        "Longitude offset °",
+    );
+    changed
 }

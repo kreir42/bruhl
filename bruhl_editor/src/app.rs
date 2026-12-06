@@ -3,7 +3,10 @@ use crate::{
     import::{ImportOptions, Imported, import},
 };
 use anyhow::Context;
-use bruhl::{AreaId, BorderClass, Encoding, LineStyle, MapMode, area_style_of, geo::unit_to_lat_lon, is_valid_id};
+use bruhl::{
+    AreaId, Background, BackgroundFrame, BorderClass, DecodedImage, Encoding, ImageBytes, LineStyle, MapMode, area_style_of, geo::unit_to_lat_lon,
+    is_valid_id,
+};
 use bruhl_edit::{
     canvas::{self, Canvas},
     editor::{Editor, Tool},
@@ -13,6 +16,7 @@ use eframe::egui;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub const TITLE: &str = "bruhl editor";
@@ -24,6 +28,8 @@ const SELECTED_COLOR: [f32; 4] = [1.0, 0.82, 0.25, 0.9];
 const SELECTED_PIECE_COLOR: [f32; 4] = [1.0, 0.82, 0.25, 0.5]; //the other pieces of the selected area's id
 const BRUHL_FILTER: (&str, &[&str]) = ("bruhl map (.bruhl)", &["bruhl"]);
 const IMPORT_FILTER: (&str, &[&str]) = ("GeoJSON or TopoJSON", &["geojson", "topojson", "json"]);
+const IMAGE_FILTER: (&str, &[&str]) = ("Images (PNG, JPEG)", &["png", "jpg", "jpeg"]);
+const SHOWN_BACKGROUND: &str = "shown"; //the one slot in the canvas's background pool: the shown background, whichever it is
 
 //a muted color fixed by an id's text, so its pieces match wherever they are and neighbors rarely do
 fn id_color(id: &str, alpha: f32) -> [f32; 4] {
@@ -138,11 +144,12 @@ impl Command {
     }
 }
 
-//what is being renamed in place: the colored-by layer, or one of its groups
+//what is being renamed in place: the colored-by layer, one of its groups, or a background
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Renaming {
     Layer,
     Group(usize),
+    Background(usize),
 }
 
 //an id typed into a text field that is open while rename is Some: Some(Some(text)) when Enter committed it, Some(None) when it lost focus otherwise
@@ -167,7 +174,8 @@ pub struct EditorApp {
     doc: Document,
     canvas: Canvas,
     color_by: ColorBy,
-    styled: Option<(u64, u64, Option<FaceId>, ColorBy)>, //the (map id, document state, selection, coloring) the mode's colors and groups were last pushed for
+    styled: Option<(u64, u64, Option<FaceId>, ColorBy, u32)>, //the (map id, document state, selection, coloring, fill opacity's bits) the mode's colors and groups were last pushed for
+    fill_opacity: f32,                                        //scales every area fill's alpha, so a background shows through to trace over
     hovered: Option<FaceId>,
     id_text: String,                    //the selected face's id being edited
     id_for: Option<FaceId>,             //the face id_text was loaded from, so a new selection reloads it
@@ -178,7 +186,10 @@ pub struct EditorApp {
     active_group: Option<usize>,        //in the colored-by layer: the group a click with "Assign on click" puts areas in
     assign_on_click: bool,
     import_options: ImportOptions,
-    import_replace: bool, //import into the open map's geometry, keeping its groups and colors
+    import_replace: bool,                                     //import into the open map's geometry, keeping its groups and colors
+    shown_background: Option<ImageBytes>, //the image of the background the map shows, followed by identity through renames and undo; none shown when it is no background's
+    decoded: Option<(ImageBytes, Option<Arc<DecodedImage>>)>, //the last image decoded for showing, or None where it failed; decoding a large one takes a while
+    max_texture_side: u32,                                    //the device's: a larger image is refused
     modal: Option<Modal>,
     title: String, //the window title last sent
     exiting: bool, //Exit was confirmed: let the close through
@@ -188,6 +199,7 @@ impl EditorApp {
     //the editor, with the .bruhl file at path open if one is given
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
         let wgpu = cc.wgpu_render_state.clone().expect("eframe was started without the wgpu backend");
+        let max_texture_side = wgpu.device.limits().max_texture_dimension_2d;
         let mut canvas = Canvas::new(&wgpu);
         canvas.tint_selection = false; //area_styles draws it, with the id's other pieces
         canvas.with_mode(|_, mode| {
@@ -202,6 +214,7 @@ impl EditorApp {
             canvas,
             color_by: ColorBy::Ids,
             styled: None,
+            fill_opacity: 1.0,
             hovered: None,
             id_text: String::new(),
             id_for: None,
@@ -213,6 +226,9 @@ impl EditorApp {
             assign_on_click: false,
             import_options: ImportOptions::default(),
             import_replace: false,
+            shown_background: None,
+            decoded: None,
+            max_texture_side,
             modal: None,
             title: String::new(),
             exiting: false,
@@ -246,9 +262,10 @@ impl EditorApp {
         }
     }
 
-    //the new document in place of the old, keeping the tool and the view
+    //the new document in place of the old, keeping the tool and the view, and showing its first background
     fn replace_doc(&mut self, mut doc: Document) {
         doc.editor.set_tool(self.doc.editor.tool);
+        self.shown_background = doc.styling().backgrounds.first().map(|b| b.image.clone());
         self.doc = doc;
         self.color_by = ColorBy::Ids;
         self.active_group = None;
@@ -437,6 +454,8 @@ impl EditorApp {
                 self.selection_panel(ui);
                 ui.add_space(12.0);
                 self.layers_panel(ui);
+                ui.add_space(12.0);
+                self.backgrounds_panel(ui);
                 if !self.doc.notes.is_empty() {
                     ui.add_space(12.0);
                     egui::CollapsingHeader::new(format!("Import notes ({})", self.doc.notes.len())).show(ui, |ui| {
@@ -667,15 +686,7 @@ impl EditorApp {
             });
         });
         if let Some((target, text)) = renamed {
-            self.rename = None;
-            let result = match (target, text) {
-                (_, None) => Ok(()),
-                (Renaming::Layer, Some(text)) => self.doc.rename_layer(l, &text),
-                (Renaming::Group(g), Some(text)) => self.doc.rename_group(l, g, &text),
-            };
-            if let Err(e) = result {
-                self.show_error(e);
-            }
+            self.apply_rename(target, text);
         }
         if let Some(g) = remove {
             self.doc.remove_group(l, g);
@@ -710,6 +721,130 @@ impl EditorApp {
             ui.checkbox(&mut self.assign_on_click, label)
                 .on_hover_text(format!("With the {SELECT_TOOL} tool, a click puts the area's id in the group"));
         });
+    }
+
+    //end an in-place rename: Some(text) renames, None leaves it as it was
+    fn apply_rename(&mut self, target: Renaming, text: Option<String>) {
+        self.rename = None;
+        let Some(text) = text else { return };
+        let result = match (target, self.layer()) {
+            (Renaming::Layer, Some(l)) => self.doc.rename_layer(l, &text),
+            (Renaming::Group(g), Some(l)) => self.doc.rename_group(l, g, &text),
+            (Renaming::Background(b), _) => self.doc.rename_background(b, &text),
+            (_, None) => Ok(()), //its layer went meanwhile
+        };
+        if let Err(e) = result {
+            self.show_error(e);
+        }
+    }
+
+    //the background the map shows, if it is still one of the document's
+    fn shown_background(&self) -> Option<(usize, &Background)> {
+        let shown = self.shown_background.as_ref()?;
+        self.doc.styling().backgrounds.iter().enumerate().find(|(_, b)| b.image.same(shown))
+    }
+
+    //the backgrounds: which one the map shows, each renamed or deleted in place, and where the shown one lies
+    fn backgrounds_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Backgrounds");
+        ui.separator();
+        if ui
+            .button("Add image…")
+            .on_hover_text("A PNG or JPEG to trace areas over, saved in the map for a game to draw under it. Delete it before saving to keep it out")
+            .clicked()
+        {
+            self.add_background();
+        }
+        let ids: Vec<String> = self.doc.styling().backgrounds.iter().map(|b| b.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let shown = self.shown_background().map(|(b, _)| b);
+        let (mut show, mut renamed, mut remove) = (None, None, None);
+        egui::Grid::new("backgrounds").num_columns(2).show(ui, |ui| {
+            if ui.radio(shown.is_none(), "(none)").clicked() {
+                show = Some(None);
+            }
+            ui.end_row();
+            for (b, id) in ids.iter().enumerate() {
+                if let Some((Renaming::Background(r), text)) = &mut self.rename
+                    && *r == b
+                {
+                    renamed = rename_field(ui, text).map(|t| (Renaming::Background(b), t));
+                } else {
+                    let response = ui
+                        .radio(shown == Some(b), id)
+                        .on_hover_text("Show it under the map. Double-click to rename");
+                    if response.clicked() {
+                        show = Some(Some(b));
+                    }
+                    if response.double_clicked() {
+                        self.rename = Some((Renaming::Background(b), id.clone()));
+                    }
+                }
+                if ui.small_button("×").on_hover_text("Delete the background").clicked() {
+                    remove = Some(b);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(show) = show {
+            self.shown_background = show.map(|b| self.doc.styling().backgrounds[b].image.clone());
+        }
+        if let Some((target, text)) = renamed {
+            self.apply_rename(target, text);
+        }
+        if let Some(b) = remove {
+            self.doc.remove_background(b);
+            self.rename = None;
+            return;
+        }
+        let Some((b, background)) = self.shown_background() else { return };
+        let mut placement = background.placement;
+        ui.add(egui::Slider::new(&mut self.fill_opacity, 0.0..=1.0).text("Area fill opacity"))
+            .on_hover_text("How much the areas' fills hide the background; the map's colors are unchanged");
+        ui.add_space(6.0);
+        if canvas::placement_panel(ui, &mut placement) {
+            self.doc.set_background_placement(b, placement);
+        }
+    }
+
+    //pick a PNG or JPEG and add it as a background, shown. refused unless it decodes within the GPU's texture limit
+    fn add_background(&mut self) {
+        let Some(path) = dialog(IMAGE_FILTER).pick_file() else { return };
+        let decoded = std::fs::read(&path)
+            .with_context(|| format!("reading {}", path.display()))
+            .and_then(|data| {
+                let image = DecodedImage::decode(&data, self.max_texture_side).with_context(|| format!("decoding {}", path.display()))?;
+                Ok((data, image))
+            });
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let added = decoded.and_then(|(data, image)| Ok((self.doc.add_background(data, &stem)?, image)));
+        match added {
+            Ok((_, image)) => {
+                let bytes = self.doc.styling().backgrounds.last().expect("just added").image.clone();
+                self.decoded = Some((bytes.clone(), Some(Arc::new(image))));
+                self.shown_background = Some(bytes);
+            }
+            Err(e) => self.show_error(e),
+        }
+    }
+
+    //the shown background as the canvas draws it, decoded on first showing. one that fails to decode is reported once, and draws nothing
+    fn background_frame(&mut self) -> Option<BackgroundFrame> {
+        let (image, placement, id) = self.shown_background().map(|(_, b)| (b.image.clone(), b.placement, b.id.clone()))?;
+        if !self.decoded.as_ref().is_some_and(|(bytes, _)| bytes.same(&image)) {
+            let decoded = match DecodedImage::decode(&image, self.max_texture_side) {
+                Ok(decoded) => Some(Arc::new(decoded)),
+                Err(e) => {
+                    self.show_error(anyhow::Error::new(e).context(format!("showing background {id:?}")));
+                    None
+                }
+            };
+            self.decoded = Some((image, decoded));
+        }
+        let image = self.decoded.as_ref()?.1.clone()?;
+        Some(BackgroundFrame { image, placement })
     }
 
     fn show_modal(&mut self, ctx: &egui::Context) {
@@ -811,11 +946,26 @@ impl EditorApp {
 
     //the map: the tools edit it, and the Select tool picks the area the panel edits, or puts it in the active group
     fn show_map(&mut self, ui: &mut egui::Ui) {
+        let background = self.background_frame();
         let (color_by, styled) = (self.color_by, &mut self.styled);
-        let response = self.canvas.show(ui, &mut self.doc.editor, |_, mode: &mut MapMode, editor| {
-            let key = (editor.map().id(), editor.state_id(), editor.selected_face, color_by);
+        let opacity = if background.is_some() { self.fill_opacity } else { 1.0 }; //nothing to show through otherwise
+        let response = self.canvas.show(ui, &mut self.doc.editor, |core, mode: &mut MapMode, editor| {
+            match background {
+                Some(frame) => {
+                    core.set_background(SHOWN_BACKGROUND, frame); //re-uploads only when the image changes
+                    mode.set_background(Some(SHOWN_BACKGROUND));
+                }
+                None => {
+                    core.remove_background(SHOWN_BACKGROUND);
+                    mode.set_background(None);
+                }
+            }
+            let key = (editor.map().id(), editor.state_id(), editor.selected_face, color_by, opacity.to_bits());
             if *styled != Some(key) {
-                let (colors, groups) = area_styles(editor, color_by);
+                let (mut colors, groups) = area_styles(editor, color_by);
+                for color in &mut colors {
+                    color[3] *= opacity;
+                }
                 mode.set_area_colors(&colors); //both write only what changed
                 mode.set_area_groups(&groups);
                 *styled = Some(key);

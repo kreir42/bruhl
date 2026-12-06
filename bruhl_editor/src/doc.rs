@@ -1,7 +1,7 @@
-//the map being edited: an Editor over its graph, whose faces' labels are the areas' ids, carrying the group layers and per-id colors as undoable data. a .bruhl file is the graph baked into a map, with those
-use crate::import::Imported;
+//the map being edited: an Editor over its graph, whose faces' labels are the areas' ids, carrying the group layers, per-id colors and background images as undoable data. a .bruhl file is the graph baked into a map, with those
+use crate::import::{Imported, slugify};
 use anyhow::{Result, anyhow, bail};
-use bruhl::{Encoding, Group, GroupLayer, MapData, is_valid_id};
+use bruhl::{Background, Encoding, Group, GroupLayer, ImagePlacement, MapData, image_format, is_valid_id};
 use bruhl_edit::{
     convert::{Purpose, from_builder, to_builder},
     editor::{EditData, Editor},
@@ -12,11 +12,12 @@ use std::{
     path::PathBuf,
 };
 
-//the group layers and per-id colors, keyed by area id. every id named is some face's: after_edit drops the ones an edit took off the map, in the same undo step
+//the group layers and per-id colors, keyed by area id, and the background images. every id named is some face's: after_edit drops the ones an edit took off the map, in the same undo step. an image's bytes are shared, so an undo step doesn't copy them
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Styling {
     pub layers: Vec<GroupLayer>,
     pub area_colors: BTreeMap<String, [f32; 4]>,
+    pub backgrounds: Vec<Background>,
 }
 
 impl Styling {
@@ -146,6 +147,7 @@ impl Document {
             Styling {
                 layers: file.layers,
                 area_colors: file.area_colors,
+                backgrounds: file.backgrounds,
             },
         );
         Ok(Self {
@@ -164,6 +166,7 @@ impl Document {
             map: to_builder(&self.editor.graph, Purpose::File),
             layers: styling.layers.clone(),
             area_colors: styling.area_colors.clone(),
+            backgrounds: styling.backgrounds.clone(),
         };
         data.validate()?;
         Ok(data.to_bruhl(self.encoding))
@@ -349,6 +352,53 @@ impl Document {
             None => s.area_colors.remove(id).is_some(),
         });
     }
+
+    //a background from a PNG or JPEG file's bytes, covering the whole globe, under an id made from name (the file's stem) that no other background has. returns the id
+    pub fn add_background(&mut self, image: Vec<u8>, name: &str) -> Result<String> {
+        if image_format(&image).is_none() {
+            bail!("a background must be a PNG or JPEG image");
+        }
+        let base = slugify(name).unwrap_or_else(|| "background".to_owned());
+        let taken = |id: &str| self.styling().backgrounds.iter().any(|b| b.id == id);
+        let id = (1..)
+            .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+            .find(|id| !taken(id))
+            .expect("some suffix is free");
+        self.style(|s| {
+            s.backgrounds.push(Background {
+                id: id.clone(),
+                placement: ImagePlacement::default(),
+                image: image.into(),
+            });
+            true
+        });
+        Ok(id)
+    }
+
+    pub fn rename_background(&mut self, background: usize, id: &str) -> Result<()> {
+        let id = id.trim();
+        check_id("the background id", id)?;
+        if self.styling().backgrounds.iter().enumerate().any(|(i, b)| b.id == id && i != background) {
+            bail!("there is already a background {id:?}");
+        }
+        self.style(|s| std::mem::replace(&mut s.backgrounds[background].id, id.to_owned()) != id);
+        Ok(())
+    }
+
+    pub fn remove_background(&mut self, background: usize) {
+        self.style(|s| {
+            s.backgrounds.remove(background);
+            true
+        });
+    }
+
+    //where a background lies on the sphere; a slider dragged through many values is one undo step
+    pub fn set_background_placement(&mut self, background: usize, placement: ImagePlacement) {
+        let key = 3 << 62 | background as u64;
+        self.editor.edit_merging(key, |_, s| {
+            std::mem::replace(&mut s.backgrounds[background].placement, placement) != placement
+        });
+    }
 }
 
 #[cfg(test)]
@@ -464,6 +514,42 @@ mod tests {
         d.set_id(face_of(&d, "Spain"), "esp", true).unwrap();
         d.editor.undo();
         assert!(!d.dirty(), "undo back to the saved state");
+    }
+
+    //backgrounds get free ids from their file names, a dragged placement is one undo step, and they are saved and opened again as they were, sharing their bytes with the undo steps rather than copying them
+    #[test]
+    fn backgrounds_are_added_placed_and_saved() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n...";
+        let mut d = doc();
+        assert!(d.add_background(b"GIF89a".to_vec(), "relief").is_err(), "neither PNG nor JPEG");
+        assert_eq!(d.add_background(PNG.to_vec(), "Relief map").unwrap(), "relief_map");
+        assert_eq!(d.add_background(PNG.to_vec(), "Relief map").unwrap(), "relief_map-2", "the id is free");
+        assert_eq!(d.add_background(PNG.to_vec(), "日本").unwrap(), "ri_ben");
+        assert_eq!(d.add_background(PNG.to_vec(), "").unwrap(), "background");
+        assert!(d.rename_background(1, "relief_map").is_err());
+        d.rename_background(1, "political").unwrap();
+        let image = d.styling().backgrounds[1].image.clone();
+        let before = d.styling().clone();
+        for top in [1.0, 1.1, 1.2] {
+            let placement = ImagePlacement {
+                top_lat: top,
+                ..ImagePlacement::default()
+            };
+            d.set_background_placement(1, placement);
+        }
+        assert_eq!(d.styling().backgrounds[1].placement.top_lat, 1.2);
+        assert!(d.styling().backgrounds[1].image.same(&image), "an edit shares the image's bytes");
+        d.editor.undo();
+        assert_eq!(d.styling(), &before, "a dragged placement is one step");
+        d.editor.redo();
+        d.remove_background(2);
+        for encoding in [Encoding::Binary, Encoding::Text] {
+            d.encoding = encoding;
+            let opened = Document::open(&d.to_bruhl().unwrap(), PathBuf::from("x.bruhl")).unwrap();
+            assert_eq!(opened.styling().backgrounds, d.styling().backgrounds);
+        }
+        let ids: Vec<&str> = d.styling().backgrounds.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["relief_map", "political", "background"]);
     }
 
     //a re-import replaces the geometry and keeps the styling of the ids still there, naming the rest

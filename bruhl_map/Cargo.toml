@@ -5,6 +5,7 @@ edition = "2024"
 
 #bruhl's GPU-free model: the Map, its .bruhl file and sphere math. its own crate so bruhl_macros can build maps at compile time while bruhl re-exports the macro
 [dependencies]
+base64 = "0.22.1" #a text .bruhl's background images, which RON would write a number per byte; the version globe_tiler already uses
 bytemuck = { version = "1.25.0", features = ["derive"] } #the baked blob: the Map's tables cast to and from bytes, with no copy when embedded
 glam = { version = "0.33.0", features = ["bytemuck", "serde"] }
 kiddo = "5.3.1"

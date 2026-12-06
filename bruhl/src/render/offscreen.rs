@@ -4,7 +4,7 @@ use crate::{
     AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Collision, Dash, DecodedImage, FontId, Label, LabelStyle, Labels,
     LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Pattern, Projection,
     Rotation, View, Viewport,
-    map::{Area, AreaId, BorderClass, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
+    map::{Area, AreaId, Background, BorderClass, Edge, EdgeId, ImagePlacement, ImageProjection, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
 };
@@ -1649,13 +1649,13 @@ fn background_minifies_without_aliasing_or_seam() {
         .collect();
     let background = BackgroundFrame {
         image: Arc::new(DecodedImage { width: w, height: h, rgba }),
-        top_lat: std::f32::consts::FRAC_PI_2,
-        bottom_lat: -std::f32::consts::FRAC_PI_2,
-        lon_offset: 0.003 - std::f32::consts::PI, //the image wraps just off lon 0, mid-frame and off the 2×2 pixel quads derivatives are taken over
-        projection: Projection::Equirectangular,
+        placement: ImagePlacement {
+            lon_offset: 0.003 - PI, //the image wraps just off lon 0, mid-frame and off the 2×2 pixel quads derivatives are taken over
+            ..ImagePlacement::default()
+        },
     };
-    rig.core.set_background(0, background);
-    rig.mode.set_background(Some(0));
+    rig.core.set_background("checker", background);
+    rig.mode.set_background(Some("checker"));
     let mid = SIZE / 2;
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("background_minified_{i}"), view, Overlays::default());
@@ -1667,6 +1667,45 @@ fn background_minifies_without_aliasing_or_seam() {
             }
         }
     }
+}
+
+//a .bruhl file's background, a PNG decoded by load_background, draws only within its band of latitude, north of the frame's center, in every view and in either image projection
+#[test]
+fn a_file_background_draws_within_its_band() {
+    let Some(mut rig) = Rig::new("a_file_background_draws_within_its_band", Map::default()) else {
+        return;
+    };
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(8, 4, image::Rgba([255, 0, 255, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    for projection in [ImageProjection::Equirectangular, ImageProjection::Mercator] {
+        let background = Background {
+            id: "band".to_owned(),
+            placement: ImagePlacement {
+                projection,
+                top_lat: 0.45,
+                bottom_lat: 0.15,
+                lon_offset: 0.0,
+            },
+            image: png.clone().into(),
+        };
+        rig.core.load_background(&background).unwrap();
+        rig.mode.set_background(Some("band"));
+        for (i, view) in VIEWS.into_iter().enumerate() {
+            let frame = rig.draw(&format!("file_background_{projection:?}_{i}"), view, Overlays::default());
+            let mid = SIZE / 2;
+            assert!(frame.is(mid, mid - 50, OTHER_FILL), "{projection:?} {view:?}: lat 0.25 is in the band");
+            let south = (mid - 15..SIZE).flat_map(|y| (0..SIZE).map(move |x| (x, y)));
+            assert!(
+                south.into_iter().all(|(x, y)| !frame.is(x, y, OTHER_FILL)),
+                "{projection:?} {view:?}: nothing south of lat 0.07"
+            );
+        }
+    }
+    rig.mode.set_background(Some("elsewhere"));
+    let frame = rig.draw("file_background_unknown", View::Globe, Overlays::default());
+    assert_eq!(frame.count(OTHER_FILL), 0, "an id not in the pool draws nothing");
 }
 
 //markers and labels draw by z across their sets: a label on a z above a marker's draws over it, one below under it, and a hiding marker on a label's z gives way to a label of higher priority there
