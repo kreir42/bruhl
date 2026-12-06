@@ -1142,7 +1142,7 @@ impl Picking {
     fn style(&mut self, mode: &mut MapMode, map: &Map) {
         let file = provinces();
         let layer = &file.layers[self.layer].id;
-        file.style_mode(mode, Some(layer));
+        mode.set_file_style(file, Some(layer));
         self.base = file.area_style(Some(layer));
         mode.set_border_style(BorderClass::WithinGroup, Some(PROVINCE_BORDER));
         mode.set_border_style(BorderClass::BetweenGroups, Some(COUNTRY_BORDER));

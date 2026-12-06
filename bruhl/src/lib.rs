@@ -1,12 +1,24 @@
-mod map;
 #[cfg(feature = "render")]
 mod pick;
 #[cfg(feature = "render")]
 mod render;
-mod sphere;
 
-pub use map::{Area, AreaAnchor, AreaBounds, AreaId, BorderClass, Edge, EdgeId, EdgeSides, Map, MapBuilder, MapError, Vertex, VertexId, is_valid_id};
-pub use map::{Encoding, Group, GroupLayer, MapData, MapFile, area_style, area_style_of, bruhl_header, is_current_bruhl};
+//the GPU-free model is the bruhl_map crate; the renderer names it through these two paths, where it lived before it moved
+mod map {
+    pub(crate) use bruhl_map::*;
+}
+mod sphere {
+    pub(crate) mod primitives {
+        pub(crate) use bruhl_map::geo::*;
+    }
+}
+
+pub use bruhl_macros::include_map;
+pub use bruhl_map::geo;
+pub use bruhl_map::{
+    Aligned, Area, AreaAnchor, AreaBounds, AreaId, BorderClass, DirectedEdge, Edge, EdgeId, EdgeSides, Encoding, Group, GroupLayer, MAX_EDGES, Map,
+    MapBuilder, MapData, MapError, MapFile, Vertex, VertexId, area_style, area_style_of, bruhl_header, is_valid_id,
+};
 #[cfg(feature = "render")]
 pub use pick::{Hit, HitTarget, PickOptions, Rect, SphereHit, cursor_to_surface, pixel_radius_to_rad};
 #[cfg(feature = "render")]
@@ -16,4 +28,3 @@ pub use render::{
     MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PITCH_LIMIT, PathId, Pattern,
     Projection, ProjectionParams, Rotation, TextSize, View, Viewport, mercator_max_lat,
 };
-pub use sphere::primitives as geo;

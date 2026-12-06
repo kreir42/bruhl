@@ -1173,14 +1173,12 @@ fn bruhl_files_round_trip_in_both_encodings() {
 }
 
 #[test]
-fn bruhl_headers_are_read_at_compile_time() {
-    const BINARY: &[u8] = b"BRUHLMAP\x01\x00\x00\x00rest";
-    const _: () = assert!(is_current_bruhl(BINARY));
+fn bruhl_headers_name_encoding_and_version() {
+    assert_eq!(bruhl_header(b"BRUHLMAP\x01\x00\x00\x00rest"), Some((Encoding::Binary, 1, 12)));
     assert_eq!(bruhl_header(b"//bruhl 12\n("), Some((Encoding::Text, 12, 11)));
     for bad in [&b"//bruhl \n("[..], b"//bruhl 1", b"BRUHLMAP\x01", b"(map: ())", b""] {
         assert_eq!(bruhl_header(bad), None, "{bad:?}");
     }
-    assert!(!is_current_bruhl(b"BRUHLMAP\x02\x00\x00\x00"));
 }
 
 #[test]
@@ -1222,16 +1220,157 @@ fn area_style_takes_id_colors_over_group_colors() {
     assert_eq!((colors[1], groups), ([0.0; 4], vec![0; 4]));
 }
 
-//include_map! embeds a file at compile time (a stale header would fail the build) and builds it once on first use
+//bruhl's include_map! test embeds this fixture
 #[test]
-fn include_map_embeds_a_bruhl_file() {
-    let file: &'static MapFile = crate::include_map!("nested_squares.bruhl");
-    assert_eq!(file.map.areas_by_id("land").len(), 2);
-    assert_eq!(file.layer("terrain").map(|l| l.groups.len()), Some(2));
+fn the_nested_squares_fixture_is_current() {
     let want = nested_squares_data().to_bruhl(Encoding::Text);
     assert_eq!(
         include_bytes!("nested_squares.bruhl").as_slice(),
         want.as_slice(),
         "the fixture is nested_squares_data's text: rewrite it when the format changes"
     );
+}
+
+//bytes as a baked map needs them: aligned, and alive for the program (leaked: a test's few)
+fn leak_aligned(bytes: &[u8]) -> &'static [u8] {
+    let words: &'static mut [u64] = vec![0u64; bytes.len().div_ceil(8)].leak();
+    let all: &'static mut [u8] = bytemuck::cast_slice_mut(words);
+    all[..bytes.len()].copy_from_slice(bytes);
+    &all[..bytes.len()]
+}
+
+//every query answers the same on both maps
+fn assert_same_map(built: &Map, baked: &Map) {
+    let n = built.area_count();
+    assert_eq!(baked.area_count(), n);
+    assert_eq!(baked.vertices().len(), built.vertices().len());
+    assert!(
+        baked
+            .vertices()
+            .iter()
+            .zip(built.vertices())
+            .all(|(a, b)| a.pos == b.pos && a.tag == b.tag)
+    );
+    assert!(
+        baked
+            .edges()
+            .iter()
+            .zip(built.edges())
+            .all(|(a, b)| (a.v0, a.v1, a.tag) == (b.v0, b.v1, b.tag))
+    );
+    for t in built.vertices().iter().map(|v| v.tag).chain([u64::MAX]) {
+        assert_eq!(baked.vertex_by_tag(t), built.vertex_by_tag(t));
+    }
+    for t in built.edges().iter().map(|e| e.tag).chain([u64::MAX]) {
+        assert_eq!(baked.edge_by_tag(t), built.edge_by_tag(t));
+    }
+    for e in (0..built.edges().len() as u32).map(EdgeId) {
+        assert_eq!(baked.edge_sides(e), built.edge_sides(e));
+    }
+    for a in (0..n as u32).map(AreaId) {
+        assert_eq!(baked.area_tag(a), built.area_tag(a));
+        assert_eq!(baked.area_by_tag(built.area_tag(a)), Some(a));
+        assert_eq!(baked.area_id(a), built.area_id(a));
+        if let Some(id) = built.area_id(a) {
+            assert_eq!(baked.areas_by_id(id), built.areas_by_id(id));
+        }
+        assert!(baked.area_cycles(a).eq(built.area_cycles(a)));
+        assert!(baked.area_rings(a).eq(built.area_rings(a)));
+        assert_eq!(baked.area_bounds(a), built.area_bounds(a));
+        assert_eq!(baked.neighbors(a), built.neighbors(a));
+        for &b in built.neighbors(a) {
+            assert_eq!(baked.border_edges(a, b), built.border_edges(a, b));
+            assert_eq!(baked.border_length(a, b), built.border_length(a, b));
+        }
+        assert_eq!(baked.area_anchor(a), built.area_anchor(a));
+    }
+    for p in scattered_points(500) {
+        assert_eq!(baked.area_at(p, 1e-9), built.area_at(p, 1e-9));
+        assert_eq!(baked.nearest_edge(p, 0.2), built.nearest_edge(p, 0.2));
+    }
+    assert_ne!(baked.id(), built.id(), "a baked map is a map of its own");
+}
+
+//a baked map borrows its tables from the blob and answers as the map it was baked from: holes and islands, spurs and dropped filament cycles, ids shared by pieces, sparse and dense tags, an empty map, and the file's layers and colors
+#[test]
+fn a_baked_map_answers_as_the_built_one() {
+    let spur = {
+        let (a, b, c, tip) = (
+            lat_lon_to_unit(0.1, -0.1),
+            lat_lon_to_unit(0.1, 0.1),
+            lat_lon_to_unit(-0.1, 0.0),
+            lat_lon_to_unit(0.0, 0.5),
+        );
+        let edges = vec![edge(0, 1, 300), edge(1, 2, 301), edge(2, 0, 302), edge(0, 3, 303)];
+        let pa = area(
+            vec![
+                cycle(&[(3, false), (3, true), (0, false), (1, false), (2, false)]),
+                cycle(&[(3, false), (3, true)]),
+            ],
+            1,
+        );
+        let outside = area(vec![cycle(&[(2, true), (1, true), (0, true)])], 2);
+        MapBuilder {
+            vertices: verts(&[a, b, c, tip]),
+            edges,
+            areas: vec![pa, outside],
+        }
+    };
+    let grid = {
+        let (vertices, edges, areas) = lat_lon_grid_parts(30.0);
+        MapBuilder {
+            vertices: verts(&vertices),
+            edges,
+            areas,
+        }
+    };
+    let files = [
+        nested_squares_data(),
+        MapData {
+            map: spur,
+            layers: Vec::new(),
+            area_colors: BTreeMap::new(),
+        },
+        MapData {
+            map: grid,
+            layers: Vec::new(),
+            area_colors: BTreeMap::new(),
+        },
+        MapData {
+            map: MapBuilder::default(),
+            layers: Vec::new(),
+            area_colors: BTreeMap::new(),
+        },
+    ];
+    for data in files {
+        let built = data.build();
+        let blob = leak_aligned(&built.to_blob());
+        let baked = MapFile::from_blob(blob).unwrap();
+        assert_same_map(&built.map, &baked.map);
+        assert_eq!((&baked.layers, &baked.area_colors), (&built.layers, &built.area_colors));
+        if !built.map.vertices().is_empty() {
+            let at = baked.map.vertices().as_ptr() as *const u8;
+            assert!(blob.as_ptr_range().contains(&at), "borrowed from the blob, not copied");
+        }
+    }
+}
+
+//a blob that isn't one, is of another format version, is cut short, or isn't aligned is refused with an error, not a panic
+#[test]
+fn damaged_baked_maps_are_refused() {
+    let blob = nested_squares_data().build().to_blob();
+    let load = |bytes: &[u8]| MapFile::from_blob(leak_aligned(bytes)).err().map(|e| e.to_string());
+    assert!(load(&blob).is_none());
+    assert!(load(b"BRUHLMAP\x01\x00\x00\x00").unwrap().contains("no baked map header"));
+    let mut other = blob.clone();
+    other[8] = 99;
+    assert!(load(&other).unwrap().contains("format version 99"));
+    for cut in [12, 40, blob.len() / 2, blob.len() - 1] {
+        assert!(load(&blob[..cut]).is_some(), "cut at {cut}");
+    }
+    let mut table = blob.clone();
+    table[16 + 8] = 3; //the first section's element size
+    assert!(load(&table).unwrap().contains("element"), "{:?}", load(&table));
+    let shifted = leak_aligned(&[&[0u8][..], &blob].concat());
+    assert!(MapFile::from_blob(&shifted[1..]).unwrap_err().to_string().contains("aligned"));
 }

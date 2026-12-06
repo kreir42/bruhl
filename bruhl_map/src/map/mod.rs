@@ -1,5 +1,6 @@
 mod anchor;
 mod area_index;
+mod blob;
 mod bounds;
 mod file;
 mod layers;
@@ -10,13 +11,17 @@ mod tests;
 use crate::sphere::primitives::{arc_is_well_defined, is_unit, point_in_ring, spherical_distance};
 pub use anchor::AreaAnchor;
 use area_index::AreaIndex;
+pub use blob::Aligned;
+use blob::{BlobReader, BlobWriter};
 pub use bounds::AreaBounds;
-pub use file::{Encoding, MapData, MapError, MapFile, bruhl_header, is_current_bruhl};
+use bytemuck::{Pod, Zeroable};
+pub use file::{Encoding, MapData, MapError, MapFile, bruhl_header};
 use glam::DVec3;
 pub use layers::{Group, GroupLayer, area_style, area_style_of};
 use serde::{Deserialize, Serialize};
 use spatial::SpatialIndex;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     ops::Range,
     sync::{
@@ -30,7 +35,8 @@ static NEXT_MAP_ID: AtomicU64 = AtomicU64::new(0); //hands each Map a process-un
 //dense element ids: indices in build order, so game state and cost tables can be plain Vecs indexed by id
 macro_rules! dense_id {
     ($name:ident) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Pod, Zeroable)]
         pub struct $name(pub u32);
 
         impl $name {
@@ -44,15 +50,17 @@ dense_id!(VertexId);
 dense_id!(EdgeId);
 dense_id!(AreaId);
 
-//a topology vertex. tag is the embedder's own id for it
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+//a topology vertex. tag is the embedder's own id for it. repr(C) like every type a Map stores, so a baked map can borrow its tables straight from bytes
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Pod, Zeroable)]
 pub struct Vertex {
     pub pos: DVec3,
     pub tag: u64,
 }
 
 //a great-circle boundary edge between two vertices. tag is the embedder's own id for it
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Pod, Zeroable)]
 pub struct Edge {
     pub v0: VertexId,
     pub v1: VertexId,
@@ -66,6 +74,29 @@ pub struct Area {
     pub tag: u64,
     #[serde(default)] //skipping None would misalign postcard, which isn't self-describing
     pub id: Option<String>, //always is_valid_id
+}
+
+//an edge as a cycle runs along it, packed in one u32: the edge's id, and in the top bit whether the cycle runs it against its v0->v1 sense. a map holds at most MAX_EDGES edges for it
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Pod, Zeroable)]
+pub struct DirectedEdge(u32);
+
+pub const MAX_EDGES: usize = 1 << 31;
+
+impl DirectedEdge {
+    pub fn new(edge: EdgeId, reversed: bool) -> Self {
+        debug_assert!(edge.index() < MAX_EDGES, "DirectedEdge::new: edge {} past MAX_EDGES", edge.0);
+        Self(edge.0 | (reversed as u32) << 31)
+    }
+
+    pub fn edge(self) -> EdgeId {
+        EdgeId(self.0 & !(1 << 31))
+    }
+
+    //whether the cycle runs the edge from v1 to v0
+    pub fn reversed(self) -> bool {
+        self.0 >> 31 != 0
+    }
 }
 
 //whether s can be an area id: non-empty ASCII letters, digits, '_' and '-', so it keys CSV, JSON, RON and code alike without quoting or escaping
@@ -108,18 +139,21 @@ impl EdgeSides {
     }
 }
 
+//one of a Map's tables: owned by a map built at run time, borrowed from the binary by a baked one
+type Table<T> = Cow<'static, [T]>;
+
 //the starts of variable-length runs in a flat array, plus its end: run i is offsets[i]..offsets[i + 1]. one table of runs (an area's cycles, a cycle's edges, an area's neighbors, a border's edges, an id's bytes) is a flat array and its Offsets, with nothing nested to allocate
 #[derive(Debug)]
-struct Offsets(Vec<u32>);
+struct Offsets(Table<u32>);
 
 impl Offsets {
     fn new() -> Self {
-        Self(vec![0])
+        Self(Cow::Owned(vec![0]))
     }
 
     //close the current run where the flat array now ends
     fn push(&mut self, end: usize) {
-        self.0.push(end as u32);
+        self.0.to_mut().push(end as u32);
     }
 
     fn len(&self) -> usize {
@@ -131,29 +165,35 @@ impl Offsets {
     }
 }
 
-//finds an element by its tag. nothing is stored when the tags are 0..n in order, as a .bruhl file's are; otherwise (tag, index) pairs sorted by tag
+//finds an element by its tag. nothing is stored when the tags are 0..n in order, as a .bruhl file's are (both tables empty); otherwise the tags sorted, with each one's index
 #[derive(Debug)]
-enum TagIndex {
-    Dense,
-    Sorted(Vec<(u64, u32)>),
+struct TagIndex {
+    tags: Table<u64>,
+    indices: Table<u32>, //parallel to tags
 }
 
 impl TagIndex {
     fn build<T>(items: &[T], tag: impl Fn(&T) -> u64) -> Self {
         if items.iter().enumerate().all(|(i, item)| tag(item) == i as u64) {
-            return TagIndex::Dense;
+            return Self {
+                tags: Cow::Borrowed(&[]),
+                indices: Cow::Borrowed(&[]),
+            };
         }
         let mut pairs: Vec<(u64, u32)> = items.iter().enumerate().map(|(i, item)| (tag(item), i as u32)).collect();
         pairs.sort_unstable();
-        TagIndex::Sorted(pairs)
+        Self {
+            tags: pairs.iter().map(|p| p.0).collect(),
+            indices: pairs.iter().map(|p| p.1).collect(),
+        }
     }
 
     //the index of the element with this tag, among count
     fn get(&self, tag: u64, count: usize) -> Option<u32> {
-        match self {
-            TagIndex::Dense => (tag < count as u64).then_some(tag as u32),
-            TagIndex::Sorted(pairs) => pairs.binary_search_by_key(&tag, |&(t, _)| t).ok().map(|i| pairs[i].1),
+        if self.tags.is_empty() {
+            return (tag < count as u64).then_some(tag as u32);
         }
+        self.tags.binary_search(&tag).ok().map(|i| self.indices[i])
     }
 }
 
@@ -193,9 +233,9 @@ impl CycleMarks {
 //every area's boundary as contiguous vertex rings, so a membership test walks a slice and the faces pass narrows them for the GPU as they stand. a ring is a stored cycle: its points are the start vertices of the cycle's oriented edges, so points, filament and edges run in parallel
 #[derive(Debug)]
 struct Rings {
-    points: Vec<DVec3>,
-    filament: Vec<bool>,        //whether the directed edge leaving that point has its reverse in the same ring
-    edges: Vec<(EdgeId, bool)>, //the oriented edge leaving that point
+    points: Table<DVec3>,
+    filament: Table<bool>,      //whether the directed edge leaving that point has its reverse in the same ring
+    edges: Table<DirectedEdge>, //the edge leaving that point
     ring_offsets: Offsets,      //per ring, its run of points
     area_offsets: Offsets,      //per area, its run of rings
 }
@@ -203,13 +243,8 @@ struct Rings {
 impl Rings {
     //every area's cycles but the whole-filament ones (dangling chains), which enclose no area. their edges still render, from the edge list
     fn build(edges: &[Edge], vertices: &[Vertex], areas: &[Area]) -> Self {
-        let mut rings = Self {
-            points: Vec::new(),
-            filament: Vec::new(),
-            edges: Vec::new(),
-            ring_offsets: Offsets::new(),
-            area_offsets: Offsets::new(),
-        };
+        let (mut points, mut filament, mut directed) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut ring_offsets, mut area_offsets) = (Offsets::new(), Offsets::new());
         let mut marks = CycleMarks::new(edges.len());
         for area in areas {
             for cycle in &area.cycles {
@@ -219,15 +254,21 @@ impl Rings {
                 }
                 for &(e, reversed) in cycle {
                     let edge = &edges[e.index()];
-                    rings.points.push(vertices[(if reversed { edge.v1 } else { edge.v0 }).index()].pos);
-                    rings.filament.push(marks.is_filament((e, reversed)));
+                    points.push(vertices[(if reversed { edge.v1 } else { edge.v0 }).index()].pos);
+                    filament.push(marks.is_filament((e, reversed)));
+                    directed.push(DirectedEdge::new(e, reversed));
                 }
-                rings.edges.extend_from_slice(cycle);
-                rings.ring_offsets.push(rings.points.len());
+                ring_offsets.push(points.len());
             }
-            rings.area_offsets.push(rings.ring_offsets.len());
+            area_offsets.push(ring_offsets.len());
         }
-        rings
+        Self {
+            points: points.into(),
+            filament: filament.into(),
+            edges: directed.into(),
+            ring_offsets,
+            area_offsets,
+        }
     }
 
     //an area's rings, as ring indices
@@ -243,7 +284,7 @@ impl Rings {
         &self.filament[self.ring_offsets.range(ring)]
     }
 
-    fn ring_edges(&self, ring: usize) -> &[(EdgeId, bool)] {
+    fn ring_edges(&self, ring: usize) -> &[DirectedEdge] {
         &self.edges[self.ring_offsets.range(ring)]
     }
 
@@ -291,28 +332,30 @@ impl MapBuilder {
             .collect();
         by_id.sort_by(|&(ha, a), &(hb, b)| ha.cmp(&hb).then_with(|| id_of(a).cmp(id_of(b))).then(a.cmp(&b)));
         let (id_hashes, by_id) = by_id.into_iter().unzip();
+        let id_hashes: Vec<u64> = id_hashes;
+        let by_id: Vec<AreaId> = by_id;
         Map {
             id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
             vertex_by_tag: TagIndex::build(&vertices, |v| v.tag),
             edge_by_tag: TagIndex::build(&edges, |e| e.tag),
             area_by_tag: TagIndex::build(&areas, |a| a.tag),
             area_tags: areas.iter().map(|a| a.tag).collect(),
-            anchors: (0..areas.len()).map(|_| OnceLock::new()).collect(),
-            id_text,
+            id_text: id_text.into(),
             id_offsets,
-            id_hashes,
-            by_id,
-            vertices,
-            edges,
-            sides,
+            id_hashes: id_hashes.into(),
+            by_id: by_id.into(),
+            vertices: vertices.into(),
+            edges: edges.into(),
+            sides: sides.into(),
             neighbor_offsets,
-            neighbors,
-            neighbor_borders,
+            neighbors: neighbors.into(),
+            neighbor_borders: neighbor_borders.into(),
             border_offsets,
-            border_edges,
-            border_lengths,
+            border_edges: border_edges.into(),
+            border_lengths: border_lengths.into(),
             rings,
-            bounds,
+            bounds: Cow::Owned(bounds),
+            anchors: OnceLock::new(),
             spatial: OnceLock::new(),
             area_index: OnceLock::new(),
         }
@@ -325,6 +368,9 @@ impl MapBuilder {
         let invalid = |msg: String| Err(MapError::Invalid(msg));
         if let Some(i) = self.vertices.iter().position(|v| !is_unit(v.pos)) {
             return invalid(format!("vertex {i} is not a unit vector"));
+        }
+        if self.edges.len() > MAX_EDGES {
+            return invalid(format!("{} edges, past the {MAX_EDGES} a map holds", self.edges.len()));
         }
         let vertex_count = self.vertices.len();
         for (i, e) in self.edges.iter().enumerate() {
@@ -474,33 +520,149 @@ fn sorted_pair(a: AreaId, b: AreaId) -> (AreaId, AreaId) {
 #[derive(Debug)]
 pub struct Map {
     id: u64,
-    vertices: Vec<Vertex>,
-    edges: Vec<Edge>,
-    area_tags: Vec<u64>, //per area
+    vertices: Table<Vertex>,
+    edges: Table<Edge>,
+    area_tags: Table<u64>, //per area
     vertex_by_tag: TagIndex,
     edge_by_tag: TagIndex,
     area_by_tag: TagIndex,
-    id_text: String,            //every area's id, one after another
-    id_offsets: Offsets,        //per area, its id's run of id_text: empty for none
-    id_hashes: Vec<u64>,        //parallel to by_id: its id's id_hash, so a lookup binary-searches integers and compares text only on a hash match
-    by_id: Vec<AreaId>,         //the areas with an id, sorted by (id_hash, id, area): an id's areas are one ascending run
-    sides: Vec<[u32; 2]>,       //per edge, the areas on its (left, right), NO_AREA where none
-    neighbor_offsets: Offsets,  //per area, its run of neighbors
-    neighbors: Vec<AreaId>,     //ascending within each run
-    neighbor_borders: Vec<u32>, //parallel to neighbors: the border shared with that neighbor
-    border_offsets: Offsets,    //per border, its run of border_edges
-    border_edges: Vec<EdgeId>,  //ascending within each run
-    border_lengths: Vec<f64>,   //per border, its summed arc length, radians
+    id_text: Cow<'static, str>,   //every area's id, one after another
+    id_offsets: Offsets,          //per area, its id's run of id_text: empty for none
+    id_hashes: Table<u64>,        //parallel to by_id: its id's id_hash, so a lookup binary-searches integers and compares text only on a hash match
+    by_id: Table<AreaId>,         //the areas with an id, sorted by (id_hash, id, area): an id's areas are one ascending run
+    sides: Table<[u32; 2]>,       //per edge, the areas on its (left, right), NO_AREA where none
+    neighbor_offsets: Offsets,    //per area, its run of neighbors
+    neighbors: Table<AreaId>,     //ascending within each run
+    neighbor_borders: Table<u32>, //parallel to neighbors: the border shared with that neighbor
+    border_offsets: Offsets,      //per border, its run of border_edges
+    border_edges: Table<EdgeId>,  //ascending within each run
+    border_lengths: Table<f64>,   //per border, its summed arc length, radians
     rings: Rings,
-    bounds: Vec<AreaBounds>,
-    anchors: Vec<OnceLock<AreaAnchor>>, //per area, computed on its first area_anchor query
-    spatial: OnceLock<SpatialIndex>,    //built on the first nearest_* query
-    area_index: OnceLock<AreaIndex>,    //built on the first area_at query
+    bounds: Table<AreaBounds>,
+    anchors: OnceLock<Box<[OnceLock<AreaAnchor>]>>, //per area, computed on its first area_anchor query; the slots themselves on the first query of any
+    spatial: OnceLock<SpatialIndex>,                //built on the first nearest_* query
+    area_index: OnceLock<AreaIndex>,                //built on the first area_at query
 }
 
 impl Default for Map {
     fn default() -> Self {
         MapBuilder::default().build()
+    }
+}
+
+//the run tables, written and read in one order
+impl Map {
+    fn put_tables<'a>(&'a self, w: &mut BlobWriter<'a>) {
+        w.put(&self.vertices);
+        w.put(&self.edges);
+        w.put(&self.area_tags);
+        for index in [&self.vertex_by_tag, &self.edge_by_tag, &self.area_by_tag] {
+            w.put(&index.tags);
+            w.put(&index.indices);
+        }
+        w.put_bytes(self.id_text.as_bytes());
+        w.put(&self.id_offsets.0);
+        w.put(&self.id_hashes);
+        w.put(&self.by_id);
+        w.put(&self.sides);
+        w.put(&self.neighbor_offsets.0);
+        w.put(&self.neighbors);
+        w.put(&self.neighbor_borders);
+        w.put(&self.border_offsets.0);
+        w.put(&self.border_edges);
+        w.put(&self.border_lengths);
+        w.put(&self.rings.points);
+        w.put(&self.rings.filament);
+        w.put(&self.rings.edges);
+        w.put(&self.rings.ring_offsets.0);
+        w.put(&self.rings.area_offsets.0);
+        w.put(&self.bounds);
+    }
+
+    //a map borrowing every table from a baked blob. besides the sizes checked here, a blob is trusted to hold what put_tables wrote: a damaged one can panic or answer wrongly, but not misbehave beyond that, as every table is plain data
+    fn take_tables(r: &mut BlobReader) -> Result<Map, MapError> {
+        let vertices: &[Vertex] = r.take()?;
+        let edges: &[Edge] = r.take()?;
+        let area_tags: &[u64] = r.take()?;
+        let mut tag_index = || -> Result<TagIndex, MapError> {
+            Ok(TagIndex {
+                tags: Cow::Borrowed(r.take()?),
+                indices: Cow::Borrowed(r.take()?),
+            })
+        };
+        let (vertex_by_tag, edge_by_tag, area_by_tag) = (tag_index()?, tag_index()?, tag_index()?);
+        let offsets = |r: &mut BlobReader| r.take().map(|o| Offsets(Cow::Borrowed(o)));
+        let map = Map {
+            id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
+            vertices: Cow::Borrowed(vertices),
+            edges: Cow::Borrowed(edges),
+            area_tags: Cow::Borrowed(area_tags),
+            vertex_by_tag,
+            edge_by_tag,
+            area_by_tag,
+            id_text: Cow::Borrowed(r.take_str()?),
+            id_offsets: offsets(r)?,
+            id_hashes: Cow::Borrowed(r.take()?),
+            by_id: Cow::Borrowed(r.take()?),
+            sides: Cow::Borrowed(r.take()?),
+            neighbor_offsets: offsets(r)?,
+            neighbors: Cow::Borrowed(r.take()?),
+            neighbor_borders: Cow::Borrowed(r.take()?),
+            border_offsets: offsets(r)?,
+            border_edges: Cow::Borrowed(r.take()?),
+            border_lengths: Cow::Borrowed(r.take()?),
+            rings: Rings {
+                points: Cow::Borrowed(r.take()?),
+                filament: Cow::Borrowed(r.take_checked()?),
+                edges: Cow::Borrowed(r.take()?),
+                ring_offsets: offsets(r)?,
+                area_offsets: offsets(r)?,
+            },
+            bounds: Cow::Borrowed(r.take_checked()?),
+            anchors: OnceLock::new(),
+            spatial: OnceLock::new(),
+            area_index: OnceLock::new(),
+        };
+        map.check_sizes()
+            .map_err(|what| MapError::Parse(format!("baked map: {what} don't fit together")))?;
+        Ok(map)
+    }
+
+    //whether the tables' lengths agree with each other, so every run a lookup slices is in range of its table
+    fn check_sizes(&self) -> Result<(), &'static str> {
+        let n = self.area_count();
+        let runs = |o: &Offsets, count: usize, table: usize| o.0.len() == count + 1 && o.0[0] == 0 && o.0[count] as usize == table;
+        let tags = |t: &TagIndex, count: usize| t.tags.len() == t.indices.len() && (t.tags.is_empty() || t.tags.len() == count);
+        let rings = &self.rings;
+        let ring_count = rings.ring_offsets.len();
+        let checks = [
+            (
+                tags(&self.vertex_by_tag, self.vertices.len()) && tags(&self.edge_by_tag, self.edges.len()) && tags(&self.area_by_tag, n),
+                "tag indexes",
+            ),
+            (
+                runs(&self.id_offsets, n, self.id_text.len()) && self.id_hashes.len() == self.by_id.len() && self.by_id.len() <= n,
+                "ids",
+            ),
+            (self.sides.len() == self.edges.len(), "edge sides"),
+            (
+                runs(&self.neighbor_offsets, n, self.neighbors.len()) && self.neighbor_borders.len() == self.neighbors.len(),
+                "neighbors",
+            ),
+            (runs(&self.border_offsets, self.border_lengths.len(), self.border_edges.len()), "borders"),
+            (runs(&rings.area_offsets, n, ring_count) && !rings.ring_offsets.0.is_empty(), "rings"),
+            (
+                runs(&rings.ring_offsets, ring_count, rings.points.len())
+                    && rings.filament.len() == rings.points.len()
+                    && rings.edges.len() == rings.points.len(),
+                "ring points",
+            ),
+            (self.bounds.len() == n, "bounds"),
+        ];
+        match checks.iter().find(|(ok, _)| !ok) {
+            Some((_, what)) => Err(what),
+            None => Ok(()),
+        }
     }
 }
 
@@ -522,8 +684,8 @@ impl Map {
         self.area_tags.len()
     }
 
-    //an area's cycles, each an oriented loop of (edge, reversed) with the interior on the left. whole-filament cycles are dropped at build, so a stored cycle always encloses area
-    pub fn area_cycles(&self, a: AreaId) -> impl ExactSizeIterator<Item = &[(EdgeId, bool)]> {
+    //an area's cycles, each an oriented loop of edges with the interior on the left. whole-filament cycles are dropped at build, so a stored cycle always encloses area
+    pub fn area_cycles(&self, a: AreaId) -> impl ExactSizeIterator<Item = &[DirectedEdge]> {
         self.rings.of_area(a.index()).map(|ring| self.rings.ring_edges(ring))
     }
 
@@ -699,8 +861,8 @@ impl Map {
     }
 
     //the rings as flat arrays for the faces pass: every ring vertex, its filament flag, and each ring's range of them
-    #[cfg(feature = "render")]
-    pub(crate) fn ring_buffers(&self) -> (&[DVec3], &[bool], impl Iterator<Item = Range<usize>>) {
+    #[doc(hidden)] //for bruhl's renderer
+    pub fn ring_buffers(&self) -> (&[DVec3], &[bool], impl Iterator<Item = Range<usize>>) {
         let rings = &self.rings;
         (
             &rings.points,
@@ -710,8 +872,8 @@ impl Map {
     }
 
     //an area's range in ring_buffers' ring list
-    #[cfg(feature = "render")]
-    pub(crate) fn area_ring_span(&self, a: usize) -> Range<usize> {
+    #[doc(hidden)] //for bruhl's renderer
+    pub fn area_ring_span(&self, a: usize) -> Range<usize> {
         self.rings.of_area(a)
     }
 }
