@@ -253,10 +253,12 @@ fn square_around_lon(lon_deg: f64, half_deg: f64) -> Map {
             Area {
                 cycles: vec![(0..4).map(|e| (EdgeId(e), false)).collect()],
                 tag: 1,
+                id: None,
             },
             Area {
                 cycles: vec![(0..4).rev().map(|e| (EdgeId(e), true)).collect()],
                 tag: 2,
+                id: None,
             },
         ],
     }
@@ -366,11 +368,13 @@ fn quadrants(half_deg: f64) -> Map {
         .map(|((i, j), tag)| Area {
             cycles: ring(&[(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)]),
             tag,
+            id: None,
         })
         .collect();
     areas.push(Area {
         cycles: ring(&[(0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (1, 2), (0, 2), (0, 1)]),
         tag: 5,
+        id: None,
     });
     MapBuilder { vertices, edges, areas }.build()
 }
@@ -438,7 +442,7 @@ fn lat_lon_grid(step_deg: u32) -> Map {
             vec![(0..cols).map(|c| (eastward(rows, c), false)).collect()],
         ])
         .zip(0..)
-        .map(|(cycles, tag)| Area { cycles, tag })
+        .map(|(cycles, tag)| Area { cycles, tag, id: None })
         .collect();
     MapBuilder { vertices, edges, areas }.build()
 }
@@ -662,6 +666,7 @@ fn square_with_midpoints(half_deg: f64, split: bool) -> Map {
     let outer = Area {
         cycles: cycle(&[(5, true), (4, true), (3, true), (2, true), (1, true), (0, true)]),
         tag: 2,
+        id: None,
     };
     let areas = if split {
         edges.push(map_edge(1, 4, 106));
@@ -669,11 +674,13 @@ fn square_with_midpoints(half_deg: f64, split: bool) -> Map {
             Area {
                 cycles: cycle(&[(0, false), (6, false), (4, false), (5, false)]),
                 tag: 1,
+                id: None,
             },
             outer,
             Area {
                 cycles: cycle(&[(1, false), (2, false), (3, false), (6, true)]),
                 tag: 3,
+                id: None,
             },
         ]
     } else {
@@ -681,6 +688,7 @@ fn square_with_midpoints(half_deg: f64, split: bool) -> Map {
             Area {
                 cycles: cycle(&[(0, false), (1, false), (2, false), (3, false), (4, false), (5, false)]),
                 tag: 1,
+                id: None,
             },
             outer,
         ]
@@ -1433,6 +1441,7 @@ fn box_area(lat0: f64, lat1: f64, lon0: f64, lon1: f64) -> Map {
         areas: vec![Area {
             cycles: vec![(0..4).map(|i| (EdgeId(i), false)).collect()],
             tag: 0,
+            id: None,
         }],
     }
     .build()

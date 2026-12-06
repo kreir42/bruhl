@@ -2871,6 +2871,7 @@ mod tests {
             b.areas.push(Area {
                 cycles: vec![(e..e + 4).map(|i| (EdgeId(i), false)).collect()],
                 tag: q as u64,
+                id: None,
             });
         }
         b.build()
@@ -2984,6 +2985,7 @@ mod tests {
         b.areas.push(Area {
             cycles: vec![(0..4).map(|i| (EdgeId(i), false)).collect()],
             tag: 0,
+            id: None,
         });
         b.build()
     }
@@ -3610,6 +3612,7 @@ mod tests {
                         (northward(r, c), true),
                     ]],
                     tag: b.areas.len() as u64,
+                    id: None,
                 });
                 groups.push((r / 3) * cols.div_ceil(3) + c / 3);
             }

@@ -958,7 +958,18 @@ mod tests {
         MapBuilder {
             vertices,
             edges: vec![edge(0, 1), edge(1, 2), edge(2, 0)],
-            areas: vec![Area { cycles: vec![north], tag: 0 }, Area { cycles: vec![south], tag: 1 }],
+            areas: vec![
+                Area {
+                    cycles: vec![north],
+                    tag: 0,
+                    id: None,
+                },
+                Area {
+                    cycles: vec![south],
+                    tag: 1,
+                    id: None,
+                },
+            ],
         }
         .build()
     }

@@ -156,8 +156,22 @@ impl Graph {
     }
 
     //probe nudge off a boundary edge for the containment tests (interior_probe, point_in_spherical_polygon): a quarter of the feature size, so it can never overshoot the thinnest legal feature
-    pub(crate) fn probe_offset(&self) -> f64 {
+    pub fn probe_offset(&self) -> f64 {
         self.epsilon * 0.25
+    }
+
+    //roughly the heap a clone of the graph takes, for undo's budget: its tables, the faces' boundary lists and the labels, and about as much again per vertex for the spatial index
+    pub fn approx_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let boundaries: usize = self.faces.values().map(|f| f.boundaries.len()).sum();
+        let names: usize = self.labels.values().map(|l| l.name.len()).sum();
+        self.vertices.capacity() * (size_of::<Vertex>() + 48)
+            + self.half_edges.capacity() * size_of::<HalfEdge>()
+            + self.edges.capacity() * size_of::<Edge>()
+            + self.faces.capacity() * size_of::<Face>()
+            + boundaries * size_of::<HalfEdgeId>()
+            + self.labels.capacity() * size_of::<Label>()
+            + names
     }
 
     pub fn face_count(&self) -> usize {
@@ -423,6 +437,72 @@ impl Graph {
             }
         }
         hits
+    }
+
+    //a graph from a crossing-free layout whose faces are known, in one pass, with the face made for each face given: vertices, edges as vertex index pairs, and per face its boundary cycles as (edge index, reversed: the face lies left of the edge's b->a side) with its label's name. loading a map this way is O(n log n) where add_edge would re-walk the graph per edge. no feature-size checks run. an edge side no face names gets a face by detect_faces' containment grouping; a layout whose faces don't follow its edges' next-cycles is refused
+    pub fn from_layout<'a>(
+        epsilon: f64,
+        positions: &[DVec3],
+        edges: &[(usize, usize)],
+        faces: impl IntoIterator<Item = (&'a [Vec<(usize, bool)>], Option<&'a str>)>,
+    ) -> Result<(Self, Vec<FaceId>), String> {
+        use slotmap::Key;
+        let mut g = Self::with_epsilon(epsilon);
+        g.faces.clear(); //a new graph is one whole-sphere face; these faces replace it
+        let vs: Vec<VertexId> = positions.iter().map(|&p| g.add_vertex(p)).collect();
+        let es: Vec<EdgeId> = edges.iter().map(|&(a, b)| g.insert_edge_raw(vs[a], vs[b])).collect();
+        let all: HashSet<VertexId> = g.vertices.keys().collect();
+        g.recompute_next_local(&all);
+        let mut labels: std::collections::HashMap<&str, LabelId> = std::collections::HashMap::new();
+        let mut given = Vec::new();
+        for (cycles, name) in faces {
+            let label = name.map(|n| *labels.entry(n).or_insert_with(|| g.add_label(n)));
+            let face = g.faces.insert(Face {
+                boundaries: Vec::new(),
+                label,
+            });
+            given.push(face);
+            for cycle in cycles {
+                let side = |&(e, reversed): &(usize, bool)| g.edges[es[e]].half_edges[reversed as usize];
+                for directed in cycle {
+                    let h = side(directed);
+                    if !g.half_edges[h].face.is_null() {
+                        return Err(format!("edge {} has two faces on one side", directed.0));
+                    }
+                    g.half_edges[h].face = face;
+                }
+                if let Some(first) = cycle.first() {
+                    let h = side(first);
+                    g.faces[face].boundaries.push(h);
+                }
+            }
+        }
+        let unnamed: Vec<HalfEdgeId> = g.half_edges.iter().filter(|(_, h)| h.face.is_null()).map(|(h, _)| h).collect();
+        let cycles = g.distinct_cycles(unnamed);
+        for group in g.group_cycles_by_signature(&cycles) {
+            let face = g.faces.insert(Face {
+                boundaries: Vec::new(),
+                label: None,
+            });
+            for i in group {
+                g.faces[face].boundaries.push(cycles[i][0]);
+                for &h in &cycles[i] {
+                    g.half_edges[h].face = face;
+                }
+            }
+        }
+        if g.faces.is_empty() {
+            g.faces.insert(Face {
+                boundaries: Vec::new(),
+                label: None,
+            }); //no edges and no faces given: the whole sphere
+        }
+        if let Some((_, he)) = g.half_edges.iter().find(|(_, he)| g.half_edges[he.next].face != he.face) {
+            let e = es.iter().position(|&e| e == he.edge).unwrap_or(usize::MAX);
+            return Err(format!("the faces don't follow the edges around edge {e}: a face's cycle leaves it"));
+        }
+        g.take_change();
+        Ok((g, given))
     }
 
     //create the twin pair for an edge a-b without validation, crossing detection, or face recompute. caller guarantees a and b are distinct and not already connected, and that the short arc a->b is well-defined

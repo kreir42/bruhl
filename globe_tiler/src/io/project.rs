@@ -1,6 +1,6 @@
-use crate::topo::graph::Graph;
 use anyhow::{Context, Result, bail};
 use bruhl::Projection;
+use bruhl_edit::topo::graph::Graph;
 use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: u32 = 1; //bump when the on-disk shape of a saved map changes incompatibly; older files are rejected
@@ -92,8 +92,8 @@ mod base64_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{editor::Editor, input::SnapTarget};
     use bruhl::geo::lat_lon_to_unit;
+    use bruhl_edit::{editor::Editor, input::SnapTarget};
 
     //draw two crossing great-circle edges so the graph contains a derived vertex, label one resulting face, then assert a save/load round-trip preserves the topology
     #[test]

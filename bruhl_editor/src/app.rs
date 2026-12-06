@@ -1,0 +1,903 @@
+use crate::{
+    doc::{Document, Styling},
+    import::{ImportOptions, Imported, import},
+};
+use anyhow::Context;
+use bruhl::{AreaId, BorderClass, Encoding, LineStyle, MapMode, area_style_of, geo::unit_to_lat_lon, is_valid_id};
+use bruhl_edit::{
+    canvas::{self, Canvas},
+    editor::{Editor, Tool},
+    topo::graph::FaceId,
+};
+use eframe::egui;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+pub const TITLE: &str = "bruhl editor";
+const SELECT_TOOL: &str = "Select"; //the shared Label tool: here it picks the area whose id, groups and color the panel edits
+const BORDER_STYLE: LineStyle = LineStyle::solid([0.85, 0.9, 0.96, 1.0], 1.5); //between areas of different ids or groups
+const PIECE_BORDER_STYLE: LineStyle = LineStyle::solid([0.85, 0.9, 0.96, 0.3], 1.0); //within one id, or one group
+const MISSING_COLOR: [f32; 4] = [0.85, 0.15, 0.15, 0.75]; //an area without an id
+const SELECTED_COLOR: [f32; 4] = [1.0, 0.82, 0.25, 0.9];
+const SELECTED_PIECE_COLOR: [f32; 4] = [1.0, 0.82, 0.25, 0.5]; //the other pieces of the selected area's id
+const BRUHL_FILTER: (&str, &[&str]) = ("bruhl map (.bruhl)", &["bruhl"]);
+const IMPORT_FILTER: (&str, &[&str]) = ("GeoJSON or TopoJSON", &["geojson", "topojson", "json"]);
+
+//a muted color fixed by an id's text, so its pieces match wherever they are and neighbors rarely do
+fn id_color(id: &str, alpha: f32) -> [f32; 4] {
+    let hash = id
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)); //FNV-1a
+    let hue = (hash % 360) as f32 / 60.0;
+    let (s, v) = (0.45, 0.72);
+    let x = 1.0 - (hue % 2.0 - 1.0).abs();
+    let (r, g, b) = match hue as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    let channel = |c: f32| v * (1.0 - s + s * c);
+    [channel(r), channel(g), channel(b), alpha]
+}
+
+//the id of a graph face
+fn face_id(editor: &Editor<Styling>, face: FaceId) -> Option<&str> {
+    let graph = &editor.graph;
+    Some(graph.labels[graph.faces.get(face)?.label?].name.as_str())
+}
+
+//what the map is colored by
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorBy {
+    Ids,          //each id its own color, so pieces match; borders full between ids
+    Layer(usize), //the layer's groups and the ids' own colors, as a game styles it with MapFile::style_mode
+}
+
+//each area's fill and border group. an area without an id is red in either coloring; the selection is drawn over the rest
+fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, Vec<u32>) {
+    let map = editor.map();
+    let ids: Vec<Option<&str>> = (0..map.areas().len())
+        .map(|a| face_id(editor, editor.area_face(AreaId(a as u32))))
+        .collect();
+    let styling = editor.data();
+    let (mut colors, groups) = match color_by {
+        ColorBy::Layer(l) if l < styling.layers.len() => area_style_of(&ids, Some(&styling.layers[l]), &styling.area_colors),
+        _ => {
+            let mut group_of: HashMap<&str, u32> = HashMap::new();
+            ids.iter()
+                .enumerate()
+                .map(|(a, id)| match id {
+                    Some(id) => {
+                        let next = group_of.len() as u32;
+                        (id_color(id, 0.8), *group_of.entry(id).or_insert(next))
+                    }
+                    None => (MISSING_COLOR, u32::MAX - a as u32), //a group of its own: full borders all round
+                })
+                .unzip()
+        }
+    };
+    for (color, id) in colors.iter_mut().zip(&ids) {
+        if id.is_none() {
+            *color = MISSING_COLOR;
+        }
+    }
+    if let Some(face) = editor.selected_face {
+        let selected_id = face_id(editor, face);
+        for (a, id) in ids.iter().enumerate() {
+            if editor.area_face(AreaId(a as u32)) == face {
+                colors[a] = SELECTED_COLOR;
+            } else if id.is_some() && *id == selected_id {
+                colors[a] = SELECTED_PIECE_COLOR;
+            }
+        }
+    }
+    (colors, groups)
+}
+
+//what waits on unsaved changes being confirmed away
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    ImportFile, //pick a file and import it as a new map
+    Open,
+    Exit,
+}
+
+//the File menu's entries that have a shortcut
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Import,
+    Open,
+    Save,
+    SaveAs,
+}
+
+impl Command {
+    fn label(self) -> &'static str {
+        match self {
+            Command::Import => "Import GeoJSON/TopoJSON…",
+            Command::Open => "Open…",
+            Command::Save => "Save",
+            Command::SaveAs => "Save as…",
+        }
+    }
+
+    fn shortcut(self) -> egui::KeyboardShortcut {
+        use egui::{Key, Modifiers};
+        let (modifiers, key) = match self {
+            Command::Import => (Modifiers::COMMAND, Key::I),
+            Command::Open => (Modifiers::COMMAND, Key::O),
+            Command::Save => (Modifiers::COMMAND, Key::S),
+            Command::SaveAs => (Modifiers::COMMAND | Modifiers::SHIFT, Key::S),
+        };
+        egui::KeyboardShortcut::new(modifiers, key)
+    }
+}
+
+//what is being renamed in place: the colored-by layer, or one of its groups
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Renaming {
+    Layer,
+    Group(usize),
+}
+
+//an id typed into a text field that is open while rename is Some: Some(Some(text)) when Enter committed it, Some(None) when it lost focus otherwise
+fn rename_field(ui: &mut egui::Ui, text: &mut String) -> Option<Option<String>> {
+    let response = ui.add(egui::TextEdit::singleline(text).desired_width(120.0));
+    if response.lost_focus() {
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        return Some(enter.then(|| std::mem::take(text)));
+    }
+    response.request_focus();
+    None
+}
+
+enum Modal {
+    Import,                     //the import options, before picking the file
+    Report { summary: String }, //what an import made; its notes are listed under it
+    Error(String),              //something failed
+    Discard(Pending),           //unsaved changes: go on anyway?
+}
+
+pub struct EditorApp {
+    doc: Document,
+    canvas: Canvas,
+    color_by: ColorBy,
+    styled: Option<(u64, u64, Option<FaceId>, ColorBy)>, //the (map id, document state, selection, coloring) the mode's colors and groups were last pushed for
+    hovered: Option<FaceId>,
+    id_text: String,                    //the selected face's id being edited
+    id_for: Option<FaceId>,             //the face id_text was loaded from, so a new selection reloads it
+    whole: bool,                        //apply an id edit to every piece of the selected face's id
+    new_layer: String,                  //the new layer's id being typed
+    new_group: String,                  //the new group's id being typed
+    rename: Option<(Renaming, String)>, //an id being renamed in place, and the text typed so far
+    active_group: Option<usize>,        //in the colored-by layer: the group a click with "Assign on click" puts areas in
+    assign_on_click: bool,
+    import_options: ImportOptions,
+    import_replace: bool, //import into the open map's geometry, keeping its groups and colors
+    modal: Option<Modal>,
+    title: String, //the window title last sent
+    exiting: bool, //Exit was confirmed: let the close through
+}
+
+impl EditorApp {
+    //the editor, with the .bruhl file at path open if one is given
+    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+        let wgpu = cc.wgpu_render_state.clone().expect("eframe was started without the wgpu backend");
+        let mut canvas = Canvas::new(&wgpu);
+        canvas.tint_selection = false; //area_styles draws it, with the id's other pieces
+        canvas.with_mode(|_, mode| {
+            mode.set_border_style(BorderClass::BetweenGroups, Some(BORDER_STYLE));
+            mode.set_border_style(BorderClass::OneSided, Some(BORDER_STYLE));
+            mode.set_border_style(BorderClass::WithinGroup, Some(PIECE_BORDER_STYLE));
+        });
+        let mut doc = Document::default();
+        doc.editor.set_tool(Tool::Label);
+        let mut app = Self {
+            doc,
+            canvas,
+            color_by: ColorBy::Ids,
+            styled: None,
+            hovered: None,
+            id_text: String::new(),
+            id_for: None,
+            whole: true,
+            new_layer: String::new(),
+            new_group: String::new(),
+            rename: None,
+            active_group: None,
+            assign_on_click: false,
+            import_options: ImportOptions::default(),
+            import_replace: false,
+            modal: None,
+            title: String::new(),
+            exiting: false,
+        };
+        if let Some(path) = path {
+            app.open_path(path);
+        }
+        app
+    }
+
+    fn show_error(&mut self, e: anyhow::Error) {
+        let msg = format!("{e:#}");
+        tracing::error!("{msg}");
+        self.modal = Some(Modal::Error(msg));
+    }
+
+    //the colored-by layer, if it is one
+    fn layer(&self) -> Option<usize> {
+        match self.color_by {
+            ColorBy::Layer(l) if l < self.doc.styling().layers.len() => Some(l),
+            _ => None,
+        }
+    }
+
+    //select a face (or none). center turns the view to it
+    fn select(&mut self, face: Option<FaceId>, center: bool) {
+        self.doc.editor.selected_face = face;
+        if center && let Some(area) = face.and_then(|f| self.doc.editor.face_area(f)) {
+            let (lat, lon) = unit_to_lat_lon(self.doc.editor.map().area_anchor(area).pos);
+            self.canvas.center_on(lat, lon);
+        }
+    }
+
+    //the new document in place of the old, keeping the tool and the view
+    fn replace_doc(&mut self, mut doc: Document) {
+        doc.editor.set_tool(self.doc.editor.tool);
+        self.doc = doc;
+        self.color_by = ColorBy::Ids;
+        self.active_group = None;
+        self.id_for = None;
+    }
+
+    //run an action, first asking about unsaved changes it would lose
+    fn request(&mut self, ctx: &egui::Context, action: Pending) {
+        if self.doc.dirty() {
+            self.modal = Some(Modal::Discard(action));
+        } else {
+            self.run(ctx, action);
+        }
+    }
+
+    fn run(&mut self, ctx: &egui::Context, action: Pending) {
+        match action {
+            Pending::ImportFile => self.import_file(),
+            Pending::Open => self.open(),
+            Pending::Exit => {
+                self.exiting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn open(&mut self) {
+        if let Some(path) = dialog(BRUHL_FILTER).pick_file() {
+            self.open_path(path);
+        }
+    }
+
+    fn open_path(&mut self, path: PathBuf) {
+        let opened = std::fs::read(&path)
+            .with_context(|| format!("reading {}", path.display()))
+            .and_then(|data| Document::open(&data, path.clone()).with_context(|| format!("opening {}", path.display())));
+        match opened {
+            Ok(doc) => self.replace_doc(doc),
+            Err(e) => self.show_error(e),
+        }
+    }
+
+    //pick a file and import it, as a new map or into this one, then report what it made
+    fn import_file(&mut self) {
+        let Some(path) = dialog(IMPORT_FILTER).pick_file() else { return };
+        let options = self.import_options.clone();
+        let imported = std::fs::read(&path)
+            .with_context(|| format!("reading {}", path.display()))
+            .and_then(|data| import(&data, &options).with_context(|| format!("importing {}", path.display())));
+        let gone = match imported.and_then(|imported| self.take_import(imported, &options.field)) {
+            Ok(gone) => gone,
+            Err(e) => return self.show_error(e),
+        };
+        let name = path
+            .file_name()
+            .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let (count, missing) = (self.doc.face_count(), self.doc.faces_without_id().len());
+        let mut summary = format!("{count} areas from {name}: {} with an id, {missing} without", count - missing);
+        if !gone.is_empty() {
+            summary += &format!(
+                "\n{} id(s) the groups or colors named aren't on the map any more, and left them: {}",
+                gone.len(),
+                gone.join(", ")
+            );
+        }
+        self.modal = Some(Modal::Report { summary });
+    }
+
+    fn take_import(&mut self, imported: Imported, field: &str) -> anyhow::Result<Vec<String>> {
+        if self.import_replace {
+            let gone = self.doc.reimport(imported, field)?;
+            self.select(None, false);
+            return Ok(gone);
+        }
+        self.replace_doc(Document::from_import(imported, field)?);
+        Ok(Vec::new())
+    }
+
+    //save to the document's file, or ask where with as_new or when it has none yet
+    fn save(&mut self, as_new: bool) {
+        let path = match &self.doc.path {
+            Some(path) if !as_new => path.clone(),
+            _ => {
+                let Some(path) = dialog(BRUHL_FILTER)
+                    .set_file_name("map.bruhl")
+                    .set_can_create_directories(true)
+                    .save_file()
+                else {
+                    return;
+                };
+                path
+            }
+        };
+        match self.doc.to_bruhl().and_then(|bytes| write_replacing(&path, &bytes)) {
+            Ok(()) => self.doc.mark_saved(path),
+            Err(e) => self.show_error(e),
+        }
+    }
+
+    fn command(&mut self, ctx: &egui::Context, command: Command) {
+        match command {
+            Command::Import => {
+                self.import_replace = self.doc.face_count() > 1;
+                self.modal = Some(Modal::Import);
+            }
+            Command::Open => self.request(ctx, Pending::Open),
+            Command::Save => self.save(false),
+            Command::SaveAs => self.save(true),
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        //Save as first: Ctrl+S would also consume Ctrl+Shift+S
+        for command in [Command::SaveAs, Command::Save, Command::Open, Command::Import] {
+            if ctx.input_mut(|i| i.consume_shortcut(&command.shortcut())) {
+                self.command(ctx, command);
+            }
+        }
+        canvas::handle_shortcuts(ctx, &mut self.doc.editor);
+    }
+
+    fn show_menu(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("menu").resizable(false).show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.menu_button("File", |ui| {
+                    for command in [Command::Import, Command::Open, Command::Save, Command::SaveAs] {
+                        let shortcut = ctx.format_shortcut(&command.shortcut());
+                        if ui.add(egui::Button::new(command.label()).shortcut_text(shortcut)).clicked() {
+                            self.command(&ctx, command);
+                            ui.close();
+                        }
+                    }
+                    let mut text = self.doc.encoding == Encoding::Text;
+                    if ui
+                        .checkbox(&mut text, "Save as text")
+                        .on_hover_text("Readable RON that diffs well in git; binary is smaller and loads faster. Games read both")
+                        .changed()
+                    {
+                        self.doc.encoding = if text { Encoding::Text } else { Encoding::Binary };
+                    }
+                    ui.separator();
+                    if ui.button("Exit").clicked() {
+                        self.request(&ctx, Pending::Exit);
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                canvas::undo_buttons(ui, &mut self.doc.editor);
+                ui.separator();
+                canvas::tool_buttons(ui, &mut self.doc.editor, SELECT_TOOL);
+            });
+        });
+    }
+
+    fn show_status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status_bar").resizable(false).show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(TITLE);
+                ui.separator();
+                ui.checkbox(&mut self.canvas.show_graticule, "Graticule");
+                ui.separator();
+                ui.monospace(canvas::cursor_readout(self.canvas.last_hit()));
+                if let Some(face) = self.hovered {
+                    ui.separator();
+                    match self.doc.face_id(face) {
+                        Some(id) => ui.label(id),
+                        None => ui.colored_label(ui.visuals().error_fg_color, "no id"),
+                    };
+                }
+                if self.doc.editor.tool == Tool::Add && self.doc.editor.add_previous().is_some() {
+                    ui.separator();
+                    ui.label("chaining: click to extend, Esc to end");
+                }
+            });
+        });
+    }
+
+    fn show_right_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::right("right_panel").resizable(false).show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                canvas::projection_panel(ui, &mut self.canvas.viewport);
+                ui.add_space(12.0);
+                self.ids_panel(ui);
+                ui.add_space(12.0);
+                self.selection_panel(ui);
+                ui.add_space(12.0);
+                self.layers_panel(ui);
+                if !self.doc.notes.is_empty() {
+                    ui.add_space(12.0);
+                    egui::CollapsingHeader::new(format!("Import notes ({})", self.doc.notes.len())).show(ui, |ui| {
+                        for note in &self.doc.notes {
+                            ui.label(note);
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    //how many areas lack an id, and a list of them to jump to
+    fn ids_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Ids");
+        ui.separator();
+        let count = self.doc.face_count();
+        let missing = self.doc.faces_without_id();
+        ui.label(format!("{count} areas, {} with an id", count - missing.len()));
+        if missing.is_empty() {
+            return;
+        }
+        ui.colored_label(ui.visuals().error_fg_color, format!("{} without an id", missing.len()));
+        let field = self.doc.source_field.clone().unwrap_or_default();
+        egui::ScrollArea::vertical().id_salt("missing").max_height(160.0).show(ui, |ui| {
+            for (i, face) in missing.into_iter().enumerate() {
+                let text = match self.doc.sources.get(&face) {
+                    Some(value) => format!("{field} {value:?}"),
+                    None => format!("area {}", i + 1),
+                };
+                if ui.selectable_label(self.doc.editor.selected_face == Some(face), text).clicked() {
+                    self.select(Some(face), true);
+                }
+            }
+        });
+    }
+
+    //the selected area's id, groups and own color, editable
+    fn selection_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Selected area");
+        ui.separator();
+        let Some(face) = self.doc.editor.selected_face else {
+            ui.weak(format!("Click an area with the {SELECT_TOOL} tool"));
+            return;
+        };
+        if self.id_for != Some(face) {
+            self.id_text = self.doc.face_id(face).unwrap_or_default().to_owned();
+            self.id_for = Some(face);
+            self.whole = true;
+        }
+        if let (Some(field), Some(value)) = (&self.doc.source_field, self.doc.sources.get(&face)) {
+            ui.label(format!("Imported {field}: {value}"));
+        }
+        let current = self.doc.face_id(face).map(str::to_owned);
+        let typed = self.id_text.trim().to_owned();
+        let valid = typed.is_empty() || is_valid_id(&typed);
+        let changed = current.as_deref() != (!typed.is_empty()).then_some(typed.as_str());
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            ui.label("Id");
+            let response = ui.text_edit_singleline(&mut self.id_text);
+            apply = valid && changed && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        });
+        if !valid {
+            ui.colored_label(ui.visuals().error_fg_color, "Ids use only ASCII letters, digits, _ and -");
+        } else if !typed.is_empty() && changed && self.doc.pieces(&typed) > 0 {
+            ui.weak(format!("Joins {typed} ({} pieces)", self.doc.pieces(&typed)));
+        }
+        if let Some(current) = &current {
+            let pieces = self.doc.pieces(current);
+            if pieces > 1 {
+                ui.checkbox(&mut self.whole, format!("All {pieces} pieces of {current}"))
+                    .on_hover_text("Off: only the selected piece changes id");
+            }
+        }
+        ui.horizontal(|ui| {
+            apply |= ui.add_enabled(valid && changed, egui::Button::new("Apply")).clicked();
+            if ui.add_enabled(current.is_some(), egui::Button::new("Clear")).clicked() {
+                self.id_text.clear();
+                apply = true;
+            }
+        });
+        if apply {
+            if let Err(e) = self.doc.set_id(face, &self.id_text, self.whole) {
+                self.show_error(e);
+            }
+            self.id_text = self.doc.face_id(face).unwrap_or_default().to_owned();
+        }
+        //what its id is grouped as, layer by layer, and its own color
+        let Some(id) = self.doc.face_id(face).map(str::to_owned) else { return };
+        ui.add_space(6.0);
+        egui::Grid::new("membership").num_columns(2).show(ui, |ui| {
+            for l in 0..self.doc.styling().layers.len() {
+                let layer = &self.doc.styling().layers[l];
+                let before = layer.group_of(&id);
+                let mut group = before;
+                let name = |g: Option<usize>| g.map_or("(none)".to_owned(), |g| layer.groups[g].id.clone());
+                ui.label(&layer.id);
+                egui::ComboBox::from_id_salt(("member", l)).selected_text(name(group)).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut group, None, "(none)");
+                    for (g, each) in layer.groups.iter().enumerate() {
+                        ui.selectable_value(&mut group, Some(g), &each.id);
+                    }
+                });
+                if group != before {
+                    self.doc.assign(l, &id, group);
+                }
+                ui.end_row();
+            }
+            ui.label("Own color");
+            ui.horizontal(|ui| {
+                let own = self.doc.styling().area_colors.get(&id).copied();
+                let mut on = own.is_some();
+                if ui
+                    .checkbox(&mut on, "")
+                    .on_hover_text("A color for this id alone, over its groups'")
+                    .changed()
+                {
+                    self.doc.set_id_color(&id, on.then(|| id_color(&id, 1.0)));
+                }
+                if let Some(mut color) = own
+                    && rgba_button(ui, &mut color)
+                {
+                    self.doc.set_id_color(&id, Some(color));
+                }
+            });
+            ui.end_row();
+        });
+    }
+
+    //the coloring, the layers, and the colored-by layer's groups
+    fn layers_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Layers");
+        ui.separator();
+        let name = |app: &Self, c: ColorBy| match c {
+            ColorBy::Ids => "Ids".to_owned(),
+            ColorBy::Layer(l) => app.doc.styling().layers.get(l).map_or_else(String::new, |l| l.id.clone()),
+        };
+        let mut color_by = self.color_by;
+        ui.horizontal(|ui| {
+            ui.label("Color by");
+            egui::ComboBox::from_id_salt("color_by")
+                .selected_text(name(self, color_by))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut color_by, ColorBy::Ids, "Ids");
+                    for l in 0..self.doc.styling().layers.len() {
+                        ui.selectable_value(&mut color_by, ColorBy::Layer(l), name(self, ColorBy::Layer(l)));
+                    }
+                });
+        });
+        if color_by != self.color_by {
+            self.color_by = color_by;
+            self.active_group = None;
+            self.rename = None;
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_layer)
+                    .hint_text("new layer id")
+                    .desired_width(120.0),
+            );
+            if ui
+                .add_enabled(!self.new_layer.trim().is_empty(), egui::Button::new("Add layer"))
+                .clicked()
+            {
+                match self.doc.add_layer(&self.new_layer) {
+                    Ok(()) => {
+                        self.color_by = ColorBy::Layer(self.doc.styling().layers.len() - 1);
+                        self.active_group = None;
+                        self.new_layer.clear();
+                    }
+                    Err(e) => self.show_error(e),
+                }
+            }
+        });
+        let Some(l) = self.layer() else {
+            ui.weak("Color by a layer to edit its groups");
+            return;
+        };
+        let mut renamed = None;
+        ui.horizontal(|ui| {
+            match &mut self.rename {
+                Some((Renaming::Layer, text)) => renamed = rename_field(ui, text).map(|t| (Renaming::Layer, t)),
+                _ => {
+                    if ui.button("Rename layer").clicked() {
+                        self.rename = Some((Renaming::Layer, self.doc.styling().layers[l].id.clone()));
+                    }
+                }
+            }
+            if ui.button("Delete layer").clicked() {
+                self.doc.remove_layer(l);
+                self.color_by = ColorBy::Ids;
+                self.active_group = None;
+            }
+        });
+        let Some(l) = self.layer() else { return };
+        ui.add_space(6.0);
+        let groups = self.doc.styling().layers[l].groups.clone();
+        let mut remove = None;
+        egui::ScrollArea::vertical().id_salt("groups").max_height(220.0).show(ui, |ui| {
+            egui::Grid::new("groups").num_columns(3).show(ui, |ui| {
+                for (g, group) in groups.iter().enumerate() {
+                    let mut color = group.color;
+                    if rgba_button(ui, &mut color) {
+                        self.doc.set_group_color(l, g, color);
+                    }
+                    if let Some((Renaming::Group(r), text)) = &mut self.rename
+                        && *r == g
+                    {
+                        renamed = rename_field(ui, text).map(|t| (Renaming::Group(g), t)).or(renamed.take());
+                    } else {
+                        let text = format!("{} ({})", group.id, group.areas.len());
+                        let response = ui
+                            .selectable_label(self.active_group == Some(g), text)
+                            .on_hover_text("The group Assign on click puts areas in. Double-click to rename");
+                        if response.clicked() {
+                            self.active_group = Some(g);
+                        }
+                        if response.double_clicked() {
+                            self.rename = Some((Renaming::Group(g), group.id.clone()));
+                        }
+                    }
+                    if ui.small_button("×").on_hover_text("Delete the group").clicked() {
+                        remove = Some(g);
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some((target, text)) = renamed {
+            self.rename = None;
+            let result = match (target, text) {
+                (_, None) => Ok(()),
+                (Renaming::Layer, Some(text)) => self.doc.rename_layer(l, &text),
+                (Renaming::Group(g), Some(text)) => self.doc.rename_group(l, g, &text),
+            };
+            if let Err(e) = result {
+                self.show_error(e);
+            }
+        }
+        if let Some(g) = remove {
+            self.doc.remove_group(l, g);
+            self.active_group = None;
+            self.rename = None;
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_group)
+                    .hint_text("new group id")
+                    .desired_width(120.0),
+            );
+            if ui
+                .add_enabled(!self.new_group.trim().is_empty(), egui::Button::new("Add group"))
+                .clicked()
+            {
+                let id = self.new_group.trim().to_owned();
+                match self.doc.add_group(l, &id, id_color(&id, 1.0)) {
+                    Ok(()) => {
+                        self.active_group = Some(self.doc.styling().layers[l].groups.len() - 1);
+                        self.new_group.clear();
+                    }
+                    Err(e) => self.show_error(e),
+                }
+            }
+        });
+        let label = match self.active_group.and_then(|g| groups.get(g)) {
+            Some(group) => format!("Assign on click to {}", group.id),
+            None => "Assign on click (pick a group)".to_owned(),
+        };
+        ui.add_enabled_ui(self.active_group.is_some(), |ui| {
+            ui.checkbox(&mut self.assign_on_click, label)
+                .on_hover_text(format!("With the {SELECT_TOOL} tool, a click puts the area's id in the group"));
+        });
+    }
+
+    fn show_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = &self.modal else { return };
+        let mut close = false;
+        let mut then: Option<Pending> = None; //run once the modal is closed, so it may open another
+        let mut discarded = false; //the user agreed to lose unsaved changes for then
+        let response = match modal {
+            Modal::Import => egui::Modal::new(egui::Id::new("import")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("Import");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Id field");
+                    ui.text_edit_singleline(&mut self.import_options.field);
+                })
+                .response
+                .on_hover_text("The property each feature's id is read from; globe_tiler exports its labels as \"label\"");
+                ui.checkbox(&mut self.import_options.slugify, "Slugify").on_hover_text(
+                    "Turn values that aren't valid ids into ids (\"Île-de-France\" -> \"ile-de-france\") instead of leaving their areas without one",
+                );
+                ui.add_enabled_ui(self.doc.face_count() > 1, |ui| {
+                    ui.checkbox(&mut self.import_replace, "Into this map").on_hover_text(
+                        "Replace this map's areas and ids with the file's, keeping the groups and colors of every id still there, as one undo step. Off: a new map",
+                    );
+                });
+                ui.add_space(4.0);
+                ui.weak("For an exact import, export TopoJSON from globe_tiler with \"Keep spherical winding\" and without densifying, precision limits or quantization.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let can = !self.import_options.field.trim().is_empty();
+                    if ui.add_enabled(can, egui::Button::new("Choose file…")).clicked() {
+                        self.import_options.field = self.import_options.field.trim().to_owned();
+                        close = true;
+                        then = Some(Pending::ImportFile);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            }),
+            Modal::Report { summary } => {
+                let summary = summary.clone();
+                egui::Modal::new(egui::Id::new("report")).show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    ui.heading("Imported");
+                    ui.add_space(8.0);
+                    ui.label(summary);
+                    if !self.doc.notes.is_empty() {
+                        ui.add_space(8.0);
+                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                            for note in &self.doc.notes {
+                                ui.label(format!("• {note}"));
+                            }
+                        });
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("OK").clicked() {
+                        close = true;
+                    }
+                })
+            }
+            Modal::Error(message) => {
+                let message = message.clone();
+                egui::Modal::new(egui::Id::new("error")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.label(message);
+                    ui.add_space(8.0);
+                    if ui.button("OK").clicked() {
+                        close = true;
+                    }
+                })
+            }
+            &Modal::Discard(action) => egui::Modal::new(egui::Id::new("discard")).show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label("The map has unsaved changes. Discard them?");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Discard").clicked() {
+                        close = true;
+                        discarded = true;
+                        then = Some(action);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            }),
+        };
+        if close || response.should_close() {
+            self.modal = None;
+        }
+        match then {
+            Some(Pending::ImportFile) if !discarded && !self.import_replace => self.request(ctx, Pending::ImportFile), //a new map over unsaved changes asks first
+            Some(action) => self.run(ctx, action),
+            None => {}
+        }
+    }
+
+    //the map: the tools edit it, and the Select tool picks the area the panel edits, or puts it in the active group
+    fn show_map(&mut self, ui: &mut egui::Ui) {
+        let (color_by, styled) = (self.color_by, &mut self.styled);
+        let response = self.canvas.show(ui, &mut self.doc.editor, |_, mode: &mut MapMode, editor| {
+            let key = (editor.map().id(), editor.state_id(), editor.selected_face, color_by);
+            if *styled != Some(key) {
+                let (colors, groups) = area_styles(editor, color_by);
+                mode.set_area_colors(&colors); //both write only what changed
+                mode.set_area_groups(&groups);
+                *styled = Some(key);
+            }
+        });
+        self.hovered = response.hovered_area.map(|a| self.doc.editor.area_face(a));
+        if response.selected
+            && self.assign_on_click
+            && let (Some(l), Some(g), Some(face)) = (self.layer(), self.active_group, self.doc.editor.selected_face)
+        {
+            match self.doc.face_id(face).map(str::to_owned) {
+                Some(id) => self.doc.assign(l, &id, Some(g)),
+                None => self.show_error(anyhow::anyhow!("Give the area an id first: groups hold ids")),
+            }
+        }
+    }
+
+    //the window title: the file's name, starred while it has unsaved changes
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let name = self
+            .doc
+            .path
+            .as_deref()
+            .and_then(Path::file_name)
+            .map_or("untitled".into(), |n| n.to_string_lossy());
+        let title = format!("{TITLE} - {name}{}", if self.doc.dirty() { "*" } else { "" });
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+}
+
+impl eframe::App for EditorApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        //the window's close button asks first, as Exit does
+        if ctx.input(|i| i.viewport().close_requested()) && self.doc.dirty() && !self.exiting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.modal = Some(Modal::Discard(Pending::Exit));
+        }
+        if self.modal.is_none() {
+            self.handle_shortcuts(&ctx);
+        }
+        self.show_menu(ui);
+        self.show_status_bar(ui);
+        self.show_right_panel(ui);
+        egui::CentralPanel::default().show_inside(ui, |ui| self.show_map(ui));
+        self.show_modal(&ctx);
+        self.update_title(&ctx);
+    }
+}
+
+//an rgba color button; true when the color changed
+fn rgba_button(ui: &mut egui::Ui, color: &mut [f32; 4]) -> bool {
+    let mut rgba = egui::Rgba::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
+    let changed = egui::color_picker::color_edit_button_rgba(ui, &mut rgba, egui::color_picker::Alpha::OnlyBlend).changed();
+    if changed {
+        *color = rgba.to_rgba_unmultiplied().map(|c| c.clamp(0.0, 1.0));
+    }
+    changed
+}
+
+//a native file dialog for one kind of file, opening in the directory the editor was started from
+fn dialog((name, extensions): (&str, &[&str])) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new().add_filter(name, extensions).add_filter("All files", &["*"]);
+    match std::env::current_dir() {
+        Ok(dir) => dialog.set_directory(dir),
+        Err(_) => dialog,
+    }
+}
+
+//write to a sibling temp file and rename it over path, so a failed write leaves the previous file intact
+fn write_replacing(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let mut tmp_name = path.file_name().with_context(|| format!("{} names no file", path.display()))?.to_owned();
+    tmp_name.push(".tmp");
+    let tmp: PathBuf = path.with_file_name(tmp_name);
+    let written = std::fs::write(&tmp, data)
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display())));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}

@@ -5,7 +5,8 @@ mod pick;
 mod render;
 mod sphere;
 
-pub use map::{Area, AreaAnchor, AreaBounds, AreaId, BorderClass, Edge, EdgeId, EdgeSides, Map, MapBuilder, Vertex, VertexId};
+pub use map::{Area, AreaAnchor, AreaBounds, AreaId, BorderClass, Edge, EdgeId, EdgeSides, Map, MapBuilder, MapError, Vertex, VertexId, is_valid_id};
+pub use map::{Encoding, Group, GroupLayer, MapData, MapFile, area_style, area_style_of, bruhl_header, is_current_bruhl};
 #[cfg(feature = "render")]
 pub use pick::{Hit, HitTarget, PickOptions, Rect, SphereHit, cursor_to_surface, pixel_radius_to_rad};
 #[cfg(feature = "render")]

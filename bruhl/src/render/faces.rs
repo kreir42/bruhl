@@ -477,6 +477,7 @@ mod tests {
         Area {
             cycles: vec![oriented.iter().map(|&(e, r)| (EdgeId(e), r)).collect()],
             tag,
+            id: None,
         }
     }
 
@@ -622,7 +623,15 @@ mod tests {
     //an area with no boundary is inside everywhere, so it fills both views
     #[test]
     fn flags_a_whole_sphere_area_for_both_full_screen_proxies() {
-        let m = build(&[], vec![], vec![Area { cycles: vec![], tag: 7 }]);
+        let m = build(
+            &[],
+            vec![],
+            vec![Area {
+                cycles: vec![],
+                tag: 7,
+                id: None,
+            }],
+        );
         let (points, cycles, meta) = bake_faces(&m);
         assert!(points.is_empty() && cycles.is_empty());
         assert_eq!(meta[0].flags, GLOBE_FULL | FLAT_WIDE);
