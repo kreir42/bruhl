@@ -139,16 +139,25 @@ fn fan_vertex(vi: u32, hub: vec3<f32>, su: vec3<f32>, sv: vec3<f32>, radius: f32
     return hub + (su * cos(ang) + sv * sin(ang)) * radius;
 }
 
-//a vertex of the camera-facing fan disk sized to the unit sphere's silhouette seen from eye, so the rasterizer generates fragments exactly over the sphere's screen footprint; the analytic-sphere passes ray-cast the sphere per fragment, so only the disk's screen coverage matters
-//the limb of a unit sphere seen from distance d lies in the plane at distance 1/d from the center with radius sqrt(1 - 1/d^2)
-fn silhouette_vertex(vi: u32, eye: vec3<f32>) -> vec3<f32> {
+//the plane of the unit sphere's limb seen from eye: the limb of a unit sphere seen from distance d lies in the plane at distance 1/d from the center, facing the eye, with radius sqrt(1 - 1/d^2). seen from the eye, a point in it lands on screen where the sphere point it was projected from does, and it lies in front of the near plane at any camera distance
+struct LimbPlane {
+    center: vec3<f32>,
+    su: vec3<f32>, //orthonormal basis in the plane
+    sv: vec3<f32>,
+    radius: f32,
+};
+
+fn limb_plane(eye: vec3<f32>) -> LimbPlane {
     let d = length(eye);
-    let dir = eye / d; //unit, center -> eye; the disk's normal
-    let center = dir * (1.0 / d);
-    let radius = sqrt(max(0.0, 1.0 - 1.0 / (d * d))) * LIMB_SAFETY;
-    //orthonormal basis in the limb plane (swap the seed axis when dir is near +Y to avoid a degenerate cross product)
+    let dir = eye / d; //unit, center -> eye; the plane's normal
+    //swap the seed axis when dir is near +Y to avoid a degenerate cross product
     let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9);
     let su = normalize(cross(up, dir));
-    let sv = cross(dir, su);
-    return fan_vertex(vi, center, su, sv, radius);
+    return LimbPlane(dir * (1.0 / d), su, cross(dir, su), sqrt(max(0.0, 1.0 - 1.0 / (d * d))));
+}
+
+//a vertex of the camera-facing fan disk sized to the unit sphere's silhouette seen from eye, so the rasterizer generates fragments exactly over the sphere's screen footprint; the analytic-sphere passes ray-cast the sphere per fragment, so only the disk's screen coverage matters
+fn silhouette_vertex(vi: u32, eye: vec3<f32>) -> vec3<f32> {
+    let limb = limb_plane(eye);
+    return fan_vertex(vi, limb.center, limb.su, limb.sv, limb.radius * LIMB_SAFETY);
 }

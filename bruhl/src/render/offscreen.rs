@@ -447,18 +447,19 @@ fn lat_lon_grid(step_deg: u32) -> Map {
     MapBuilder { vertices, edges, areas }.build()
 }
 
-//on the globe every pixel of the sphere falls in one of a grid's cells, out to the limb: the cells' proxies, the culling of those past the horizon and the bounding-cap test before the membership test leave no gap
+//on the globe every pixel of the sphere falls in exactly one of a grid's cells, out to the limb: the cells' proxies, the culling of those past the horizon and the bounding-cap test before the membership test leave no gap, and no proxy covers a pixel twice, which a translucent fill would show by blending there twice. 30 and 60 degree cells have bounding caps of a third and two thirds of a radian, so the ones near the horizon reach past it
 #[test]
 fn a_filled_partition_covers_the_whole_globe() {
+    const HALF: [f32; 4] = [0.0, 1.0, 0.0, 0.5];
     let mut failures = Vec::new();
-    for step_deg in [10, 5] {
+    for step_deg in [60, 30, 10, 5] {
         let map = lat_lon_grid(step_deg);
         let areas = map.area_count();
         let Some(mut rig) = Rig::new("a_filled_partition_covers_the_whole_globe", map) else {
             return;
         };
         style_all_edges(&mut rig.mode, None);
-        for (k, (lat, lon, span)) in [(0.0, 0.0, 2.5), (1.0, 0.3, 2.5), (-0.4, 2.0, 1.2), (1.4, -1.0, 0.6)]
+        for (k, (lat, lon, span)) in [(0.0, 0.0, 2.5), (1.0, 0.3, 2.5), (-0.4, 2.0, 1.2), (1.4, -1.0, 0.6), (0.3, 0.7, 4.0)]
             .into_iter()
             .enumerate()
         {
@@ -468,13 +469,21 @@ fn a_filled_partition_covers_the_whole_globe() {
             let sphere = rig.draw_at(&format!("partition_{step_deg}_bare_{k}"), viewport, Overlays::default());
             rig.mode.set_area_colors(&vec![FILL; areas]);
             let filled = rig.draw_at(&format!("partition_{step_deg}_filled_{k}"), viewport, Overlays::default());
-            let gaps = (0..SIZE)
+            rig.mode.set_area_colors(&vec![HALF; areas]);
+            let half = rig.draw_at(&format!("partition_{step_deg}_half_{k}"), viewport, Overlays::default());
+            let on_sphere = (0..SIZE)
                 .flat_map(|y| (0..SIZE).map(move |x| (x, y)))
-                .filter(|&(x, y)| sphere.at(x, y) != CLEAR && !filled.is(x, y, FILL))
-                .count();
-            if gaps > 0 {
+                .filter(|&(x, y)| sphere.at(x, y) != CLEAR);
+            let gaps = on_sphere.clone().filter(|&(x, y)| !filled.is(x, y, FILL)).count();
+            //premultiplied blending: half the fill over half the bare sphere, once
+            let blended_once = |x, y| {
+                let (bare, got) = (sphere.at(x, y), half.at(x, y));
+                (0..3).all(|c| ((bare[c] as f32 * 0.5 + HALF[c] * 127.5) - got[c] as f32).abs() <= 2.0)
+            };
+            let doubled = on_sphere.filter(|&(x, y)| filled.is(x, y, FILL) && !blended_once(x, y)).count();
+            if gaps > 0 || doubled > 0 {
                 failures.push(format!(
-                    "{step_deg} degree cells anchored at ({lat}, {lon}, span {span}): {gaps} pixels of the sphere unfilled"
+                    "{step_deg} degree cells anchored at ({lat}, {lon}, span {span}): {gaps} pixels of the sphere unfilled, {doubled} not blended exactly once"
                 ));
             }
         }

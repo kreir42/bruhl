@@ -4,7 +4,6 @@ use crate::{
         Projection, View,
         buffer::{GrowableBuffer, join_runs},
         fill_grid::FillGrid,
-        globe::LIMB_VERTEX_COUNT,
         renderer::CameraFrame,
     },
 };
@@ -17,9 +16,9 @@ use std::{
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("faces.wgsl")); //shared projection math prepended to this pass's own source
 
 //instance flags consumed by faces.wgsl; must match the GLOBE_FULL/FLAT_WIDE constants there
-const GLOBE_FULL: u32 = 1; //cap too large (or whole-sphere face): use the full silhouette disk on the globe
+const GLOBE_FULL: u32 = 1; //cap too large (or whole-sphere face): use the silhouette disk's whole square on the globe
 const FLAT_WIDE: u32 = 2; //face spans over half the globe in longitude (around a pole, or whole-sphere): the flat proxy spans the map's width, between the face's latitudes
-const CAP_FULL_RADIUS: f64 = 1.4; //cap angular radius beyond which the globe proxy falls back to the full silhouette disk
+const CAP_FULL_RADIUS: f64 = 1.4; //cap angular radius beyond which the globe proxy is the silhouette disk's whole square, and fs_main skips the cap test
 const RUN_GAP: u32 = 32; //transparent areas one draw may span to join two runs of visible ones: each spanned area costs a proxy collapsed in the vertex shader, each separate run a draw call
 pub(crate) const DEFAULT_PATTERN_PERIOD_PX: f32 = 10.0;
 
@@ -320,7 +319,7 @@ impl FacesLayer {
             filled: Vec::new(),
             patterned: Vec::new(),
             runs: Vec::new(),
-            vertex_count: LIMB_VERTEX_COUNT,
+            vertex_count: 12, //the most any view draws, until prepare sets its own
         }
     }
 
@@ -370,8 +369,7 @@ impl FacesLayer {
     pub(crate) fn prepare(&mut self, queue: &wgpu::Queue, cam: &CameraFrame, reference_offset: f32, pattern_period_px: f32) {
         //the vertex shader degenerates every vertex past these, so drawing them would only cost vertex work
         self.vertex_count = match cam.view {
-            View::Globe => LIMB_VERTEX_COUNT,
-            View::Flat(Projection::AzimuthalEquidistant) => 6,
+            View::Globe | View::Flat(Projection::AzimuthalEquidistant) => 6,
             View::Flat(_) => 12,
         };
         let uniforms = Uniforms {

@@ -1,12 +1,11 @@
 //per-fragment face fill: shade the real sphere surface, tinting fragments that lie inside a colored polyarea, and drawing its pattern, if any, over the color
 //membership runs on the fill grid (fill_grid.rs): a fragment starts from its cell's anchor's area and flips in or out of its own area at each edge of that area the arc from the anchor crosses, the edges exact great-circle arcs between the raw boundary vertices. its cost follows the edges in its cell, not the length of its area's boundary
-//one instance per area, at instance index = its AreaId: its proxy (a sphere-cap fan on the globe, a lon/lat quad on the cylindrical flat maps, a box round its cap's image on the azimuthal map) bounds where the membership test runs, and an area with neither a visible color nor a visible pattern collapses its proxy before any fragment runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
+//one instance per area, at instance index = its AreaId: its proxy (a quad in the limb plane on the globe, a lon/lat quad on the cylindrical flat maps, a box round its cap's image on the azimuthal map) bounds where the membership test runs, and an area with neither a visible color nor a visible pattern collapses its proxy before any fragment runs. faces partition the sphere, so a fragment passes at most one instance and the blend order is irrelevant
 
-const CAP_MARGIN: f32 = 0.02; //angular slack on a cap's proxy so the fan's straight chords still cover the cap rim
-const SMALL_CAP: f32 = 0.2;   //cap angular radius under which the globe proxy is a SMALL_SEGMENTS fan (see cap_vertex). its hub, lifted by 1 / cos(r), stays under 1.03, short of the camera's near plane
-const SMALL_SEGMENTS: u32 = 8u;
+const CAP_MARGIN: f32 = 0.02; //angular slack on a cap's globe proxy, so the rim it bounds lies outside the cap's own
+const RIM_SAMPLES: u32 = 64u; //points of a cap's rim the globe proxy bounds; LIMB_SAFETY's slack covers the rim's image bulging between them
 const FLAT_MARGIN: f32 = 1e-4; //slack in radians on each side of a flat proxy's bbox, so neighboring areas' quads overlap along their shared edges and the membership test alone settles which of them a pixel on one falls in
-const GLOBE_FULL: u32 = 1u; //instance flag: cap too large (or whole-sphere face) -> use the full silhouette disk on the globe, the whole disk's square on the azimuthal map
+const GLOBE_FULL: u32 = 1u; //instance flag: cap too large (or whole-sphere face) -> use the silhouette disk's whole square on the globe and on the azimuthal map
 const FLAT_WIDE: u32 = 2u;  //instance flag: face spans over half the globe in longitude (around a pole, or whole-sphere) -> the flat proxy spans the map's width, between the face's latitudes
 //pattern ids, matching Pattern::shader_id in faces.rs; 0 is a plain fill
 const STRIPES: u32 = 1u;
@@ -44,30 +43,72 @@ struct VsOut {
     @location(5) @interpolate(flat) cap: vec4<f32>, //.xyz = the face's bounding cap center, .w = the squared chord to its rim; 5, past the sphere's squared diameter, bounds nothing
 };
 
-//a fan over the spherical cap (center cc, angular radius cr), so the rasterized triangles cover the cap's screen footprint; fs_main ray-casts the analytic sphere per fragment. a large cap's fan traces it on the unit sphere. a small cap, only a few pixels across, gets a SMALL_SEGMENTS fan instead, as a full one's slivers rasterize poorly, which sits on or outside the sphere: its edges, as great-circle arcs, touch the circle of radius r, its rim is lifted so each straight edge touches the sphere at its midpoint, and its hub is lifted to where the rim's tangent planes meet the axis, so each spoke touches it at the rim. seen edge-on at the limb, a fan dipping under the sphere would fall short of the cap's outline
-fn cap_vertex(vi: u32, cc: vec3<f32>, cr: f32) -> vec3<f32> {
-    var r = cr * LIMB_SAFETY + CAP_MARGIN;
-    var segments = LIMB_SEGMENTS;
-    var hub = cc;
-    var lift = 1.0;
-    if cr < SMALL_CAP {
-        segments = SMALL_SEGMENTS;
-        r = atan(tan(r) / cos(PI / f32(SMALL_SEGMENTS)));
-        let cos_edge = cos(r) * cos(r) + sin(r) * sin(r) * cos(TAU / f32(SMALL_SEGMENTS)); //cosine of the angle an edge spans
-        lift = inverseSqrt(0.5 * (1.0 + cos_edge));
-        hub = cc / cos(r);
+//the globe proxy's box in the limb plane (see limb_plane), in its su, sv coordinates: round the image of the visible part of the cap (center cc, angular radius cr), or the silhouette disk's whole square for a full face. seen from the eye the plane maps onto the screen as the visible hemisphere does, so a quad over the box covers the cap's footprint out to the limb, in one layer. a fan on the sphere would not: its chords fall short of the surface where it curves away at the limb, and its far side, past the horizon, lands over its near side, blending there twice. the image's box is that of its outline: the visible rim, the rim's two meetings with the horizon, and the limb arc between those inside the cap, bounded by them and the limb circle's extremes inside the cap. a cap wholly past the horizon has none of these, and an empty box (.x > .z)
+fn globe_cap_box(cc: vec3<f32>, cr: f32, full: bool, limb: LimbPlane) -> vec4<f32> {
+    let edge = limb.radius * LIMB_SAFETY;
+    let r = cr + CAP_MARGIN;
+    if full || r >= PI {
+        return vec4<f32>(-edge, -edge, edge, edge);
     }
-    let corner = vi % 3u;
-    if corner == 0u || vi >= segments * 3u {
-        return hub; //past a small fan's triangles, the vertices degenerate there
-    }
+    let d = length(u.eye);
+    let dir = u.eye / d;
+    let cos_r = cos(r);
+    var lo = vec2<f32>(1e9);
+    var hi = vec2<f32>(-1e9);
+    //the visible rim, each point carried along its ray from the eye to the plane
     let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(cc.y) > 0.9);
     let su = normalize(cross(up, cc));
     let sv = cross(cc, su);
-    let k = vi / 3u + corner - 1u;
-    let ang = f32(k) / f32(segments) * TAU;
-    let rim = su * cos(ang) + sv * sin(ang);
-    return (cc * cos(r) + rim * sin(r)) * lift;
+    for (var k = 0u; k < RIM_SAMPLES; k = k + 1u) {
+        let ang = f32(k) / f32(RIM_SAMPLES) * TAU;
+        let p = cc * cos_r + (su * cos(ang) + sv * sin(ang)) * sin(r);
+        let h = dot(p, dir);
+        if h >= 1.0 / d {
+            let q = u.eye + (p - u.eye) * ((1.0 / d - d) / (h - d)) - limb.center;
+            let x = vec2<f32>(dot(q, limb.su), dot(q, limb.sv));
+            lo = min(lo, x);
+            hi = max(hi, x);
+        }
+    }
+    //where the rim meets the horizon, already in the plane: a * cc + b * dir on both circles' planes, plus as much along their normals' cross product as puts it on the sphere
+    let k = dot(cc, dir);
+    let n = cross(cc, dir);
+    let nn = dot(n, n); //1 - k^2; under it the circles are about concentric and meet nowhere that matters
+    if nn > 1e-6 {
+        let a = (cos_r - k / d) / nn;
+        let b = (1.0 / d - k * cos_r) / nn;
+        let c2 = 1.0 - (a * a + b * b + 2.0 * a * b * k);
+        if c2 >= 0.0 {
+            let mid = cc * a + dir * b - limb.center;
+            let off = n * sqrt(c2 / nn);
+            for (var s = -1.0; s <= 1.0; s = s + 2.0) {
+                let q = mid + off * s;
+                let x = vec2<f32>(dot(q, limb.su), dot(q, limb.sv));
+                lo = min(lo, x);
+                hi = max(hi, x);
+            }
+        }
+    }
+    //the limb circle's extremes inside the cap
+    var axes = array<vec2<f32>, 4>(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(-1.0, 0.0), vec2<f32>(0.0, -1.0));
+    for (var e = 0u; e < 4u; e = e + 1u) {
+        let x = axes[e] * limb.radius;
+        if dot(limb.center + limb.su * x.x + limb.sv * x.y, cc) >= cos_r {
+            lo = min(lo, x);
+            hi = max(hi, x);
+        }
+    }
+    let pad = limb.radius * (LIMB_SAFETY - 1.0);
+    return vec4<f32>(max(lo - pad, vec2<f32>(-edge)), min(hi + pad, vec2<f32>(edge)));
+}
+
+//corner vi % 6 of a quad as two triangles, in [-1, 1]^2
+fn quad_corner(vi: u32) -> vec2<f32> {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    return corners[vi % 6u];
 }
 
 //flat-view quad over a face's [lon_min, lon_max] x [lat_min, lat_max] bbox, shifted to the map period nearest the camera, or for a wide face over the period centered on the camera. the first 6 vertices form the quad; the next 6 a second copy of a narrow face's one period away on the far side of the camera, so a face cut by the window's edge at full zoom-out shows on both edges; the rest of the fan degenerates to a point
@@ -84,11 +125,7 @@ fn flat_face_vertex(vi: u32, bbox: vec4<f32>, wide: bool, mode: u32, p: f32, cen
     let lon_max = select(bbox.y + shift + FLAT_MARGIN, center_lon + PI, wide);
     let y_min = proxy_y(mode, bbox.z - FLAT_MARGIN, p);
     let y_max = proxy_y(mode, bbox.w + FLAT_MARGIN, p);
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
-    );
-    let c = corners[vi % 6u];
+    let c = quad_corner(vi);
     let lon = select(lon_min, lon_max, c.x > 0.0);
     let y = select(y_min, y_max, c.y > 0.0);
     return vec3<f32>(lon, y, 0.0);
@@ -112,11 +149,7 @@ fn azimuthal_face_vertex(vi: u32, cc: vec3<f32>, cr: f32, full: bool, r_max: f32
         lo = max(lo, c - half);
         hi = min(hi, c + half);
     }
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
-        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
-    );
-    let k = corners[vi];
+    let k = quad_corner(vi);
     return vec3<f32>(select(lo.x, hi.x, k.x > 0.0), select(lo.y, hi.y, k.y > 0.0), 0.0);
 }
 
@@ -157,16 +190,15 @@ fn vs_main(
         pos = azimuthal_face_vertex(vi, cap.xyz, cap.w, (flags & GLOBE_FULL) != 0u, u.params.x);
     } else if u.counts.x != 0u {
         pos = flat_face_vertex(vi, bbox, (flags & FLAT_WIDE) != 0u, u.counts.x, u.params.x, bitcast<f32>(u.counts.y));
-    } else if (flags & GLOBE_FULL) != 0u {
-        pos = silhouette_vertex(vi, u.eye); //the full silhouette disk, for whole-sphere / oversized faces
     } else {
-        //a cap wholly past the horizon shows nothing, yet its fan would rasterize over the near side, every fragment failing the membership test
-        let d = length(u.eye);
-        if acos(clamp(dot(cap.xyz, u.eye) / d, -1.0, 1.0)) > acos(1.0 / d) + cap.w + CAP_MARGIN {
-            out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+        let limb = limb_plane(u.eye);
+        let bounds = globe_cap_box(cap.xyz, cap.w, (flags & GLOBE_FULL) != 0u, limb);
+        if bounds.x > bounds.z {
+            out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0); //wholly past the horizon
             return out;
         }
-        pos = cap_vertex(vi, cap.xyz, cap.w);
+        let c = select(bounds.xy, bounds.zw, quad_corner(vi) > vec2<f32>(0.0));
+        pos = limb.center + limb.su * c.x + limb.sv * c.y;
     }
     out.clip = u.view_proj * vec4<f32>(pos, 1.0);
     out.ndc = out.clip.xy / out.clip.w; //every proxy vertex lies in front of the eye, so w > 0
