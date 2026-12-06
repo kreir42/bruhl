@@ -619,23 +619,23 @@ impl EditorApp {
             }
             self.id_text = self.doc.face_id(face).unwrap_or_default().to_owned();
         }
-        //what its id is grouped as, layer by layer, and its own color
-        let Some(id) = self.doc.face_id(face).map(str::to_owned) else { return };
+        //what its id is grouped as, layer by layer, and its own color. an area without an id can join an area layer's group, which names it for the group
+        let id = self.doc.face_id(face).map(str::to_owned);
         ui.add_space(6.0);
         egui::Grid::new("membership").num_columns(2).show(ui, |ui| {
             for l in 0..self.doc.styling().layers.len() {
                 //a nested layer groups the area's group in the layer it is over, so choosing here regroups that whole group
-                let member = self.doc.member_for_area(l, &id);
+                let member = id.as_deref().and_then(|id| self.doc.member_for_area(l, id));
                 let layers = &self.doc.styling().layers;
                 let layer = &layers[l];
-                let before = area_group(layers, l, &id);
+                let before = id.as_deref().and_then(|id| area_group(layers, l, id));
                 let mut group = before;
                 let name = |g: Option<usize>| g.map_or("(none)".to_owned(), |g| layer.groups[g].id.clone());
                 match (&layer.over, &member) {
                     (Some(_), Some(member)) => ui.label(format!("{} (by {member})", layer.id)),
                     _ => ui.label(&layer.id),
                 };
-                ui.add_enabled_ui(member.is_some(), |ui| {
+                ui.add_enabled_ui(member.is_some() || layer.over.is_none(), |ui| {
                     egui::ComboBox::from_id_salt(("member", l)).selected_text(name(group)).show_ui(ui, |ui| {
                         ui.selectable_value(&mut group, None, "(none)");
                         for (g, each) in layer.groups.iter().enumerate() {
@@ -648,13 +648,15 @@ impl EditorApp {
                     "Its groups hold {} groups: put the area in one first",
                     layer.over.as_deref().unwrap_or_default()
                 ));
-                if group != before
-                    && let Some(member) = member
-                {
-                    self.doc.assign(l, &member, group);
+                if group != before {
+                    if let Err(e) = self.doc.group_area(l, face, group) {
+                        self.show_error(e);
+                    }
+                    self.id_for = None; //reload the id field, which a new id changes
                 }
                 ui.end_row();
             }
+            let Some(id) = id else { return };
             ui.label("Own color");
             ui.horizontal(|ui| {
                 let own = self.doc.styling().area_colors.get(&id).copied();
@@ -1292,18 +1294,10 @@ impl EditorApp {
             && self.assign_on_click
             && let (Some(l), Some(g), Some(face)) = (self.layer(), self.active_group, self.doc.editor.selected_face)
         {
-            let layers = &self.doc.styling().layers;
-            let under = layer_over(layers, l).map(|u| layers[u].id.clone());
-            match self.doc.face_id(face).map(str::to_owned) {
-                Some(id) => match self.doc.member_for_area(l, &id) {
-                    Some(member) => self.doc.assign(l, &member, Some(g)),
-                    None => self.show_error(anyhow::anyhow!(
-                        "The area is in no {} group, which this layer's groups hold: put it in one first",
-                        under.unwrap_or_default()
-                    )),
-                },
-                None => self.show_error(anyhow::anyhow!("Give the area an id first: groups hold ids")),
+            if let Err(e) = self.doc.group_area(l, face, Some(g)) {
+                self.show_error(e);
             }
+            self.id_for = None; //reload the id field, which a new id changes
         }
         //the Place tool: pick a place, add one of the active kind, or move one
         self.hovered_place = response.hovered_point.map(|t| t as usize);
