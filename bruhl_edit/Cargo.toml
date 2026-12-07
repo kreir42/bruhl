@@ -5,10 +5,11 @@ edition = "2024"
 
 [dependencies]
 bruhl = { path = "../bruhl", features = ["glam"] } #glam: its own geometry is glam vectors, converted to and from bruhl's Point and ScreenPos
-bruhl_wgpu = { path = "../bruhl_wgpu" } #the canvas draws through it
+bruhl_egui = { path = "../bruhl_egui" } #the canvas draws through it
+bruhl_wgpu = { path = "../bruhl_wgpu" } #the core the apps style the map with
 egui = "0.34.3"
 epaint_default_fonts = "0.34.3" #the font of the canvas's point labels; egui's default fonts already build it
-egui-wgpu = { version = "0.34.3", default-features = false } #the canvas's paint callback. without its defaults, which compile in wgpu's WebGL backend globe_tiler's browser build never uses
+egui-wgpu = { version = "0.34.3", default-features = false } #the RenderState the canvas is made from. without its defaults, which compile in wgpu's WebGL backend globe_tiler's browser build never uses
 glam = { version = "0.33.0", features = ["serde"] }
 kiddo = "5.3.1"
 serde = { version = "1.0.228", features = ["derive"] }

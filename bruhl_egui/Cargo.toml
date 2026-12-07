@@ -1,0 +1,11 @@
+[package]
+name = "bruhl_egui"
+version = "0.1.0"
+edition = "2024"
+
+#bruhl's maps in egui: a scene of bruhl_wgpu's core, modes, views, markers and labels kept in egui_wgpu's callback resources, and the paint callback that draws one of its views into a rect
+[dependencies]
+bruhl = { path = "../bruhl" } #the modes, markers, labels and overlays a scene holds and draws
+bruhl_wgpu = { path = "../bruhl_wgpu" } #the renderer the paint callback drives
+egui = "0.34.3"
+egui-wgpu = { version = "0.34.3", default-features = false } #the paint callback. without its defaults, which compile in wgpu's WebGL backend the browser builds never use

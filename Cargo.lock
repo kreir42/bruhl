@@ -276,6 +276,7 @@ name = "bruhl_edit"
 version = "0.1.0"
 dependencies = [
  "bruhl",
+ "bruhl_egui",
  "bruhl_wgpu",
  "egui",
  "egui-wgpu",
@@ -306,6 +307,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bruhl_egui"
+version = "0.1.0"
+dependencies = [
+ "bruhl",
+ "bruhl_wgpu",
+ "egui",
+ "egui-wgpu",
+]
+
+[[package]]
 name = "bruhl_macros"
 version = "0.1.0"
 dependencies = [
@@ -330,6 +341,7 @@ name = "bruhl_showcase"
 version = "0.1.0"
 dependencies = [
  "bruhl",
+ "bruhl_egui",
  "bruhl_wgpu",
  "eframe",
  "egui",

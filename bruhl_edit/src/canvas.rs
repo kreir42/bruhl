@@ -6,11 +6,11 @@ use crate::{
 };
 use bruhl::{
     __private::geo::unit_to_lat_lon, AreaId, BorderClass, Color, FontId, Hit, HitTarget, ImagePlacement, ImageProjection, LabelPlace, LabelStyle,
-    Labels, MARKER_Z, MapMode, Marker, MarkerId, MarkerRef, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PickOptions, Projection,
-    ProjectionParams, View, Viewport, cursor_to_surface, pixel_radius_to_rad,
+    Labels, MARKER_Z, MapMode, Marker, MarkerId, MarkerRef, MarkerStyle, Markers, PickOptions, Projection, ProjectionParams, View, Viewport,
+    cursor_to_surface, pixel_radius_to_rad,
 };
-use bruhl_wgpu::{Bruhl, MapView};
-use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
+use bruhl_egui::{MapScene, Scene, ViewFrame};
+use bruhl_wgpu::Bruhl;
 use glam::DVec3;
 use std::ops::RangeInclusive;
 
@@ -33,33 +33,25 @@ pub struct CanvasPoint {
     pub tag: u64,
 }
 
-//the shared Bruhl, with the canvas's one mode and one view, which draws two marker sets, the vertex sprites (with a tool that edits the geometry) and the app's points, and the points' labels
-struct MapRenderer {
-    core: Bruhl,
-    mode: MapMode,
-    view: MapView,
-    vertices: Markers,
-    points: Markers,
-    point_labels: Labels,
-    font: Option<FontId>,   //the point labels' font, added to the core the first time a point has a label
-    tinted: Option<AreaId>, //the area the mode currently tints for the selection, so a new pick can clear it
-}
+//the canvas's scene: one mode and one view, which draws two marker sets, the vertex sprites (with a tool that edits the geometry) and the app's points, and the points' labels
+const MODE: usize = 0;
+const VIEW: usize = 0;
+const VERTICES: usize = 0;
+const POINTS: usize = 1;
+const POINT_LABELS: usize = 0;
 
-impl MapRenderer {
-    //an edit (or a load) bakes a map with a new id, renumbering its dense ids: hand it to the core and refill the vertex sprites from it. the area colors go back to transparent, for the app's style to fill again
-    fn sync_map<D: EditData>(&mut self, editor: &Editor<D>) -> bool {
-        if self.core.map().id() == editor.map().id() {
-            return false;
-        }
-        self.core.set_map(editor.map());
-        self.vertices.clear();
-        for &marker in editor.vertex_markers() {
-            self.vertices.add(marker);
-        }
-        self.mode.set_area_colors(&[]);
-        self.tinted = None;
-        true
+//an edit (or a load) bakes a map with a new id, renumbering its dense ids: hand it to the core and refill the vertex sprites from it. the area colors go back to transparent, for the app's style to fill again
+fn sync_map<D: EditData>(scene: &mut Scene, editor: &Editor<D>) {
+    if scene.core.map().id() == editor.map().id() {
+        return;
     }
+    scene.core.set_map(editor.map());
+    let vertices = &mut scene.markers[VERTICES];
+    vertices.clear();
+    for &marker in editor.vertex_markers() {
+        vertices.add(marker);
+    }
+    scene.modes[MODE].set_area_colors(&[]);
 }
 
 //the Move and Remove tools pick what they act on: a vertex sprite reaches DEFAULT_SNAP_RADIUS_PX from its center, an edge as far from its center line, as snapping's pixel term does
@@ -71,63 +63,6 @@ fn hover_pick(edges: bool) -> PickOptions {
         areas: false,
         marker_margin_px: DEFAULT_SNAP_RADIUS_PX as f32 - VERTEX_RADIUS,
         line_tolerance_px: DEFAULT_SNAP_RADIUS_PX as f32,
-    }
-}
-
-//the per-frame ephemeral overlays handed to the renderer. the retained state is pushed via Bruhl/MapMode/MapView setters before the callback is queued
-struct BruhlShim {
-    rect: egui::Rect, //where the map draws, in points
-    arc_overlay: Vec<OverlayArc>,
-    vertex_overlay: Vec<OverlayPoint>,
-    show_vertices: bool, //the vertex sprites draw only with a tool that edits the geometry, so they don't clutter the map otherwise
-}
-
-impl CallbackTrait for BruhlShim {
-    fn prepare(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        screen_descriptor: &ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
-        callback_resources: &mut CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        //the viewport egui_wgpu sets for the callback, whole pixels, which the face fill relies on to rebuild each pixel's place
-        let px = egui::epaint::ViewportInPixels::from_points(&self.rect, screen_descriptor.pixels_per_point, screen_descriptor.size_in_pixels);
-        if let Some(MapRenderer {
-            core,
-            mode,
-            view,
-            vertices,
-            points,
-            point_labels,
-            ..
-        }) = callback_resources.get_mut::<MapRenderer>()
-        {
-            core.prepare(device, queue);
-            let overlays = Overlays {
-                arcs: &self.arc_overlay,
-                points: &self.vertex_overlay,
-            };
-            //a set left out drops its layer in the view, and comes back whole: a cost on a tool switch, not per frame
-            let sets: &[&Markers] = if self.show_vertices { &[vertices, points] } else { &[points] };
-            view.prepare(
-                core,
-                mode,
-                sets,
-                &[point_labels],
-                device,
-                queue,
-                [px.width_px as u32, px.height_px as u32],
-                overlays,
-            );
-        }
-        Vec::new()
-    }
-
-    fn paint(&self, _info: egui::PaintCallbackInfo, render_pass: &mut wgpu::RenderPass<'static>, callback_resources: &CallbackResources) {
-        if let Some(r) = callback_resources.get::<MapRenderer>() {
-            r.view.paint(&r.core, render_pass);
-        }
     }
 }
 
@@ -164,27 +99,23 @@ pub struct Canvas {
     pub tint_selection: bool, //tint the selected face; off when the app's style draws the selection itself
     last_hit: Option<DVec3>,
     drag: DragKind,
-    render_state: egui_wgpu::RenderState, //shared handle to egui's renderer; reaches the resident Bruhl to push its retained state each frame
+    scene: MapScene,
+    font: Option<FontId>,          //the point labels' font, added to the core the first time a point has a label
+    tinted: Option<(u64, AreaId)>, //the area the mode currently tints for the selection, so a new pick can clear it, and the id of the map it is in: a new map's colors start cleared
 }
 
 impl Canvas {
-    //the canvas's Bruhl lives in egui's callback-resource map, where the per-frame shim fetches it by type: one canvas per app
     pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
-        let core = Bruhl::new(&render_state.device, render_state.target_format);
-        let view = MapView::new(&render_state.device, &core);
-        let mut mode = MapMode::new();
-        for class in BorderClass::ALL {
-            mode.set_border_style(class, Some(EDGE_STYLE)); //every edge alike, whatever it separates, until the app styles them
-        }
-        render_state.renderer.write().callback_resources.insert(MapRenderer {
-            core,
-            mode,
-            view,
-            vertices: Markers::new(),
-            points: Markers::new(),
-            point_labels: Labels::new(),
-            font: None,
-            tinted: None,
+        let scene = MapScene::new(render_state);
+        scene.with(|scene| {
+            let mut mode = MapMode::new();
+            for class in BorderClass::ALL {
+                mode.set_border_style(class, Some(EDGE_STYLE)); //every edge alike, whatever it separates, until the app styles them
+            }
+            scene.modes.push(mode);
+            scene.add_view();
+            scene.markers.extend([Markers::new(), Markers::new()]);
+            scene.labels.push(Labels::new());
         });
         Self {
             viewport: Viewport::default(),
@@ -192,7 +123,9 @@ impl Canvas {
             tint_selection: true,
             last_hit: None,
             drag: DragKind::None,
-            render_state: render_state.clone(),
+            scene,
+            font: None,
+            tinted: None,
         }
     }
 
@@ -202,55 +135,48 @@ impl Canvas {
     }
 
     //the canvas's core and mode, for state the app sets once or rarely (border styles, a background)
-    pub fn with_mode<R>(&self, f: impl FnOnce(&mut Bruhl, &mut MapMode) -> R) -> Option<R> {
-        let mut renderer = self.render_state.renderer.write();
-        let r = renderer.callback_resources.get_mut::<MapRenderer>()?;
-        Some(f(&mut r.core, &mut r.mode))
+    pub fn with_mode<R>(&self, f: impl FnOnce(&mut Bruhl, &mut MapMode) -> R) -> R {
+        self.scene.with(|scene| f(&mut scene.core, &mut scene.modes[MODE]))
     }
 
     //the app's points, in place of the last ones: call when they change, since it rebuilds every sprite and label. a point's label sits beside it where it fits
-    pub fn set_points(&self, points: impl IntoIterator<Item = CanvasPoint>) {
-        let mut renderer = self.render_state.renderer.write();
-        let Some(r) = renderer.callback_resources.get_mut::<MapRenderer>() else {
-            return;
-        };
-        r.points.clear();
-        r.point_labels.clear();
-        let fallbacks: std::sync::Arc<[LabelPlace]> = LabelPlace::around(POINT_LABEL_GAP_PX).into();
-        for point in points {
-            let radius = match point.style.size {
-                bruhl::MarkerSize::Px(r) => r,
-                _ => 0.0,
-            };
-            let marker = r.points.add(Marker {
-                z: POINT_Z,
-                tag: point.tag,
-                ..Marker::new(point.pos.into(), point.style)
-            });
-            let Some(text) = point.label else { continue };
-            let font = *r.font.get_or_insert_with(|| {
-                r.core
-                    .add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
-                    .expect("egui's default font parses")
-            });
-            let style = LabelStyle::new(font, POINT_LABEL_STYLE_PX, Color::WHITE).with_halo(Color::BLACK.with_alpha(0.85), 2.0);
-            let first = LabelPlace::around(POINT_LABEL_GAP_PX + radius)[0];
-            r.point_labels.add(bruhl::Label {
-                offset: first.offset,
-                align: first.align,
-                fallbacks: fallbacks.clone(),
-                attached: Some(MarkerRef::new(&r.points, marker)),
-                ..bruhl::Label::new(point.pos.into(), text, style)
-            });
-        }
+    pub fn set_points(&mut self, points: impl IntoIterator<Item = CanvasPoint>) {
+        let font = &mut self.font;
+        self.scene.with(|Scene { core, markers, labels, .. }| {
+            let (sprites, names) = (&mut markers[POINTS], &mut labels[POINT_LABELS]);
+            sprites.clear();
+            names.clear();
+            let fallbacks: std::sync::Arc<[LabelPlace]> = LabelPlace::around(POINT_LABEL_GAP_PX).into();
+            for point in points {
+                let radius = match point.style.size {
+                    bruhl::MarkerSize::Px(r) => r,
+                    _ => 0.0,
+                };
+                let marker = sprites.add(Marker {
+                    z: POINT_Z,
+                    tag: point.tag,
+                    ..Marker::new(point.pos.into(), point.style)
+                });
+                let Some(text) = point.label else { continue };
+                let font = *font.get_or_insert_with(|| {
+                    core.add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
+                        .expect("egui's default font parses")
+                });
+                let style = LabelStyle::new(font, POINT_LABEL_STYLE_PX, Color::WHITE).with_halo(Color::BLACK.with_alpha(0.85), 2.0);
+                let first = LabelPlace::around(POINT_LABEL_GAP_PX + radius)[0];
+                names.add(bruhl::Label {
+                    offset: first.offset,
+                    align: first.align,
+                    fallbacks: fallbacks.clone(),
+                    attached: Some(MarkerRef::new(sprites, marker)),
+                    ..bruhl::Label::new(point.pos.into(), text, style)
+                });
+            }
+        });
     }
 
     //the app's point under the cursor, if any: its marker and tag
     fn pick_point<D: EditData>(&self, editor: &Editor<D>, cursor: egui::Pos2, rect: bruhl::Rect) -> Option<(MarkerId, u64)> {
-        let mut renderer = self.render_state.renderer.write();
-        let r = renderer.callback_resources.get_mut::<MapRenderer>()?;
-        r.sync_map(editor);
-        r.view.set_viewport(self.viewport);
         let options = PickOptions {
             markers: true,
             paths: false,
@@ -259,34 +185,27 @@ impl Canvas {
             marker_margin_px: POINT_PICK_MARGIN_PX,
             ..PickOptions::default()
         };
-        let hit = r.view.pick(screen_pos(cursor), rect, &editor.map(), &r.mode, &[&r.points], options)?;
-        match hit.target {
-            HitTarget::Marker { id, .. } => Some((id, r.points.get(id)?.tag)),
+        self.pick(editor, cursor, rect, options, POINTS, |hit, points| match hit.target {
+            HitTarget::Marker { id, .. } => Some((id, points.get(id)?.tag)),
             _ => None,
-        }
+        })
     }
 
     //where a point's sprite is now
     fn point_pos(&self, marker: MarkerId) -> Option<DVec3> {
-        let renderer = self.render_state.renderer.read();
-        Some(renderer.callback_resources.get::<MapRenderer>()?.points.get(marker)?.pos.into())
+        self.scene.with(|scene| Some(scene.markers[POINTS].get(marker)?.pos.into()))
     }
 
     //put a point's sprite and label at pos, mid-drag or back where it was
     fn place_point(&self, marker: MarkerId, pos: DVec3) {
-        let mut renderer = self.render_state.renderer.write();
-        let Some(r) = renderer.callback_resources.get_mut::<MapRenderer>() else {
-            return;
-        };
-        r.points.set_pos(marker, pos.into());
-        let label = r
-            .point_labels
-            .iter()
-            .find(|(_, l)| l.attached.is_some_and(|a| a.id == marker))
-            .map(|(id, _)| id);
-        if let Some(label) = label {
-            r.point_labels.set_anchor(label, pos.into());
-        }
+        self.scene.with(|scene| {
+            scene.markers[POINTS].set_pos(marker, pos.into());
+            let names = &mut scene.labels[POINT_LABELS];
+            let label = names.iter().find(|(_, l)| l.attached.is_some_and(|a| a.id == marker)).map(|(id, _)| id);
+            if let Some(label) = label {
+                names.set_anchor(label, pos.into());
+            }
+        });
     }
 
     //turn the view to put a point (lat, lon radians) in its middle, keeping the zoom
@@ -304,7 +223,8 @@ impl Canvas {
         cursor: Option<egui::Pos2>,
         rect: bruhl::Rect,
     ) -> Option<SnapTarget> {
-        let picked = |options| cursor.and_then(|c| self.pick(editor, c, rect, options, |hit, vertices| editor.snap_from_hit(hit, vertices)));
+        let picked =
+            |options| cursor.and_then(|c| self.pick(editor, c, rect, options, VERTICES, |hit, vertices| editor.snap_from_hit(hit, vertices)));
         match (editor.tool, self.drag) {
             (Tool::Move, DragKind::MoveVertex) => Some(editor.move_destination_snap(self.last_hit?, ctrl, snap_radius)), //dragging a vertex: snap the destination (vertex > edge), excluding the vertex's own geometry; Ctrl disables
             (Tool::Move, _) => picked(hover_pick(false)), //hovering in Move mode: only vertices are draggable, so highlight the vertex under the cursor (if any)
@@ -315,22 +235,24 @@ impl Canvas {
         }
     }
 
-    //pick under the cursor through the view, over the editor's current map and the vertex sprites (both synced first, so a pick right after an edit sees the new map), then read the hit with them
+    //pick under the cursor through the view, over the editor's current map (synced first, so a pick right after an edit sees the new map) and one of the scene's marker sets, then read the hit with that set
     fn pick<D: EditData, R>(
         &self,
         editor: &Editor<D>,
         cursor: egui::Pos2,
         rect: bruhl::Rect,
         options: PickOptions,
+        set: usize,
         read: impl FnOnce(Hit, &Markers) -> Option<R>,
     ) -> Option<R> {
-        let mut renderer = self.render_state.renderer.write();
-        let r = renderer.callback_resources.get_mut::<MapRenderer>()?;
-        r.sync_map(editor);
-        r.view.set_viewport(self.viewport);
-        let map = editor.map();
-        let hit = r.view.pick(screen_pos(cursor), rect, &map, &r.mode, &[&r.vertices], options)?;
-        read(hit, &r.vertices)
+        self.scene.with(|scene| {
+            sync_map(scene, editor);
+            let view = &mut scene.views[VIEW];
+            view.set_viewport(self.viewport);
+            let markers = &scene.markers[set];
+            let hit = view.pick(screen_pos(cursor), rect, &editor.map(), &scene.modes[MODE], &[markers], options)?;
+            read(hit, markers)
+        })
     }
 
     //the Label tool's pick: the area under the cursor, if any
@@ -342,7 +264,7 @@ impl Canvas {
             areas: true,
             ..PickOptions::default()
         };
-        self.pick(editor, cursor, rect, options, |hit, _| match hit.target {
+        self.pick(editor, cursor, rect, options, VERTICES, |hit, _| match hit.target {
             HitTarget::Area(area) => Some(area),
             _ => None,
         })
@@ -379,7 +301,9 @@ impl Canvas {
             let grab = (tool == Tool::Move)
                 .then(|| {
                     let p = ui.input(|i| i.pointer.press_origin())?;
-                    match self.pick(editor, p, brect, hover_pick(false), |hit, vertices| editor.snap_from_hit(hit, vertices))? {
+                    match self.pick(editor, p, brect, hover_pick(false), VERTICES, |hit, vertices| {
+                        editor.snap_from_hit(hit, vertices)
+                    })? {
                         SnapTarget::Vertex(v) => Some(v),
                         _ => None,
                     }
@@ -506,16 +430,17 @@ impl Canvas {
         };
         let arc_overlay = arcs::build_overlay(&editor.graph, hovered_edge, &ghost_arcs);
         let vertex_overlay = vertices::build_overlay(&editor.graph, hovered_vertex, ghost_vertex);
-        //push the retained draw state into the renderer, then queue the callback carrying only this frame's ephemeral overlays
-        let mut renderer = self.render_state.renderer.write();
-        if let Some(r) = renderer.callback_resources.get_mut::<MapRenderer>() {
-            r.sync_map(editor);
-            let MapRenderer {
-                core, mode, view, tinted, ..
-            } = r;
-            //the selection's tint: clear the previous one, then tint the current one. both writes are no-ops when nothing changed
+        //push the retained draw state into the scene, then queue the view's callback with this frame's ephemeral overlays
+        let tinted = &mut self.tinted;
+        self.scene.with(|scene| {
+            sync_map(scene, editor);
+            let map = scene.core.map().id();
+            let Scene { core, modes, views, .. } = scene;
+            let mode = &mut modes[MODE];
+            //the selection's tint: clear the previous one (unless a new map cleared it), then tint the current one. both writes are no-ops when nothing changed
             let want = editor.tinted_area().filter(|_| self.tint_selection);
-            if let Some(old) = *tinted
+            if let Some((in_map, old)) = *tinted
+                && in_map == map
                 && want.is_none_or(|(area, _)| area != old)
             {
                 mode.set_area_color(old, Color::TRANSPARENT);
@@ -523,22 +448,25 @@ impl Canvas {
             if let Some((area, color)) = want {
                 mode.set_area_color(area, color);
             }
-            *tinted = want.map(|(area, _)| area);
-            view.set_viewport(self.viewport);
-            view.set_pixels_per_point(ui.ctx().pixels_per_point());
+            *tinted = want.map(|(area, _)| (map, area));
+            views[VIEW].set_viewport(self.viewport);
             mode.set_graticule(self.show_graticule.then_some(GRATICULE_STYLE));
             style(core, mode, editor);
-        }
-        drop(renderer);
-        painter.add(egui_wgpu::Callback::new_paint_callback(
-            rect,
-            BruhlShim {
-                rect,
-                arc_overlay,
-                vertex_overlay,
-                show_vertices: editor.tool.edits_geometry(),
-            },
-        ));
+        });
+        //the vertex sprites draw only with a tool that edits the geometry, so they don't clutter the map otherwise. a set left out drops its layer in the view, and comes back whole: a cost on a tool switch, not per frame
+        let markers = if editor.tool.edits_geometry() {
+            vec![VERTICES, POINTS]
+        } else {
+            vec![POINTS]
+        };
+        let frame = ViewFrame {
+            markers,
+            labels: vec![POINT_LABELS],
+            arcs: arc_overlay,
+            points: vertex_overlay,
+            ..ViewFrame::new(VIEW, MODE)
+        };
+        self.scene.paint(&painter, rect, frame);
         out
     }
 }

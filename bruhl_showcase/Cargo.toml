@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 bruhl = { path = "../bruhl" }
+bruhl_egui = { path = "../bruhl_egui" } #draws each panel's view in egui
 bruhl_wgpu = { path = "../bruhl_wgpu" }
 egui = "0.34.2"
 epaint_default_fonts = "0.34.3" #Ubuntu Light, the labels' font: already built for egui, and it covers Latin, Cyrillic and Greek

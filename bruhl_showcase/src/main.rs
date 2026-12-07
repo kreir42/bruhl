@@ -1,7 +1,7 @@
-use bruhl::{IconId, Labels, MapMode, Markers, OverlayArc, OverlayPoint, Overlays, Viewport};
-use bruhl_wgpu::{Bruhl, DecodedImage, MapView};
+use bruhl::{IconId, MapMode, OverlayArc, OverlayPoint, Viewport};
+use bruhl_egui::{MapScene, Scene, ViewFrame};
+use bruhl_wgpu::{Bruhl, DecodedImage};
 use eframe::{egui, egui_wgpu, wgpu};
-use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use std::collections::VecDeque;
 use web_time::{Instant, SystemTime, UNIX_EPOCH}; //std's panic on wasm32
 
@@ -23,7 +23,7 @@ enum Demo {
 impl Demo {
     const ALL: [Demo; 2] = [Demo::NuclearExchange, Demo::CivilWar];
 
-    //its place in ALL, which is also its MapMode's index on the Showcase
+    //its place in ALL, which is also its MapMode's index in the scene
     fn index(self) -> usize {
         self as usize
     }
@@ -50,82 +50,6 @@ const DECAL_SIDE: u32 = 128; //texels across an icon drawn as a decal, which gro
 #[cfg(not(target_arch = "wasm32"))]
 const FRAME_PERIOD: std::time::Duration = std::time::Duration::from_nanos(1_000_000_000 / 120); //the native frame-rate cap: the surface presents without vsync, so a 60 Hz display doesn't hold the showcases to 60. the browser paces frames itself
 const BENCH_WARMUP: f64 = 1.0; //seconds each showcase runs under --bench before its frames count
-
-//the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase (each styled once, then written as its state changes; the bound one is modes[current.index()]), one MapView per panel, the marker and label sets with which of them each panel draws this frame, in draw order, and each panel's overlay arcs and points this frame
-struct Showcase {
-    core: Bruhl,
-    modes: Vec<MapMode>,
-    current: Demo,
-    views: Vec<MapView>,
-    markers: Vec<Markers>,
-    shown: [Vec<usize>; PANEL_COUNT],
-    labels: Vec<Labels>,
-    shown_labels: [Vec<usize>; PANEL_COUNT], //which label sets each panel draws, like shown for the marker sets
-    arcs: [Vec<OverlayArc>; PANEL_COUNT],
-    points: [Vec<OverlayPoint>; PANEL_COUNT],
-}
-
-//per-frame callback for one panel
-struct ShowcaseShim {
-    index: usize,
-    rect: egui::Rect, //the panel, in points
-}
-
-impl CallbackTrait for ShowcaseShim {
-    fn prepare(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        screen_descriptor: &ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
-        callback_resources: &mut CallbackResources,
-    ) -> Vec<wgpu::CommandBuffer> {
-        //the viewport egui_wgpu sets for the callback, whole pixels, which the face fill relies on to rebuild each pixel's place
-        let px = egui::epaint::ViewportInPixels::from_points(&self.rect, screen_descriptor.pixels_per_point, screen_descriptor.size_in_pixels);
-        if let Some(Showcase {
-            core,
-            modes,
-            current,
-            views,
-            markers,
-            shown,
-            labels,
-            shown_labels,
-            arcs,
-            points,
-        }) = callback_resources.get_mut::<Showcase>()
-        {
-            core.prepare(device, queue); //bakes the shared faces/texture once; cheap no-op on the later panels of the same frame
-            if let Some(view) = views.get_mut(self.index) {
-                let overlays = Overlays {
-                    arcs: &arcs[self.index],
-                    points: &points[self.index],
-                };
-                let sets: Vec<&Markers> = shown[self.index].iter().map(|&i| &markers[i]).collect();
-                let label_sets: Vec<&Labels> = shown_labels[self.index].iter().map(|&i| &labels[i]).collect();
-                view.prepare(
-                    core,
-                    &modes[current.index()],
-                    &sets,
-                    &label_sets,
-                    device,
-                    queue,
-                    [px.width_px as u32, px.height_px as u32],
-                    overlays,
-                );
-            }
-        }
-        Vec::new()
-    }
-
-    fn paint(&self, _info: egui::PaintCallbackInfo, render_pass: &mut wgpu::RenderPass<'static>, callback_resources: &CallbackResources) {
-        if let Some(showcase) = callback_resources.get::<Showcase>()
-            && let Some(view) = showcase.views.get(self.index)
-        {
-            view.paint(&showcase.core, render_pass);
-        }
-    }
-}
 
 struct Rng(u64); //a tiny xorshift64 PRNG, seeded from the wall clock. avoids pulling in the rand crate
 impl Rng {
@@ -299,11 +223,12 @@ fn in_polygon(corners: &[(f32, f32)], x: f32, y: f32) -> bool {
 }
 
 struct ShowcaseApp {
-    render_state: egui_wgpu::RenderState, //handle to egui's renderer; reaches the Showcase (core + modes + views) each frame
-    current: Demo,                        //active showcase
-    start: Instant,                       //animation clock
+    //the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase at its Demo's index (each styled once, then written as its state changes), one MapView per panel at its index, and the showcases' marker and label sets
+    scene: MapScene,
+    current: Demo,  //active showcase
+    start: Instant, //animation clock
     rng: Rng,
-    nuclear: NuclearExchange, //Demo::NuclearExchange; its marker and label sets are the first on the Showcase
+    nuclear: NuclearExchange, //Demo::NuclearExchange; its marker and label sets are the first in the scene
     civil_war: CivilWar,      //Demo::CivilWar; its marker and label sets follow the nuclear exchange's
     fps: Fps,
     #[cfg(not(target_arch = "wasm32"))]
@@ -496,53 +421,48 @@ impl ShowcaseApp {
         let wgpu = cc.wgpu_render_state.clone().expect("eframe was started without the wgpu backend");
         let bench = Bench::from_args(cc);
         let mut rng = Rng::from_time();
-        //each showcase's mode carries its static styling from the start; the frame loop only writes what changes
-        let mut modes: Vec<MapMode> = Demo::ALL.iter().map(|_| MapMode::new()).collect();
-        let mut core = Bruhl::new(&wgpu.device, wgpu.target_format);
-        let font = core
-            .add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
-            .expect("the embedded font parses");
-        let icon_ids = Icons::add(&mut core);
-        let mut markers = Vec::new();
-        let mut label_sets = Vec::new();
-        let nuclear = NuclearExchange::new(
-            &mut modes[Demo::NuclearExchange.index()],
-            &mut markers,
-            &mut label_sets,
-            LauncherIcons::add(&mut core),
-            font,
-            NUCLEAR_ANCHOR,
-            &mut rng,
-        );
-        let terrain = civil_war::file().background(civil_war::TERRAIN).expect("civil_war.bruhl has its terrain");
-        core.load_background(terrain).expect("the terrain decodes");
-        let civil_war = CivilWar::new(
-            &mut modes[Demo::CivilWar.index()],
-            &mut markers,
-            &mut label_sets,
-            icon_ids.army,
-            [icon_ids.star, icon_ids.capital],
-            icon_ids.battle,
-            font,
-        );
-        {
-            let mut renderer = wgpu.renderer.write();
-            let views = (0..PANEL_COUNT).map(|_| MapView::new(&wgpu.device, &core)).collect();
-            renderer.callback_resources.insert(Showcase {
+        let scene = MapScene::new(&wgpu);
+        let (nuclear, civil_war) = scene.with(|scene| {
+            //each showcase's mode carries its static styling from the start; the frame loop only writes what changes
+            scene.modes = Demo::ALL.iter().map(|_| MapMode::new()).collect();
+            for _ in 0..PANEL_COUNT {
+                scene.add_view();
+            }
+            let Scene {
                 core,
                 modes,
-                current: Demo::ALL[0],
-                views,
                 markers,
-                shown: Default::default(),
-                labels: label_sets,
-                shown_labels: Default::default(),
-                arcs: Default::default(),
-                points: Default::default(),
-            });
-        }
+                labels,
+                ..
+            } = scene;
+            let font = core
+                .add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
+                .expect("the embedded font parses");
+            let icon_ids = Icons::add(core);
+            let nuclear = NuclearExchange::new(
+                &mut modes[Demo::NuclearExchange.index()],
+                markers,
+                labels,
+                LauncherIcons::add(core),
+                font,
+                NUCLEAR_ANCHOR,
+                &mut rng,
+            );
+            let terrain = civil_war::file().background(civil_war::TERRAIN).expect("civil_war.bruhl has its terrain");
+            core.load_background(terrain).expect("the terrain decodes");
+            let civil_war = CivilWar::new(
+                &mut modes[Demo::CivilWar.index()],
+                markers,
+                labels,
+                icon_ids.army,
+                [icon_ids.star, icon_ids.capital],
+                icon_ids.battle,
+                font,
+            );
+            (nuclear, civil_war)
+        });
         Self {
-            render_state: wgpu,
+            scene,
             current: bench.as_ref().and_then(|b| b.only).unwrap_or(Demo::ALL[0]),
             start: Instant::now(),
             rng,
@@ -624,7 +544,6 @@ impl eframe::App for ShowcaseApp {
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
             let rect = painter.clip_rect();
-            let ppp = ui.ctx().pixels_per_point();
             let nuclear = self.current == Demo::NuclearExchange;
             //the panels: the showcase's main view with its insets over it
             let (sub_rects, viewports, names): ([egui::Rect; PANEL_COUNT], [Viewport; PANEL_COUNT], [&str; PANEL_COUNT]) = if nuclear {
@@ -633,10 +552,8 @@ impl eframe::App for ShowcaseApp {
                 (panels, self.nuclear.viewports(), ["", "Mercator", ""])
             } else {
                 let panels = CivilWar::layout(rect);
-                let mut renderer = self.render_state.renderer.write();
-                if let Some(showcase) = renderer.callback_resources.get_mut::<Showcase>() {
-                    self.civil_war.input(ui, &response, &panels, &mut showcase.modes[Demo::CivilWar.index()]);
-                }
+                self.scene
+                    .with(|scene| self.civil_war.input(ui, &response, &panels, &mut scene.modes[Demo::CivilWar.index()]));
                 (panels, self.civil_war.viewports(), [""; PANEL_COUNT])
             };
             //the panel under the cursor, the topmost where they overlap, with the cursor and the panel's rect in bruhl's terms; a pick goes through that panel's view, so it matches what the panel draws
@@ -649,65 +566,54 @@ impl eframe::App for ShowcaseApp {
                 Some((panel, hud::screen_pos(cursor), hud::bruhl_rect(sub_rects[panel])))
             });
             let mut tooltip = None;
-            //push the retained draw state before queuing the callbacks. the map lives on the shared core; what to show and in what styles lives on the showcase's own mode, written only where its state changed; only the per-view camera differs across panels
-            let mut renderer = self.render_state.renderer.write();
-            if let Some(Showcase {
-                core,
-                modes,
-                current,
-                views,
-                markers,
-                shown,
-                labels,
-                shown_labels,
-                arcs,
-                points,
-            }) = renderer.callback_resources.get_mut::<Showcase>()
-            {
+            //what each panel draws this frame: the marker and label sets, in draw order, and the overlay arcs and points
+            let mut shown: [Vec<usize>; PANEL_COUNT] = Default::default();
+            let mut shown_labels: [Vec<usize>; PANEL_COUNT] = Default::default();
+            let mut arcs: [Vec<OverlayArc>; PANEL_COUNT] = Default::default();
+            let mut points: [Vec<OverlayPoint>; PANEL_COUNT] = Default::default();
+            //write the retained draw state before queuing the callbacks. the map lives on the shared core; what to show and in what styles lives on the showcase's own mode, written only where its state changed; only the per-view camera differs across panels
+            self.scene.with(|scene| {
+                let Scene {
+                    core,
+                    modes,
+                    views,
+                    markers,
+                    labels,
+                    ..
+                } = scene;
                 let names_shown = match self.current {
                     Demo::NuclearExchange => NuclearExchange::NAMES_SHOWN,
                     Demo::CivilWar => CivilWar::NAMES_SHOWN,
                 };
                 for ((view, &vp), names) in views.iter_mut().zip(&viewports).zip(names_shown) {
                     view.set_viewport(vp);
-                    view.set_pixels_per_point(ppp);
                     view.set_names_shown(names);
                 }
-                *current = self.current; //binding a different mode re-syncs each view to it
                 let mode = &mut modes[self.current.index()];
-                for panel in shown.iter_mut().chain(shown_labels.iter_mut()) {
-                    panel.clear();
-                }
-                for panel in arcs.iter_mut() {
-                    panel.clear();
-                }
-                for panel in points.iter_mut() {
-                    panel.clear();
-                }
                 match self.current {
                     Demo::NuclearExchange => {
                         core.set_map(self.nuclear.map.clone());
                         self.nuclear.step(dt as f64, markers, &mut self.rng);
-                        *shown = self.nuclear.shown();
-                        *shown_labels = self.nuclear.shown_labels();
+                        shown = self.nuclear.shown();
+                        shown_labels = self.nuclear.shown_labels();
                         self.nuclear.name_by_zoom(mode, labels, markers, hud::bruhl_rect(sub_rects[0]));
                         self.nuclear.hover(under_cursor, views, mode, markers);
-                        self.nuclear.overlays(sub_rects[0], arcs, points);
+                        self.nuclear.overlays(sub_rects[0], &mut arcs, &mut points);
                         tooltip = self.nuclear.tooltip(); //drawn by its draw_hud, with its readout, clear of the minimap
                     }
                     Demo::CivilWar => {
                         core.set_map(self.civil_war.map.clone());
                         self.civil_war.step(dt as f64, mode, markers, labels);
-                        *shown = self.civil_war.shown();
-                        *shown_labels = self.civil_war.shown_labels();
+                        shown = self.civil_war.shown();
+                        shown_labels = self.civil_war.shown_labels();
                         self.civil_war.name_by_zoom(mode, labels, markers, hud::bruhl_rect(sub_rects[0]));
                         self.civil_war
                             .hover(under_cursor, views, mode, markers, self.start.elapsed().as_secs_f64());
-                        self.civil_war.overlays(sub_rects[0], arcs, points);
+                        self.civil_war.overlays(sub_rects[0], &mut arcs, &mut points);
                         tooltip = self.civil_war.tooltip();
                     }
                 }
-            }
+            });
             //draw each panel: its fill, the bruhl callback scoped to the sub-rect, and a label
             for (i, &sub) in sub_rects.iter().enumerate() {
                 if !nuclear && i == 2 {
@@ -717,7 +623,14 @@ impl eframe::App for ShowcaseApp {
                     let fill = if nuclear { nuclear_exchange::BACKGROUND } else { civil_war::BACKGROUND };
                     painter.rect_filled(sub, 0.0, fill); //the polar map draws its disk alone, over the main view
                 }
-                painter.add(egui_wgpu::Callback::new_paint_callback(sub, ShowcaseShim { index: i, rect: sub }));
+                let frame = ViewFrame {
+                    markers: std::mem::take(&mut shown[i]),
+                    labels: std::mem::take(&mut shown_labels[i]),
+                    arcs: std::mem::take(&mut arcs[i]),
+                    points: std::mem::take(&mut points[i]),
+                    ..ViewFrame::new(i, self.current.index()) //a different mode than last frame's re-syncs the view to it
+                };
+                self.scene.paint(&painter, sub, frame);
                 painter.text(
                     egui::pos2(sub.center().x, sub.min.y + 8.0),
                     egui::Align2::CENTER_TOP,
