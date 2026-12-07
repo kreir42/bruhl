@@ -1,5 +1,5 @@
 //Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen), following a marching army. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
-use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
+use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows};
 use bruhl::{
     AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId, HitTarget, IconId,
     Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle,
@@ -1536,7 +1536,7 @@ impl CivilWar {
             }
         }
         polyline(
-            &view_frame(&self.main, main),
+            &self.main.outline(bruhl_rect(main)),
             LineStyle::solid(Color::WHITE.with_alpha(0.85), 1.5),
             &mut arcs[1],
         );

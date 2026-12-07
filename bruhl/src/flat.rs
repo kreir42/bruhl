@@ -249,7 +249,7 @@ impl Projection {
     }
 
     //map-plane position -> the unit vector drawn there, on or off the map
-    fn map_to_unit_unclipped(self, m: DVec2, params: ProjectionParams) -> DVec3 {
+    pub(crate) fn map_to_unit_unclipped(self, m: DVec2, params: ProjectionParams) -> DVec3 {
         match self {
             Projection::AzimuthalEquidistant => params.azimuthal_rotation.inverse() * azimuthal_inverse(m),
             _ => lat_lon_to_unit(self.y_to_lat(m.y, params), m.x),

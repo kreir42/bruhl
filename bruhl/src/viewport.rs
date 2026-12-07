@@ -1,8 +1,9 @@
 use crate::{
     Camera, Camera2D, Projection, View,
     camera::{PITCH_LIMIT, deepest_span},
-    map::{DEFAULT_EPSILON, Rect, ScreenPos},
-    pick::{Screen, cursor_map_point, surface_hit, vec2},
+    map::{DEFAULT_EPSILON, Point, Rect, ScreenPos},
+    pick::{Screen, cursor_map_point, surface_hit, vec2, view_outline},
+    sphere::primitives::to_point,
 };
 use glam::{DVec2, Vec2};
 
@@ -181,6 +182,11 @@ impl Viewport {
         }
     }
 
+    //the outline of what this viewport shows drawn in rect, as a closed ring of sphere points (the first again last), clockwise round the rect from its top left corner, for tracing the view on another (a minimap's frame): the rect's border where the map reaches it, otherwise the globe's limb or the flat map's edge. empty for an empty rect
+    pub fn outline(&self, rect: Rect) -> Vec<Point> {
+        view_outline(rect, self).into_iter().map(to_point).collect()
+    }
+
     //switch the active view, carrying the screen-center point and zoom across so both views frame the same place
     pub fn set_view(&mut self, view: View) {
         if view == self.view {
@@ -328,6 +334,42 @@ mod tests {
                         viewport.view
                     );
                 }
+            }
+        }
+    }
+
+    //the outline matches what bisecting each ray from the rect's middle for the farthest point on the map finds, in every view: filling the rect, zoomed out past the globe's limb and the flat maps' edges, and near a pole
+    #[test]
+    fn the_outline_is_the_farthest_point_on_the_map_along_each_ray() {
+        let rect = rect();
+        let center = vec2(rect.center()).as_dvec2();
+        let (min, max) = (vec2(rect.min).as_dvec2(), (vec2(rect.min) + rect_size(rect)).as_dvec2());
+        let corners = [min, DVec2::new(max.x, min.y), max, DVec2::new(min.x, max.y)];
+        for (lat, lon, span) in [(0.4, 3.0, 1.0), (0.2, 0.5, 10.0), (1.4, 0.0, 1.0)] {
+            for viewport in every_view(lat, lon, span) {
+                let outline = viewport.outline(rect);
+                let mut off_border = 0; //rays that end at the limb or the map's edge
+                assert_eq!(outline.len(), 4 * 32 + 1, "{:?}", viewport.view);
+                for (k, p) in outline.iter().enumerate() {
+                    let t = (k % 32) as f64 / 32.0;
+                    let border = corners[(k / 32) % 4].lerp(corners[(k / 32 + 1) % 4], t);
+                    let land = |s: f64| surface_hit(center.lerp(border, s), rect, &viewport);
+                    let (mut lo, mut hi) = (0.0, 1.0);
+                    if land(1.0).is_some() {
+                        lo = 1.0;
+                    } else {
+                        off_border += 1;
+                    }
+                    for _ in 0..50 {
+                        let mid = 0.5 * (lo + hi);
+                        if land(mid).is_some() { lo = mid } else { hi = mid }
+                    }
+                    let expected = land(lo).unwrap();
+                    let miss = dvec(*p).distance(expected);
+                    assert!(miss < 1e-4, "{:?} at ({lat}, {lon}, {span}), point {k}: {miss} rad off", viewport.view);
+                }
+                let fills = viewport.view == View::Flat(Projection::Mercator); //its square world fills any rect wider than tall
+                assert!(span < 10.0 || fills || off_border > 0, "{:?} zoomed out fills the rect", viewport.view);
             }
         }
     }

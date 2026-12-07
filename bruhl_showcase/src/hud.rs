@@ -4,8 +4,6 @@ use eframe::egui;
 use std::sync::Arc;
 
 pub(super) const ZOOM_PER_SCROLL: f32 = 0.003; //the main view's zoom per logical pixel of scroll, as a power of e
-const FRAME_SAMPLES: usize = 32; //per side of the main view
-const FRAME_BISECTIONS: usize = 12; //finding the last point of a sample's ray that lands on the map
 const FONT_PX: f32 = 14.0;
 const SWITCH_PAD: f32 = 12.0;
 const SWITCH_GAP: f32 = 8.0;
@@ -56,36 +54,6 @@ pub(super) fn polyline(points: &[Point], style: bruhl::LineStyle, out: &mut Vec<
             .filter(|w| (1e-9..std::f64::consts::PI - 1e-9).contains(&w[0].distance(w[1])))
             .map(|w| OverlayArc { a: w[0], b: w[1], style }),
     );
-}
-
-//the outline of what a view shows, as sphere points: along each ray from the rect's middle to a point on its border, the farthest point that lands on the map, so a globe whose limb fits inside the rect gives its limb
-pub(super) fn view_frame(viewport: &Viewport, rect: egui::Rect) -> Vec<Point> {
-    let center = rect.center();
-    let land = |p: egui::Pos2| cursor_to_surface(screen_pos(p), bruhl_rect(rect), viewport);
-    if land(center).is_none() {
-        return Vec::new();
-    }
-    let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
-    let inner = rect.shrink(0.5); //the border's own pixels are the rect's last
-    (0..4 * FRAME_SAMPLES + 1)
-        .filter_map(|k| {
-            let (side, t) = ((k / FRAME_SAMPLES) % 4, (k % FRAME_SAMPLES) as f32 / FRAME_SAMPLES as f32);
-            let border = inner.clamp(corners[side].lerp(corners[(side + 1) % 4], t));
-            if let Some(p) = land(border) {
-                return Some(p);
-            }
-            let (mut lo, mut hi) = (0.0, 1.0);
-            for _ in 0..FRAME_BISECTIONS {
-                let mid = 0.5 * (lo + hi);
-                if land(center.lerp(border, mid)).is_some() {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            land(center.lerp(border, lo))
-        })
-        .collect()
 }
 
 //a drag or scroll that starts in the main view (in_main) moves or zooms it, and a click or drag on the inset centers the main view on that point, keeping its zoom

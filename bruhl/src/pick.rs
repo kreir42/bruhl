@@ -10,6 +10,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 const CANDIDATE_SLACK: f64 = 2.0; //widens the angular search radius around the cursor past pixel_radius_to_rad's, whose four axis samples undershoot a foreshortened circle tilted off the axes; candidates are then measured on screen
 const TANGENT_STEP_RAD: f64 = 1e-6; //the step along an arc whose projection gives the arc's screen direction at a point
 const SURFACE_STEP_RAD: f64 = 1e-3; //mirrors TANGENT_STEP in sprite_screen.wgsl, so a surface-sized marker is hit at the radius it draws at
+const OUTLINE_SAMPLES: usize = 32; //points per side of the rect a view's outline is found along rays to
 const DECAL_BOX_SAMPLES: usize = 8; //points round a decal's rim its box on screen is taken over
 
 //what a pick looks for, and how close the cursor has to be. the default picks everything
@@ -743,6 +744,11 @@ fn cursor_ndc(cursor_in_rect: DVec2, rect: Rect) -> Option<(DVec2, f64)> {
 //construct a ray from the cursor and intersect it with the sphere
 fn cursor_to_sphere(cursor_in_rect: DVec2, rect: Rect, camera: &Camera) -> Option<DVec3> {
     let (ndc, aspect) = cursor_ndc(cursor_in_rect, rect)?;
+    ndc_to_sphere(ndc, aspect, camera, false)
+}
+
+//the sphere point the ray through ndc first meets. with graze, a ray that misses by a rounding error, as one aimed at the limb may, takes its point nearest the sphere, the limb's point, instead of None
+fn ndc_to_sphere(ndc: DVec2, aspect: f64, camera: &Camera, graze: bool) -> Option<DVec3> {
     let h = (camera.fov_y_rad / 2.0).tan(); //view frustum half-height
     let dir_cam = DVec3::new(ndc.x * h * aspect, ndc.y * h, -1.0); //ray direction relative to the camera
 
@@ -756,9 +762,12 @@ fn cursor_to_sphere(cursor_in_rect: DVec2, rect: Rect, camera: &Camera) -> Optio
     //solve the second-degree polinomial we get by substituting the ray into the sphere: t^2 + 2b·t + c = 0
     let b = dir.dot(origin);
     let c = origin.dot(origin) - 1.0;
-    let disc = b * b - c; //discriminant
+    let mut disc = b * b - c; //discriminant
     if disc < 0.0 {
-        return None; //ray misses the sphere
+        if !graze {
+            return None; //ray misses the sphere
+        }
+        disc = 0.0;
     }
     let t = -b - disc.sqrt(); //minus to get the closest hit
     debug_assert!(
@@ -769,6 +778,62 @@ fn cursor_to_sphere(cursor_in_rect: DVec2, rect: Rect, camera: &Camera) -> Optio
         return None;
     }
     Some((origin + dir * t).normalize()) //coordinates of intersection point
+}
+
+//the outline of what the viewport shows in rect, as a closed ring of sphere points (the first again last) going round the rect clockwise from its top left corner: along the ray from the rect's middle to each of OUTLINE_SAMPLES points per side of its border, the farthest point drawn on the map. so a globe whose limb fits inside the rect gives its limb, and a flat map's edge inside the rect is followed. empty for an empty rect, or a view whose middle is off the map. found in closed form, the globe's limb being a circle about the middle in the camera's tangent plane and the flat map's edge a line or circle in the map plane, both linear in the cursor
+pub fn view_outline(rect: Rect, viewport: &Viewport) -> Vec<DVec3> {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return Vec::new();
+    }
+    let aspect = (rect.width / rect.height) as f64;
+    let viewport = viewport.clamped(aspect);
+    //the border's points in ndc (y up)
+    let corners = [DVec2::new(-1.0, 1.0), DVec2::new(1.0, 1.0), DVec2::new(1.0, -1.0), DVec2::new(-1.0, -1.0)];
+    let border = (0..=4 * OUTLINE_SAMPLES).map(|k| {
+        let (side, t) = ((k / OUTLINE_SAMPLES) % 4, (k % OUTLINE_SAMPLES) as f64 / OUTLINE_SAMPLES as f64);
+        corners[side].lerp(corners[(side + 1) % 4], t)
+    });
+    match viewport.view {
+        View::Globe => {
+            let camera = &viewport.globe;
+            let h = (camera.fov_y_rad / 2.0).tan();
+            let limb = 1.0 / (camera.distance * camera.distance - 1.0).sqrt(); //the limb's radius in the camera's tangent plane at unit depth, as dir_cam's x and y: tan of its half-angle asin(1/distance)
+            border
+                .filter_map(|ndc| {
+                    let reach = (ndc * DVec2::new(h * aspect, h)).length();
+                    ndc_to_sphere(ndc * (limb / reach).min(1.0), aspect, camera, true)
+                })
+                .collect()
+        }
+        View::Flat(proj) => {
+            let (camera, params) = (&viewport.flat, viewport.flat.params);
+            let center = DVec2::new(camera.center_lon, camera.center_y);
+            if !proj.on_map(center, params) {
+                return Vec::new();
+            }
+            let half = DVec2::new(camera.height * aspect / 2.0, camera.height / 2.0);
+            border
+                .map(|ndc| {
+                    let d = ndc * half; //from the middle to the border, in the map plane
+                    let m = center + d;
+                    let reach = if proj.on_map(m, params) {
+                        1.0
+                    } else if proj == Projection::AzimuthalEquidistant {
+                        //|center + s d| = the disk's radius, for the root past the middle (which is inside it)
+                        let (a, b, c) = (
+                            d.length_squared(),
+                            center.dot(d),
+                            center.length_squared() - params.azimuthal_max_dist.powi(2),
+                        );
+                        (-b + (b * b - a * c).max(0.0).sqrt()) / a
+                    } else {
+                        (proj.y_limit(params).copysign(d.y) - center.y) / d.y
+                    };
+                    proj.map_to_unit_unclipped(center + d * reach.clamp(0.0, 1.0), params)
+                })
+                .collect()
+        }
+    }
 }
 
 //angular radius (radians on the sphere) subtended by a screen-space circle of "pixels" points around the cursor
