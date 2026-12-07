@@ -1,7 +1,7 @@
 use crate::{FontId, IconId, NamesShown, ViewContent};
 use crate::{
     map::{AreaId, Background, BorderClass, EdgeId, Map, Rect, ScreenPos},
-    pick::{Hit, PickOptions, Screen, pick, vec2},
+    pick::{Hit, HitTarget, LabelHit, PickOptions, Screen, pick, vec2},
     render::{
         BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, ImageError, LineLayer,
         LineProgram, LineStyle, MapMode, Markers, Projection, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport,
@@ -341,7 +341,7 @@ impl MapView {
         self.mode_labels.set_shown(shown);
     }
 
-    //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, as the view last drew: the topmost marker this view's placement shows, else the nearest path, else the nearest edge the mode drew, else the area of the map it drew (see pick::pick), and None before its first prepare. a marker or path is looked for only in the sets among markers this view's last prepare was handed, in the draw order it was handed them in, so markers may hold every set an app has, or only those to pick from; a hit names its set by its id (Markers::id). a set's markers are read as they are now, but the mode's edges and the map as the last prepare took them in, so a pick after a map change and before the view's next prepare finds the old map's ids (see map)
+    //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, as the view last drew: the topmost of the markers this view's placement shows and the pickable labels it showed (by draw order, see Label), else the nearest path, else the nearest edge the mode drew, else the area of the map it drew (see pick::pick), and None before its first prepare. a marker or path is looked for only in the sets among markers this view's last prepare was handed, in the draw order it was handed them in, so markers may hold every set an app has, or only those to pick from; a label is looked for in every Labels set the last prepare was handed, where that placement showed it. a hit names its set by its id (Markers::id, Labels::id). a set's markers are read as they are now, but its labels, the mode's edges and the map as the last prepare took them in, so a pick after a map change and before the view's next prepare finds the old map's ids (see map)
     pub fn pick<'a>(&self, cursor: ScreenPos, rect: Rect, markers: impl IntoIterator<Item = &'a Markers>, options: PickOptions) -> Option<Hit> {
         let map = self.map.as_deref()?;
         let handed: Vec<&Markers> = markers.into_iter().collect();
@@ -352,7 +352,31 @@ impl MapView {
             .unzip();
         let hidden = |set: usize, id| layers[set].sprites().hidden(id); //a marker this view's placement hides is not picked
         let edge_shown = |e: EdgeId| self.edge_shown.get(e.index()).copied().unwrap_or(false);
-        pick(vec2(cursor), rect, &self.viewport, map, edge_shown, &sets, hidden, options)
+        let label = options.labels.then(|| self.label_hit(cursor, rect)).flatten();
+        pick(vec2(cursor), rect, &self.viewport, map, edge_shown, &sets, hidden, label, options)
+    }
+
+    //the topmost label of the sets this view last drew where its last placement showed it under the cursor: a later set's over an earlier's within one z and kind (see Label)
+    fn label_hit(&self, cursor: ScreenPos, rect: Rect) -> Option<LabelHit> {
+        let p = DVec2::new((cursor.x - rect.min.x) as f64, (cursor.y - rect.min.y) as f64);
+        let ((z, flat, ..), set, label) = self
+            .label_layers
+            .iter()
+            .enumerate()
+            .filter_map(|(k, layer)| {
+                let ((z, flat, slot), label) = layer.glyphs.hit(p)?;
+                Some(((z, flat, k, slot), layer.id, label))
+            })
+            .max_by_key(|(key, ..)| *key)?;
+        Some(LabelHit {
+            z,
+            warped: !flat,
+            target: HitTarget::Label {
+                set,
+                id: label.id,
+                attached: label.attached,
+            },
+        })
     }
 
     //the map this view last prepared, whose ids its picks name; None before its first prepare

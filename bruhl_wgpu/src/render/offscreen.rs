@@ -6,9 +6,9 @@ use crate::{
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
-    AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Collision, Color, Dash, DecodedImage, FontId, Label, LabelStyle,
-    Labels, LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Pattern, Projection, Rotation,
-    View, ViewContent, Viewport,
+    AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Collision, Color, Dash, DecodedImage, FontId, LABEL_Z, Label,
+    LabelStyle, Labels, LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint,
+    Pattern, Projection, Rotation, View, ViewContent, Viewport,
     map::{Area, AreaId, Background, BorderClass, DEFAULT_EPSILON, Edge, EdgeId, ImagePlacement, ImageProjection, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
@@ -1101,6 +1101,80 @@ fn a_view_picks_what_it_last_drew() {
     rig.draw("pick_new_map", View::Globe, Overlays::default());
     assert_eq!(rig.views[0].map().map(|m| m.id()), Some(rig.mode.map().id()));
     assert_eq!(target(&rig), Some(crate::HitTarget::Area(AreaId(1))), "outside the smaller square");
+}
+
+//a view picks a label where it last showed it, by draw order against a marker under it, wherever the rect it draws into sits; with the marker it is attached to, and not once unpickable
+#[test]
+fn a_view_picks_the_labels_it_showed() {
+    let Some(mut rig) = Rig::new("a_view_picks_the_labels_it_showed", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    let font = test_font(&mut rig);
+    let towns = rig.add_markers();
+    rig.shown[0] = vec![towns];
+    let town = rig.markers[towns].add(disk(DVec3::X, FILL, MARKER_Z));
+    let mut set = Labels::new();
+    let name = set.add(Label::new(to_point(DVec3::X), "HH", LabelStyle::new(font, 40.0, OTHER_FILL)));
+    rig.labels.push(set);
+    let names = rig.labels[0].id();
+    let center = FRAME_RECT.center();
+    let target = |rig: &Rig, cursor: ScreenPos, rect: Rect| {
+        rig.views[0]
+            .pick(cursor, rect, &rig.markers, crate::PickOptions::default())
+            .map(|h| h.target)
+    };
+    let label = crate::HitTarget::Label {
+        set: names,
+        id: name,
+        attached: None,
+    };
+    let marker = crate::HitTarget::Marker {
+        set: rig.markers[towns].id(),
+        id: town,
+    };
+    rig.draw("label_pick", View::Globe, Overlays::default());
+    assert_eq!(target(&rig, center, FRAME_RECT), Some(label), "flat text over the marker, at LABEL_Z");
+    let moved = Rect::new(ScreenPos::new(100.0, 50.0), FRAME_RECT.width, FRAME_RECT.height);
+    assert_eq!(
+        target(&rig, ScreenPos::new(center.x + 100.0, center.y + 50.0), moved),
+        Some(label),
+        "the same in a rect moved across the window"
+    );
+    let beside = ScreenPos::new(center.x + 40.0, center.y); //past the text's end
+    assert!(matches!(target(&rig, beside, FRAME_RECT), Some(crate::HitTarget::Area(_))));
+    let no_labels = crate::PickOptions {
+        labels: false,
+        ..crate::PickOptions::default()
+    };
+    assert_eq!(
+        rig.views[0].pick(center, FRAME_RECT, &rig.markers, no_labels).map(|h| h.target),
+        Some(marker)
+    );
+    rig.labels[0].set_z(name, MARKER_Z);
+    rig.labels[0].set_collision(name, Collision::Ignore); //else the marker blocking its z hides it
+    rig.draw("label_pick_same_z", View::Globe, Overlays::default());
+    assert_eq!(target(&rig, center, FRAME_RECT), Some(label), "flat text over a marker of its z");
+    rig.labels[0].set_z(name, MARKER_Z - 1);
+    rig.draw("label_pick_under", View::Globe, Overlays::default());
+    assert_eq!(target(&rig, center, FRAME_RECT), Some(marker), "under the marker's z");
+    rig.labels[0].set_z(name, LABEL_Z);
+    let attached = Some(MarkerRef::new(&rig.markers[towns], town));
+    rig.labels[0].set_attached(name, attached);
+    let attached = crate::HitTarget::Label {
+        set: names,
+        id: name,
+        attached,
+    };
+    rig.draw("label_pick_attached", View::Globe, Overlays::default());
+    assert_eq!(target(&rig, center, FRAME_RECT), Some(attached));
+    rig.labels[0].set_pickable(name, false);
+    assert_eq!(target(&rig, center, FRAME_RECT), Some(attached), "as last drawn");
+    rig.draw("label_pick_unpickable", View::Globe, Overlays::default());
+    assert_eq!(
+        target(&rig, center, FRAME_RECT),
+        Some(marker),
+        "an unpickable label lets the pick through"
+    );
 }
 
 //at the Mercator full zoom-out the window spans one whole period, and a marker on the seam behind the camera shows on both edges

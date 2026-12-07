@@ -122,7 +122,7 @@ impl LabelPlace {
     }
 }
 
-//one retained label: one line of text, left to right. a point label (a city's name, a counter) shows at its place round its anchor, offset and align (see LabelPlace; by default centered on it), or where a label placed before it covers that, at the first of its fallbacks that is clear, so a city's name can move round its marker; flat text upright on screen and warped text laid out heading east from its anchor on the surface. a path label (a river's, a route's or a border's name; Label::along) follows its path instead: a polyline of great-circle arcs between its points, as a Markers path draws, its text centered on the path's point nearest anchor, each glyph turned to the path's direction under it, reading left to right on screen whichever way the path runs (warped text: with its top toward north, as a map's lettering, so it is upside down on screen where north is down); offset then moves the text along the path and down from it (up for a negative y), and align and fallbacks are unused. flat text is laid along the path as it runs on screen, at the style's pixel size; warped text along the path on the surface, by distance, so it bends with the path in every view. each view draws the labels it is handed that fit: it hides those outside their map scales (see ScaleRange) at where they show, those whose anchor is behind the globe or off the map (warped text: whose every glyph is) and those off screen, warped text below its least size, a path label also where the path's run (on screen, or for warped text on the surface) around its anchor is shorter than its text, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed on its z (see Collision; a path label's or warped label's text tested glyph by glyph, each warped glyph by the box round its outline as projected). a label attached to a marker (MarkerRef) never keeps clear of that marker, nor it of the label, and hides while a hiding marker is hidden or any marker is outside its scales, placed straight after it; a point label attached shows round the marker's position in place of its anchor, following it as it moves, in a view handed the marker's set (elsewhere round its own anchor). z also orders what draws on top, across every marker and label set and the mode's names: a higher z on top; within one z the markers' paths, then warped text (painted on the map), then the markers' sprites, then flat text; then the later set handed in (the mode's names first), then the later label added
+//one retained label: one line of text, left to right. a point label (a city's name, a counter) shows at its place round its anchor, offset and align (see LabelPlace; by default centered on it), or where a label placed before it covers that, at the first of its fallbacks that is clear, so a city's name can move round its marker; flat text upright on screen and warped text laid out heading east from its anchor on the surface. a path label (a river's, a route's or a border's name; Label::along) follows its path instead: a polyline of great-circle arcs between its points, as a Markers path draws, its text centered on the path's point nearest anchor, each glyph turned to the path's direction under it, reading left to right on screen whichever way the path runs (warped text: with its top toward north, as a map's lettering, so it is upside down on screen where north is down); offset then moves the text along the path and down from it (up for a negative y), and align and fallbacks are unused. flat text is laid along the path as it runs on screen, at the style's pixel size; warped text along the path on the surface, by distance, so it bends with the path in every view. each view draws the labels it is handed that fit: it hides those outside their map scales (see ScaleRange) at where they show, those whose anchor is behind the globe or off the map (warped text: whose every glyph is) and those off screen, warped text below its least size, a path label also where the path's run (on screen, or for warped text on the surface) around its anchor is shorter than its text, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed on its z (see Collision; a path label's or warped label's text tested glyph by glyph, each warped glyph by the box round its outline as projected). a label attached to a marker (MarkerRef) never keeps clear of that marker, nor it of the label, and hides while a hiding marker is hidden or any marker is outside its scales, placed straight after it; a point label attached shows round the marker's position in place of its anchor, following it as it moves, in a view handed the marker's set (elsewhere round its own anchor). z also orders what draws on top, across every marker and label set and the mode's names: a higher z on top; within one z the markers' paths, then warped text (painted on the map), then the markers' sprites, then flat text; then the later set handed in (the mode's names first), then the later label added. MapView::pick hits a pickable label where any of the boxes its view last placed it by covers the cursor (its text box, or a curved or path label's or warped text's glyphs' boxes, halo included), in that draw order against the markers; the mode's names are never hit
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub anchor: Point,
@@ -137,10 +137,12 @@ pub struct Label {
     pub scales: ScaleRange,
     pub attached: Option<MarkerRef>,
     pub path: Option<Arc<[Point]>>,
+    pub pickable: bool, //whether MapView::pick can hit it where its view last showed it; an unpickable one lets the pick fall through to what lies under it
+    pub tag: u64,       //the embedder's own, which views draw nothing from
 }
 
 impl Label {
-    //a point label centered on its anchor, with no fallback places, at priority 0, hiding where it would overlap another, at LABEL_Z, at every scale, attached to no marker; set the rest with struct update syntax
+    //a pickable point label centered on its anchor, with no fallback places, at priority 0, hiding where it would overlap another, at LABEL_Z, at every scale, attached to no marker, with tag 0; set the rest with struct update syntax
     pub fn new(anchor: Point, text: impl Into<String>, style: LabelStyle) -> Self {
         Self {
             anchor,
@@ -155,6 +157,8 @@ impl Label {
             scales: ScaleRange::ALL,
             attached: None,
             path: None,
+            pickable: true,
+            tag: 0,
         }
     }
 
@@ -474,6 +478,19 @@ impl Labels {
     pub fn set_attached(&mut self, id: LabelId, attached: Option<MarkerRef>) {
         if let Some(slot) = self.labels.get_mut(id) {
             slot.label.attached = attached; //as the priority
+        }
+    }
+
+    pub fn set_tag(&mut self, id: LabelId, tag: u64) {
+        if let Some(slot) = self.labels.get_mut(id) {
+            slot.label.tag = tag; //views draw nothing from the tag, so it stamps nothing
+        }
+    }
+
+    //taken up by each view at its next prepare, as picking reads where the view last showed the label
+    pub fn set_pickable(&mut self, id: LabelId, pickable: bool) {
+        if let Some(slot) = self.labels.get_mut(id) {
+            slot.label.pickable = pickable; //placement reads the set itself every frame, so it stamps nothing
         }
     }
 

@@ -197,6 +197,28 @@ pub(crate) struct LabelGlyphs {
     runs: Vec<Run>, //the instances of each (warped, z) in turn, which draw in a call of their own, so the view can interleave every layer's by z
     whole: bool,    //the next upload sends every instance
     dirty: Vec<usize>, //slots whose glyphs the next upload rewrites
+    pub(crate) shown: Vec<ShownLabel>, //the pickable labels the last placement showed, which the view's picks read
+}
+
+//a pickable label as the view's last placement showed it: its boxes on screen (left, top, right, bottom, logical pixels from the view's top left), its z, whether it is warped text, the marker it is attached to and its slot, which orders the labels of one z and kind as they draw
+pub(crate) struct ShownLabel {
+    pub(crate) id: LabelId,
+    pub(crate) slot: usize,
+    pub(crate) z: i32,
+    pub(crate) warped: bool,
+    pub(crate) attached: Option<MarkerRef>,
+    pub(crate) boxes: Vec<[f64; 4]>,
+}
+
+impl LabelGlyphs {
+    //the topmost label shown whose boxes cover p (logical pixels from the view's top left), keyed by its z, then flat text over warped, then its slot
+    pub(crate) fn hit(&self, p: DVec2) -> Option<((i32, bool, usize), &ShownLabel)> {
+        self.shown
+            .iter()
+            .filter(|l| l.boxes.iter().any(|b| b[0] <= p.x && p.x <= b[2] && b[1] <= p.y && p.y <= b[3]))
+            .map(|l| ((l.z, !l.warped, l.slot), l))
+            .max_by_key(|(key, _)| *key)
+    }
 }
 
 //one run of a layer's instances: the warped or flat labels of one z
@@ -1556,6 +1578,9 @@ type PlaceKey = (Reverse<i32>, u8, Reverse<usize>, u64, u8, Reverse<usize>, u64)
 //one view's placement for a frame, over every label layer and marker layer it draws with the set each one realizes, in the order they were handed in (see Collision): an item outside its map scales where it shows (ScaleRange) is hidden, a marker before any placing and a label attached to one with it, then each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates, a flat fitted point label trying its slides within its own room's box, see Slide, after its own place; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, hidden while that marker, hiding, is, and anchored at the marker's position, wherever it has moved, when the marker's set is one of those handed in. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it, and that no slide clears, is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
 pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(&mut SpriteOrder, &Markers)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
+    for (layer, _) in labels.iter_mut() {
+        layer.shown.clear();
+    }
     let mut contested: HashSet<i32> = HashSet::new();
     let mut first: Vec<(i32, Item)> = Vec::new();
     let mut order: Vec<(PlaceKey, i32, Item)> = Vec::new();
@@ -1719,6 +1744,16 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                 }
                 if let Some(point) = point {
                     layer.set_point_glyphs(i, point);
+                }
+                if s.label.pickable {
+                    layer.shown.push(ShownLabel {
+                        id: slot.id,
+                        slot: i,
+                        z: slot.z,
+                        warped: slot.warped,
+                        attached: s.label.attached,
+                        boxes: footprint.boxes,
+                    });
                 }
             }
         }
@@ -2598,6 +2633,7 @@ mod tests {
                 |_| true,
                 &[&markers],
                 |_, _| hidden,
+                None,
                 crate::PickOptions::default(),
             )
         };
@@ -2622,6 +2658,42 @@ mod tests {
             "the marker first, then its own label straight after it"
         );
         assert!(!glyphs.visible(big), "before the label of lower priority than the marker");
+    }
+
+    //a shown pickable label is hit by its boxes, the later of two over one another winning, with the marker it is attached to; a hidden or unpickable one is not
+    #[test]
+    fn a_shown_label_is_hit_by_its_boxes() {
+        let (mut atlas, font) = atlas_with_font();
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let center = SIZE * 0.5;
+        let mut names = Labels::new();
+        let shown = names.add(label(font, deg(0.0, 0.0), "Town", 2));
+        let covered = names.add(label(font, deg(0.0, 0.0), "Village", 1));
+        let mut glyphs = [LabelGlyphs::default()];
+        place_all(&[&names], &mut glyphs, &mut atlas, &viewport);
+        assert!(glyphs[0].visible(shown) && !glyphs[0].visible(covered));
+        let hit = |glyphs: &LabelGlyphs, p: DVec2| glyphs.hit(p).map(|(_, l)| (l.id, l.attached));
+        assert_eq!(hit(&glyphs[0], center), Some((shown, None)), "not the hidden label added after it");
+        assert_eq!(hit(&glyphs[0], center + DVec2::new(0.0, 40.0)), None, "below the text");
+        let mut markers = Markers::new();
+        let tower = markers.add(crate::render::markers::Marker::new(
+            to_point(deg(0.0, 0.0)),
+            crate::render::markers::MarkerStyle::disk(Color::WHITE, 4.0),
+        ));
+        let tower = Some(MarkerRef::new(&markers, tower));
+        names.set_attached(shown, tower);
+        names.set_pickable(covered, false);
+        names.set_collision(covered, Collision::Ignore);
+        place_all(&[&names], &mut glyphs, &mut atlas, &viewport);
+        assert!(glyphs[0].visible(covered));
+        assert_eq!(
+            hit(&glyphs[0], center),
+            Some((shown, tower)),
+            "the unpickable label over it lets it be hit"
+        );
+        names.set_pickable(shown, false);
+        place_all(&[&names], &mut glyphs, &mut atlas, &viewport);
+        assert_eq!(hit(&glyphs[0], center), None);
     }
 
     //a label attached to a marker shows at the marker as it moves, its own anchor left where it was; detached, or in a view not handed the marker's set, it shows at its own anchor again
@@ -2717,6 +2789,7 @@ mod tests {
             |_| true,
             &[&markers],
             |_, id| sprites.hidden(id),
+            None,
             crate::PickOptions::default(),
         );
         assert!(!matches!(hit.map(|h| h.target), Some(crate::HitTarget::Marker { .. })), "nor picked");

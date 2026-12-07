@@ -1,5 +1,5 @@
 use crate::{
-    Camera, Camera2D, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
+    Camera, Camera2D, LabelId, Marker, MarkerId, MarkerRef, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
     flat::azimuthal_stretch,
     map::{AreaId, EdgeId, Map, Point, Rect, ScreenPos},
     sphere::primitives::{dvec, exp_map, local_east, nearest_point_on_arc, spherical_distance, to_point, unit_to_lat_lon},
@@ -16,6 +16,7 @@ const DECAL_BOX_SAMPLES: usize = 8; //points round a decal's rim its box on scre
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PickOptions {
     pub markers: bool,
+    pub labels: bool,
     pub paths: bool,
     pub edges: bool,
     pub areas: bool,
@@ -27,6 +28,7 @@ impl Default for PickOptions {
     fn default() -> Self {
         Self {
             markers: true,
+            labels: true,
             paths: true,
             edges: true,
             areas: true,
@@ -36,10 +38,11 @@ impl Default for PickOptions {
     }
 }
 
-//what a pick hit. a marker or path names its set by the set's id (Markers::id), as a MarkerRef does
+//what a pick hit. a marker or path names its set by the set's id (Markers::id), as a MarkerRef does, and a label its set by its id (Labels::id), with the marker it is attached to (Label::attached) as its view last placed it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitTarget {
     Marker { set: u64, id: MarkerId },
+    Label { set: u64, id: LabelId, attached: Option<MarkerRef> },
     Path { set: u64, id: PathId },
     Edge(EdgeId),
     Area(AreaId),
@@ -51,7 +54,15 @@ pub struct Hit {
     pub point: Option<Point>, //the surface point under the cursor; None only for a marker hit where its disk overhangs the globe's limb or the map's top or bottom edge
 }
 
-//what lies under the cursor in this viewport, in priority order: the topmost marker whose disk (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set in markers over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the view draws (edge_shown) within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths. paths and edges are hit only with the cursor on the surface
+//the topmost label under the cursor, as the view's last placement showed it, which only the view that placed it can find: its z, whether it is warped text, and the hit. pick weighs it against the topmost marker by their draw order (see Label)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelHit {
+    pub z: i32,
+    pub warped: bool,
+    pub target: HitTarget,
+}
+
+//what lies under the cursor in this viewport, in priority order: the topmost of label (the view's, unless options leave labels out) and the topmost marker, by draw order (a higher z, else a flat label over a marker over warped text), the topmost marker being the one whose disk (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set in markers over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the view draws (edge_shown) within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths. paths and edges are hit only with the cursor on the surface
 #[allow(clippy::too_many_arguments)]
 pub fn pick(
     cursor: Vec2,
@@ -61,6 +72,7 @@ pub fn pick(
     edge_shown: impl Fn(EdgeId) -> bool,
     markers: &[&Markers],
     hidden: impl Fn(usize, MarkerId) -> bool,
+    label: Option<LabelHit>,
     options: PickOptions,
 ) -> Option<Hit> {
     let screen = Screen::new(cursor, rect, viewport)?;
@@ -71,10 +83,15 @@ pub fn pick(
             point: point.map(to_point),
         })
     };
-    if options.markers
-        && let Some(target) = pick_marker(&screen, point, markers, &hidden, options.marker_margin_px as f64)
-    {
-        return hit(target);
+    let marker = options
+        .markers
+        .then(|| pick_marker(&screen, point, markers, &hidden, options.marker_margin_px as f64))
+        .flatten();
+    match (label.filter(|_| options.labels), marker) {
+        (Some(l), Some((z, m))) => return hit(if l.z > z || (l.z == z && !l.warped) { l.target } else { m }),
+        (Some(l), None) => return hit(l.target),
+        (None, Some((_, m))) => return hit(m),
+        (None, None) => {}
     }
     let p = point?;
     let tolerance = options.line_tolerance_px as f64;
@@ -106,7 +123,7 @@ fn pick_marker(
     markers: &[&Markers],
     hidden: &impl Fn(usize, MarkerId) -> bool,
     margin: f64,
-) -> Option<HitTarget> {
+) -> Option<(i32, HitTarget)> {
     let mut best: Option<((i32, usize, u64), HitTarget)> = None;
     for (set, markers) in markers.iter().enumerate() {
         for (id, marker, (z, seq), _) in markers.marker_slots() {
@@ -132,7 +149,7 @@ fn pick_marker(
             }
         }
     }
-    best.map(|(_, target)| target)
+    best.map(|((z, ..), target)| (z, target))
 }
 
 //p is the surface point under the cursor; reach bounds the angular distance a path within tolerance pixels can be from it
@@ -771,7 +788,9 @@ pub fn pixel_radius_to_rad(cursor: ScreenPos, rect: Rect, viewport: &Viewport, p
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Area, Color, Edge, MARKER_Z, MapBuilder, MapMode, Marker, MarkerStyle, Vertex, VertexId, sphere::primitives::lat_lon_to_unit};
+    use crate::{
+        Area, Color, Edge, LABEL_Z, MARKER_Z, MapBuilder, MapMode, Marker, MarkerStyle, Vertex, VertexId, sphere::primitives::lat_lon_to_unit,
+    };
     use crate::{
         map::{Rect, ScreenPos},
         pick::{screen_pos, vec2},
@@ -1020,9 +1039,53 @@ mod tests {
             edge_shown,
             markers,
             |_, _| false,
+            None,
             PickOptions::default(),
         )
         .map(|hit| hit.target)
+    }
+
+    //a label the view found under the cursor lies over a marker of a lower z, or of its z unless it is warped text, and else under it; with labels left out of the options, or no marker hit, the other is taken
+    #[test]
+    fn a_label_is_picked_over_a_marker_by_draw_order() {
+        let (mode, view) = (MapMode::new(Arc::new(hemispheres())), Viewport::globe(Camera::default()));
+        let map = mode.map();
+        let mut set = Markers::new();
+        let id = set.add(Marker::new(to_point(deg(20.0, 10.0)), MarkerStyle::disk(Color::WHITE, 6.0)));
+        let marker = HitTarget::Marker { set: set.id(), id };
+        let center = screen_of(deg(20.0, 10.0), &view);
+        let pick_with = |label: Option<LabelHit>, markers: &[&Markers], options: PickOptions| {
+            pick(
+                center,
+                rect_400(),
+                &view,
+                map,
+                |e| mode.edge_shown(e),
+                markers,
+                |_, _| false,
+                label,
+                options,
+            )
+            .map(|h| h.target)
+        };
+        let label = HitTarget::Label {
+            set: 7,
+            id: LabelId::default(),
+            attached: None,
+        };
+        let at = |z: i32, warped: bool| Some(LabelHit { z, warped, target: label });
+        let all = PickOptions::default();
+        assert_eq!(pick_with(at(MARKER_Z + 1, true), &[&set], all), Some(label));
+        assert_eq!(
+            pick_with(at(MARKER_Z, false), &[&set], all),
+            Some(label),
+            "flat text over a marker of its z"
+        );
+        assert_eq!(pick_with(at(MARKER_Z, true), &[&set], all), Some(marker), "warped text under it");
+        assert_eq!(pick_with(at(MARKER_Z - 1, false), &[&set], all), Some(marker));
+        assert_eq!(pick_with(at(MARKER_Z - 1, false), &[], all), Some(label), "no marker hit");
+        let no_labels = PickOptions { labels: false, ..all };
+        assert_eq!(pick_with(at(LABEL_Z, false), &[], no_labels), Some(HitTarget::Area(AreaId(0))));
     }
 
     fn flat(center_lat: f64, center_lon: f64, height: f64, proj: Projection) -> Viewport {
@@ -1184,6 +1247,7 @@ mod tests {
             |e| mode.edge_shown(e),
             &[&set],
             |_, _| false,
+            None,
             PickOptions::default(),
         )
         .unwrap();
@@ -1406,7 +1470,18 @@ mod tests {
             edges: false,
             ..PickOptions::default()
         };
-        let hit = pick(north(1.0), rect_400(), &view, &map, |e| mode.edge_shown(e), &[], |_, _| false, areas_only).map(|hit| hit.target);
+        let hit = pick(
+            north(1.0),
+            rect_400(),
+            &view,
+            &map,
+            |e| mode.edge_shown(e),
+            &[],
+            |_, _| false,
+            None,
+            areas_only,
+        )
+        .map(|hit| hit.target);
         assert_eq!(hit, Some(HitTarget::Area(AreaId(0))));
         for class in crate::BorderClass::ALL {
             mode.set_border_style(class, None);

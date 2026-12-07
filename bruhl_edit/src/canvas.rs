@@ -59,6 +59,7 @@ fn sync_map<D: EditData>(scene: &mut Scene, editor: &Editor<D>) -> bool {
 fn hover_pick(edges: bool) -> PickOptions {
     PickOptions {
         markers: true,
+        labels: false,
         paths: false,
         edges,
         areas: false,

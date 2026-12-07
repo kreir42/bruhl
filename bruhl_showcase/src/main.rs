@@ -599,7 +599,7 @@ impl eframe::App for ShowcaseApp {
                         shown_labels = self.civil_war.shown_labels();
                         self.civil_war.update_names(mode, labels, hud::bruhl_rect(sub_rects[0]));
                         self.civil_war
-                            .hover(under_cursor, views, mode, markers, self.start.elapsed().as_secs_f64());
+                            .hover(under_cursor, views, mode, markers, labels, self.start.elapsed().as_secs_f64());
                         self.civil_war.overlays(sub_rects[0], &mut arcs, &mut points);
                         tooltip = self.civil_war.tooltip();
                     }

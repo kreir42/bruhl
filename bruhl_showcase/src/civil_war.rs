@@ -621,7 +621,7 @@ impl CivilWar {
         let mut line_of = HashMap::new();
         let offset = map.epsilon() * 0.25;
         for (csv, railroad) in [(RIVERS_CSV, false), (RAILROADS_CSV, true)] {
-            let mut longest: HashMap<&str, Vec<Point>> = HashMap::new();
+            let mut longest: HashMap<&str, (Vec<Point>, usize)> = HashMap::new(); //each name's longest stretch and its line
             for r in rows(csv, 3) {
                 let points = deg_points(r[2]);
                 if points.len() < 2 {
@@ -640,11 +640,11 @@ impl CivilWar {
                 line_of.insert(path, lines.len());
                 lines.push(Line { name: r[1], railroad, path });
                 let kept = longest.entry(r[1]).or_default();
-                if length(&points) > length(kept) {
-                    *kept = points;
+                if length(&points) > length(&kept.0) {
+                    *kept = (points, lines.len() - 1);
                 }
             }
-            for (name, points) in longest {
+            for (name, (points, line)) in longest {
                 let run = length(&points);
                 if railroad && run < RAILROAD_NAMED_DEG.to_radians() {
                     continue;
@@ -652,6 +652,7 @@ impl CivilWar {
                 let (px, color, base) = if railroad { (10.0, RAILROAD_NAME, 20) } else { (11.0, RIVER_NAME, 60) };
                 names.add(Label {
                     priority: base + (run.to_degrees() * 4.0) as i32,
+                    tag: line as u64, //hovering the name hovers its line
                     ..Label::along(points, name, label_style(font, px, color))
                 });
             }
@@ -671,6 +672,7 @@ impl CivilWar {
             names.add(Label {
                 priority: 400,
                 offset: [0.0, -9.0], //above the border, clear of its line
+                pickable: false,     //it names no line the tooltip knows, so the county under it is hovered
                 ..Label::along(line, "Mason–Dixon Line", label_style(font, 12.0, CITY_NAME))
             });
         }
@@ -936,6 +938,7 @@ impl CivilWar {
         self.date = Some(live.add(Label {
             collision: Collision::Ignore,
             priority: i32::MAX,
+            pickable: false,
             ..Label::new(
                 Point::from_lat_lon(lat.to_radians(), lon.to_radians()),
                 date_text(0.0),
@@ -1397,13 +1400,14 @@ impl CivilWar {
         });
     }
 
-    //what the cursor rests on in the panel it is over, picked through that panel's view: a marker, a river or railroad, or a county, whose piece is highlighted with its neighbors and the borders between them, those borders swelling and shrinking each second
+    //what the cursor rests on in the panel it is over, picked through that panel's view: a marker or its name, a river or railroad or its name, or a county, whose piece is highlighted with its neighbors and the borders between them, those borders swelling and shrinking each second
     pub(super) fn hover(
         &mut self,
         under_cursor: Option<(usize, ScreenPos, Rect)>,
         views: &[MapView],
         mode: &mut MapMode,
         sets: &mut [Markers],
+        labels: &[Labels],
         seconds: f64,
     ) {
         let mut pinned = None;
@@ -1414,7 +1418,11 @@ impl CivilWar {
             };
             let ours = &sets[self.first_set..self.first_set + 4];
             let which = |set: u64| ours.iter().position(|s| s.id() == set); //the set hit among the rivers and railroads, battles, cities and armies
-            Some(match views[panel].pick(cursor, rect, ours, options)?.target {
+            let target = match views[panel].pick(cursor, rect, ours, options)?.target {
+                HitTarget::Label { attached: Some(m), .. } => HitTarget::Marker { set: m.set, id: m.id }, //a name attached to a marker hovers the marker
+                target => target,
+            };
+            Some(match target {
                 HitTarget::Marker { set, id } => {
                     let which = which(set)?;
                     let marker = ours[which].get(id)?;
@@ -1433,6 +1441,10 @@ impl CivilWar {
                     _ => return None,
                 },
                 HitTarget::Area(a) => (Hovered::County(self.county_of.get(a.index()).copied().flatten()?), Some(a)),
+                HitTarget::Label { set, id, .. } => {
+                    let names = labels.get(self.names).filter(|names| names.id() == set)?; //the rivers' and railroads' names, tagged with their lines
+                    (Hovered::Line(names.get(id)?.tag as usize), None)
+                }
                 HitTarget::Edge(_) => return None,
             })
         });

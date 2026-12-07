@@ -346,7 +346,7 @@ impl<D: EditData> Editor<D> {
                     point: nearest_point_on_arc(hit.point?.into(), a, b),
                 })
             }
-            HitTarget::Path { .. } | HitTarget::Area(_) => None,
+            HitTarget::Label { .. } | HitTarget::Path { .. } | HitTarget::Area(_) => None,
         }
     }
 
