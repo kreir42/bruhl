@@ -1,7 +1,7 @@
-//a grid over the sphere that keeps the faces pass's membership test local. each cell lists the edges passing through it and has an anchor, a point whose area is known. a fragment starts from its cell's anchor's area and flips in or out of its own area at each edge of that area the short arc from the anchor to it crosses. its cost so follows the edges near it, not the length of its area's boundary (a sea holding every coastline)
+//a grid over the sphere that keeps the faces pass's area lookup local. each cell lists the edges passing through it and has an anchor, a point whose area is known. a fragment starts from its cell's anchor's area and crosses from area to area at each edge the short arc from the anchor to it crosses. its cost so follows the edges near it, not the length of any area's boundary (a sea holding every coastline)
 //the cells are a cube map's: each face of the cube, seen from the sphere's center (the gnomonic projection, which maps great circles to straight lines), cut into side x side squares. a cell is so bounded by great circles and convex, and the arc from its anchor to any point in it stays inside it, among the edges listed for it
-//both areas along an edge test a fragment against the same stored edge in the same way, so they agree to the last bit on which side of it the fragment lies: of the areas meeting anywhere exactly one holds a fragment
-//faces.wgsl's grid_cell and edge_crossed mirror cube_cell and crossed here
+//each edge is tested once per fragment, and crossings at a vertex are decided alike for every edge meeting there, so of the areas meeting anywhere exactly one holds a fragment
+//faces.wgsl's grid_cell, edge_crossed and area_at mirror cube_cell, crossed and FillGrid::area_at here
 use crate::{
     map::{EdgeId, Map},
     sphere::primitives::{nearest_point_on_arc, slerp, spherical_distance},
@@ -244,24 +244,33 @@ impl FillGrid {
         }
     }
 
-    //the area a fragment at p is in: the one of the areas met in its cell that holds it by contains, which faces.wgsl's in_area mirrors
+    //the area a fragment at p is in, as faces.wgsl's area_at resolves it: the anchor's area XORed with both sides of each edge crossed on the way to p. that is the one area holding p by contains, as checked here: each area's id is XORed in once for the anchor and once per crossing of its boundary, so the ids of the areas holding p (an odd count) are all that's left, and of the areas met here exactly one must
     #[cfg(test)]
     pub(crate) fn area_at(&self, p: DVec3) -> Option<u32> {
         let c = cube_cell(p, self.side);
         let [start, count, anchor_area, _] = self.cells[2 * c];
-        let met = self.cell_edges[start as usize..(start + count) as usize]
+        let q = point(self.cells[2 * c + 1]);
+        let cell = &self.cell_edges[start as usize..(start + count) as usize];
+        let mut area = anchor_area;
+        for &e in cell {
+            let (e0, e1) = (self.edges[2 * e as usize], self.edges[2 * e as usize + 1]);
+            if e0[3] != e1[3] && crossed(q, p, point(e0), point(e1)) {
+                area ^= e0[3] ^ e1[3];
+            }
+        }
+        let met = cell
             .iter()
             .flat_map(|&e| [self.edges[2 * e as usize][3], self.edges[2 * e as usize + 1][3]]);
-        let mut held = std::iter::once(anchor_area).chain(met).filter(|&a| a != NO_AREA && self.contains(p, a));
-        let area = held.next();
-        assert!(held.all(|a| Some(a) == area), "two areas hold {p:?}");
-        area
+        let mut held: Vec<u32> = std::iter::once(anchor_area).chain(met).filter(|&a| self.contains(p, a)).collect();
+        held.sort_unstable();
+        held.dedup();
+        assert_eq!(held, [area], "the areas holding {p:?}");
+        (area != NO_AREA).then_some(area)
     }
 
-    //whether p is in area: in it at its cell's anchor, flipped at each crossing of the area's boundary on the way to p, in f64 where faces.wgsl's in_area works in f32
+    //whether p is in area: in it at its cell's anchor, flipped at each crossing of the area's boundary on the way to p, in f64
     #[cfg(test)]
     fn contains(&self, p: DVec3, area: u32) -> bool {
-        let point = |w: [u32; 4]| DVec3::new(f32::from_bits(w[0]) as f64, f32::from_bits(w[1]) as f64, f32::from_bits(w[2]) as f64);
         let c = cube_cell(p, self.side);
         let [start, count, anchor_area, _] = self.cells[2 * c];
         let q = point(self.cells[2 * c + 1]);
@@ -274,6 +283,12 @@ impl FillGrid {
         }
         inside
     }
+}
+
+//a point stored as f32 bits, as faces.wgsl reads it
+#[cfg(test)]
+fn point(w: [u32; 4]) -> DVec3 {
+    DVec3::new(f32::from_bits(w[0]) as f64, f32::from_bits(w[1]) as f64, f32::from_bits(w[2]) as f64)
 }
 
 //two ascending lists' union, ascending

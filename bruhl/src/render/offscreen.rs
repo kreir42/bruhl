@@ -466,7 +466,7 @@ fn lat_lon_grid(step_deg: u32) -> Map {
     .build()
 }
 
-//on the globe every pixel of the sphere falls in exactly one of a grid's cells, out to the limb: the cells' proxies, the culling of those past the horizon and the bounding-cap test before the membership test leave no gap, and no proxy covers a pixel twice, which a translucent fill would show by blending there twice. 30 and 60 degree cells have bounding caps of a third and two thirds of a radian, so the ones near the horizon reach past it
+//on the globe every pixel of the sphere falls in exactly one of a grid's cells, out to the limb: the silhouette proxy leaves no gap, and each pixel resolves to one area, so a translucent fill blends there once
 #[test]
 fn a_filled_partition_covers_the_whole_globe() {
     const HALF: [f32; 4] = [0.0, 1.0, 0.0, 0.5];

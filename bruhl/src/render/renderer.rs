@@ -6,7 +6,8 @@ use crate::{
         LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, Projection, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport,
         buffer::join_runs,
         default_light_dir,
-        faces::{AreaPattern, DEFAULT_PATTERN_PERIOD_PX, PatternInstance, bake_faces},
+        faces::{AreaPattern, DEFAULT_PATTERN_PERIOD_PX, PatternInstance},
+        fill_grid::FillGrid,
         flat::FLAT_RENDER_MAX_DEV,
         fonts::{FontId, GlyphAtlas, InvalidFont},
         graticule::graticule_lines,
@@ -52,7 +53,7 @@ pub struct Bruhl {
     max_texture_side: u32,                         //the device's largest 2D texture, which a background image must fit
     icons: IconAtlas,                              //the marker icons, packed into the sprite program's atlas texture
     glyphs: GlyphAtlas,                            //the fonts and every glyph laid out so far, packed into the text program's atlas texture
-    faces_built_for: Option<u64>, //the map id the faces program's geometry and instances were baked from; color-independent, so a recolor never re-bakes
+    faces_built_for: Option<u64>, //the map id the faces program's fill grid was baked from; color-independent, so a recolor never re-bakes
 }
 
 //one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colors, patterns, groups and labels, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
@@ -292,22 +293,17 @@ impl Bruhl {
         self.glyphs.add_font(bytes)
     }
 
-    //bake the shared, view-independent state for this frame: the face geometry and per-area instances (re-baked only on a map change), the background texture pool (re-uploaded only when an image changes, dropped when removed), the icon atlas (uploading only the icons added since, or the whole atlas after a repack) and the glyph atlas (the same; each view also uploads the glyphs its own labels make). cheap and idempotent if nothing changed
+    //bake the shared, view-independent state for this frame: the faces pass's fill grid (re-baked only on a map change), the background texture pool (re-uploaded only when an image changes, dropped when removed), the icon atlas (uploading only the icons added since, or the whole atlas after a repack) and the glyph atlas (the same; each view also uploads the glyphs its own labels make). cheap and idempotent if nothing changed
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let map_id = self.map.id();
         if self.faces_built_for != Some(map_id) {
-            let (grid, instances) = bake_faces(&self.map, self.map.epsilon() * 0.25);
-            self.faces.upload_geometry(device, queue, &grid, &instances);
+            let grid = FillGrid::build(&self.map, self.map.epsilon() * 0.25);
+            self.faces.upload_grid(device, queue, &grid);
             self.faces_built_for = Some(map_id);
         }
         self.background.sync(device, queue, &self.backgrounds);
         self.sprites.sync_atlas(device, queue, &mut self.icons);
         self.text.sync_atlas(device, queue, &mut self.glyphs);
-    }
-
-    //exterior-reference nudge off a boundary edge for the face pass, a quarter of the map's minimum feature size (Map::epsilon) so it can never overshoot the thinnest legal feature; a pick nudges as far
-    fn reference_offset(&self) -> f32 {
-        (self.map.epsilon() * 0.25) as f32
     }
 }
 
@@ -650,7 +646,8 @@ impl MapView {
             }
             None => self.background_id = None,
         }
-        self.faces.prepare(queue, &cam, core.reference_offset(), mode.pattern_period_px);
+        self.faces
+            .prepare(queue, &cam, &core.faces, core.map.area_count(), mode.pattern_period_px);
         let graticule_key = mode.graticule.map(|style| (view, params, style));
         if self.graticule_built != graticule_key {
             let lines = graticule_key.map_or_else(Vec::new, |(view, params, style)| graticule_lines(view, params, &style));

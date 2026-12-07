@@ -1,25 +1,8 @@
-use crate::{
-    map::{AreaId, Map},
-    render::{
-        Projection, View,
-        buffer::{GrowableBuffer, join_runs},
-        fill_grid::FillGrid,
-        renderer::CameraFrame,
-    },
-};
+use crate::render::{View, buffer::GrowableBuffer, fill_grid::FillGrid, globe::LIMB_VERTEX_COUNT, renderer::CameraFrame};
 use bytemuck::{Pod, Zeroable};
-use std::{
-    f64::consts::{FRAC_PI_2, PI},
-    ops::Range,
-};
 
 pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("faces.wgsl")); //shared projection math prepended to this pass's own source
 
-//instance flags consumed by faces.wgsl; must match the GLOBE_FULL/FLAT_WIDE constants there
-const GLOBE_FULL: u32 = 1; //cap too large (or whole-sphere face): use the silhouette disk's whole square on the globe
-const FLAT_WIDE: u32 = 2; //face spans over half the globe in longitude (around a pole, or whole-sphere): the flat proxy spans the map's width, between the face's latitudes
-const CAP_FULL_RADIUS: f64 = 1.4; //cap angular radius beyond which the globe proxy is the silhouette disk's whole square, and fs_main skips the cap test
-const RUN_GAP: u32 = 32; //transparent areas one draw may span to join two runs of visible ones: each spanned area costs a proxy collapsed in the vertex shader, each separate run a draw call
 pub(crate) const DEFAULT_PATTERN_PERIOD_PX: f32 = 10.0;
 
 //a pattern drawn over an area's fill in a second color, to mark territory that is occupied, contested or claimed while keeping its own color. every pattern lies in one coordinate system on the surface shared by every area, so the marks of neighboring areas run on across their borders: the stripes follow rhumb lines on a bearing of 45° (straight diagonals on the Mercator map; they spiral into the poles, where they fade to their mean color), spaced about MapMode::set_pattern_period apart on screen at any zoom
@@ -56,12 +39,13 @@ impl AreaPattern {
     }
 }
 
-//one area's pattern, read beside its color at the area's instance index; matches the pattern attributes in faces.wgsl
+//one area's pattern, read beside its color at the area's index; matches AreaPattern in faces.wgsl, whose storage array strides it to 32 bytes
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct PatternInstance {
     color: [f32; 4],
     id: u32, //Pattern::shader_id, or 0 for none
+    _pad: [u32; 3],
 }
 
 impl From<Option<AreaPattern>> for PatternInstance {
@@ -70,6 +54,7 @@ impl From<Option<AreaPattern>> for PatternInstance {
             Some(p) => Self {
                 color: p.color,
                 id: p.pattern.shader_id(),
+                _pad: [0; 3],
             },
             None => Self::zeroed(),
         }
@@ -82,85 +67,57 @@ impl PatternInstance {
     }
 }
 
-//every area's fill geometry for the faces pass: the grid its membership test runs on (see fill_grid), and one FaceInstance per area, in AreaId order, bounding where the test runs. view- and mode-independent: membership runs on unit-sphere points in every view and the color comes from each view's own buffer, so this is keyed only on the map. offset is the probe nudge Map::area_at takes, for the anchors the grid looks up
-pub(crate) fn bake_faces(map: &Map, offset: f64) -> (FillGrid, Vec<FaceInstance>) {
-    let grid = FillGrid::build(map, offset);
-    let instances = (0..map.area_count())
-        .map(|a| {
-            let b = map.area_bounds(AreaId(a as u32));
-            let (mut flags, mut lat) = (0, [b.lat_min, b.lat_max]);
-            if b.outer {
-                flags |= GLOBE_FULL | FLAT_WIDE; //its interior is not bounded by the proxies of its boundary
-                lat = [-FRAC_PI_2, FRAC_PI_2];
-            }
-            if b.cap_radius > CAP_FULL_RADIUS {
-                flags |= GLOBE_FULL;
-            }
-            if b.lon_max - b.lon_min > PI {
-                flags |= FLAT_WIDE;
-            }
-            let c = b.cap_center.as_vec3();
-            FaceInstance {
-                cap: [c.x, c.y, c.z, b.cap_radius as f32],
-                bbox: [b.lon_min, b.lon_max, lat[0], lat[1]].map(|v| v as f32),
-                flags,
-                grid_side: grid.side,
-                _pad: [0; 2],
-            }
-        })
-        .collect();
-    (grid, instances)
-}
-
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     inv_view_proj: [[f32; 4]; 4],
-    eye: [f32; 3],         //camera world position
-    reference_offset: f32, //exterior-reference nudge off a boundary edge, epsilon/4
-    counts: [u32; 4],      //.0 = view mode (View::shader_mode); .1 = bitcast f32 center longitude (flat mode)
+    eye: [f32; 3],      //camera world position
+    area_count: u32,    //areas in the map; a pixel resolving to none of them draws nothing
+    counts: [u32; 4],   //.0 = view mode (View::shader_mode); .1 = bitcast f32 center longitude (flat mode); .2 = the fill grid's side
     params: [f32; 4], //.0 = flat-mode projection tunable (see projection.wgsl flat_half_height); .1 = pattern period in physical pixels; .2-.3 = viewport size in physical pixels
     proj_rot: [f32; 4], //the azimuthal map's rotation (see projection.wgsl)
 }
 
-//one area's proxy bounds, at instance index = its AreaId, which is also the area the fill grid's test asks about. its color arrives from the view's color buffer at the same instance index. matches the instance attributes in faces.wgsl
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub(crate) struct FaceInstance {
-    pub cap: [f32; 4],  //.012 = cap center (unit vector), .3 = cap angular radius (globe proxy)
-    pub bbox: [f32; 4], //lon_min, lon_max, lat_min, lat_max (flat proxy)
-    pub flags: u32,
-    pub grid_side: u32, //the fill grid's cells along a cube face's side, the same for every area
-    _pad: [u32; 2],
-}
-
-//shared GPU program for the faces pass: the pipeline, the baked fill grid and one instance per area
+//shared GPU program for the faces pass: the pipeline and the baked fill grid
 pub(crate) struct FacesProgram {
     pipeline: wgpu::RenderPipeline,
-    uniform_bgl: wgpu::BindGroupLayout,  //group 0: per-view camera uniform
+    view_bgl: wgpu::BindGroupLayout,     //group 0: per-view camera uniform, colors and patterns
     storage_bgl: wgpu::BindGroupLayout,  //group 1: the shared fill grid
     grid_buffers: [GrowableBuffer; 3],   //the fill grid's edges, cells and cell_edges; edits-only, sized to an exact fit
-    storage_bind_group: wgpu::BindGroup, //group 1, rebuilt when upload_geometry reallocates a storage buffer
-    instance_buffer: GrowableBuffer,     //one FaceInstance per area, in AreaId order; edits-only, sized to an exact fit
-    instance_count: u32,
+    storage_bind_group: wgpu::BindGroup, //group 1, rebuilt when upload_grid may have reallocated a storage buffer
+    grid_side: u32,                      //the fill grid's cells along a cube face's side
 }
 
-//rebuild the shared group-1 bind group from the current storage buffers. called at construction and whenever upload_geometry may have reallocated a storage buffer (an overflow swaps the wgpu::Buffer, invalidating the old bind group)
-fn make_storage_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, grid: &[GrowableBuffer; 3]) -> wgpu::BindGroup {
-    let entries: Vec<wgpu::BindGroupEntry> = grid
+//a bind group over these buffers, bound in order from binding 0
+fn bind_buffers(device: &wgpu::Device, label: &str, layout: &wgpu::BindGroupLayout, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry> = buffers
         .iter()
         .enumerate()
         .map(|(i, b)| wgpu::BindGroupEntry {
             binding: i as u32,
-            resource: b.buffer().as_entire_binding(),
+            resource: b.as_entire_binding(),
         })
         .collect();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("faces.storage_bind_group"),
+        label: Some(label),
         layout,
         entries: &entries,
     })
+}
+
+//a fragment-visible buffer binding: the uniform, or a read-only storage array
+fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
 }
 
 impl FacesProgram {
@@ -168,36 +125,25 @@ impl FacesProgram {
         //the proxy geometry is generated in the vertex shader; fs_main ray-casts the true sphere per fragment
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let grid_buffers = ["faces.grid_edges", "faces.grid_cells", "faces.cell_edges"].map(|label| GrowableBuffer::new(device, storage, 1.0, label));
-        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("faces.uniform_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+        let read_only = wgpu::BufferBindingType::Storage { read_only: true };
+        let view_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("faces.view_bgl"),
+            entries: &[
+                buffer_entry(0, wgpu::BufferBindingType::Uniform),
+                buffer_entry(1, read_only),
+                buffer_entry(2, read_only),
+            ],
         });
-        let storage_entries: Vec<wgpu::BindGroupLayoutEntry> = (0..3)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect();
         let storage_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("faces.storage_bgl"),
-            entries: &storage_entries,
+            entries: &(0..3).map(|binding| buffer_entry(binding, read_only)).collect::<Vec<_>>(),
         });
-        let storage_bind_group = make_storage_bind_group(device, &storage_bgl, &grid_buffers);
+        let storage_bind_group = bind_buffers(
+            device,
+            "faces.storage_bind_group",
+            &storage_bgl,
+            &grid_buffers.each_ref().map(|b| b.buffer()),
+        );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("faces.shader"),
@@ -205,7 +151,7 @@ impl FacesProgram {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("faces.pl"),
-            bind_group_layouts: &[Some(&uniform_bgl), Some(&storage_bgl)],
+            bind_group_layouts: &[Some(&view_bgl), Some(&storage_bgl)],
             immediate_size: 0,
         });
 
@@ -216,30 +162,13 @@ impl FacesProgram {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[
-                    wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<FaceInstance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Uint32x4],
-                    },
-                    //the view's per-area color and pattern, read at the same instance index
-                    wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<[f32; 4]>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![3 => Float32x4],
-                    },
-                    wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<PatternInstance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![4 => Float32x4, 5 => Uint32],
-                    },
-                ],
+                buffers: &[],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None, //the proxy is a flat/chordal fan; nothing to cull
+                cull_mode: None, //the proxy is a flat fan or quad; nothing to cull
                 unclipped_depth: false,
                 polygon_mode: wgpu::PolygonMode::Fill,
                 conservative: false,
@@ -262,36 +191,41 @@ impl FacesProgram {
 
         Self {
             pipeline,
-            uniform_bgl,
+            view_bgl,
             storage_bgl,
             grid_buffers,
             storage_bind_group,
-            instance_buffer: GrowableBuffer::new(device, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, 1.0, "faces.instances"),
-            instance_count: 0,
+            grid_side: 1,
         }
     }
 
-    //replace the baked fill grid and the per-area instances
-    pub(crate) fn upload_geometry(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &FillGrid, instances: &[FaceInstance]) {
+    //replace the baked fill grid
+    pub(crate) fn upload_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &FillGrid) {
         let [edges, cells, cell_edges] = &mut self.grid_buffers;
         edges.upload(device, queue, &grid.edges);
         cells.upload(device, queue, &grid.cells);
         cell_edges.upload(device, queue, &grid.cell_edges);
-        self.storage_bind_group = make_storage_bind_group(device, &self.storage_bgl, &self.grid_buffers);
-        self.instance_count = self.instance_buffer.upload(device, queue, instances);
+        self.storage_bind_group = bind_buffers(
+            device,
+            "faces.storage_bind_group",
+            &self.storage_bgl,
+            &self.grid_buffers.each_ref().map(|b| b.buffer()),
+        );
+        self.grid_side = grid.side;
     }
 }
 
-//one view's faces-pass state: its camera uniform + group-0 bind group, plus one color and one pattern per area under the view's MapMode and the runs of areas worth drawing. the instances and the boundary storage they index live shared in the FacesProgram
+//one view's faces-pass state: its camera uniform, one color and one pattern per area under the view's MapMode, and the group-0 bind group over the three. the fill grid lives shared in the FacesProgram
 pub(crate) struct FacesLayer {
     uniform_buffer: wgpu::Buffer,
-    uniform_bind_group: wgpu::BindGroup,
     color_buffer: GrowableBuffer, //one RGBA per area, in AreaId order; replaced on a map or mode change, patched per changed range otherwise
     pattern_buffer: GrowableBuffer, //one PatternInstance per area, kept like the colors
-    filled: Vec<bool>,            //per AreaId, whether its color has any alpha
-    patterned: Vec<bool>,         //per AreaId, whether it has a pattern whose color has any alpha
-    runs: Vec<Range<u32>>, //the instance ranges drawn: visible_runs over filled or patterned, rebuilt only when an area turns visible or transparent
-    vertex_count: u32, //vertices per proxy in the last prepare's view: the globe's cap fan, the flat maps' quad and its copy a period on, the azimuthal map's quad
+    bind_group: wgpu::BindGroup,  //group 0, rebuilt on each upload, which may reallocate a buffer
+    layout: wgpu::BindGroupLayout,
+    filled: Vec<bool>,    //per AreaId, whether its color has any alpha
+    patterned: Vec<bool>, //per AreaId, whether it has a pattern whose color has any alpha
+    shown: usize,         //areas filled or patterned; with none the pass draws nothing
+    vertex_count: u32,    //the proxy's vertices in the last prepare's view: the globe's silhouette fan, or the flat map's quad
 }
 
 impl FacesLayer {
@@ -302,129 +236,122 @@ impl FacesLayer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("faces.uniform_bind_group"),
-            layout: &program.uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
-        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let color_buffer = GrowableBuffer::new(device, usage, 1.0, "faces.colors");
+        let pattern_buffer = GrowableBuffer::new(device, usage, 1.0, "faces.patterns");
+        let layout = program.view_bgl.clone();
+        let bind_group = bind_buffers(
+            device,
+            "faces.view_bind_group",
+            &layout,
+            &[&uniform_buffer, color_buffer.buffer(), pattern_buffer.buffer()],
+        );
         Self {
             uniform_buffer,
-            uniform_bind_group,
-            color_buffer: GrowableBuffer::new(device, usage, 1.0, "faces.colors"),
-            pattern_buffer: GrowableBuffer::new(device, usage, 1.0, "faces.patterns"),
+            color_buffer,
+            pattern_buffer,
+            bind_group,
+            layout,
             filled: Vec::new(),
             patterned: Vec::new(),
-            runs: Vec::new(),
-            vertex_count: 12, //the most any view draws, until prepare sets its own
+            shown: 0,
+            vertex_count: LIMB_VERTEX_COUNT,
         }
+    }
+
+    fn rebind(&mut self, device: &wgpu::Device) {
+        self.bind_group = bind_buffers(
+            device,
+            "faces.view_bind_group",
+            &self.layout,
+            &[&self.uniform_buffer, self.color_buffer.buffer(), self.pattern_buffer.buffer()],
+        );
     }
 
     //replace every area's color, sized to the map
     pub(crate) fn upload_colors(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, colors: &[[f32; 4]]) {
         self.color_buffer.upload(device, queue, colors);
+        self.rebind(device);
         self.filled = colors.iter().map(|c| c[3] > 0.0).collect();
-        self.rebuild_runs();
+        self.recount();
     }
 
     //overwrite the colors of the areas from start on
     pub(crate) fn write_colors(&mut self, queue: &wgpu::Queue, start: usize, colors: &[[f32; 4]]) {
         self.color_buffer.write(queue, start, colors);
-        if update_flags(&mut self.filled[start..start + colors.len()], colors.iter().map(|c| c[3] > 0.0)) {
-            self.rebuild_runs();
-        }
+        self.update(start, colors.iter().map(|c| c[3] > 0.0), true);
     }
 
     //replace every area's pattern, sized to the map
     pub(crate) fn upload_patterns(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, patterns: &[PatternInstance]) {
         self.pattern_buffer.upload(device, queue, patterns);
+        self.rebind(device);
         self.patterned = patterns.iter().map(PatternInstance::visible).collect();
-        self.rebuild_runs();
+        self.recount();
     }
 
     //overwrite the patterns of the areas from start on
     pub(crate) fn write_patterns(&mut self, queue: &wgpu::Queue, start: usize, patterns: &[PatternInstance]) {
         self.pattern_buffer.write(queue, start, patterns);
-        if update_flags(
-            &mut self.patterned[start..start + patterns.len()],
-            patterns.iter().map(PatternInstance::visible),
-        ) {
-            self.rebuild_runs();
+        self.update(start, patterns.iter().map(PatternInstance::visible), false);
+    }
+
+    fn is_shown(&self, a: usize) -> bool {
+        self.filled.get(a).copied().unwrap_or(false) || self.patterned.get(a).copied().unwrap_or(false)
+    }
+
+    //an area shows when its fill or its pattern does. a full sync uploads the colors before the patterns, so the two can differ in length in between
+    fn recount(&mut self) {
+        self.shown = (0..self.filled.len().max(self.patterned.len())).filter(|&a| self.is_shown(a)).count();
+    }
+
+    //set the fill (or pattern) flags of the areas from start on, keeping the count of those shown
+    fn update(&mut self, start: usize, flags: impl Iterator<Item = bool>, fill: bool) {
+        for (a, now) in (start..).zip(flags) {
+            let before = self.is_shown(a);
+            if let Some(flag) = if fill { self.filled.get_mut(a) } else { self.patterned.get_mut(a) } {
+                *flag = now;
+            }
+            self.shown = self.shown + usize::from(self.is_shown(a)) - usize::from(before);
         }
     }
 
-    //an area draws when its fill or its pattern shows. a full sync uploads the colors before the patterns, so the two can differ in length in between
-    fn rebuild_runs(&mut self) {
-        let len = self.filled.len().max(self.patterned.len());
-        let visible: Vec<bool> = (0..len)
-            .map(|a| self.filled.get(a).copied().unwrap_or(false) || self.patterned.get(a).copied().unwrap_or(false))
-            .collect();
-        self.runs = visible_runs(&visible);
-    }
-
-    //write the per-frame camera uniform. reference_offset is the exterior-reference nudge off a boundary edge (epsilon/4), matching a Map::area_at pick given the same offset; pattern_period_px is the mode's, in logical pixels
-    pub(crate) fn prepare(&mut self, queue: &wgpu::Queue, cam: &CameraFrame, reference_offset: f32, pattern_period_px: f32) {
-        //the vertex shader degenerates every vertex past these, so drawing them would only cost vertex work
+    //write the per-frame camera uniform. pattern_period_px is the mode's, in logical pixels
+    pub(crate) fn prepare(&mut self, queue: &wgpu::Queue, cam: &CameraFrame, program: &FacesProgram, area_count: usize, pattern_period_px: f32) {
         self.vertex_count = match cam.view {
-            View::Globe | View::Flat(Projection::AzimuthalEquidistant) => 6,
-            View::Flat(_) => 12,
+            View::Globe => LIMB_VERTEX_COUNT,
+            View::Flat(_) => 6,
         };
         let uniforms = Uniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             inv_view_proj: cam.inv_view_proj.to_cols_array_2d(),
             eye: cam.eye.into(),
-            reference_offset,
-            counts: [cam.view.shader_mode(), cam.center_lon.to_bits(), 0, 0],
+            area_count: area_count.min(self.filled.len()).min(self.patterned.len()) as u32,
+            counts: [cam.view.shader_mode(), cam.center_lon.to_bits(), program.grid_side, 0],
             params: [cam.proj_param, pattern_period_px * cam.px_scale, cam.viewport.x, cam.viewport.y],
             proj_rot: cam.proj_rot,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    //one draw per run of visible areas; instance index = AreaId throughout, so every vertex buffer is read at the area's own slot. the MapView draws only when its colors were sized for the map the program baked
+    //one draw over the view's whole footprint. the MapView draws only when its colors were sized for the map the program baked
     pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &FacesProgram) {
-        if self.runs.is_empty() {
+        if self.shown == 0 {
             return;
         }
         render_pass.set_pipeline(&program.pipeline);
-        render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+        render_pass.set_bind_group(0, &self.bind_group, &[]);
         render_pass.set_bind_group(1, &program.storage_bind_group, &[]);
-        render_pass.set_vertex_buffer(0, program.instance_buffer.buffer().slice(..));
-        render_pass.set_vertex_buffer(1, self.color_buffer.buffer().slice(..));
-        render_pass.set_vertex_buffer(2, self.pattern_buffer.buffer().slice(..));
-        for run in &self.runs {
-            let run = run.start.min(program.instance_count)..run.end.min(program.instance_count);
-            if !run.is_empty() {
-                render_pass.draw(0..self.vertex_count, run);
-            }
-        }
+        render_pass.draw(0..self.vertex_count, 0..1);
     }
-}
-
-//overwrite flags with the new values, returning whether any of them changed
-fn update_flags(flags: &mut [bool], new: impl Iterator<Item = bool>) -> bool {
-    let mut flipped = false;
-    for (seen, now) in flags.iter_mut().zip(new) {
-        flipped |= *seen != now;
-        *seen = now;
-    }
-    flipped
-}
-
-//the instance ranges covering every visible area, joining two runs across at most RUN_GAP transparent ones
-fn visible_runs(visible: &[bool]) -> Vec<Range<u32>> {
-    join_runs((0..visible.len() as u32).filter(|&a| visible[a as usize]).map(|a| a..a + 1), RUN_GAP)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        map::{Area, Edge, EdgeId, MapBuilder, Vertex, VertexId},
-        sphere::primitives::{lat_lon_to_unit, point_in_spherical_polygon_eps},
+        map::{Area, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
+        sphere::primitives::lat_lon_to_unit,
     };
     use glam::DVec3;
 
@@ -472,7 +399,7 @@ mod tests {
         }
     }
 
-    //an area is drawn for its pattern only when the pattern shows, so a transparent one leaves a transparent area out of every run
+    //an area is drawn for its pattern only when the pattern shows, so a transparent one leaves a transparent area undrawn
     #[test]
     fn a_pattern_shows_only_with_some_alpha() {
         assert!(!PatternInstance::from(None).visible());
@@ -483,19 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn visible_runs_join_across_short_transparent_gaps() {
-        let gap = RUN_GAP as usize;
-        let mut visible = vec![false; 4 * gap];
-        assert!(visible_runs(&visible).is_empty(), "nothing visible, nothing drawn");
-        visible[1] = true;
-        visible[2] = true;
-        visible[3 + gap] = true; //exactly RUN_GAP transparent areas after the first run
-        visible[5 + 2 * gap] = true; //one more than that
-        assert_eq!(visible_runs(&visible), vec![1..4 + RUN_GAP, 5 + 2 * RUN_GAP..6 + 2 * RUN_GAP]);
-    }
-
-    #[test]
-    fn bakes_each_area_into_an_instance_and_the_grid() {
+    fn bakes_each_area_into_the_grid() {
         let a = lat_lon_to_unit(0.1, -0.1); //NW
         let b = lat_lon_to_unit(0.1, 0.1); //NE
         let c = lat_lon_to_unit(-0.1, 0.1); //SE
@@ -509,81 +424,18 @@ mod tests {
                 area(&[(3, false), (4, false), (0, true)], 2),
             ],
         );
-        let (grid, meta) = bake_faces(&m, 1e-7);
-        assert_eq!(meta.len(), 2, "two areas, two instances");
-        assert!(meta.iter().all(|m| m.grid_side == grid.side), "every instance carries the grid's side");
+        let grid = FillGrid::build(&m, 1e-7);
         //edge a-c has the first triangle on its left looking along a->c, the second on its right
         assert_eq!((grid.edges[0][3], grid.edges[1][3]), (0, 1));
         let centroid = |p: [DVec3; 3]| (p[0] + p[1] + p[2]).normalize();
         assert_eq!(grid.area_at(centroid([a, b, c])), Some(0));
         assert_eq!(grid.area_at(centroid([a, c, d])), Some(1));
         assert_eq!(grid.area_at(-a), None, "no area covers the far side");
-        //the cap center points outward toward the faces' shared region near (lat 0, lon 0) ~ +X
-        let m1 = meta[0];
-        assert!(DVec3::new(m1.cap[0] as f64, m1.cap[1] as f64, m1.cap[2] as f64).dot(DVec3::X) > 0.9);
-        assert_eq!(m1.flags, 0, "a small face needs neither full-disk nor full-map fallback");
     }
 
-    //the flat proxy bbox must enclose the curved boundary, not just the corner vertices: a northern lat/lon quad's top edge bows poleward, so the baked lat_max must exceed the corner latitude or the flat fill stops at the chord
+    //an area with no boundary is inside everywhere
     #[test]
-    fn bbox_latitude_covers_the_arc_bulge() {
-        let (lat0, lat1) = (25.0_f64.to_radians(), 55.0_f64.to_radians());
-        let (lon0, lon1) = ((-25.0_f64).to_radians(), 25.0_f64.to_radians());
-        //corners SW, SE, NE, NW wound interior-on-the-left, one cycle SW->SE->NE->NW
-        let ring = [
-            lat_lon_to_unit(lat0, lon0),
-            lat_lon_to_unit(lat0, lon1),
-            lat_lon_to_unit(lat1, lon1),
-            lat_lon_to_unit(lat1, lon0),
-        ];
-        let edges = vec![edge(0, 1, 500), edge(1, 2, 501), edge(2, 3, 502), edge(3, 0, 503)];
-        let m = build(&ring, edges, vec![area(&[(0, false), (1, false), (2, false), (3, false)], 1)]);
-        let (_grid, meta) = bake_faces(&m, 1e-7);
-        let bbox_lat_max = meta[0].bbox[3] as f64;
-        assert!(
-            bbox_lat_max > lat1 + 1e-3,
-            "lat_max {bbox_lat_max} must clear the corner latitude {lat1} to cover the north-bowing top edge"
-        );
-        //bottom edge bows north too, so its endpoints remain the southern extreme
-        assert!((meta[0].bbox[2] as f64 - lat0).abs() < 1e-4, "lat_min stays at the southern corners");
-        let crescent_lat = 0.5 * (lat1 + bbox_lat_max); //strictly between the corner and the arc peak
-        let crescent = lat_lon_to_unit(crescent_lat, 0.5 * (lon0 + lon1));
-        assert!(
-            point_in_spherical_polygon_eps(crescent, &ring, 1e-4),
-            "the crescent point is inside the face, so it must be filled"
-        );
-        assert!(
-            crescent_lat > lat1,
-            "the crescent sits above the corner latitude (outside a vertex-only bbox)"
-        );
-        assert!(
-            crescent_lat <= bbox_lat_max,
-            "the baked bbox now covers the crescent, so the proxy quad rasterizes it"
-        );
-    }
-
-    #[test]
-    fn flags_the_outer_face_for_a_full_screen_proxy() {
-        //a single small triangle near +X splits the sphere into a small inside face and the large outside face
-        let positions = [lat_lon_to_unit(0.1, -0.1), lat_lon_to_unit(0.1, 0.1), lat_lon_to_unit(-0.1, 0.0)];
-        let edges = vec![edge(0, 1, 200), edge(1, 2, 201), edge(2, 0, 202)];
-        let m = build(
-            &positions,
-            edges,
-            vec![
-                area(&[(0, false), (1, false), (2, false)], 1),
-                area(&[(2, true), (1, true), (0, true)], 2),
-            ],
-        );
-        let (_grid, meta) = bake_faces(&m, 1e-7);
-        //exactly the outer face (whichever orientation it is) reaches its own antipode, so only it falls back to the full-screen proxies
-        let full = meta.iter().filter(|m| m.flags & (GLOBE_FULL | FLAT_WIDE) != 0).count();
-        assert_eq!(full, 1, "exactly one face is the outer one");
-    }
-
-    //an area with no boundary is inside everywhere, so it fills both views
-    #[test]
-    fn flags_a_whole_sphere_area_for_both_full_screen_proxies() {
+    fn a_whole_sphere_area_fills_every_cell() {
         let m = build(
             &[],
             vec![],
@@ -593,15 +445,10 @@ mod tests {
                 id: None,
             }],
         );
-        let (grid, meta) = bake_faces(&m, 1e-7);
+        let grid = FillGrid::build(&m, 1e-7);
         assert!(grid.edges.is_empty() && grid.cell_edges.is_empty());
         assert!(grid.cells.chunks(2).all(|c| c[0][2] == 0), "every anchor is in the one area");
-        assert_eq!(meta[0].flags, GLOBE_FULL | FLAT_WIDE);
-        assert_eq!(
-            meta[0].bbox[2..],
-            [-FRAC_PI_2 as f32, FRAC_PI_2 as f32],
-            "its flat proxy spans the map's height"
-        );
+        assert_eq!(grid.area_at(DVec3::Y), Some(0));
     }
 
     //a spur woven into a ring has its area on both sides, so crossing it changes nothing. the ring runs clockwise round the triangle, so its area is everything outside it, the spur's sides included
@@ -620,7 +467,7 @@ mod tests {
             edges,
             vec![area(&[(3, false), (3, true), (0, false), (1, false), (2, false)], 1)],
         );
-        let (grid, _meta) = bake_faces(&m, 1e-7);
+        let grid = FillGrid::build(&m, 1e-7);
         assert_eq!((grid.edges[6][3], grid.edges[7][3]), (0, 0), "the spur has its area on both sides");
         assert_eq!(m.area_at(lat_lon_to_unit(0.0, 0.0), 1e-7), None);
         assert_eq!(grid.area_at(lat_lon_to_unit(0.0, 0.0)), None, "in the triangle");

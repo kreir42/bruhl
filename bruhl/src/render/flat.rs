@@ -254,7 +254,7 @@ impl Projection {
         self.on_map(m, params).then(|| self.map_to_unit_unclipped(m, params))
     }
 
-    //a box (min, max corners) in the map plane holding the azimuthal image of the cap of this center and angular radius, cut to the disk's square: round the center's image, as far each way as the radius stretched by the most the map stretches over the cap (azimuthal_stretch at its farthest from the map's center), as no path within the cap is drawn longer than that; the whole square where the cap reaches the antipode. faces.wgsl's azimuthal proxy mirrors this
+    //a box (min, max corners) in the map plane holding the azimuthal image of the cap of this center and angular radius, cut to the disk's square: round the center's image, as far each way as the radius stretched by the most the map stretches over the cap (azimuthal_stretch at its farthest from the map's center), as no path within the cap is drawn longer than that; the whole square where the cap reaches the antipode
     pub(crate) fn azimuthal_cap_box(center: DVec3, radius: f64, params: ProjectionParams) -> (DVec2, DVec2) {
         let r = params.azimuthal_max_dist;
         let disk = (DVec2::splat(-r), DVec2::splat(r));

@@ -311,23 +311,27 @@ struct ShowcaseApp {
     bench_table: Option<String>, //the finished bench's table, kept on screen where the window can't close
 }
 
-//`--bench [seconds] [showcase]`, or `?bench=seconds&showcase=n` in the browser: runs every showcase (or just the one numbered, from 1) uncapped for that long each (5 s by default), prints its frame-time statistics, then quits. the browser can't quit, so there the table stays on screen, and it only runs uncapped if the browser's own frame pacing is off
+//`--bench [seconds] [showcase] [span]`, or `?bench=seconds&showcase=n&span=radians` in the browser: runs every showcase (or just the one numbered, from 1) uncapped for that long each (5 s by default), its main view zoomed to the span given (radians of latitude, about its starting center) if any, prints its frame-time statistics, then quits. the browser can't quit, so there the table stays on screen, and it only runs uncapped if the browser's own frame pacing is off
 struct Bench {
     seconds: f64,
     only: Option<Demo>,
-    started: Instant, //when the current showcase came up
-    frames: Vec<f32>, //seconds between frames, past the warm-up
-    cpu: Vec<f32>,    //eframe's CPU time per frame: the app's ui and the paint, without the wait for the surface
-    table: String,    //the rows printed so far
+    span: Option<f64>, //radians of latitude each showcase's main view is zoomed to as it comes up, or its own starting span
+    zoomed: bool,      //whether the current showcase's main view has been zoomed to span
+    started: Instant,  //when the current showcase came up
+    frames: Vec<f32>,  //seconds between frames, past the warm-up
+    cpu: Vec<f32>,     //eframe's CPU time per frame: the app's ui and the paint, without the wait for the surface
+    table: String,     //the rows printed so far
 }
 
 impl Bench {
-    fn new(seconds: Option<&str>, only: Option<&str>) -> Self {
+    fn new(seconds: Option<&str>, only: Option<&str>, span: Option<&str>) -> Self {
         Bench {
             seconds: seconds.and_then(|s| s.parse().ok()).unwrap_or(5.0),
             only: only
                 .and_then(|s| s.parse::<usize>().ok())
                 .map(|n| Demo::ALL[n.clamp(1, Demo::ALL.len()) - 1]),
+            span: span.and_then(|s| s.parse().ok()),
+            zoomed: false,
             started: Instant::now(),
             frames: Vec::new(),
             cpu: Vec::new(),
@@ -338,14 +342,16 @@ impl Bench {
     #[cfg(not(target_arch = "wasm32"))]
     fn from_args(_cc: &eframe::CreationContext<'_>) -> Option<Self> {
         let mut args = std::env::args().skip(1);
-        (args.next()? == "--bench").then(|| Bench::new(args.next().as_deref(), args.next().as_deref()))
+        (args.next()? == "--bench").then(|| Bench::new(args.next().as_deref(), args.next().as_deref(), args.next().as_deref()))
     }
 
     #[cfg(target_arch = "wasm32")]
     fn from_args(cc: &eframe::CreationContext<'_>) -> Option<Self> {
         let query = &cc.integration_info.web_info.location.query_map;
         let arg = |key: &str| query.get(key).and_then(|v| v.first()).map(String::as_str);
-        query.contains_key("bench").then(|| Bench::new(arg("bench"), arg("showcase")))
+        query
+            .contains_key("bench")
+            .then(|| Bench::new(arg("bench"), arg("showcase"), arg("span")))
     }
 
     //natively to stdout, in the browser to the console
@@ -395,6 +401,7 @@ impl Bench {
         self.print(row);
         self.frames.clear();
         self.cpu.clear();
+        self.zoomed = false;
         self.started = Instant::now();
         true
     }
@@ -596,6 +603,18 @@ impl eframe::App for ShowcaseApp {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); //the browser ignores it
                 self.bench_table = self.bench.take().map(|b| b.table);
             }
+        }
+        if let Some(bench) = &mut self.bench
+            && !bench.zoomed
+            && let Some(span) = bench.span
+        {
+            let main = match self.current {
+                Demo::NuclearExchange => &mut self.nuclear.main,
+                Demo::CivilWar => &mut self.civil_war.main,
+            };
+            let (lat, lon) = main.center_lat_lon();
+            main.set_anchor(lat, lon, span);
+            bench.zoomed = true;
         }
 
         //bottom control panel
