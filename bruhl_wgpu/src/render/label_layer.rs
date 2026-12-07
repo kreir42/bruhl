@@ -36,6 +36,7 @@ const RUN_GAP: usize = 16; //two runs of rewritten glyphs at most this many apar
 const CELL_PX: f64 = 64.0; //the placement grid's cell, logical pixels
 const PATH_STEP_RAD: f64 = 0.0087; //a path label's path is walked on screen in pieces no longer than this (about half a degree), so its glyphs sit on the arcs it draws
 const MAX_PATH_PIECES: usize = 256; //per arc of the path
+const PATH_THIN_PX: f64 = 2.0; //a flat path label walks its path thinned to points at least this far apart on screen (at the anchor's local scale), so a dense path costs what its text needs and not every point it was given; a dropped point lies within this of the line walked
 const MAX_GLYPH_TURN: f64 = 0.4; //radians a path label's glyph may turn from the one before it: past about this, neighbors' corners meet on the inside of the bend
 const PATH_SHIFTS: usize = 12; //places a path label tries either side of its own, half an em apart, when its own bends too sharply
 const LAY_TRIES: usize = 4; //times a curved or path label's text is moved back (or a curved one's shrunk) to end within its line, each by what it last ran short
@@ -88,11 +89,98 @@ struct Slot {
     z: i32,
 }
 
-//a path label's path cut into pieces of at most PATH_STEP_RAD, the arc length to each of their points, and the point nearest its anchor among them
+//a path label's path cut into pieces of at most PATH_STEP_RAD, the arc length to each of their points, and the point nearest its anchor among them; with the path thinned at coarser steps for walking it zoomed out, finest first, each with at most half the points of the one before
 struct PathPoints {
     points: Vec<DVec3>,
     lengths: Vec<f64>,
     anchor: usize,
+    thinned: Vec<ThinnedPath>,
+}
+
+//a path thinned to points at least step radians apart, cut as PathPoints are, and its point nearest the anchor
+struct ThinnedPath {
+    step: f64,
+    points: Vec<DVec3>,
+    anchor: usize,
+}
+
+impl PathPoints {
+    fn new(path: &[DVec3], anchor: DVec3) -> Self {
+        let (points, at) = cut_path(path, anchor);
+        let mut thinned = Vec::new();
+        let spacing = path.windows(2).map(|w| spherical_distance(w[0], w[1])).sum::<f64>() / (path.len() - 1) as f64;
+        let mut steps = vec![];
+        let mut step = PATH_STEP_RAD;
+        while step > spacing {
+            steps.push(step);
+            step *= 0.5;
+        }
+        let mut last = path.len();
+        for &step in steps.iter().rev() {
+            let thin = thin_path(path, step);
+            if thin.len() * 2 <= last {
+                last = thin.len();
+                let (points, anchor) = cut_path(&thin, anchor);
+                thinned.push(ThinnedPath { step, points, anchor });
+            }
+        }
+        Self {
+            lengths: arc_lengths(&points),
+            points,
+            anchor: at,
+            thinned,
+        }
+    }
+
+    //the coarsest of the path's points whose step draws within PATH_THIN_PX at px_per_rad, and its anchor's index among them
+    fn walked(&self, px_per_rad: f64) -> (&[DVec3], usize) {
+        self.thinned
+            .iter()
+            .rev()
+            .find(|t| t.step * px_per_rad <= PATH_THIN_PX)
+            .map_or((&self.points, self.anchor), |t| (&t.points, t.anchor))
+    }
+}
+
+//a path cut into pieces of at most PATH_STEP_RAD, with the point on it nearest anchor among them, and that point's index
+fn cut_path(path: &[DVec3], anchor: DVec3) -> (Vec<DVec3>, usize) {
+    let (nearest, foot) = nearest_on_path(path, anchor);
+    let mut points = vec![path[0]];
+    let mut at = 0;
+    let cut = |points: &mut Vec<DVec3>, a: DVec3, b: DVec3| {
+        let pieces = ((spherical_distance(a, b) / PATH_STEP_RAD).ceil() as usize).clamp(1, MAX_PATH_PIECES);
+        points.extend((1..=pieces).map(|k| if k == pieces { b } else { slerp(a, b, k as f64 / pieces as f64) }));
+    };
+    for (i, w) in path.windows(2).enumerate() {
+        if i == nearest {
+            if spherical_distance(w[0], foot) > 1e-12 {
+                cut(&mut points, w[0], foot);
+            }
+            at = points.len() - 1;
+            if spherical_distance(foot, w[1]) > 1e-12 {
+                cut(&mut points, foot, w[1]);
+            }
+        } else {
+            cut(&mut points, w[0], w[1]);
+        }
+    }
+    (points, at)
+}
+
+//a path's points at least step radians apart, its ends kept: each dropped point lies within step of the line through the ones kept
+fn thin_path(path: &[DVec3], step: f64) -> Vec<DVec3> {
+    let mut kept = vec![path[0]];
+    for &p in &path[1..path.len() - 1] {
+        if spherical_distance(*kept.last().unwrap(), p) >= step {
+            kept.push(p);
+        }
+    }
+    let last = path[path.len() - 1];
+    if kept.len() > 1 && spherical_distance(*kept.last().unwrap(), last) < step {
+        kept.pop();
+    }
+    kept.push(last);
+    kept
 }
 
 //a Labels set's glyphs for one view, the warped labels' first, each run by z and then in order of addition, patched in place from what changed and from the view's placement each frame: the CPU side of one view's glyph buffer for one set
@@ -291,28 +379,7 @@ impl LabelGlyphs {
             self.paths.remove(s.id);
             return;
         };
-        let (nearest, foot) = nearest_on_path(path, dvec(s.label.anchor));
-        let mut points = vec![path[0]];
-        let mut anchor = 0;
-        let cut = |points: &mut Vec<DVec3>, a: DVec3, b: DVec3| {
-            let pieces = ((spherical_distance(a, b) / PATH_STEP_RAD).ceil() as usize).clamp(1, MAX_PATH_PIECES);
-            points.extend((1..=pieces).map(|k| if k == pieces { b } else { slerp(a, b, k as f64 / pieces as f64) }));
-        };
-        for (i, w) in path.windows(2).enumerate() {
-            if i == nearest {
-                if spherical_distance(w[0], foot) > 1e-12 {
-                    cut(&mut points, w[0], foot);
-                }
-                anchor = points.len() - 1;
-                if spherical_distance(foot, w[1]) > 1e-12 {
-                    cut(&mut points, foot, w[1]);
-                }
-            } else {
-                cut(&mut points, w[0], w[1]);
-            }
-        }
-        let lengths = arc_lengths(&points);
-        self.paths.insert(s.id, PathPoints { points, lengths, anchor });
+        self.paths.insert(s.id, PathPoints::new(path, dvec(s.label.anchor)));
     }
 
     #[cfg(test)]
@@ -1096,24 +1163,24 @@ impl Footprint {
     }
 }
 
-//a path label's glyph boxes and places this frame, laid along the path on screen at the style's size. the walk runs both ways from the anchor over the path's visible points, far enough to hold the text even shifted to one side, and reads left to right, so it runs backwards along a path heading left; offset[1] moves the line the glyphs' middles sit on down off it. the text centers on the anchor moved offset[0] along, shifted back within the line if that leaves it short, and is laid by ScreenLine::lay_fitted at its own size (moved back where it runs a little past the line's end); where that fails on a glyph turning too far, the text tries places up to PATH_SHIFTS half ems either side along the line, nearest first, and hides if none is straight enough
+//a path label's glyph boxes and places this frame, laid along the path on screen at the style's size. the walk runs both ways from the anchor over the path's visible points (thinned to PATH_THIN_PX on screen), far enough to hold the text even shifted to one side, and reads left to right, so it runs backwards along a path heading left; offset[1] moves the line the glyphs' middles sit on down off it. the text centers on the anchor moved offset[0] along, shifted back within the line if that leaves it short, and is laid by ScreenLine::lay_fitted at its own size (moved back where it runs a little past the line's end); where that fails on a glyph turning too far, the text tries places up to PATH_SHIFTS half ems either side along the line, nearest first, and hides if none is straight enough
 fn path_boxes(screen: &Screen, path: &PathPoints, label: &Label, text: &LineText, size: DVec2) -> Option<Footprint> {
     let em = px_size(&label.style) as f64;
     let width = text.box_em.x as f64 * em;
     let along = label.offset[0] as f64;
     let shift = 0.5 * em;
     let reach = width + 2.0 * along.abs() + PATH_SHIFTS as f64 * shift;
-    let points = &path.points;
-    screen.project_on_map(points[path.anchor])?;
+    let (points, anchor) = path.walked(screen.local_px_per_rad(path.points[path.anchor]));
+    screen.project_on_map(points[anchor])?;
     let start = Step {
         along: 0.0,
-        at: screen.surface_near(points[path.anchor], None),
-        point: path.anchor,
+        at: screen.surface_near(points[anchor], None),
+        point: anchor,
     };
     let mut walk = vec![start];
     for forward in [true, false] {
         let mut prev = start;
-        let mut next = path.anchor;
+        let mut next = anchor;
         while prev.along.abs() < reach {
             next = match (forward, next) {
                 (true, n) if n + 1 < points.len() => n + 1,
@@ -2214,6 +2281,32 @@ mod tests {
 
     fn deg(lat: f64, lon: f64) -> DVec3 {
         lat_lon_to_unit(lat.to_radians(), lon.to_radians())
+    }
+
+    //a dense path is walked thinned zoomed out and whole zoomed in, each thinning within its step of the path, through the anchor, with its ends kept
+    #[test]
+    fn a_dense_path_is_walked_thinned_to_the_zoom() {
+        let path: Vec<DVec3> = (0..=2000).map(|k| deg(0.3 * (k as f64 * 0.05).sin(), -10.0 + 0.01 * k as f64)).collect();
+        let anchor = deg(0.2, 0.0);
+        let p = PathPoints::new(&path, anchor);
+        assert!(!p.thinned.is_empty());
+        let (whole, at) = p.walked(1e7);
+        assert_eq!((whole.len(), at), (p.points.len(), p.anchor));
+        let (coarse, at) = p.walked(PATH_THIN_PX / PATH_STEP_RAD);
+        assert!(coarse.len() * 10 < whole.len(), "{} of {}", coarse.len(), whole.len());
+        assert_eq!((coarse[0], coarse[coarse.len() - 1]), (path[0], path[2000]));
+        let foot = nearest_on_path(&path, anchor).1;
+        assert!(spherical_distance(coarse[at], foot) < PATH_STEP_RAD);
+        for t in &p.thinned {
+            for &q in &path {
+                let off = t
+                    .points
+                    .windows(2)
+                    .map(|w| spherical_distance(q, nearest_point_on_arc(q, w[0], w[1])))
+                    .fold(f64::MAX, f64::min);
+                assert!(off <= t.step * 1.001, "{off} past {}", t.step);
+            }
+        }
     }
 
     fn label(font: FontId, at: DVec3, text: &str, priority: i32) -> Label {

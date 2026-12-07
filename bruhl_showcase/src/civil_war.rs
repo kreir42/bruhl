@@ -84,7 +84,6 @@ const CITY_NAME_REGAP: f64 = 0.05; //how far the zoom moves, as a share, before 
 const LINES_Z: i32 = MARKER_Z - 1; //the rivers', railroads' and armies' roads' draw order: under every marker, and one under a hovered one's (MARKER_Z), which so draws over the rest
 const LIT_WIDEN_PX: f32 = 2.0; //how much wider a hovered river, railroad or road draws, in HOVER_BORDER's color
 const RAILROAD_NAMED_DEG: f64 = 2.5; //a railroad's longest stretch is named from this long
-const LABEL_STEP_DEG: f64 = 0.12; //a path name follows its line through points at least this far apart: as smooth as text needs, and each point is projected every frame
 const UNION_FORCES: Color = Color::rgb(0.25, 0.45, 1.0); //an army's banner and road
 const CONFEDERATE_FORCES: Color = Color::rgb(0.85, 0.18, 0.15);
 const ARMY_PX: f32 = 11.0;
@@ -441,23 +440,6 @@ fn deg_points(field: &str) -> Vec<Point> {
     points
 }
 
-//the points of a line at least LABEL_STEP_DEG apart, its ends kept
-fn decimated(points: &[Point]) -> Vec<Point> {
-    let step = LABEL_STEP_DEG.to_radians();
-    let mut kept = vec![points[0]];
-    for &p in &points[1..points.len() - 1] {
-        if kept.last().unwrap().distance(p) >= step {
-            kept.push(p);
-        }
-    }
-    let last = points[points.len() - 1];
-    if kept.last().unwrap().distance(last) < step && kept.len() > 1 {
-        kept.pop();
-    }
-    kept.push(last);
-    kept
-}
-
 fn length(points: &[Point]) -> f64 {
     points.windows(2).map(|w| w[0].distance(w[1])).sum()
 }
@@ -670,7 +652,7 @@ impl CivilWar {
                 let (px, color, base) = if railroad { (10.0, RAILROAD_NAME, 20) } else { (11.0, RIVER_NAME, 60) };
                 names.add(Label {
                     priority: base + (run.to_degrees() * 4.0) as i32,
-                    ..Label::along(decimated(&points), name, label_style(font, px, color))
+                    ..Label::along(points, name, label_style(font, px, color))
                 });
             }
         }

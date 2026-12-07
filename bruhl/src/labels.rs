@@ -158,7 +158,7 @@ impl Label {
         }
     }
 
-    //a path label along at least two points, its anchor halfway along it, as Label::new
+    //a path label along at least two points, its anchor halfway along it, as Label::new. the path may be as dense as the line it names: each view walks it thinned to what its text needs at the view's zoom
     pub fn along(path: impl Into<Arc<[Point]>>, text: impl Into<String>, style: LabelStyle) -> Self {
         let path = path.into();
         debug_assert!(
