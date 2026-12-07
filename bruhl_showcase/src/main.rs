@@ -588,6 +588,7 @@ impl eframe::App for ShowcaseApp {
                         shown = self.nuclear.shown();
                         shown_labels = self.nuclear.shown_labels();
                         self.nuclear.update_names(mode, labels);
+                        self.civil_war.unlight(views); //the views are shared, and their overrides would light the same indices on this map
                         self.nuclear.hover(under_cursor, views, markers);
                         self.nuclear.overlays(sub_rects[0], &mut arcs, &mut points);
                         tooltip = self.nuclear.tooltip(); //drawn by its draw_hud, with its readout, clear of the minimap
@@ -598,7 +599,7 @@ impl eframe::App for ShowcaseApp {
                         shown_labels = self.civil_war.shown_labels();
                         self.civil_war.update_names(mode);
                         self.civil_war
-                            .hover(under_cursor, views, mode, markers, labels, self.start.elapsed().as_secs_f64());
+                            .hover(under_cursor, views, markers, labels, self.start.elapsed().as_secs_f64());
                         self.civil_war.overlays(sub_rects[0], &mut arcs, &mut points);
                         tooltip = self.civil_war.tooltip();
                     }

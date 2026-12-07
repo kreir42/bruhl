@@ -1,5 +1,6 @@
 use crate::{
-    Camera, Camera2D, LabelId, Marker, MarkerId, MarkerRef, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
+    Camera, Camera2D, LabelId, LineStyle, Marker, MarkerId, MarkerRef, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View,
+    Viewport,
     flat::azimuthal_stretch,
     map::{AreaId, EdgeId, Map, Point, Rect, ScreenPos},
     sphere::primitives::{dvec, exp_map, local_east, nearest_point_on_arc, spherical_distance, to_point, unit_to_lat_lon},
@@ -63,7 +64,7 @@ pub struct LabelHit {
     pub target: HitTarget,
 }
 
-//what lies under the cursor in this viewport, in priority order: the topmost of label (the view's, unless options leave labels out) and the topmost marker, by draw order (a higher z, else a flat label over a marker over warped text), the topmost marker being the one whose disk (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set in markers over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the view draws (edge_shown) within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths. paths and edges are hit only with the cursor on the surface
+//what lies under the cursor in this viewport, in priority order: the topmost of label (the view's, unless options leave labels out) and the topmost marker, by draw order (a higher z, else a flat label over a marker over warped text), the topmost marker being the one whose disk (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set in markers over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie, each in the style the view draws it in (path_style: the view's override of it, by the set's index in markers and the path's id, else its own); else the nearest edge the view draws (edge_shown) within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths. paths and edges are hit only with the cursor on the surface
 #[allow(clippy::too_many_arguments)]
 pub fn pick(
     cursor: Vec2,
@@ -73,6 +74,7 @@ pub fn pick(
     edge_shown: impl Fn(EdgeId) -> bool,
     markers: &[&Markers],
     hidden: impl Fn(usize, MarkerId) -> bool,
+    path_style: impl Fn(usize, PathId) -> Option<LineStyle>,
     label: Option<LabelHit>,
     options: PickOptions,
 ) -> Option<Hit> {
@@ -101,7 +103,7 @@ pub fn pick(
         && let Some(reach) = pixel_radius_to_rad(screen_pos(cursor), rect, viewport, tolerance).map(|r| r * CANDIDATE_SLACK)
     {
         if options.paths
-            && let Some(target) = pick_path(&screen, p, reach, tolerance, markers)
+            && let Some(target) = pick_path(&screen, p, reach, tolerance, markers, &path_style)
         {
             return hit(target);
         }
@@ -154,11 +156,18 @@ fn pick_marker(
 }
 
 //p is the surface point under the cursor; reach bounds the angular distance a path within tolerance pixels can be from it
-fn pick_path(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, markers: &[&Markers]) -> Option<HitTarget> {
+fn pick_path(
+    screen: &Screen,
+    p: DVec3,
+    reach: f64,
+    tolerance: f64,
+    markers: &[&Markers],
+    path_style: &impl Fn(usize, PathId) -> Option<LineStyle>,
+) -> Option<HitTarget> {
     let mut best: Option<(f64, HitTarget)> = None;
-    for markers in markers {
-        for (id, points, style, ..) in markers.path_slots() {
-            if style.color.alpha() <= 0.0 || style.width_px <= 0.0 {
+    for (set, markers) in markers.iter().enumerate() {
+        for (id, points, own, ..) in markers.path_slots() {
+            if !path_style(set, id).unwrap_or(*own).shows() {
                 continue;
             }
             for w in points.windows(2) {
@@ -1104,6 +1113,7 @@ mod tests {
             edge_shown,
             markers,
             |_, _| false,
+            |_, _| None,
             None,
             PickOptions::default(),
         )
@@ -1128,6 +1138,7 @@ mod tests {
                 |e| mode.edge_shown(e),
                 markers,
                 |_, _| false,
+                |_, _| None,
                 label,
                 options,
             )
@@ -1312,6 +1323,7 @@ mod tests {
             |e| mode.edge_shown(e),
             &[&set],
             |_, _| false,
+            |_, _| None,
             None,
             PickOptions::default(),
         )
@@ -1543,6 +1555,7 @@ mod tests {
             |e| mode.edge_shown(e),
             &[],
             |_, _| false,
+            |_, _| None,
             None,
             areas_only,
         )

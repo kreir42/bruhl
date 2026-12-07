@@ -741,6 +741,99 @@ fn swapping_modes_redraws_each_in_full() {
     }
 }
 
+//an override draws on its own view alone, over whatever the shared mode is written meanwhile, and dropping it draws the mode's again; an edge an override shows is picked there, and only there
+#[test]
+fn overrides_draw_on_their_own_view_alone() {
+    let Some(mut rig) = Rig::new("overrides_draw_on_their_own_view_alone", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    const THIRD: Color = Color::rgb(0.0, 0.0, 1.0);
+    const FOURTH: Color = Color::rgb(1.0, 1.0, 0.0);
+    style_all_edges(&mut rig.mode, None);
+    rig.mode.set_area_color(AreaId(0), FILL);
+    for which in 0..2 {
+        rig.draw_on(which, "overrides_before", View::Globe, Overlays::default());
+    }
+    rig.views[0].set_area_override(AreaId(0), Some(OTHER_FILL));
+    rig.views[0].set_edge_override(EdgeId(1), Some(LineStyle::solid(THIRD, 3.0)));
+    let lit = rig.draw_on(0, "overrides_lit", View::Globe, Overlays::default());
+    let other = rig.draw_on(1, "overrides_other_view", View::Globe, Overlays::default());
+    assert_eq!(lit.center(), OTHER_FILL.to_rgba8(), "the area's override");
+    assert!(side_shows(&lit, 1, THIRD) && !side_shows(&lit, 0, THIRD), "the edge's override, alone");
+    assert_eq!(other.center(), FILL.to_rgba8(), "the other view draws the mode");
+    assert_eq!(other.count(THIRD), 0);
+    let mut viewport = Viewport::default();
+    viewport.set_anchor(0.0, 0.0, SPAN);
+    viewport.clamp(1.0);
+    let east = crate::surface_to_screen(Point::from_lat_lon(0.0, 7.9f64.to_radians()), FRAME_RECT, &viewport).unwrap();
+    let target = |rig: &Rig, which: usize| {
+        let hit = rig.views[which].pick(east, FRAME_RECT, &rig.markers, crate::PickOptions::default());
+        hit.map(|h| h.target)
+    };
+    assert_eq!(target(&rig, 0), Some(crate::HitTarget::Edge(EdgeId(1))), "the edge its override shows");
+    assert_eq!(target(&rig, 1), Some(crate::HitTarget::Area(AreaId(0))), "hidden on the other view");
+    rig.mode.set_area_color(AreaId(0), FOURTH);
+    rig.mode.set_area_color(AreaId(1), FILL);
+    let lit = rig.draw_on(0, "overrides_mode_written", View::Globe, Overlays::default());
+    assert_eq!(lit.center(), OTHER_FILL.to_rgba8(), "the override holds over the mode's write");
+    assert!(lit.count(FILL) > 400, "the rest takes the mode's write");
+    rig.views[0].set_area_override(AreaId(0), None);
+    let dropped = rig.draw_on(0, "overrides_area_dropped", View::Globe, Overlays::default());
+    assert_eq!(dropped.center(), FOURTH.to_rgba8(), "the mode's color as written meanwhile");
+    assert!(side_shows(&dropped, 1, THIRD));
+    rig.views[0].set_area_override(AreaId(1), Some(OTHER_FILL));
+    rig.views[0].clear_overrides();
+    let cleared = rig.draw_on(0, "overrides_cleared", View::Globe, Overlays::default());
+    assert!(
+        !side_shows(&cleared, 1, THIRD) && cleared.count(OTHER_FILL) == 0,
+        "every override dropped"
+    );
+    assert_eq!(target(&rig, 0), Some(crate::HitTarget::Area(AreaId(0))));
+    //kept by index across a new map, as the mode's own state
+    rig.views[0].set_area_override(AreaId(0), Some(OTHER_FILL));
+    rig.mode.set_map(Arc::new(square_on_a_sphere(4.0)));
+    assert_eq!(
+        rig.draw_on(0, "overrides_new_map", View::Globe, Overlays::default()).center(),
+        OTHER_FILL.to_rgba8()
+    );
+}
+
+//a path's override restyles and raises it on its own view alone
+#[test]
+fn a_path_override_draws_on_its_own_view_alone() {
+    let Some(mut rig) = Rig::new("a_path_override_draws_on_its_own_view_alone", Map::default()) else {
+        return;
+    };
+    let set = rig.add_markers();
+    let style = LineStyle::solid(FILL, 4.0);
+    let across = rig.markers[set].add_path(vec![Point::from_lat_lon(0.0, -0.4), Point::from_lat_lon(0.0, 0.4)], style);
+    let down = rig.markers[set].add_path(vec![Point::from_lat_lon(-0.4, 0.0), Point::from_lat_lon(0.4, 0.0)], style);
+    rig.markers[set].set_path_z(down, MARKER_Z + 1);
+    let id = rig.markers[set].id();
+    rig.views[0].set_path_override(id, across, Some(LineStyle::solid(OTHER_FILL, 4.0)), None);
+    let lit = rig.draw_on(0, "path_override_lit", View::Globe, Overlays::default());
+    assert!(lit.count(OTHER_FILL) > 100, "the override's style");
+    assert_eq!(lit.center(), FILL.to_rgba8(), "under the path of a higher z");
+    let other = rig.draw_on(1, "path_override_other_view", View::Globe, Overlays::default());
+    assert_eq!(other.count(OTHER_FILL), 0, "the other view draws the set's own");
+    rig.views[0].set_path_override(id, across, Some(LineStyle::solid(OTHER_FILL, 4.0)), Some(MARKER_Z + 2));
+    assert_eq!(
+        rig.draw_on(0, "path_override_raised", View::Globe, Overlays::default()).center(),
+        OTHER_FILL.to_rgba8(),
+        "raised over it"
+    );
+    assert_eq!(
+        rig.draw_on(1, "path_override_other_still", View::Globe, Overlays::default()).center(),
+        FILL.to_rgba8()
+    );
+    rig.views[0].set_path_override(id, across, None, None);
+    let dropped = rig.draw_on(0, "path_override_dropped", View::Globe, Overlays::default());
+    assert!(
+        dropped.count(OTHER_FILL) == 0 && dropped.center() == FILL.to_rgba8(),
+        "its own style and z again"
+    );
+}
+
 const PATTERNS: [Pattern; 4] = [Pattern::Stripes, Pattern::BackStripes, Pattern::Crosshatch, Pattern::Dots];
 
 //a lat/lon square around (0, 0) with a vertex halfway along its south and north sides: one area, tag 1, or (split) two halves west and east of the prime meridian, tags 1 and 3. either way the rest of the sphere is area tag 2, and the outline is the same

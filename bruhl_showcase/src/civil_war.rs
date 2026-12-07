@@ -1,4 +1,4 @@
-//Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen), following a marching army. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
+//Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest on the view it is hovered in alone, as a hovered county is with its neighbors, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen), following a marching army. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
 use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, push, rows};
 use bruhl::{
     AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, Background, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId,
@@ -376,13 +376,6 @@ enum Hovered {
     Line(usize),
 }
 
-//the hovered county piece's highlight: its color and its neighbors', and the borders between them
-struct Highlight {
-    area: AreaId,
-    areas: Vec<(AreaId, Color)>,
-    edges: Vec<EdgeId>,
-}
-
 //the days since Fort Sumter of a date
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -491,8 +484,8 @@ pub(super) struct CivilWar {
     dirty: Vec<u32>,  //counties to paint again
     contested: Vec<u32>,
     raided: Vec<u32>,
-    highlight: Option<Highlight>,
-    lit: Vec<(usize, PathId, LineStyle)>, //the hovered line's paths (the stretches of a river or railroad, or an army's road), as (marker set, path, its own style)
+    lit: Option<(usize, Hovered, Option<AreaId>)>, //what the overrides on that panel's view light: the hovered thing, and the county piece hovered
+    pulsing: Vec<EdgeId>,                          //the lit county piece's borders with its neighbors, which swell and shrink
     hovered: Option<Hovered>,
     pinned: Option<(usize, Point)>, //the hovered marker's panel and position, which its tooltip is pinned beside (surface_to_screen) rather than following the cursor
     date: Option<LabelId>,
@@ -878,8 +871,8 @@ impl CivilWar {
             dirty: Vec::new(),
             contested: Vec::new(),
             raided: Vec::new(),
-            highlight: None,
-            lit: Vec::new(),
+            lit: None,
+            pulsing: Vec::new(),
             hovered: None,
             pinned: None,
             date: None,
@@ -944,7 +937,6 @@ impl CivilWar {
         self.front = vec![false; self.map.edges().len()];
         let styles: Vec<Option<LineStyle>> = self.coast.iter().map(|&c| c.then_some(COAST)).collect();
         mode.set_edge_styles(&styles);
-        self.highlight = None;
         self.dirty = (0..self.counties.len() as u32).collect();
         self.restyle(mode);
     }
@@ -996,11 +988,6 @@ impl CivilWar {
         }
     }
 
-    fn highlighted(&self, a: AreaId) -> Option<Color> {
-        let h = self.highlight.as_ref()?;
-        h.areas.iter().find(|&&(x, _)| x == a).map(|&(_, color)| color)
-    }
-
     //paint the counties whose look changed, and find the front again round them: the borders between counties the two sides hold
     fn flush(&mut self, mode: &mut MapMode) {
         let dirty = std::mem::take(&mut self.dirty);
@@ -1008,7 +995,7 @@ impl CivilWar {
             let county = &self.counties[c as usize];
             let (color, pattern) = self.look_of(county);
             for &a in &county.areas {
-                mode.set_area_color(a, self.highlighted(a).unwrap_or(color));
+                mode.set_area_color(a, color);
                 mode.set_area_pattern(a, pattern);
             }
         }
@@ -1021,9 +1008,7 @@ impl CivilWar {
                     for &e in self.map.border_edges(a, n) {
                         if self.front[e.index()] != front {
                             self.front[e.index()] = front;
-                            if !self.highlight.as_ref().is_some_and(|h| h.edges.contains(&e)) {
-                                mode.set_edge_style(e, self.edge_style(e));
-                            }
+                            mode.set_edge_style(e, self.edge_style(e));
                         }
                     }
                 }
@@ -1388,13 +1373,12 @@ impl CivilWar {
         });
     }
 
-    //what the cursor rests on in the panel it is over, picked through that panel's view: a marker or its name, a river or railroad or its name, or a county, whose piece is highlighted with its neighbors and the borders between them, those borders swelling and shrinking each second
+    //what the cursor rests on in the panel it is over, picked through that panel's view: a marker or its name, a river or railroad or its name, or a county, and what it lights on that view alone (see light), a county piece's borders swelling and shrinking each second
     pub(super) fn hover(
         &mut self,
         under_cursor: Option<(usize, ScreenPos, Rect)>,
-        views: &[MapView],
-        mode: &mut MapMode,
-        sets: &mut [Markers],
+        views: &mut [MapView],
+        sets: &[Markers],
         labels: &[Labels],
         seconds: f64,
     ) {
@@ -1410,7 +1394,7 @@ impl CivilWar {
                 HitTarget::Label { attached: Some(m), .. } => HitTarget::Marker { set: m.set, id: m.id }, //a name attached to a marker hovers the marker
                 target => target,
             };
-            Some(match target {
+            let (hovered, area) = match target {
                 HitTarget::Marker { set, id } => {
                     let named = [s.battles, s.cities, s.armies].into_iter().find(|&i| sets[i].id() == set)?;
                     let marker = sets[named].get(id)?;
@@ -1434,48 +1418,62 @@ impl CivilWar {
                 HitTarget::Label { set, id, .. } if set == labels[s.names].id() => (Hovered::Line(labels[s.names].get(id)?.tag as usize), None), //the rivers' and railroads' names, tagged with their lines
                 HitTarget::Label { .. } => return None,
                 HitTarget::Edge(_) => return None,
-            })
+            };
+            Some((panel, hovered, area))
         });
-        self.hovered = picked.map(|(h, _)| h);
+        self.hovered = picked.map(|(_, h, _)| h);
         self.pinned = pinned;
-        self.light_line(sets);
-        let area = picked.and_then(|(_, a)| a);
-        if area != self.highlight.as_ref().map(|h| h.area) {
-            if let Some(old) = self.highlight.take() {
-                for &(a, _) in &old.areas {
-                    if let Some(county) = self.county_of[a.index()] {
-                        self.dirty.push(county);
-                    }
-                }
-                for e in old.edges {
-                    mode.set_edge_style(e, self.edge_style(e));
-                }
-                self.flush(mode);
-            }
-            if let Some(a) = area {
-                let (mut areas, edges) = county_highlight(&self.map, a);
-                areas.retain(|&(x, _)| self.county_of[x.index()].is_some()); //the sea isn't a county: lit, nothing would paint it back
-                for &(x, color) in &areas {
-                    mode.set_area_color(x, color);
-                }
-                self.highlight = Some(Highlight { area: a, areas, edges });
-            }
-        }
-        if let Some(h) = &self.highlight {
+        self.light(picked, views, sets);
+        if let Some((panel, ..)) = self.lit {
             let style = LineStyle {
                 width_px: HOVER_BORDER.width_px + HOVER_PULSE * (seconds * std::f64::consts::TAU).sin() as f32,
                 ..HOVER_BORDER
             };
-            for &e in &h.edges {
-                mode.set_edge_style(e, Some(style)); //a handful of edges restyled every frame, each rewriting its own instance
+            for &e in &self.pulsing {
+                views[panel].set_edge_override(e, Some(style)); //a handful of edges restyled every frame, each rewriting its own instances on that view
             }
         }
     }
 
-    //light the hovered line: every stretch of a river or railroad of its name, or an army's road, widened in HOVER_BORDER's color and raised over the other lines, and put back the one lit before
-    fn light_line(&mut self, sets: &mut [Markers]) {
+    //light what is hovered on the view of the panel it is hovered in, and no other: a county piece and its neighbors filled and the borders it shares picked out, or a line's paths raised over the others (see lit_paths). they are that view's overrides over the mode and the sets, so the war goes on writing the counties' fills and the front under them, and dropping them puts nothing back
+    fn light(&mut self, hovered: Option<(usize, Hovered, Option<AreaId>)>, views: &mut [MapView], sets: &[Markers]) {
+        if hovered == self.lit {
+            return;
+        }
+        if let Some((panel, ..)) = self.lit {
+            views[panel].clear_overrides();
+        }
+        self.lit = hovered;
+        self.pulsing.clear();
+        let Some((panel, _, area)) = hovered else {
+            return;
+        };
+        let view = &mut views[panel];
+        if let Some(a) = area {
+            let (areas, edges) = county_highlight(&self.map, a);
+            for (x, color) in areas {
+                if self.county_of[x.index()].is_some() {
+                    view.set_area_override(x, Some(color)); //the sea isn't a county, so isn't lit as a neighbor
+                }
+            }
+            self.pulsing = edges;
+        }
+        for (set, path, style) in self.lit_paths(sets) {
+            view.set_path_override(sets[set].id(), path, Some(style), Some(MARKER_Z));
+        }
+    }
+
+    //drop what is lit, once the views draw another showcase
+    pub(super) fn unlight(&mut self, views: &mut [MapView]) {
+        self.hovered = None;
+        self.pinned = None;
+        self.light(None, views, &[]);
+    }
+
+    //the hovered line's paths in their lit style, as (marker set, path, style): every stretch of a river or railroad of its name, or an army's road, widened in HOVER_BORDER's color
+    fn lit_paths(&self, sets: &[Markers]) -> Vec<(usize, PathId, LineStyle)> {
         let (lines, roads) = (self.sets.lines, self.sets.armies);
-        let wanted: Vec<(usize, PathId)> = match self.hovered {
+        let paths: Vec<(usize, PathId)> = match self.hovered {
             Some(Hovered::Line(l)) => {
                 let line = &self.lines[l];
                 let same = |x: &&Line| x.name == line.name && x.railroad == line.railroad;
@@ -1484,26 +1482,16 @@ impl CivilWar {
             Some(Hovered::Army(a)) => self.armies[a].road.map(|road| (roads, road)).into_iter().collect(),
             _ => Vec::new(),
         };
-        if self.lit.iter().map(|&(set, path, _)| (set, path)).eq(wanted.iter().copied()) {
-            return;
-        }
-        for (set, path, style) in self.lit.drain(..) {
-            sets[set].set_path_style(path, style);
-            sets[set].set_path_z(path, LINES_Z);
-        }
-        for (set, path) in wanted {
-            let Some(style) = sets[set].path_style(path) else { continue };
-            sets[set].set_path_style(
-                path,
-                LineStyle {
-                    color: HOVER_BORDER.color,
-                    width_px: style.width_px + LIT_WIDEN_PX,
-                    ..style
-                },
-            );
-            sets[set].set_path_z(path, MARKER_Z);
-            self.lit.push((set, path, style));
-        }
+        let lit = |(set, path): (usize, PathId)| {
+            let style = sets[set].path_style(path)?;
+            let lit = LineStyle {
+                color: HOVER_BORDER.color,
+                width_px: style.width_px + LIT_WIDEN_PX,
+                ..style
+            };
+            Some((set, path, lit))
+        };
+        paths.into_iter().filter_map(lit).collect()
     }
 
     //each panel's overlays this frame: the battles being fought flash, and the main view's frame on the overview
@@ -1682,28 +1670,24 @@ mod tests {
         )
     }
 
-    //a hovered railroad lights every stretch of its name, raised over the other lines, and gives each its own style back once the cursor moves off
+    //a hovered railroad lights every stretch of its name, widened in the hover's color, and nothing once the cursor moves off
     #[test]
-    fn a_hovered_line_lights_up_and_back() {
+    fn a_hovered_line_lights_every_stretch_of_its_name() {
         let (mut sets, mut labels, mut mode) = (Vec::new(), Vec::new(), MapMode::new(super::file().map.clone()));
         let mut war = war(&mut sets, &mut labels, &mut mode);
         let l = war.lines.iter().position(|x| x.railroad).expect("a railroad");
         let name = war.lines[l].name;
         let stretches: Vec<PathId> = war.lines.iter().filter(|x| x.railroad && x.name == name).map(|x| x.path).collect();
         war.hovered = Some(Hovered::Line(l));
-        war.light_line(&mut sets);
-        let lines = &sets[war.sets.lines];
-        for &p in &stretches {
-            assert_eq!(lines.path_style(p).map(|s| s.color), Some(HOVER_BORDER.color));
-            assert_eq!(lines.path_z(p), Some(MARKER_Z));
+        let lit = war.lit_paths(&sets);
+        assert_eq!(lit.iter().map(|&(_, p, _)| p).collect::<Vec<_>>(), stretches);
+        for (set, _, style) in lit {
+            assert_eq!(set, war.sets.lines);
+            assert_eq!((style.color, style.width_px), (HOVER_BORDER.color, RAILROAD.width_px + LIT_WIDEN_PX));
+            assert_eq!(style.dash, RAILROAD.dash);
         }
         war.hovered = None;
-        war.light_line(&mut sets);
-        let lines = &sets[war.sets.lines];
-        for &p in &stretches {
-            assert_eq!(lines.path_style(p), Some(RAILROAD));
-            assert_eq!(lines.path_z(p), Some(LINES_Z));
-        }
+        assert!(war.lit_paths(&sets).is_empty());
     }
 
     #[test]

@@ -2658,6 +2658,7 @@ mod tests {
                 |_| true,
                 &[&markers],
                 |_, _| hidden,
+                |_, _| None,
                 None,
                 crate::PickOptions::default(),
             )
@@ -2872,6 +2873,7 @@ mod tests {
             |_| true,
             &[&markers],
             |_, id| sprites.hidden(id),
+            |_, _| None,
             None,
             crate::PickOptions::default(),
         );

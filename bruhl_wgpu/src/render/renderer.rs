@@ -1,4 +1,4 @@
-use crate::{FontId, IconId, NamesShown, ViewContent};
+use crate::{Color, FontId, IconId, NamesShown, PathId, ViewContent};
 use crate::{
     map::{AreaId, Background, BorderClass, EdgeId, Map, Rect, ScreenPos},
     pick::{Hit, HitTarget, LabelHit, PickOptions, Screen, pick, vec2},
@@ -16,7 +16,7 @@ use crate::{
         label_layer::{GroupChanges, LabelGlyphs, LabelLayer, LabelsSeen, ModeLabels, place},
         labels::Labels,
         lines::{self, LineInstance, OVERLAY_MAX_DEV_PX, push_arc_within, tessellate_arcs},
-        marker_layer::{MarkerLayer, SpriteOrder},
+        marker_layer::{MarkerLayer, PathOverrides, SpriteOrder},
         sprites::{SpriteInstance, SpriteRun},
         text::TextProgram,
     },
@@ -75,6 +75,7 @@ pub struct MapView {
     tessellated: Option<(u64, View, ProjectionParams)>, //(map id, view, projection params) the edges were last tessellated for; a change re-bakes them
     synced: Option<Synced>,                             //the mode state the retained styles reflect
     graticule_built: Option<(View, ProjectionParams, LineStyle)>, //what the graticule lines were last built for; None when the mode hides it
+    overrides: Overrides,
     //cached tessellated geometry, restyled in place from the mode. rebuilt only when tessellated changes
     arc_lines: Vec<LineInstance>,
     edge_starts: Vec<u32>,                //edge e's instances are arc_lines[edge_starts[e]..edge_starts[e + 1]]
@@ -87,6 +88,34 @@ pub struct MapView {
     overlay_line_count: u32,
     overlay_sprite_count: u32,
     background_id: Option<String>, //the background pool id this frame's prepare staged, or None if the mode drew no image
+}
+
+//a view's own looks over its mode and marker sets (MapView::set_area_override and the rest), with the areas and edges whose override changed since the last prepare took them in. by index, as the mode's own per-element state, so they outlive a change of mode or map
+#[derive(Default)]
+struct Overrides {
+    areas: HashMap<usize, Color>,
+    edges: HashMap<usize, LineStyle>,
+    paths: HashMap<u64, PathOverrides>, //per Markers set id
+    areas_changed: Vec<usize>,
+    edges_changed: Vec<usize>,
+}
+
+impl Overrides {
+    //an edge's style as the view draws it: its override, else the mode's
+    fn edge_style(&self, mode: &MapMode, e: usize, class: BorderClass) -> LineStyle {
+        self.edges.get(&e).copied().unwrap_or_else(|| mode.edge_style(e, class))
+    }
+}
+
+//write an override into overrides, noting index in changed when that changed it
+fn set_override<T: PartialEq>(overrides: &mut HashMap<usize, T>, changed: &mut Vec<usize>, index: usize, value: Option<T>) {
+    let old = match value {
+        Some(v) => overrides.insert(index, v),
+        None => overrides.remove(&index),
+    };
+    if old.as_ref() != overrides.get(&index) {
+        changed.push(index);
+    }
 }
 
 //what a MapView's retained styles last took in from a mode: which mode and map, each per-element array's change stamp, and the border-class styles they were resolved against
@@ -308,6 +337,7 @@ impl MapView {
             tessellated: None,
             synced: None,
             graticule_built: None,
+            overrides: Overrides::default(),
             arc_lines: Vec::new(),
             edge_starts: Vec::new(),
             edge_classes: Vec::new(),
@@ -341,6 +371,33 @@ impl MapView {
         self.mode_labels.set_shown(shown);
     }
 
+    //this view's own fill for an area, over its mode's color for it, or None to draw the mode's again: a highlight on this view alone (a hover in an inset lights only the inset), which no other view of the mode sees and which survives the mode's writes, so nothing need put the mode's color back. kept by index across modes and maps, as a mode's own per-area state is. the next prepare uploads only the areas whose override changed
+    pub fn set_area_override(&mut self, id: AreaId, color: Option<Color>) {
+        let o = &mut self.overrides;
+        set_override(&mut o.areas, &mut o.areas_changed, id.index(), color);
+    }
+
+    //this view's own style for an edge, over the mode's per-edge and border-class styles, or None to draw the mode's again; like an area's override, on this view alone. a transparent style hides the edge here, and the view's picks see the edges as it draws them. the next prepare rewrites only the edges whose override changed
+    pub fn set_edge_override(&mut self, id: EdgeId, style: Option<LineStyle>) {
+        let o = &mut self.overrides;
+        set_override(&mut o.edges, &mut o.edges_changed, id.index(), style);
+    }
+
+    //this view's own style and z for a path of the Markers set whose id is set (Markers::id), over the path's own in the set: None keeps the set's, and both None drop the override. on this view alone, like an area's override: a lit route, raised over the others, in one inset. a style override rewrites only that path's instances at the next prepare, and a z override reorders the set's paths without re-tessellating them. the view's picks see the style it draws. an override of a path removed from its set is dropped
+    pub fn set_path_override(&mut self, set: u64, id: PathId, style: Option<LineStyle>, z: Option<i32>) {
+        self.overrides.paths.entry(set).or_default().set(id, style, z);
+    }
+
+    //drop every override this view holds, so it draws its mode and marker sets as they are again
+    pub fn clear_overrides(&mut self) {
+        let o = &mut self.overrides;
+        o.areas_changed.extend(o.areas.drain().map(|(a, _)| a));
+        o.edges_changed.extend(o.edges.drain().map(|(e, _)| e));
+        for paths in o.paths.values_mut() {
+            paths.clear();
+        }
+    }
+
     //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, as the view last drew: the topmost of the markers this view's placement shows and the pickable labels it showed (by draw order, see Label), else the nearest path, else the nearest edge the mode drew, else the area of the map it drew (see pick::pick), and None before its first prepare. a marker or path is looked for only in the sets among markers this view's last prepare was handed, in the draw order it was handed them in, so markers may hold every set an app has, or only those to pick from; a label is looked for in every Labels set the last prepare was handed, where that placement showed it. a hit names its set by its id (Markers::id, Labels::id). a set's markers are read as they are now, but its labels, the mode's edges and the map as the last prepare took them in, so a pick after a map change and before the view's next prepare finds the old map's ids (see map)
     pub fn pick<'a>(&self, cursor: ScreenPos, rect: Rect, markers: impl IntoIterator<Item = &'a Markers>, options: PickOptions) -> Option<Hit> {
         let map = self.map.as_deref()?;
@@ -352,8 +409,20 @@ impl MapView {
             .unzip();
         let hidden = |set: usize, id| layers[set].sprites().hidden(id); //a marker this view's placement hides is not picked
         let edge_shown = |e: EdgeId| self.edge_shown.get(e.index()).copied().unwrap_or(false);
+        let path_style = |set: usize, id| self.overrides.paths.get(&sets[set].id())?.style(id); //the view's override, as it draws the path
         let label = options.labels.then(|| self.label_hit(cursor, rect)).flatten();
-        pick(vec2(cursor), rect, &self.viewport, map, edge_shown, &sets, hidden, label, options)
+        pick(
+            vec2(cursor),
+            rect,
+            &self.viewport,
+            map,
+            edge_shown,
+            &sets,
+            hidden,
+            path_style,
+            label,
+            options,
+        )
     }
 
     //the topmost label of the sets this view last drew where its last placement showed it under the cursor: a later set's over an earlier's within one z and kind (see Label)
@@ -558,19 +627,34 @@ impl MapView {
                 Some(i) => old.swap_remove(i),
                 None => MarkerLayer::new(device, set.id()),
             };
-            layer.sync(set, icons, view, params, device, queue);
+            let mut none = PathOverrides::default();
+            let overrides = self.overrides.paths.get_mut(&set.id()).unwrap_or(&mut none);
+            overrides.prune(set);
+            layer.sync(set, icons, view, params, overrides, device, queue);
+            if overrides.is_empty() {
+                self.overrides.paths.remove(&set.id()); //its changes taken in, nothing is left to keep
+            }
             self.marker_layers.push(layer);
         }
     }
 
-    //the per-area colors, whole when seen is None, else only the chunks written after the stamp seen
+    //the per-area colors under the view's overrides, whole when seen is None, else only the chunks written after the stamp seen and the areas whose override changed
     fn sync_area_colors(&mut self, map: &Map, mode: &MapMode, seen: Option<u64>, device: &wgpu::Device, queue: &wgpu::Queue) {
         let count = map.area_count();
-        let colors = |run: std::ops::Range<usize>| run.map(|a| mode.area_colors.get(a).to_array()).collect::<Vec<_>>();
+        let overrides = &self.overrides.areas;
+        let colors = |run: std::ops::Range<usize>| {
+            run.map(|a| overrides.get(&a).copied().unwrap_or_else(|| mode.area_colors.get(a)).to_array())
+                .collect::<Vec<_>>()
+        };
+        let mut changed = std::mem::take(&mut self.overrides.areas_changed);
         match seen {
             None => self.faces.upload_colors(device, queue, &colors(0..count)),
             Some(stamp) => {
-                for run in mode.area_colors.changed_since(stamp, count) {
+                changed.retain(|&a| a < count);
+                changed.sort_unstable();
+                changed.dedup();
+                let overridden = join_runs(changed.iter().map(|&a| a..a + 1), 0);
+                for run in mode.area_colors.changed_since(stamp, count).into_iter().chain(overridden) {
                     self.faces.write_colors(queue, run.start, &colors(run));
                 }
             }
@@ -591,9 +675,10 @@ impl MapView {
         }
     }
 
-    //the edge classes and styles, whole when seen is None. otherwise reclassify the edges of each area whose group changed and restyle those whose class or own style changed, uploading only their instances. returns the groups an area left or joined
+    //the edge classes and styles under the view's overrides, whole when seen is None. otherwise reclassify the edges of each area whose group changed and restyle those whose class, own style or override changed, uploading only their instances. returns the groups an area left or joined
     fn sync_edges(&mut self, map: &Map, mode: &MapMode, seen: Option<Synced>, device: &wgpu::Device, queue: &wgpu::Queue) -> GroupChanges {
         let edge_count = map.edges().len();
+        let overridden = std::mem::take(&mut self.overrides.edges_changed);
         let Some(seen) = seen else {
             let old = std::mem::take(&mut self.area_groups);
             self.area_groups = (0..map.area_count()).map(|a| mode.area_groups.get(a)).collect();
@@ -614,7 +699,7 @@ impl MapView {
                 .collect();
             self.edge_shown = (0..edge_count)
                 .map(|e| {
-                    let style = mode.edge_style(e, self.edge_classes[e]);
+                    let style = self.overrides.edge_style(mode, e, self.edge_classes[e]);
                     restyle_edge(&mut self.arc_lines, &self.edge_starts, e, &style);
                     style.shows()
                 })
@@ -645,13 +730,14 @@ impl MapView {
         for run in mode.edge_styles.changed_since(seen.edge_styles, edge_count) {
             dirty.extend(run);
         }
+        dirty.extend(overridden.into_iter().filter(|&e| e < edge_count));
         dirty.sort_unstable();
         dirty.dedup();
         //upload each run of adjacent restyled edges in one write
         let mut run: Option<(usize, usize)> = None; //instance range
         let mut flipped = false;
         for e in dirty {
-            let style = mode.edge_style(e, self.edge_classes[e]);
+            let style = self.overrides.edge_style(mode, e, self.edge_classes[e]);
             restyle_edge(&mut self.arc_lines, &self.edge_starts, e, &style);
             flipped |= std::mem::replace(&mut self.edge_shown[e], style.shows()) != style.shows();
             let (start, end) = (self.edge_starts[e] as usize, self.edge_starts[e + 1] as usize);

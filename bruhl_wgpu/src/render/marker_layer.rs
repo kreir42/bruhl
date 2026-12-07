@@ -1,4 +1,5 @@
 use crate::render::{
+    LineStyle,
     buffer::{GrowableBuffer, join_runs},
     flat::{ProjectionParams, View},
     icons::IconAtlas,
@@ -101,6 +102,73 @@ impl SpriteOrder {
     }
 }
 
+//one view's own style and z for some of a set's paths, over the set's own (MapView::set_path_override), with what changed since the view's layer for the set last synced
+#[derive(Default)]
+pub(crate) struct PathOverrides {
+    paths: SecondaryMap<PathId, PathOverride>,
+    restyled: Vec<PathId>, //paths whose drawn style changed
+    reordered: bool,       //some path's drawn z changed
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct PathOverride {
+    style: Option<LineStyle>,
+    z: Option<i32>,
+}
+
+impl PathOverrides {
+    //None keeps the set's own; both None drop the path's override
+    pub(crate) fn set(&mut self, id: PathId, style: Option<LineStyle>, z: Option<i32>) {
+        let new = PathOverride { style, z };
+        let old = self.paths.get(id).copied().unwrap_or_default();
+        if new == old {
+            return;
+        }
+        if new.style != old.style {
+            self.restyled.push(id);
+        }
+        self.reordered |= new.z != old.z;
+        if new == PathOverride::default() {
+            self.paths.remove(id);
+        } else {
+            self.paths.insert(id, new);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for (id, o) in self.paths.drain() {
+            if o.style.is_some() {
+                self.restyled.push(id);
+            }
+            self.reordered |= o.z.is_some();
+        }
+    }
+
+    //drop the overrides of paths no longer in the set
+    pub(crate) fn prune(&mut self, markers: &Markers) {
+        self.paths.retain(|id, _| markers.path_points(id).is_some());
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    //a path's style as the view draws it
+    pub(crate) fn style(&self, id: PathId) -> Option<LineStyle> {
+        self.paths.get(id)?.style
+    }
+
+    fn z(&self, id: PathId) -> Option<i32> {
+        self.paths.get(id)?.z
+    }
+
+    //forget what changed, once the view's layer took it in
+    fn synced(&mut self) {
+        self.restyled.clear();
+        self.reordered = false;
+    }
+}
+
 //a set's paths tessellated for one view, concatenated by z, with each path's instance range and each z's, plus each path's own tessellation, so a reshape re-densifies only the paths whose points changed
 #[derive(Default)]
 pub(crate) struct PathLines {
@@ -112,34 +180,36 @@ pub(crate) struct PathLines {
 }
 
 impl PathLines {
-    //catch up on the set's paths from the stamp seen: a changed path layout re-tessellates the paths reshaped since (all of them under a new view or params) and re-concatenates; otherwise only the paths restyled since are rewritten
-    pub(crate) fn sync(&mut self, markers: &Markers, seen: Option<u64>, view: View, params: ProjectionParams) -> Upload {
+    //catch up on the set's paths from the stamp seen, drawing each in the view's override of its style and z where it has one: a changed path layout or z override re-tessellates the paths reshaped since (all of them under a new view or params) and re-concatenates; otherwise only the paths restyled since, in the set or by an override, are rewritten
+    pub(crate) fn sync(&mut self, markers: &Markers, seen: Option<u64>, view: View, params: ProjectionParams, overrides: &PathOverrides) -> Upload {
         let key = Some((view, params));
         let kept = seen.filter(|_| self.built_for == key); //the stamp the cached tessellations are current to
-        let Some(seen) = kept.filter(|&s| markers.path_layout() <= s) else {
+        let style = |id, own: &LineStyle| overrides.style(id).unwrap_or(*own);
+        let Some(seen) = kept.filter(|&s| markers.path_layout() <= s && !overrides.reordered) else {
             let mut shapes = SecondaryMap::new();
             self.lines.clear();
             self.ranges.clear();
             self.z_runs.clear();
-            let zs: SecondaryMap<PathId, i32> = markers.path_zs().collect();
+            let zs: SecondaryMap<PathId, i32> = markers.path_zs().map(|(id, z)| (id, overrides.z(id).unwrap_or(z))).collect();
             let mut paths: Vec<_> = markers.path_slots().collect();
             paths.sort_by_key(|p| zs[p.0]);
-            for (id, points, style, _, shape) in paths {
+            for (id, points, own, _, shape) in paths {
                 let lines = match self.shapes.remove(id) {
                     Some(lines) if kept.is_some_and(|s| shape <= s) => lines,
                     _ => {
                         let mut lines = Vec::new();
                         let mut s = 0.0;
                         for w in points.windows(2) {
-                            s = push_arc(&mut lines, w[0], w[1], s, style, view, params);
+                            s = push_arc(&mut lines, w[0], w[1], s, own, view, params);
                         }
                         lines
                     }
                 };
                 let start = self.lines.len() as u32;
+                let drawn = style(id, own);
                 self.lines.extend(lines.iter().map(|&line| {
                     let mut line = line;
-                    line.set_style(style);
+                    line.set_style(&drawn);
                     line
                 }));
                 let end = self.lines.len() as u32;
@@ -154,18 +224,21 @@ impl PathLines {
             self.built_for = key;
             return Upload::Whole;
         };
-        if markers.stamp() <= seen {
+        if markers.stamp() <= seen && overrides.restyled.is_empty() {
             return Upload::Nothing;
         }
+        let restyled = markers.path_slots().filter(|&(.., stamp, _)| stamp > seen).map(|(id, ..)| id);
         let mut out = Vec::new();
-        for (id, _, style, stamp, _) in markers.path_slots() {
-            if stamp > seen {
-                let range = self.ranges[id].start as usize..self.ranges[id].end as usize;
-                for line in &mut self.lines[range.clone()] {
-                    line.set_style(style);
-                }
-                out.push(range);
+        for id in restyled.chain(overrides.restyled.iter().copied()) {
+            let (Some(range), Some(own)) = (self.ranges.get(id), markers.path_style(id)) else {
+                continue; //an override of a path removed since
+            };
+            let range = range.start as usize..range.end as usize;
+            let drawn = style(id, &own);
+            for line in &mut self.lines[range.clone()] {
+                line.set_style(&drawn);
             }
+            out.push(range);
         }
         if out.is_empty() { Upload::Nothing } else { Upload::Runs(out) }
     }
@@ -194,12 +267,15 @@ impl MarkerLayer {
         }
     }
 
+    //catch up on the set, its paths drawn under the view's overrides of them, which are then marked taken in
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync(
         &mut self,
         markers: &Markers,
         atlas: &IconAtlas,
         view: View,
         params: ProjectionParams,
+        overrides: &mut PathOverrides,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
@@ -215,7 +291,7 @@ impl MarkerLayer {
                 }
             }
         }
-        match self.paths.sync(markers, self.seen, view, params) {
+        match self.paths.sync(markers, self.seen, view, params, overrides) {
             Upload::Nothing => {}
             Upload::Whole => {
                 self.path_buffer.upload(device, queue, &self.paths.lines);
@@ -226,6 +302,7 @@ impl MarkerLayer {
                 }
             }
         }
+        overrides.synced();
         self.seen = Some(markers.stamp());
     }
 
@@ -262,7 +339,7 @@ mod tests {
     use super::*;
     use crate::Color;
     use crate::{
-        LineStyle,
+        LineStyle, MARKER_Z,
         render::markers::{Marker, MarkerStyle},
         sphere::primitives::lat_lon_to_unit,
     };
@@ -392,7 +469,7 @@ mod tests {
         let empty = set.add_path(vec![Point::from_lat_lon(0.5, 0.5)], style);
         let mut paths = PathLines::default();
         let params = ProjectionParams::default();
-        assert_eq!(paths.sync(&set, None, View::Globe, params), Upload::Whole);
+        assert_eq!(paths.sync(&set, None, View::Globe, params, &PathOverrides::default()), Upload::Whole);
         let r = paths.ranges[route].clone();
         let lines = &paths.lines[r.start as usize..r.end as usize];
         for w in lines.windows(2) {
@@ -403,13 +480,25 @@ mod tests {
         let seen = set.stamp();
         set.set_path_style(other, LineStyle::solid(Color::rgba(0.5, 0.5, 0.5, 0.5), 3.0));
         let o = paths.ranges[other].start as usize..paths.ranges[other].end as usize;
-        assert_eq!(paths.sync(&set, Some(seen), View::Globe, params), Upload::Runs(vec![o.clone()]));
+        assert_eq!(
+            paths.sync(&set, Some(seen), View::Globe, params, &PathOverrides::default()),
+            Upload::Runs(vec![o.clone()])
+        );
         assert!(paths.lines[o].iter().all(|l| l.width_px == 3.0));
         assert!(paths.lines[r.start as usize..r.end as usize].iter().all(|l| l.width_px == 2.0));
         let seen = set.stamp();
-        assert_eq!(paths.sync(&set, Some(seen), View::Globe, params), Upload::Nothing);
         assert_eq!(
-            paths.sync(&set, Some(seen), View::Flat(crate::Projection::Mercator), params),
+            paths.sync(&set, Some(seen), View::Globe, params, &PathOverrides::default()),
+            Upload::Nothing
+        );
+        assert_eq!(
+            paths.sync(
+                &set,
+                Some(seen),
+                View::Flat(crate::Projection::Mercator),
+                params,
+                &PathOverrides::default()
+            ),
             Upload::Whole
         );
     }
@@ -423,13 +512,57 @@ mod tests {
         let b = set.add_path(vec![Point::from_lat_lon(0.3, 0.0), Point::from_lat_lon(0.3, 0.2)], style);
         let mut paths = PathLines::default();
         let params = ProjectionParams::default();
-        paths.sync(&set, None, View::Globe, params);
+        paths.sync(&set, None, View::Globe, params, &PathOverrides::default());
         let seen = set.stamp();
         paths.shapes[b][0].s1 = -1.0; //a marker on b's cached shape, which a re-tessellation would overwrite
         set.set_path_points(a, vec![Point::from_lat_lon(0.0, 0.0), Point::from_lat_lon(0.0, 0.5)]);
-        assert_eq!(paths.sync(&set, Some(seen), View::Globe, params), Upload::Whole);
+        assert_eq!(
+            paths.sync(&set, Some(seen), View::Globe, params, &PathOverrides::default()),
+            Upload::Whole
+        );
         assert_eq!(paths.shapes[b][0].s1, -1.0, "b kept its tessellation");
         let ra = paths.ranges[a].clone();
         assert!((paths.lines[ra.end as usize - 1].s1 - 0.5).abs() < 1e-3, "a was re-tessellated");
+    }
+
+    //a view's override restyles a path's own instances alone, and a z override reorders the set's paths without re-tessellating them; dropping it draws the set's own style and z again, and a removed path's override is pruned
+    #[test]
+    fn path_overrides_restyle_and_reorder_only_what_they_touch() {
+        let mut set = Markers::new();
+        let own = LineStyle::solid(Color::WHITE, 2.0);
+        let lit = LineStyle::solid(Color::rgb(1.0, 0.5, 0.0), 4.0);
+        let a = set.add_path(vec![Point::from_lat_lon(0.0, 0.0), Point::from_lat_lon(0.0, 0.2)], own);
+        let b = set.add_path(vec![Point::from_lat_lon(0.3, 0.0), Point::from_lat_lon(0.3, 0.2)], own);
+        let (view, params) = (View::Globe, ProjectionParams::default());
+        let mut paths = PathLines::default();
+        let mut overrides = PathOverrides::default();
+        paths.sync(&set, None, view, params, &overrides);
+        let seen = set.stamp();
+        let range = |paths: &PathLines, id| paths.ranges[id].start as usize..paths.ranges[id].end as usize;
+        let widths = |paths: &PathLines, id| paths.lines[range(paths, id)].iter().map(|l| l.width_px).collect::<Vec<_>>();
+        overrides.set(a, Some(lit), None);
+        assert_eq!(
+            paths.sync(&set, Some(seen), view, params, &overrides),
+            Upload::Runs(vec![range(&paths, a)])
+        );
+        assert!(widths(&paths, a).iter().all(|&w| w == 4.0) && widths(&paths, b).iter().all(|&w| w == 2.0));
+        overrides.synced();
+        assert_eq!(paths.sync(&set, Some(seen), view, params, &overrides), Upload::Nothing);
+        paths.shapes[b][0].s1 = -1.0; //a marker on b's cached shape, which a re-tessellation would overwrite
+        overrides.set(a, Some(lit), Some(MARKER_Z + 1));
+        assert_eq!(paths.sync(&set, Some(seen), view, params, &overrides), Upload::Whole);
+        assert_eq!(paths.z_runs.last().map(|(z, _)| *z), Some(MARKER_Z + 1), "a draws over b");
+        assert_eq!(paths.ranges[a].start, paths.ranges[b].end);
+        assert_eq!(paths.shapes[b][0].s1, -1.0, "reordered, not re-tessellated");
+        assert!(widths(&paths, a).iter().all(|&w| w == 4.0), "the override's style holds over the rebuild");
+        overrides.synced();
+        overrides.clear();
+        assert_eq!(paths.sync(&set, Some(seen), view, params, &overrides), Upload::Whole);
+        assert!(widths(&paths, a).iter().all(|&w| w == 2.0) && paths.z_runs.len() == 1, "back to its own");
+        overrides.synced();
+        overrides.set(b, Some(lit), None);
+        set.remove_path(b);
+        overrides.prune(&set);
+        assert!(overrides.is_empty());
     }
 }
