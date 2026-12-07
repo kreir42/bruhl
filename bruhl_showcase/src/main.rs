@@ -53,8 +53,6 @@ impl Demo {
 }
 
 const NUCLEAR_ANCHOR: (f64, f64, f64) = (0.95, -0.4, 1.9); //where the nuclear exchange's main view starts, over the North Atlantic, before it is dragged and zoomed
-const ICON_SIDE: u32 = 40; //texels across each showcase icon: about the largest icon's size on a 2× display
-const DECAL_SIDE: u32 = 128; //texels across an icon drawn as a decal, which grows with the zoom: a state capital's star is some hundreds of pixels across at the deepest
 const BENCH_WARMUP: f64 = 1.0; //seconds each showcase runs under --bench before its frames count
 
 struct Rng(u64); //a tiny xorshift64 PRNG, seeded from the wall clock. avoids pulling in the rand crate
@@ -82,150 +80,38 @@ impl Rng {
     }
 }
 
+//the showcases' icons are 40 texels across, about the largest icon's size on a 2× display, but for the decal star, 128 as a decal grows with the zoom: a state capital's star is some hundreds of pixels across at the deepest
+const ARMY_PNG: &[u8] = include_bytes!("../civil_war/icons/army.png"); //an arrow pointing up: a steel head over a white banner shaft
+const ARMY_MASK_PNG: &[u8] = include_bytes!("../civil_war/icons/army_mask.png"); //white on the banner, which a marker's secondary color recolors
+const STAR_PNG: &[u8] = include_bytes!("../civil_war/icons/star.png"); //a five-pointed star, for the national capitals
+const CAPITAL_PNG: &[u8] = include_bytes!("../civil_war/icons/star_decal.png"); //the same star in more texels, painted on the map as a decal for the state capitals
+const BATTLE_PNG: &[u8] = include_bytes!("../civil_war/icons/battle.png"); //crossed swords
+
 //the civil war's marker icons, in the Bruhl's atlas
 #[derive(Clone, Copy)]
 struct Icons {
-    army: IconId,    //an arrow pointing up, with a masked banner
-    star: IconId,    //a five-pointed star, for the national capitals
-    capital: IconId, //the same star in more texels, painted on the map as a decal for the state capitals
-    battle: IconId,  //crossed swords
+    army: IconId,
+    star: IconId,
+    capital: IconId,
+    battle: IconId,
 }
 
 impl Icons {
     fn add(core: &mut Bruhl) -> Self {
-        let mut add = |(image, mask): (DecodedImage, Option<DecodedImage>)| core.add_icon(image, mask).expect("a small icon fits the atlas");
         Self {
-            army: add(masked(paint_army)),
-            star: add((icon_image(in_star, ICON_SIDE), None)),
-            capital: add((icon_image(in_star, DECAL_SIDE), None)),
-            battle: add((icon_image(in_swords, ICON_SIDE), None)),
+            army: add_icon(core, ARMY_PNG, Some(ARMY_MASK_PNG)),
+            star: add_icon(core, STAR_PNG, None),
+            capital: add_icon(core, CAPITAL_PNG, None),
+            battle: add_icon(core, BATTLE_PNG, None),
         }
     }
 }
 
-const RIM: f32 = 0.13; //an icon's dark rim, in the shape's units
-const RIM_SHADE: [f32; 3] = [0.15; 3];
-
-//one point of a painted icon: its color and how much of it the marker's secondary color recolors
-#[derive(Clone, Copy)]
-struct Paint {
-    rgb: [f32; 3],
-    mask: f32,
-}
-
-const fn plain(rgb: [f32; 3]) -> Paint {
-    Paint { rgb, mask: 0.0 }
-}
-
-//a side-texel-square icon and its recolor mask, painted by a function over [-1, 1]² (y up) giving the paint at a point, None outside the shape, anti-aliased by 4 × 4 supersampling
-fn paint_icon(side: u32, paint: impl Fn(f32, f32) -> Option<Paint>) -> (DecodedImage, DecodedImage) {
-    const SAMPLES: u32 = 4;
-    let n = side;
-    let mut rgba = Vec::with_capacity((4 * n * n) as usize);
-    let mut mask = Vec::with_capacity((4 * n * n) as usize);
-    let byte = |v: f32| (v * 255.0).round() as u8;
-    for py in 0..n {
-        for px in 0..n {
-            let (mut covered, mut rgb, mut weight) = (0.0_f32, [0.0_f32; 3], 0.0_f32);
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let x = 2.0 * (px as f32 + (sx as f32 + 0.5) / SAMPLES as f32) / n as f32 - 1.0;
-                    let y = 1.0 - 2.0 * (py as f32 + (sy as f32 + 0.5) / SAMPLES as f32) / n as f32;
-                    if let Some(p) = paint(x, y) {
-                        covered += 1.0;
-                        for (sum, c) in rgb.iter_mut().zip(p.rgb) {
-                            *sum += c;
-                        }
-                        weight += p.mask;
-                    }
-                }
-            }
-            let inv = if covered > 0.0 { 1.0 / covered } else { 0.0 };
-            let alpha = byte(covered / (SAMPLES * SAMPLES) as f32);
-            rgba.extend_from_slice(&[byte(rgb[0] * inv), byte(rgb[1] * inv), byte(rgb[2] * inv), alpha]);
-            let w = byte(weight * inv);
-            mask.extend_from_slice(&[w, w, w, alpha]);
-        }
-    }
-    let image = |rgba| DecodedImage { width: n, height: n, rgba };
-    (image(rgba), image(mask))
-}
-
-fn masked(paint: fn(f32, f32) -> Option<Paint>) -> (DecodedImage, Option<DecodedImage>) {
-    let (image, mask) = paint_icon(ICON_SIDE, paint);
-    (image, Some(mask))
-}
-
-//whether (x, y) inside a shape lies within RIM of its edge
-fn on_rim(inside: impl Fn(f32, f32) -> bool, x: f32, y: f32) -> bool {
-    (0..8).any(|k| {
-        let a = k as f32 * std::f32::consts::FRAC_PI_4;
-        !inside(x + RIM * a.cos(), y + RIM * a.sin())
-    })
-}
-
-//a shape given by its inside test, white with a dark rim, so a marker's color tints the shape and nothing around it
-fn icon_image(inside: fn(f32, f32) -> bool, side: u32) -> DecodedImage {
-    paint_icon(side, |x, y| {
-        inside(x, y).then(|| plain(if on_rim(inside, x, y) { RIM_SHADE } else { [1.0; 3] }))
-    })
-    .0
-}
-
-//an arrow pointing up: a steel head over a banner shaft the mask recolors
-fn paint_army(x: f32, y: f32) -> Option<Paint> {
-    const ARROW: [(f32, f32); 7] = [
-        (0.0, 0.95),
-        (0.8, 0.0),
-        (0.33, 0.0),
-        (0.33, -0.9),
-        (-0.33, -0.9),
-        (-0.33, 0.0),
-        (-0.8, 0.0),
-    ];
-    let inside = |x, y| in_polygon(&ARROW, x, y);
-    if !inside(x, y) {
-        return None;
-    }
-    Some(if on_rim(inside, x, y) {
-        plain(RIM_SHADE)
-    } else if y < 0.0 {
-        Paint { rgb: [1.0; 3], mask: 1.0 }
-    } else {
-        plain([0.78, 0.8, 0.86])
-    })
-}
-
-//two swords crossed, points up: each a blade along a diagonal with a guard across it near its hilt
-fn in_swords(x: f32, y: f32) -> bool {
-    [(1.0_f32, 1.0_f32), (-1.0, 1.0)].iter().any(|&(dx, dy)| {
-        let (along, across) = ((x * dx + y * dy) / 2.0_f32.sqrt(), (y * dx - x * dy) / 2.0_f32.sqrt());
-        let blade = across.abs() <= 0.11 && (-0.98..=0.98).contains(&along);
-        let guard = (-0.6..=-0.46).contains(&along) && across.abs() <= 0.3;
-        blade || guard
-    })
-}
-
-//a five-pointed star, point up
-fn in_star(x: f32, y: f32) -> bool {
-    let corners: [(f32, f32); 10] = std::array::from_fn(|k| {
-        let r = if k % 2 == 0 { 1.0 } else { 0.42 };
-        let a = std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
-        (r * a.cos(), r * a.sin() - 0.08)
-    });
-    in_polygon(&corners, x, y)
-}
-
-//whether (x, y) is inside the polygon, by even-odd crossings of a ray toward +x
-fn in_polygon(corners: &[(f32, f32)], x: f32, y: f32) -> bool {
-    let mut inside = false;
-    for i in 0..corners.len() {
-        let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
-        if (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0) {
-            inside = !inside;
-        }
-    }
-    inside
+//an icon from its PNG and its recolor mask's, as an app would ship them: white with a dark rim where a marker's color should tint it, the mask white where its secondary color recolors
+fn add_icon(core: &mut Bruhl, png: &[u8], mask: Option<&[u8]>) -> IconId {
+    let side = core.max_texture_side();
+    let decode = |png| DecodedImage::decode(png, side).expect("the embedded icon decodes");
+    core.add_icon(decode(png), mask.map(decode)).expect("a small icon fits the atlas")
 }
 
 struct ShowcaseApp {
@@ -731,31 +617,30 @@ mod tests {
         assert_eq!(stepped, Demo::ALL);
     }
 
-    //a tinted icon is white inside, dark on its rim and clear in its corners, so a marker's color tints the shape and nothing around it
+    //the shipped icons decode, white with a dark rim and clear in their corners, and the army's mask, its image's size, recolors its banner but not its head
     #[test]
-    fn icons_are_white_shapes_with_a_dark_rim() {
-        let image = icon_image(in_star, ICON_SIDE); //the swords are thin enough to be rim all along their middle, so the star stands for them
-        let px = |x: u32, y: u32| &image.rgba[(4 * (y * ICON_SIDE + x)) as usize..][..4];
-        let n = ICON_SIDE;
-        assert_eq!(px(0, 0)[3], 0);
-        assert_eq!(px(n - 1, n - 1)[3], 0);
-        assert_eq!(px(n / 2, n / 2), [255; 4], "the middle is fill");
-        let rim = (0..n).map(|y| px(n / 2, y)).find(|p| p[3] == 255).unwrap();
-        assert!(rim[0] < 100, "the first opaque texel down the middle is rim: {rim:?}");
-    }
-
-    //a masked icon is opaque where painted, its mask set exactly on the recolored part: the army arrow's banner below its head
-    #[test]
-    fn masked_icons_mark_their_recolored_part() {
-        let n = ICON_SIDE;
-        let texel = |image: &DecodedImage, x: f32, y: f32| {
-            let (px, py) = (((x + 1.0) * 0.5 * n as f32) as u32, ((1.0 - y) * 0.5 * n as f32) as u32);
-            image.rgba[(4 * (py * n + px)) as usize..][..4].to_vec()
-        };
-        let (army, mask) = paint_icon(ICON_SIDE, paint_army);
-        assert_eq!(texel(&mask, 0.0, -0.5)[0], 255, "the banner is masked");
-        assert_eq!(texel(&mask, 0.0, 0.5)[0], 0, "the head is not");
-        assert_eq!(texel(&army, 0.0, 0.5)[3], 255);
-        assert_eq!(texel(&army, 0.9, 0.9)[3], 0);
+    fn icons_decode() {
+        let decode = |png| DecodedImage::decode(png, u32::MAX).expect("the icon decodes");
+        let texel = |image: &DecodedImage, x: u32, y: u32| image.rgba[(4 * (y * image.width + x)) as usize..][..4].to_vec();
+        for png in [
+            ARMY_PNG,
+            STAR_PNG,
+            CAPITAL_PNG,
+            BATTLE_PNG,
+            nuclear_exchange::SILO_PNG,
+            nuclear_exchange::SUB_PNG,
+        ] {
+            let image = decode(png);
+            let n = image.width;
+            assert_eq!(image.height, n);
+            assert_eq!(texel(&image, 0, 0)[3], 0, "a corner is clear");
+            let rim = (0..n).map(|y| texel(&image, n / 2, y)).find(|p| p[3] == 255).unwrap();
+            assert!(rim[0] < 100, "the first opaque texel down the middle is rim: {rim:?}");
+        }
+        let (army, mask) = (decode(ARMY_PNG), decode(ARMY_MASK_PNG));
+        let n = army.width;
+        assert_eq!((mask.width, mask.height), (n, n));
+        assert_eq!(texel(&mask, n / 2, 3 * n / 4)[0], 255, "the banner is masked");
+        assert_eq!(texel(&mask, n / 2, n / 4)[0], 0, "the head is not");
     }
 }

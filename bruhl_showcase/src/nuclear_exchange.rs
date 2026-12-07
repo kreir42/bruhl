@@ -1,6 +1,6 @@
 //Demo::NuclearExchange: NATO and the Warsaw Pact trade their 1985 arsenals on a hand-traced world map (nuclear_exchange/). every silo and submarine fires its missiles one by one at enemy cities in its range, the larger ones more likely, and each warhead that lands kills a share of the city it hits. the main view is interactive and the other two are fixed: a Mercator minimap of the whole world and a north-polar map, where the ICBMs fly over. the map is named by zoom: the alliances' names painted over their members (bloc labels) when zoomed out, giving way to the countries' (group labels) as the view zooms in, while the polar map always shows the countries' and the minimap no names (MapView::set_names_shown), and the cities' names, the largest first, once there is room for them
 use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, push, rows};
-use super::{ICON_SIDE, Rng, icon_image, in_polygon};
+use super::{Rng, add_icon};
 use bruhl::{
     AreaLabel, AreaLabelStyle, BorderClass, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle,
     MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayLine, OverlayPoint, PathId, PickOptions,
@@ -188,6 +188,9 @@ fn city_style(color: Color, population: f64) -> MarkerStyle {
     })
 }
 
+pub(super) const SILO_PNG: &[u8] = include_bytes!("../nuclear_exchange/icons/silo.png"); //a missile standing nose up, its base flared into fins
+pub(super) const SUB_PNG: &[u8] = include_bytes!("../nuclear_exchange/icons/sub.png"); //a submarine from the side, bow to the left
+
 //the launchers' icons, white with a dark rim so a marker's color tints them in its side's
 #[derive(Clone, Copy, Default)]
 pub(super) struct LauncherIcons {
@@ -197,34 +200,11 @@ pub(super) struct LauncherIcons {
 
 impl LauncherIcons {
     pub(super) fn add(core: &mut Bruhl) -> Self {
-        let mut add = |inside| core.add_icon(icon_image(inside, ICON_SIDE), None).expect("a small icon fits the atlas");
         Self {
-            silo: add(in_missile),
-            sub: add(in_sub),
+            silo: add_icon(core, SILO_PNG, None),
+            sub: add_icon(core, SUB_PNG, None),
         }
     }
-}
-
-//a missile standing nose up, its base flared into fins
-fn in_missile(x: f32, y: f32) -> bool {
-    const OUTLINE: [(f32, f32); 7] = [
-        (0.0, 0.98),
-        (0.26, 0.5),
-        (0.26, -0.3),
-        (0.6, -0.95),
-        (-0.6, -0.95),
-        (-0.26, -0.3),
-        (-0.26, 0.5),
-    ];
-    in_polygon(&OUTLINE, x, y)
-}
-
-//a submarine from the side, bow to the left: a blunt hull, its sail, and a rudder at the stern
-fn in_sub(x: f32, y: f32) -> bool {
-    let hull = (x / 0.95).powi(4) + ((y + 0.15) / 0.34).powi(2) <= 1.0;
-    let sail = (-0.42..=-0.04).contains(&x) && (0.0..=0.6).contains(&y);
-    let rudder = (0.68..=0.88).contains(&x) && (-0.58..=0.3).contains(&y);
-    hull || sail || rudder
 }
 
 //a launcher's icon in its side's color, dimmed once it is spent, sized on the surface within scale times the main view's pixel bounds
