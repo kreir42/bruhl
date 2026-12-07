@@ -4,8 +4,11 @@ use crate::{
 };
 use anyhow::Context;
 use bruhl::{
+    __private::{area_group, area_groups, area_style_of, layer_over},
     AreaId, AreaPattern, Background, BackgroundFrame, BorderClass, DecodedImage, Encoding, ImageBytes, LineStyle, MAX_EPSILON, MIN_EPSILON, MapMode,
-    MarkerStyle, Pattern, area_group, area_groups, area_style_of, geo::unit_to_lat_lon, is_valid_id, layer_over,
+    MarkerStyle, Pattern,
+    geo::unit_to_lat_lon,
+    is_valid_id,
 };
 use bruhl_edit::{
     canvas::{self, Canvas, CanvasPoint},

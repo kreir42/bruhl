@@ -22,9 +22,9 @@ pub(crate) mod tracked;
 pub mod viewport;
 
 pub use background::{BackgroundFrame, DecodedImage, ImageError};
-pub use camera::{Camera, MAX_DISTANCE, MIN_SPAN, PITCH_LIMIT, deepest_span};
+pub use camera::{Camera, MIN_SPAN, deepest_span};
 pub use faces::{AreaPattern, Pattern};
-pub use flat::{Camera2D, Projection, ProjectionParams, View, mercator_max_lat};
+pub use flat::{Camera2D, Projection, ProjectionParams, View};
 pub use fonts::{FontId, InvalidFont};
 pub use icons::{AtlasFull, IconId};
 pub use labels::{

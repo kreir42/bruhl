@@ -471,7 +471,7 @@ impl MapFile {
         self.backgrounds.iter().find(|b| b.id == id)
     }
 
-    //each area's fill and border group from a layer of this file (or none) and its per-id colors; see area_style
+    //each area's fill and border group from a layer of this file (or none, through the layers it is over) and its per-id colors, as MapMode's set_area_colors and set_area_groups take them. an id's own color wins over its group's; an area with neither is transparent. the layer's group i is group i + 1, and every area in no group shares group 0, MapMode's default
     pub fn area_style(&self, layer: Option<&str>) -> (Vec<[f32; 4]>, Vec<u32>) {
         let layer = layer.and_then(|id| self.layers.iter().position(|l| l.id == id));
         super::layers::area_style(&self.map, &self.layers, layer, &self.area_colors)

@@ -6,8 +6,8 @@ use crate::{
 };
 use bruhl::{
     AreaId, BorderClass, Bruhl, FontId, Hit, HitTarget, ImagePlacement, ImageProjection, LabelPlace, LabelStyle, Labels, MARKER_Z, MapMode, MapView,
-    Marker, MarkerId, MarkerRef, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PickOptions, Projection, SphereHit, View, Viewport,
-    cursor_to_surface, geo::unit_to_lat_lon, mercator_max_lat, pixel_radius_to_rad,
+    Marker, MarkerId, MarkerRef, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PickOptions, Projection, ProjectionParams, SphereHit,
+    View, Viewport, cursor_to_surface, geo::unit_to_lat_lon, pixel_radius_to_rad,
 };
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
 use glam::DVec3;
@@ -729,7 +729,7 @@ pub fn placement_panel(ui: &mut egui::Ui, placement: &mut ImagePlacement) -> boo
     //Mercator never reaches the poles: its band stops where a Mercator view does
     let limit = match projection {
         ImageProjection::Equirectangular => std::f64::consts::FRAC_PI_2,
-        ImageProjection::Mercator => mercator_max_lat(),
+        ImageProjection::Mercator => ProjectionParams::default().mercator_max_lat,
     };
     let min_band = MIN_BAND_DEG.to_radians();
     let top = placement.top_lat.clamp(-limit + min_band, limit);

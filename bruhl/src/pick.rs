@@ -1183,7 +1183,7 @@ mod tests {
             );
         }
         let far = Viewport::globe(Camera {
-            distance: crate::MAX_DISTANCE,
+            distance: crate::render::camera::MAX_DISTANCE,
             ..Camera::default()
         });
         let screen = Screen::new(Vec2::ZERO, rect_400(), &far).unwrap();

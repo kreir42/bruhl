@@ -73,7 +73,12 @@ fn area_ids(map: &Map) -> Vec<Option<&str>> {
 }
 
 //each area's fill and border group from layers[layer] (through the layers it is over) and per-id colors, as MapMode's set_area_colors and set_area_groups take them. an id's own color wins over its group's; an area with neither is transparent. group i is i + 1, and every area in no group shares group 0, MapMode's default, so the borders among them draw as within a group
-pub fn area_style(map: &Map, layers: &[GroupLayer], layer: Option<usize>, area_colors: &BTreeMap<String, [f32; 4]>) -> (Vec<[f32; 4]>, Vec<u32>) {
+pub(crate) fn area_style(
+    map: &Map,
+    layers: &[GroupLayer],
+    layer: Option<usize>,
+    area_colors: &BTreeMap<String, [f32; 4]>,
+) -> (Vec<[f32; 4]>, Vec<u32>) {
     area_style_of(&area_ids(map), layers, layer, area_colors)
 }
 

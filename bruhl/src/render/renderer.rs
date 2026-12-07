@@ -824,7 +824,7 @@ impl MapView {
                 }
                 regrouped.extend([self.area_groups[a], group]);
                 self.area_groups[a] = group;
-                for e in map.area_cycles(AreaId(a as u32)).flatten().map(|d| d.edge()) {
+                for e in map.area_cycles(AreaId(a as u32)).flatten().map(|(e, _)| e) {
                     let class = map.edge_sides(e).class(|b| self.area_groups[b.index()]);
                     if class != self.edge_classes[e.index()] {
                         self.edge_classes[e.index()] = class;

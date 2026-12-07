@@ -20,7 +20,7 @@ pub use bounds::AreaBounds;
 use bytemuck::{Pod, Zeroable};
 pub use file::{Encoding, MapData, MapError, MapFile, bruhl_header};
 use glam::DVec3;
-pub use layers::{Group, GroupLayer, area_group, area_groups, area_style, area_style_of, layer_over};
+pub use layers::{Group, GroupLayer, area_group, area_groups, area_style_of, layer_over};
 pub use places::{Place, PlaceKind};
 use serde::{Deserialize, Serialize};
 use spatial::SpatialIndex;
@@ -87,9 +87,9 @@ pub struct Area {
 //an edge as a cycle runs along it, packed in one u32: the edge's id, and in the top bit whether the cycle runs it against its v0->v1 sense. a map holds at most MAX_EDGES edges for it
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Pod, Zeroable)]
-pub struct DirectedEdge(u32);
+pub(crate) struct DirectedEdge(u32);
 
-pub const MAX_EDGES: usize = 1 << 31;
+pub(crate) const MAX_EDGES: usize = 1 << 31;
 
 impl DirectedEdge {
     pub fn new(edge: EdgeId, reversed: bool) -> Self {
@@ -727,9 +727,10 @@ impl Map {
         self.area_tags.len()
     }
 
-    //an area's cycles, each an oriented loop of edges with the interior on the left. whole-filament cycles are dropped at build, so a stored cycle always encloses area
-    pub fn area_cycles(&self, a: AreaId) -> impl ExactSizeIterator<Item = &[DirectedEdge]> {
-        self.rings.of_area(a.index()).map(|ring| self.rings.ring_edges(ring))
+    //an area's cycles, each an oriented loop of (edge, reversed) with the interior on the left, as Area::cycles. whole-filament cycles are dropped at build, so a stored cycle always encloses area
+    pub fn area_cycles(&self, a: AreaId) -> impl ExactSizeIterator<Item = impl ExactSizeIterator<Item = (EdgeId, bool)> + Clone> {
+        let directed = |ring| self.rings.ring_edges(ring).iter().map(|d| (d.edge(), d.reversed()));
+        self.rings.of_area(a.index()).map(directed)
     }
 
     pub fn vertex_tag(&self, id: VertexId) -> u64 {

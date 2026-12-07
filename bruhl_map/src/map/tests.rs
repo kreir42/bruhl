@@ -399,7 +399,7 @@ fn build_strips_whole_filament_cycles_but_keeps_embedded_spurs() {
         1,
     );
     let m = build(&[a, b, c, tip], edges, vec![pa]);
-    let stored: Vec<_> = m.area_cycles(AreaId(0)).collect();
+    let stored: Vec<_> = m.area_cycles(AreaId(0)).map(Vec::from_iter).collect();
     assert_eq!(stored.len(), 1, "the pure-filament cycle is dropped, the spurred ring is kept");
     assert_eq!(stored[0].len(), 5, "the kept cycle is the embedded-spur ring, untouched");
 }
@@ -1397,7 +1397,7 @@ fn assert_same_map(built: &Map, baked: &Map) {
         if let Some(id) = built.area_id(a) {
             assert_eq!(baked.areas_by_id(id), built.areas_by_id(id));
         }
-        assert!(baked.area_cycles(a).eq(built.area_cycles(a)));
+        assert!(baked.area_cycles(a).map(Vec::from_iter).eq(built.area_cycles(a).map(Vec::from_iter)));
         assert!(baked.area_rings(a).eq(built.area_rings(a)));
         assert_eq!(baked.area_bounds(a), built.area_bounds(a));
         assert_eq!(baked.neighbors(a), built.neighbors(a));

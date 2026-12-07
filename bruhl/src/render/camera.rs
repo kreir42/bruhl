@@ -8,8 +8,8 @@ const DEEPEST_SPAN_EPSILONS: f64 = 25.0; //a map's deepest zoom shows this many 
 pub fn deepest_span(epsilon: f64) -> f64 {
     (DEEPEST_SPAN_EPSILONS * epsilon).max(MIN_SPAN)
 }
-pub const MAX_DISTANCE: f64 = 5.0;
-pub const PITCH_LIMIT: f64 = std::f64::consts::FRAC_PI_2 - 0.01; //to avoid gimbal flip
+pub(crate) const MAX_DISTANCE: f64 = 5.0;
+pub(crate) const PITCH_LIMIT: f64 = std::f64::consts::FRAC_PI_2 - 0.01; //to avoid gimbal flip
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {

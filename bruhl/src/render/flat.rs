@@ -48,7 +48,7 @@ impl View {
     }
 
     //the WGSL "mode" uniform consumed by projection.wgsl
-    pub fn shader_mode(self) -> u32 {
+    pub(crate) fn shader_mode(self) -> u32 {
         match self {
             View::Globe => 0,
             View::Flat(Projection::Equirectangular) => 1,
@@ -59,17 +59,17 @@ impl View {
 }
 
 //maximum latitude shown by the Mercator map (y = MERCATOR_Y_MAX) at the default setting. poles are at infinity
-pub fn mercator_max_lat() -> f64 {
+pub(crate) fn mercator_max_lat() -> f64 {
     MERCATOR_Y_MAX.sinh().atan()
 }
 
 //per-projection parameters the user can tune; held alongside the active projection so each projection keeps its own value across view switches
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjectionParams {
-    pub mercator_max_lat: f64,      //latitude of the Mercator map's top/bottom edge in radians
-    pub equirect_std_parallel: f64, //equirectangular standard parallel φ1, radians; 0 = Plate Carrée
-    pub azimuthal_rotation: DQuat, //turns the sphere into the azimuthal map's frame: its center to +Z, the map's up to +Y and its right to +X; see azimuthal_rotation
-    pub azimuthal_max_dist: f64,   //the azimuthal map's radius, radians of great-circle distance from its center; PI shows the whole sphere
+    pub mercator_max_lat: f64,            //latitude of the Mercator map's top/bottom edge in radians
+    pub equirect_std_parallel: f64,       //equirectangular standard parallel φ1, radians; 0 = Plate Carrée
+    pub(crate) azimuthal_rotation: DQuat, //turns the sphere into the azimuthal map's frame: its center to +Z, the map's up to +Y and its right to +X; set through set_azimuthal_frame
+    pub azimuthal_max_dist: f64,          //the azimuthal map's radius, radians of great-circle distance from its center; PI shows the whole sphere
 }
 
 impl Default for ProjectionParams {
@@ -84,7 +84,7 @@ impl Default for ProjectionParams {
 }
 
 //the azimuthal map's rotation (ProjectionParams::azimuthal_rotation) centered on (lat, lon) with the compass bearing (radians clockwise from north) pointing up
-pub fn azimuthal_rotation(lat: f64, lon: f64, bearing: f64) -> DQuat {
+pub(crate) fn azimuthal_rotation(lat: f64, lon: f64, bearing: f64) -> DQuat {
     let center = lat_lon_to_unit(lat, lon);
     let north = azimuthal_north(center);
     let east = north.cross(center);
@@ -151,7 +151,7 @@ impl ProjectionParams {
     }
 
     //the sphere point at the azimuthal map's center
-    pub fn azimuthal_center(self) -> DVec3 {
+    pub(crate) fn azimuthal_center(self) -> DVec3 {
         self.azimuthal_rotation.inverse() * DVec3::Z
     }
 

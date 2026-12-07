@@ -36,7 +36,7 @@ fn expand(input: TokenStream) -> Result<String, String> {
             "#[cfg(target_endian = \"little\")]
         let file = {{
             const _: &[u8] = include_bytes!({source_lit}); //only so editing the file recompiles the caller
-            static BLOB: &::bruhl::Aligned<[u8]> = &::bruhl::Aligned(*include_bytes!({blob_lit}));
+            static BLOB: &::bruhl::__private::Aligned<[u8]> = &::bruhl::__private::Aligned(*include_bytes!({blob_lit}));
             ::bruhl::MapFile::from_blob(&BLOB.0)
         }};
         #[cfg(not(target_endian = \"little\"))]
@@ -107,7 +107,7 @@ fn bake(source: &Path, cache: &Path) -> Result<PathBuf, String> {
     let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", source.display());
     let data = fs::read(source).map_err(|e| shown(&e))?;
     let stem = format!("{:016x}", fnv(&[source.as_os_str().as_encoded_bytes()]));
-    let name = format!("{stem}-{:016x}", fnv(&[bruhl_map::SOURCE_HASH.as_bytes(), &data]));
+    let name = format!("{stem}-{:016x}", fnv(&[bruhl_map::__private::SOURCE_HASH.as_bytes(), &data]));
     let blob = cache.join(format!("{name}.blob"));
     if blob.exists() {
         return Ok(blob);
@@ -140,7 +140,7 @@ fn bake(source: &Path, cache: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bruhl_map::{Encoding, MapData};
+    use bruhl_map::{__private::MapData, Encoding};
 
     //a bake is cached and reused, dated as its source; a changed file bakes again and drops the old bake; a broken one is an error naming it
     #[test]

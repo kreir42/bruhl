@@ -1,7 +1,10 @@
 //the map being edited: an Editor over its graph, whose faces' labels are the areas' ids, carrying the group layers, per-id colors, places and background images as undoable data. a .bruhl file is the graph baked into a map, with those
 use crate::import::{Imported, slugify};
 use anyhow::{Result, anyhow, bail};
-use bruhl::{Background, Encoding, Group, GroupLayer, ImagePlacement, MapData, Place, PlaceKind, area_group, image_format, is_valid_id, layer_over};
+use bruhl::{
+    __private::{MapData, area_group, bruhl_header, image_format, layer_over},
+    Background, Encoding, Group, GroupLayer, ImagePlacement, Place, PlaceKind, is_valid_id,
+};
 use bruhl_edit::{
     convert::{Purpose, from_builder, to_builder},
     editor::{EditData, Editor},
@@ -165,7 +168,7 @@ impl Document {
 
     //a document from a .bruhl file's bytes, in either encoding
     pub fn open(data: &[u8], path: PathBuf) -> Result<Self> {
-        let encoding = bruhl::bruhl_header(data).map_or(Encoding::Binary, |(e, _, _)| e);
+        let encoding = bruhl_header(data).map_or(Encoding::Binary, |(e, _, _)| e);
         let file = MapData::from_bruhl(data)?;
         let (graph, _) = from_builder(&file.map).map_err(|e| anyhow!("the map doesn't load into the editor: {e}"))?;
         let editor = Editor::with_data(

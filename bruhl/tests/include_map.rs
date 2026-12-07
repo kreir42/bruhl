@@ -18,7 +18,13 @@ fn include_map_embeds_the_map_built() {
     assert!(matches!(relief.image, ImageBytes::Baked(_)), "its image borrowed from the binary");
     assert_eq!(baked.map.area_count(), loaded.map.area_count());
     for a in (0..loaded.map.area_count() as u32).map(AreaId) {
-        assert!(baked.map.area_cycles(a).eq(loaded.map.area_cycles(a)));
+        assert!(
+            baked
+                .map
+                .area_cycles(a)
+                .map(Vec::from_iter)
+                .eq(loaded.map.area_cycles(a).map(Vec::from_iter))
+        );
         assert_eq!(baked.map.area_bounds(a), loaded.map.area_bounds(a));
         assert_eq!(baked.map.neighbors(a), loaded.map.neighbors(a));
     }

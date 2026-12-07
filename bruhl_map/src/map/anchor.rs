@@ -176,7 +176,7 @@ impl Map {
         let mut depth: Vec<Option<u32>> = vec![None; areas.len()];
         let mut queue = VecDeque::new();
         for (i, &a) in areas.iter().enumerate() {
-            for e in self.area_cycles(a).flatten().map(|d| d.edge()) {
+            for e in self.area_cycles(a).flatten().map(|(e, _)| e) {
                 let sides = self.edge_sides(e);
                 if ![sides.left, sides.right].iter().all(|s| s.is_some_and(|s| member.contains(&s))) {
                     boundary.push(e);
@@ -244,7 +244,7 @@ impl Map {
         let member = |a: Option<AreaId>| a.is_some_and(|a| members.binary_search(&a).is_ok());
         let mut arcs = Vec::new();
         for &a in members {
-            for (e, reversed) in self.area_cycles(a).flatten().map(|d| (d.edge(), d.reversed())) {
+            for (e, reversed) in self.area_cycles(a).flatten() {
                 let sides = self.edge_sides(e);
                 if member(sides.left) && member(sides.right) {
                     continue;
