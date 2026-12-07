@@ -452,9 +452,8 @@ impl ShowcaseApp {
                 NUCLEAR_ANCHOR,
                 &mut rng,
             );
-            let terrain = civil_war::file().background(civil_war::TERRAIN).expect("civil_war.bruhl has its terrain");
-            core.load_background(terrain).expect("the terrain decodes");
             let civil_war = CivilWar::new(
+                |terrain| core.load_background(terrain).expect("the terrain decodes"),
                 &mut modes[Demo::CivilWar.index()],
                 markers,
                 labels,

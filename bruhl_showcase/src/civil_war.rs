@@ -1,10 +1,10 @@
 //Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen), following a marching army. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
 use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows};
 use bruhl::{
-    AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId, HitTarget, IconId,
-    Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle,
-    Markers, NamesShown, OverlayArc, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection, Rect, Rotation, ScaleRange, ScreenPos, View,
-    Viewport, surface_to_screen,
+    AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, Background, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId,
+    HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, Marker, MarkerId, MarkerRef,
+    MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection, Rect, Rotation,
+    ScaleRange, ScreenPos, View, Viewport, surface_to_screen,
 };
 use bruhl_wgpu::MapView;
 use eframe::egui;
@@ -26,7 +26,7 @@ const ARMIES_CSV: &str = include_str!("../civil_war/armies.csv"); //id, side, na
 const RIVERS_CSV: &str = include_str!("../civil_war/rivers.csv"); //id, name, points ("lat lon" pairs, degrees): the steamboat rivers of 1861
 const RAILROADS_CSV: &str = include_str!("../civil_war/railroads.csv"); //id, name, points: the railroads running by 1861
 
-pub(super) const TERRAIN: &str = "terrain"; //the file's relief, under the Terrain look
+const TERRAIN: &str = "terrain"; //the file's relief, under the Terrain look
 const START: (i64, i64, i64) = (1861, 4, 12); //Fort Sumter
 const HOVERED_COLOR: Color = Color::rgba(1.0, 0.8, 0.25, 0.9);
 const NEIGHBOR_COLOR: Color = Color::rgba(0.3, 0.7, 0.9, 0.6);
@@ -491,8 +491,10 @@ pub(super) struct CivilWar {
 }
 
 impl CivilWar {
-    //the tables read against the map; the mode styled (groups, borders, names), its marker sets (rivers and railroads, battles, cities, armies) pushed onto sets and its label sets (names, then the live ones) onto labels
+    //the tables read against the map; the file's terrain handed to load_background (Bruhl::load_background, or nothing in the GPU-free tests), the mode styled (groups, borders, names), its marker sets (rivers and railroads, battles, cities, armies) pushed onto sets and its label sets (names, then the live ones) onto labels
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
+        load_background: impl FnOnce(&Background),
         mode: &mut MapMode,
         sets: &mut Vec<Markers>,
         labels: &mut Vec<Labels>,
@@ -502,6 +504,7 @@ impl CivilWar {
         font: FontId,
     ) -> Self {
         let file = file();
+        load_background(file.background(TERRAIN).expect("civil_war.bruhl has its terrain"));
         let map = file.map.clone();
         let layer = file.layer("state").expect("the map has its states");
         let states: Vec<State> = rows(STATES_CSV, 5)
@@ -1652,6 +1655,7 @@ mod tests {
 
     fn war(sets: &mut Vec<Markers>, labels: &mut Vec<Labels>, mode: &mut MapMode) -> CivilWar {
         CivilWar::new(
+            |_| {},
             mode,
             sets,
             labels,
