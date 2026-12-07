@@ -220,7 +220,7 @@ struct State {
     side: Allegiance,
     from: f64, //the day it took its side
     before: Allegiance,
-    group: u32, //its border group: its index in the file's state layer + 1
+    group: u32, //its border group: MapFile::group_number in the file's state layer
 }
 
 impl State {
@@ -507,14 +507,13 @@ impl CivilWar {
         let states: Vec<State> = rows(STATES_CSV, 5)
             .map(|r| {
                 let side = Allegiance::parse(r[2]).unwrap_or_else(|| panic!("a side: {}", r[2]));
-                let at = layer.groups.iter().position(|g| g.id == r[0]);
                 State {
                     id: r[0],
                     name: r[1],
                     side,
                     from: day_of(r[3]),
                     before: Allegiance::parse(r[4]).unwrap_or(side),
-                    group: at.map_or(layer.groups.len() as u32 + 1, |g| g as u32 + 1), //West Virginia, in no group of the file's, last
+                    group: file.group_number("state", r[0]).unwrap_or(layer.groups.len() as u32 + 1), //West Virginia, in no group of the file's, after the file's
                 }
             })
             .collect();

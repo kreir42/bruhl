@@ -68,12 +68,17 @@ pub fn area_group(layers: &[GroupLayer], layer: usize, area_id: &str) -> Option<
     }
 }
 
+//the border group number of a layer's group index i: i + 1, as 0 is every area in none of the layer's groups (MapFile::group_number)
+pub(crate) fn group_number(index: usize) -> u32 {
+    index as u32 + 1
+}
+
 //per area of map, its id
 fn area_ids(map: &Map) -> Vec<Option<&str>> {
     (0..map.area_count()).map(|a| map.area_id(AreaId(a as u32))).collect()
 }
 
-//each area's fill and border group from layers[layer] (through the layers it is over) and per-id colors, as MapMode's set_area_colors and set_area_groups take them. an id's own color wins over its group's; an area with neither is transparent. group i is i + 1, and every area in no group shares group 0, MapMode's default, so the borders among them draw as within a group
+//each area's fill and border group from layers[layer] (through the layers it is over) and per-id colors, as MapMode's set_area_colors and set_area_groups take them. an id's own color wins over its group's; an area with neither is transparent. group i is group_number's i + 1, and every area in no group shares group 0, MapMode's default, so the borders among them draw as within a group
 pub(crate) fn area_style(map: &Map, layers: &[GroupLayer], layer: Option<usize>, area_colors: &BTreeMap<String, Color>) -> (Vec<Color>, Vec<u32>) {
     area_style_of(&area_ids(map), layers, layer, area_colors)
 }
@@ -91,7 +96,7 @@ pub fn area_style_of(
             let group = id.and_then(|id| index.get(id).copied());
             let own = id.and_then(|id| area_colors.get(id));
             let color = own.copied().or_else(|| layers[layer?].groups[group?].color).unwrap_or(Color::TRANSPARENT);
-            (color, group.map_or(0, |g| g as u32 + 1))
+            (color, group.map_or(0, group_number))
         })
         .unzip()
 }

@@ -460,6 +460,15 @@ impl MapFile {
         Some(&self.layers[l].groups[super::layers::area_group(&self.layers, l, area_id)?])
     }
 
+    //the border group number area_style gives a layer's group, for MapMode's set_group_label and set_area_group: its index in the layer + 1, as 0 is every area in none of the layer's groups. None if the file has no such layer or group
+    pub fn group_number(&self, layer: &str, group_id: &str) -> Option<u32> {
+        self.layer(layer)?
+            .groups
+            .iter()
+            .position(|g| g.id == group_id)
+            .map(super::layers::group_number)
+    }
+
     pub fn place(&self, id: &str) -> Option<&Place> {
         self.places.iter().find(|p| p.id == id)
     }
@@ -472,7 +481,7 @@ impl MapFile {
         self.backgrounds.iter().find(|b| b.id == id)
     }
 
-    //each area's fill and border group from a layer of this file (or none, through the layers it is over) and its per-id colors, as MapMode's set_area_colors and set_area_groups take them. an id's own color wins over its group's; an area with neither is transparent. the layer's group i is group i + 1, and every area in no group shares group 0, MapMode's default
+    //each area's fill and border group from a layer of this file (or none, through the layers it is over) and its per-id colors, as MapMode's set_area_colors and set_area_groups take them. an id's own color wins over its group's; an area with neither is transparent. a group's number is group_number's, and every area in no group shares group 0, MapMode's default
     pub fn area_style(&self, layer: Option<&str>) -> (Vec<Color>, Vec<u32>) {
         let layer = layer.and_then(|id| self.layers.iter().position(|l| l.id == id));
         super::layers::area_style(&self.map, &self.layers, layer, &self.area_colors)

@@ -1319,6 +1319,16 @@ fn area_style_takes_id_colors_over_group_colors() {
         "sea, land, no id, land"
     );
     assert_eq!(groups, [2, 1, 0, 1], "group i is i + 1, no group is 0");
+    assert_eq!(
+        [
+            file.group_number("terrain", "dry"),
+            file.group_number("terrain", "wet"),
+            file.group_number("realm", "kingdom")
+        ],
+        [Some(1), Some(2), Some(1)],
+        "group_number names the groups area_style numbers"
+    );
+    assert_eq!((file.group_number("terrain", "kingdom"), file.group_number("nope", "dry")), (None, None));
     let (colors, groups) = file.area_style(None);
     assert_eq!(colors[0], Color::rgb(0.0, 0.0, 1.0), "an id's color needs no layer");
     assert_eq!((colors[1], groups), (Color::TRANSPARENT, vec![0; 4]));

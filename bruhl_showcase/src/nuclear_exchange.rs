@@ -247,7 +247,7 @@ fn exponential(rng: &mut Rng, rate: f64) -> f64 {
 pub(super) struct NuclearExchange {
     pub(super) first_set: usize, //the cities' index among the showcase's marker sets. the silos and subs follow it, then the polar map's (smaller, the spent ones removed), then the hovered launcher's range
     names: usize,                //the cities' names' index among the showcase's label sets
-    countries: Vec<[&'static str; 2]>, //each country's name, its group its index + 1
+    countries: Vec<(u32, [&'static str; 2])>, //each country's group (MapFile::group_number) and name
     alliances: Vec<(Vec<u32>, [&'static str; 2])>, //each alliance's member countries' groups and its name, its bloc its index
     country_style: AreaLabelStyle,
     alliance_style: AreaLabelStyle,
@@ -300,14 +300,15 @@ impl NuclearExchange {
             },
         };
         let countries = file.layer("countries").expect("the map has its countries");
+        let group_of = |country: &str| file.group_number("countries", country).unwrap_or_else(|| panic!("no country {country}"));
         let (mut colors, mut groups) = (Vec::with_capacity(map.area_count()), Vec::with_capacity(map.area_count()));
         for a in 0..map.area_count() {
             let id = map.area_id(bruhl::AreaId(a as u32));
-            let country = id.and_then(|id| countries.group_of(id));
+            let country = id.and_then(|id| countries.group_of(id)).map(|c| countries.groups[c].id.as_str());
             let sea = id.and_then(|id| file.area_group("land_sea", id)).is_some_and(|g| g.id == SEA_ID);
             let (color, group) = match country {
                 _ if sea => (SEA_COLOR, u32::MAX),
-                Some(c) => (country_color(&countries.groups[c].id), c as u32 + 1),
+                Some(c) => (country_color(c), group_of(c)),
                 None => (LAND_COLOR, 0), //the land no side counts on, one group so no border runs inside it
             };
             colors.push(color);
@@ -334,23 +335,12 @@ impl NuclearExchange {
             .chain(rows(ALLIANCES_CSV, 3).map(|r| (r[0], [r[1], r[2]])))
             .collect();
         let name_of = |id: &str| *named.get(id).unwrap_or_else(|| panic!("no name for {id}"));
-        let country_names = countries.groups.iter().map(|c| name_of(&c.id)).collect();
+        let country_names = countries.groups.iter().map(|c| (group_of(&c.id), name_of(&c.id))).collect();
         let alliances = alliances
             .groups
             .iter()
             .map(|alliance| {
-                let members = alliance
-                    .members
-                    .iter()
-                    .map(|m| {
-                        countries
-                            .groups
-                            .iter()
-                            .position(|c| c.id == *m)
-                            .expect("an alliance of the map's countries") as u32
-                            + 1
-                    })
-                    .collect();
+                let members = alliance.members.iter().map(|m| group_of(m)).collect();
                 (members, name_of(&alliance.id))
             })
             .collect();
@@ -672,8 +662,8 @@ impl NuclearExchange {
             return;
         }
         let painted = |names, style| AreaLabel::new(language.of(names).to_uppercase(), style);
-        for (c, &names) in self.countries.iter().enumerate() {
-            mode.set_group_label(c as u32 + 1, Some(painted(names, self.country_style)));
+        for &(group, names) in &self.countries {
+            mode.set_group_label(group, Some(painted(names, self.country_style)));
         }
         let alliance_style = self.alliance_style.with_scales(ScaleRange::coarser_than(ALLIANCE_SCALE));
         for (b, &(ref members, names)) in self.alliances.iter().enumerate() {
