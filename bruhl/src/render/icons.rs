@@ -119,7 +119,9 @@ impl IconAtlas {
 //a mask image's recolor weight per texel: its red channel times its alpha, so a gray-scale mask and a white-on-transparent one both work
 fn mask_weights(mask: &DecodedImage) -> Vec<u8> {
     mask.rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|t| ((t[0] as u32 * t[3] as u32 + 127) / 255) as u8)
         .collect()
 }
@@ -230,7 +232,7 @@ fn create(
 
 //straight-alpha RGBA8 texels to premultiplied ones. an sRGB texture is premultiplied in linear light and re-encoded, since its sampler decodes before it filters and so blends in linear light
 fn premultiply(rgba: &mut [u8], srgb: bool) {
-    for t in rgba.chunks_exact_mut(4) {
+    for t in rgba.as_chunks_mut::<4>().0 {
         let a = t[3];
         if a == 255 {
             continue;

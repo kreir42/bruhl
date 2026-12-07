@@ -208,7 +208,7 @@ impl Frame {
 
     //how many pixels are within a small tolerance of an opaque color
     fn count(&self, color: Color) -> usize {
-        self.pixels.chunks_exact(4).filter(|p| is(p, color)).count()
+        self.pixels.as_chunks::<4>().0.iter().filter(|p| is(*p, color)).count()
     }
 
     fn is(&self, x: u32, y: u32, color: Color) -> bool {
@@ -746,7 +746,9 @@ fn square_with_midpoints(half_deg: f64, split: bool) -> Map {
 fn mark_share(frame: &Frame) -> (usize, f64) {
     let mixed: Vec<f64> = frame
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| (p[0] as i32 + p[1] as i32 - 255).abs() <= 3 && (p[0] as i32 - p[2] as i32).abs() <= 3)
         .map(|p| p[0] as f64 / 255.0)
         .collect();
@@ -833,8 +835,10 @@ fn patterns_run_on_across_borders() {
         assert!(mark_share(&whole).0 > 5000, "{view:?}");
         let differ = whole
             .pixels
-            .chunks_exact(4)
-            .zip(halves.pixels.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(halves.pixels.as_chunks::<4>().0)
             .filter(|(a, b)| a != b)
             .count();
         assert_eq!(differ, 0, "{view:?}: {differ} pixels differ");
@@ -1546,7 +1550,13 @@ fn area_and_group_labels_fit_their_areas() {
     let mut far = Viewport::default();
     far.set_anchor(0.0, 0.0, 8.0 * SPAN); //the globe's farthest: the label would fit at about 10 px
     let frame = rig.draw_at("area_label_far", far, Overlays::default());
-    let yellowish = frame.pixels.chunks_exact(4).filter(|p| p[0] > 120 && p[1] > 120 && p[2] < 100).count();
+    let yellowish = frame
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 120 && p[1] > 120 && p[2] < 100)
+        .count();
     assert_eq!(yellowish, 0, "too small to show");
     rig.mode.set_area_label(AreaId(0), None);
     rig.mode.set_area_group(AreaId(0), 5);
