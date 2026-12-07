@@ -47,8 +47,6 @@ impl Demo {
 const NUCLEAR_ANCHOR: (f64, f64, f64) = (0.95, -0.4, 1.9); //where the nuclear exchange's main view starts, over the North Atlantic, before it is dragged and zoomed
 const ICON_SIDE: u32 = 40; //texels across each showcase icon: about the largest icon's size on a 2× display
 const DECAL_SIDE: u32 = 128; //texels across an icon drawn as a decal, which grows with the zoom: a state capital's star is some hundreds of pixels across at the deepest
-#[cfg(not(target_arch = "wasm32"))]
-const FRAME_PERIOD: std::time::Duration = std::time::Duration::from_nanos(1_000_000_000 / 120); //the native frame-rate cap: the surface presents without vsync, so a 60 Hz display doesn't hold the showcases to 60. the browser paces frames itself
 const BENCH_WARMUP: f64 = 1.0; //seconds each showcase runs under --bench before its frames count
 
 struct Rng(u64); //a tiny xorshift64 PRNG, seeded from the wall clock. avoids pulling in the rand crate
@@ -231,8 +229,6 @@ struct ShowcaseApp {
     nuclear: NuclearExchange, //Demo::NuclearExchange; its marker and label sets are the first in the scene
     civil_war: CivilWar,      //Demo::CivilWar; its marker and label sets follow the nuclear exchange's
     fps: Fps,
-    #[cfg(not(target_arch = "wasm32"))]
-    next_frame: Instant, //when the capped frame loop paints next
     bench: Option<Bench>,
     bench_table: Option<String>, //the finished bench's table, kept on screen where the window can't close
 }
@@ -469,8 +465,6 @@ impl ShowcaseApp {
             nuclear,
             civil_war,
             fps: Fps::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            next_frame: Instant::now(),
             bench,
             bench_table: None,
         }
@@ -502,15 +496,7 @@ impl ShowcaseApp {
 
 impl eframe::App for ShowcaseApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        //keep animating / ticking the timers: as fast as possible under --bench, else at the cap, every frame (those eframe paints at input events too) waiting for its deadline, each a period after the last so wake-up latency doesn't drift the rate
-        #[cfg(not(target_arch = "wasm32"))] //a browser tab can't block, and paces its frames itself
-        if self.bench.is_none() {
-            if let Some(wait) = self.next_frame.checked_duration_since(Instant::now()) {
-                std::thread::sleep(wait);
-            }
-            self.next_frame = (self.next_frame + FRAME_PERIOD).max(Instant::now());
-        }
-        ui.ctx().request_repaint();
+        ui.ctx().request_repaint(); //keep animating and ticking the timers, paced by vsync (or under --bench by nothing, see main)
         let dt = self.fps.tick();
         if let Some(bench) = &mut self.bench
             && bench.tick(self.current, dt, frame.info().cpu_usage)
@@ -661,13 +647,19 @@ impl eframe::App for ShowcaseApp {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), eframe::Error> {
+    //vsync paces the frames, as an app drawing with bruhl would. only --bench presents without it, so the display's refresh rate doesn't cap what it measures
+    let bench = std::env::args().nth(1).as_deref() == Some("--bench");
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1600.0, 700.0])
             .with_title("Bruhl Showcase"),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: egui_wgpu::WgpuConfiguration {
-            present_mode: wgpu::PresentMode::AutoNoVsync,
+            present_mode: if bench {
+                wgpu::PresentMode::AutoNoVsync
+            } else {
+                wgpu::PresentMode::AutoVsync
+            },
             ..Default::default()
         },
         ..Default::default()
