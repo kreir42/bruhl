@@ -20,8 +20,9 @@ pub use bruhl_macros::include_map;
 pub use bruhl_map::__private;
 pub use bruhl_map::geo;
 pub use bruhl_map::{
-    Area, AreaAnchor, AreaBounds, AreaId, Background, BorderClass, DEFAULT_EPSILON, Edge, EdgeId, EdgeSides, Encoding, Group, GroupLayer, ImageBytes,
-    ImagePlacement, ImageProjection, MAX_EPSILON, MIN_EPSILON, Map, MapBuilder, MapError, MapFile, Place, PlaceKind, Vertex, VertexId, is_valid_id,
+    Area, AreaAnchor, AreaBounds, AreaId, Background, BorderClass, Color, DEFAULT_EPSILON, Edge, EdgeId, EdgeSides, Encoding, Group, GroupLayer,
+    ImageBytes, ImagePlacement, ImageProjection, MAX_EPSILON, MIN_EPSILON, Map, MapBuilder, MapError, MapFile, Place, PlaceKind, Vertex, VertexId,
+    is_valid_id,
 };
 #[cfg(feature = "render")]
 pub use pick::{Hit, HitTarget, PickOptions, Rect, SphereHit, cursor_to_surface, pixel_radius_to_rad};

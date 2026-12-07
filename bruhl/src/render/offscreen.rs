@@ -1,8 +1,8 @@
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
-    AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Collision, Dash, DecodedImage, FontId, Label, LabelStyle, Labels,
-    LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Pattern, Projection,
+    AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Collision, Color, Dash, DecodedImage, FontId, Label, LabelStyle,
+    Labels, LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Pattern, Projection,
     Rotation, View, Viewport,
     map::{Area, AreaId, Background, BorderClass, DEFAULT_EPSILON, Edge, EdgeId, ImagePlacement, ImageProjection, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
@@ -22,8 +22,8 @@ const VIEWS: [View; 4] = [
     View::Flat(Projection::Mercator),
     View::Flat(Projection::AzimuthalEquidistant),
 ];
-const FILL: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
-const OTHER_FILL: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
+const FILL: Color = Color::rgb(0.0, 1.0, 0.0);
+const OTHER_FILL: Color = Color::rgb(1.0, 0.0, 1.0);
 
 fn gpu(test: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -42,6 +42,7 @@ fn gpu(test: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
 struct Rig {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    format: wgpu::TextureFormat, //the target's, which the core's pipelines draw to
     core: Bruhl,
     mode: MapMode,
     views: [MapView; 2],
@@ -53,14 +54,19 @@ struct Rig {
 
 impl Rig {
     fn new(test: &str, map: Map) -> Option<Self> {
+        Self::with_format(test, map, FORMAT)
+    }
+
+    fn with_format(test: &str, map: Map, format: wgpu::TextureFormat) -> Option<Self> {
         let gpu_lock = super::shader_tests::lock_gpu();
         let (device, queue) = gpu(test)?;
-        let mut core = Bruhl::new(&device, FORMAT);
+        let mut core = Bruhl::new(&device, format);
         core.set_map(Arc::new(map));
         let views = [MapView::new(&device, &core), MapView::new(&device, &core)];
         Some(Self {
             device,
             queue,
+            format,
             core,
             mode: MapMode::new(),
             views,
@@ -126,7 +132,7 @@ impl Rig {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
+            format: self.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -201,21 +207,20 @@ impl Frame {
     }
 
     //how many pixels are within a small tolerance of an opaque color
-    fn count(&self, color: [f32; 4]) -> usize {
+    fn count(&self, color: Color) -> usize {
         self.pixels.chunks_exact(4).filter(|p| is(p, color)).count()
     }
 
-    fn is(&self, x: u32, y: u32, color: [f32; 4]) -> bool {
+    fn is(&self, x: u32, y: u32, color: Color) -> bool {
         is(&self.at(x, y), color)
     }
 }
 
-fn is(pixel: &[u8], color: [f32; 4]) -> bool {
-    pixel.iter().zip(rgba(color)).all(|(&have, want)| (have as i32 - want as i32).abs() <= 2)
-}
-
-fn rgba(color: [f32; 4]) -> [u8; 4] {
-    color.map(|c| (c * 255.0).round() as u8)
+fn is(pixel: &[u8], color: Color) -> bool {
+    pixel
+        .iter()
+        .zip(color.to_rgba8())
+        .all(|(&have, want)| (have as i32 - want as i32).abs() <= 2)
 }
 
 fn map_vertex(lat_deg: f64, lon_deg: f64, tag: u64) -> Vertex {
@@ -279,7 +284,7 @@ fn style_all_edges(mode: &mut MapMode, style: Option<LineStyle>) {
 }
 
 //the square's sides by EdgeId, as seen in an unrotated frame: 0 south, 1 east, 2 north, 3 west. whether the color shows on the frame's middle column or row on that side of the center
-fn side_shows(frame: &Frame, edge: u32, color: [f32; 4]) -> bool {
+fn side_shows(frame: &Frame, edge: u32, color: Color) -> bool {
     let half = SIZE / 2;
     let (lower, upper) = (0..half - 4, half + 4..SIZE);
     match edge {
@@ -316,8 +321,8 @@ fn an_area_fill_lands_where_area_at_says_in_every_view() {
     style_all_edges(&mut rig.mode, None);
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("area_fill_{i}"), view, Overlays::default());
-        assert_eq!(frame.center(), rgba(FILL), "{view:?}: the square fills the middle of the frame");
-        assert_ne!(frame.at(4, SIZE / 2), rgba(FILL), "{view:?}: and stops short of the frame's edge");
+        assert_eq!(frame.center(), FILL.to_rgba8(), "{view:?}: the square fills the middle of the frame");
+        assert_ne!(frame.at(4, SIZE / 2), FILL.to_rgba8(), "{view:?}: and stops short of the frame's edge");
         let filled = frame.count(FILL);
         assert!(filled > 400 && filled < (SIZE * SIZE) as usize / 2, "{view:?}: {filled} filled pixels");
     }
@@ -333,7 +338,7 @@ fn the_outer_face_fills_around_the_square() {
     style_all_edges(&mut rig.mode, None);
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("outer_face_{i}"), view, Overlays::default());
-        assert_eq!(frame.center(), rgba(FILL), "{view:?}");
+        assert_eq!(frame.center(), FILL.to_rgba8(), "{view:?}");
         assert!(
             frame.count(OTHER_FILL) > frame.count(FILL),
             "{view:?}: the outer face is the larger one on screen"
@@ -469,7 +474,7 @@ fn lat_lon_grid(step_deg: u32) -> Map {
 //on the globe every pixel of the sphere falls in exactly one of a grid's cells, out to the limb: the silhouette proxy leaves no gap, and each pixel resolves to one area, so a translucent fill blends there once
 #[test]
 fn a_filled_partition_covers_the_whole_globe() {
-    const HALF: [f32; 4] = [0.0, 1.0, 0.0, 0.5];
+    const HALF: Color = Color::rgba(0.0, 1.0, 0.0, 0.5);
     let mut failures = Vec::new();
     for step_deg in [60, 30, 10, 5] {
         let map = lat_lon_grid(step_deg);
@@ -484,7 +489,7 @@ fn a_filled_partition_covers_the_whole_globe() {
         {
             let mut viewport = Viewport::default();
             viewport.set_anchor(lat, lon, span);
-            rig.mode.set_area_colors(&vec![[0.0; 4]; areas]);
+            rig.mode.set_area_colors(&vec![Color::TRANSPARENT; areas]);
             let sphere = rig.draw_at(&format!("partition_{step_deg}_bare_{k}"), viewport, Overlays::default());
             rig.mode.set_area_colors(&vec![FILL; areas]);
             let filled = rig.draw_at(&format!("partition_{step_deg}_filled_{k}"), viewport, Overlays::default());
@@ -497,7 +502,7 @@ fn a_filled_partition_covers_the_whole_globe() {
             //premultiplied blending: half the fill over half the bare sphere, once
             let blended_once = |x, y| {
                 let (bare, got) = (sphere.at(x, y), half.at(x, y));
-                (0..3).all(|c| ((bare[c] as f32 * 0.5 + HALF[c] * 127.5) - got[c] as f32).abs() <= 2.0)
+                (0..3).all(|c| ((bare[c] as f32 * 0.5 + HALF.to_array()[c] * 127.5) - got[c] as f32).abs() <= 2.0)
             };
             let doubled = on_sphere.filter(|&(x, y)| filled.is(x, y, FILL) && !blended_once(x, y)).count();
             if gaps > 0 || doubled > 0 {
@@ -543,7 +548,11 @@ fn edges_draw_in_their_class_style_and_take_per_edge_styles() {
         let frame = rig.draw(&format!("edges_{i}"), view, Overlays::default());
         assert!(frame.count(FILL) > 40, "{view:?}: three edges in their class's style");
         assert!(frame.count(OTHER_FILL) > 12, "{view:?}: and the styled one in its own");
-        assert_ne!(frame.center(), rgba(FILL), "{view:?}: the middle of the square has no line through it");
+        assert_ne!(
+            frame.center(),
+            FILL.to_rgba8(),
+            "{view:?}: the middle of the square has no line through it"
+        );
     }
 }
 
@@ -575,7 +584,7 @@ fn edges_hidden_and_shown_again_by_their_own_style() {
         return;
     };
     style_all_edges(&mut rig.mode, Some(LineStyle::solid(FILL, 3.0)));
-    let transparent = Some(LineStyle::solid([0.0; 4], 3.0));
+    let transparent = Some(LineStyle::solid(Color::TRANSPARENT, 3.0));
     let hairless = Some(LineStyle::solid(FILL, 0.0));
     for (i, view) in VIEWS.into_iter().enumerate() {
         rig.mode.set_edge_styles(&[transparent; 4]);
@@ -642,14 +651,17 @@ fn a_recolor_reaches_every_view_of_the_mode() {
     style_all_edges(&mut rig.mode, None);
     rig.mode.set_area_color(AreaId(0), FILL);
     for which in 0..2 {
-        assert_eq!(rig.draw_on(which, "views_before", View::Globe, Overlays::default()).center(), rgba(FILL));
+        assert_eq!(
+            rig.draw_on(which, "views_before", View::Globe, Overlays::default()).center(),
+            FILL.to_rgba8()
+        );
     }
     rig.mode.set_area_color(AreaId(0), OTHER_FILL);
     for which in 0..2 {
         let frame = rig.draw_on(which, &format!("views_after_{which}"), View::Globe, Overlays::default());
-        assert_eq!(frame.center(), rgba(OTHER_FILL), "view {which}");
+        assert_eq!(frame.center(), OTHER_FILL.to_rgba8(), "view {which}");
     }
-    rig.mode.set_area_color(AreaId(0), [0.0; 4]);
+    rig.mode.set_area_color(AreaId(0), Color::TRANSPARENT);
     assert_eq!(rig.draw_on(1, "views_cleared", View::Globe, Overlays::default()).count(OTHER_FILL), 0);
 }
 
@@ -672,7 +684,7 @@ fn swapping_modes_redraws_each_in_full() {
         let other = rig.draw(&format!("modes_second_{round}"), View::Globe, Overlays::default());
         assert!(other.count(OTHER_FILL) > 400 && other.count(FILL) == 0, "round {round}");
         std::mem::swap(&mut rig.mode, &mut second);
-        second.set_area_color(AreaId(0), [0.0; 4]); //a write to the mode not bound
+        second.set_area_color(AreaId(0), Color::TRANSPARENT); //a write to the mode not bound
     }
 }
 
@@ -789,14 +801,14 @@ fn a_pattern_over_a_transparent_fill_draws_alone() {
         assert_eq!(frame.count(FILL), 0, "{view:?}");
     }
     rig.mode
-        .set_area_pattern(AreaId(0), Some(AreaPattern::new(Pattern::Stripes, [1.0, 0.0, 1.0, 0.0])));
+        .set_area_pattern(AreaId(0), Some(AreaPattern::new(Pattern::Stripes, Color::rgba(1.0, 0.0, 1.0, 0.0))));
     assert_eq!(
         rig.draw("pattern_alone_transparent", View::Globe, Overlays::default()).pixels,
         plain.pixels
     );
     rig.mode.set_area_color(AreaId(0), FILL);
     assert_eq!(rig.draw("pattern_alone_filled", View::Globe, Overlays::default()).count(OTHER_FILL), 0);
-    rig.mode.set_area_color(AreaId(0), [0.0; 4]);
+    rig.mode.set_area_color(AreaId(0), Color::TRANSPARENT);
     rig.mode.set_area_pattern(AreaId(0), None);
     assert_eq!(rig.draw("pattern_alone_after", View::Globe, Overlays::default()).pixels, plain.pixels);
 }
@@ -815,7 +827,7 @@ fn patterns_run_on_across_borders() {
         rig.mode.set_area_patterns(&[striped]);
         let whole = rig.draw(&format!("pattern_whole_{i}"), view, Overlays::default());
         rig.core.set_map(Arc::new(square_with_midpoints(20.0, true)));
-        rig.mode.set_area_colors(&[FILL, [0.0; 4], FILL]);
+        rig.mode.set_area_colors(&[FILL, Color::TRANSPARENT, FILL]);
         rig.mode.set_area_patterns(&[striped, None, striped]);
         let halves = rig.draw(&format!("pattern_halves_{i}"), view, Overlays::default());
         assert!(mark_share(&whole).0 > 5000, "{view:?}");
@@ -887,7 +899,7 @@ fn the_pattern_period_sets_the_spacing_on_screen() {
     }
 }
 
-fn disk(pos: DVec3, color: [f32; 4], z: i32) -> Marker {
+fn disk(pos: DVec3, color: Color, z: i32) -> Marker {
     Marker {
         z,
         ..Marker::new(pos, MarkerStyle::disk(color, 6.0))
@@ -907,12 +919,12 @@ fn markers_draw_where_they_are_and_follow_their_moves() {
         rig.markers[set].set_pos(id, DVec3::X);
         assert_eq!(
             rig.draw(&format!("marker_{i}"), view, Overlays::default()).center(),
-            rgba(FILL),
+            FILL.to_rgba8(),
             "{view:?}"
         );
         rig.markers[set].set_pos(id, lat_lon_to_unit(0.25, 0.25));
         let moved = rig.draw(&format!("marker_moved_{i}"), view, Overlays::default());
-        assert_ne!(moved.center(), rgba(FILL), "{view:?}: it left the center");
+        assert_ne!(moved.center(), FILL.to_rgba8(), "{view:?}: it left the center");
         assert!(moved.count(FILL) > 20, "{view:?}: and draws up and to the right");
         assert!(
             (0..SIZE / 2).all(|y| (0..SIZE / 2).all(|x| !moved.is(x, y + SIZE / 2, FILL))),
@@ -932,24 +944,24 @@ fn markers_stack_by_z_and_by_set_order() {
     let (low, high) = (rig.add_markers(), rig.add_markers());
     let under = rig.markers[low].add(disk(DVec3::X, FILL, 0));
     rig.markers[low].add(disk(DVec3::X, OTHER_FILL, 1));
-    assert_eq!(rig.draw("z_before", View::Globe, Overlays::default()).center(), rgba(OTHER_FILL));
+    assert_eq!(rig.draw("z_before", View::Globe, Overlays::default()).center(), OTHER_FILL.to_rgba8());
     rig.markers[low].set_z(under, 2);
-    assert_eq!(rig.draw("z_after", View::Globe, Overlays::default()).center(), rgba(FILL));
-    const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    assert_eq!(rig.draw("z_after", View::Globe, Overlays::default()).center(), FILL.to_rgba8());
+    const BLUE: Color = Color::rgb(0.0, 0.0, 1.0);
     let blue = rig.markers[high].add(disk(DVec3::X, BLUE, -5));
     assert_eq!(
         rig.draw("sets_under", View::Globe, Overlays::default()).center(),
-        rgba(FILL),
+        FILL.to_rgba8(),
         "a lower z draws under, whatever its set"
     );
     rig.markers[high].set_z(blue, 2);
     assert_eq!(
         rig.draw("sets_on_top", View::Globe, Overlays::default()).center(),
-        rgba(BLUE),
+        BLUE.to_rgba8(),
         "the later set wins a tie"
     );
     rig.shown[0] = vec![high, low];
-    assert_eq!(rig.draw("sets_swapped", View::Globe, Overlays::default()).center(), rgba(FILL));
+    assert_eq!(rig.draw("sets_swapped", View::Globe, Overlays::default()).center(), FILL.to_rgba8());
 }
 
 //each view draws the sets it is handed, a move reaches every view drawing the set, and a set no longer handed in stops drawing
@@ -970,7 +982,7 @@ fn each_view_draws_only_its_own_marker_sets() {
     rig.markers[shared].set_pos(a, DVec3::X);
     for which in 0..2 {
         let frame = rig.draw_on(which, &format!("sets_moved_{which}"), View::Globe, Overlays::default());
-        assert_eq!(frame.center(), rgba(FILL), "view {which} saw the move");
+        assert_eq!(frame.center(), FILL.to_rgba8(), "view {which} saw the move");
     }
     rig.shown[1] = vec![];
     let frame = rig.draw_on(1, "sets_dropped", View::Globe, Overlays::default());
@@ -1056,6 +1068,85 @@ fn icon_markers_draw_their_tinted_image() {
     assert!(frame.is(c - 12, c, FILL) && frame.is(c + 12, c, FILL), "a disk");
 }
 
+//a color reads back the same from an sRGB target as from a plain one, in every pass that takes one: an sRGB target decodes it to linear light and encodes it again as it stores it. only antialiased edges and translucent blends may differ, as an sRGB target blends in linear light
+#[test]
+fn a_color_reads_the_same_on_srgb_and_plain_targets() {
+    const SEA: Color = Color::hex(0x476bb3);
+    const LAND: Color = Color::rgb8(0x9a, 0x7b, 0x4f);
+    const ROAD: Color = Color::hex(0x3c8d5a);
+    const TOWN: Color = Color::hex(0xc04a7e);
+    const FLAG: Color = Color::hex(0x2f6f9f); //an icon's masked half, recolored by secondary
+    const NAME: Color = Color::hex(0xe8c547);
+    const OUTLINE: Color = Color::hex(0x5a2318);
+    let test = "a_color_reads_the_same_on_srgb_and_plain_targets";
+    let deg = |lat: f64, lon: f64| lat_lon_to_unit(lat.to_radians(), lon.to_radians());
+    let mut frames: Vec<Vec<Frame>> = Vec::new();
+    for format in [FORMAT, wgpu::TextureFormat::Rgba8UnormSrgb] {
+        let Some(mut rig) = Rig::with_format(test, square_on_a_sphere(20.0), format) else {
+            return;
+        };
+        rig.mode.set_background_color(SEA);
+        rig.mode.set_area_color(AreaId(0), LAND);
+        style_all_edges(&mut rig.mode, Some(LineStyle::solid(ROAD, 4.0)));
+        let white = icon_of(16, 16, |_, _| [255; 4]);
+        let left_mask = icon_of(16, 16, |x, _| if x < 8 { [255; 4] } else { [0; 4] });
+        let icon = rig.core.add_icon(white, Some(left_mask)).unwrap();
+        let set = rig.add_markers();
+        rig.markers[set].add(Marker::new(deg(5.0, 0.0), MarkerStyle::disk(TOWN, 12.0)));
+        rig.markers[set].add(Marker::new(
+            deg(5.0, -10.0),
+            MarkerStyle::icon(icon, Color::WHITE, 12.0).with_secondary(FLAG),
+        ));
+        let font = test_font(&mut rig);
+        let mut names = Labels::new();
+        names.add(Label::new(
+            deg(-8.0, 0.0),
+            "HH",
+            LabelStyle::new(font, 32.0, NAME).with_halo(OUTLINE, 3.0),
+        ));
+        rig.labels.push(names);
+        frames.push(
+            VIEWS
+                .into_iter()
+                .enumerate()
+                .map(|(i, view)| rig.draw(&format!("color_{format:?}_{i}"), view, Overlays::default()))
+                .collect(),
+        );
+    }
+    let near = |a: [u8; 4], b: [u8; 4], by: i32| a.iter().zip(b).all(|(&a, b)| (a as i32 - b as i32).abs() <= by);
+    for ((view, plain), srgb) in VIEWS.into_iter().zip(&frames[0]).zip(&frames[1]) {
+        for color in [LAND, ROAD, TOWN, FLAG, NAME, OUTLINE] {
+            assert!(
+                plain.count(color) > 20 && srgb.count(color) > 20,
+                "{view:?}: {color:?} draws on both targets"
+            );
+        }
+        //a pixel within 3 levels of its eight neighbors on the plain target isn't on an edge: the sRGB target must agree with it there
+        let (mut flat, mut differing) = (0, Vec::new());
+        for y in 1..SIZE - 1 {
+            for x in 1..SIZE - 1 {
+                let here = plain.at(x, y);
+                if (0..9).all(|k| near(plain.at(x + k % 3 - 1, y + k / 3 - 1), here, 3)) {
+                    flat += 1;
+                    if !near(srgb.at(x, y), here, 2) {
+                        differing.push((x, y, here, srgb.at(x, y)));
+                    }
+                }
+            }
+        }
+        assert!(
+            flat > SIZE * SIZE * 3 / 4,
+            "{view:?}: most of the frame is away from edges ({flat} pixels)"
+        );
+        assert!(
+            differing.is_empty(),
+            "{view:?}: {} pixels differ, e.g. (x, y, plain, sRGB) {:?}",
+            differing.len(),
+            &differing[..differing.len().min(5)]
+        );
+    }
+}
+
 //an icon of w × h texels, each from texel(x, y), y down
 fn icon_of(w: u32, h: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> DecodedImage {
     let rgba = (0..w * h).flat_map(|i| texel(i % w, i / w)).collect();
@@ -1068,10 +1159,10 @@ fn icons_turn_by_bearing_and_by_screen_angle() {
     let Some(mut rig) = Rig::new("icons_turn_by_bearing_and_by_screen_angle", Map::default()) else {
         return;
     };
-    let [top, bottom] = [FILL, OTHER_FILL].map(rgba);
+    let [top, bottom] = [FILL, OTHER_FILL].map(Color::to_rgba8);
     let icon = rig.core.add_icon(icon_of(4, 16, |_, y| if y < 8 { top } else { bottom }), None).unwrap();
     let set = rig.add_markers();
-    let id = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, [1.0; 4], 24.0)));
+    let id = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, Color::WHITE, 24.0)));
     let c = SIZE / 2;
     //where the icon's top and bottom halves show, 12 px out from the center: up, right, down, left
     let arms = |frame: &Frame| [(c, c - 12), (c + 12, c), (c, c + 12), (c - 12, c)].map(|(x, y)| (frame.is(x, y, FILL), frame.is(x, y, OTHER_FILL)));
@@ -1101,18 +1192,21 @@ fn a_mask_recolors_only_its_part() {
     let masked = rig.core.add_icon(white(), Some(left_mask)).unwrap();
     let plain = rig.core.add_icon(white(), None).unwrap();
     let set = rig.add_markers();
-    let style = MarkerStyle::icon(masked, [1.0; 4], 24.0).with_secondary(OTHER_FILL);
+    let style = MarkerStyle::icon(masked, Color::WHITE, 24.0).with_secondary(OTHER_FILL);
     let id = rig.markers[set].add(Marker::new(DVec3::X, style));
     let c = SIZE / 2;
     let frame = rig.draw("masked", View::Globe, Overlays::default());
     assert!(frame.is(c - 12, c, OTHER_FILL), "the masked half takes the secondary color");
-    assert!(frame.is(c + 12, c, [1.0; 4]), "a white color keeps the art");
+    assert!(frame.is(c + 12, c, Color::WHITE), "a white color keeps the art");
     rig.markers[set].set_style(id, MarkerStyle { color: FILL, ..style });
     let frame = rig.draw("masked_tinted", View::Globe, Overlays::default());
     assert!(frame.is(c - 12, c, OTHER_FILL) && frame.is(c + 12, c, FILL));
     rig.markers[set].set_style(id, MarkerStyle { icon: Some(plain), ..style });
     let frame = rig.draw("unmasked", View::Globe, Overlays::default());
-    assert!(frame.is(c - 12, c, [1.0; 4]) && frame.is(c + 12, c, [1.0; 4]), "no mask, no recolor");
+    assert!(
+        frame.is(c - 12, c, Color::WHITE) && frame.is(c + 12, c, Color::WHITE),
+        "no mask, no recolor"
+    );
 }
 
 //a surface-sized marker grows with the zoom, in every view, up to its max_px; a pixel-sized one keeps its size
@@ -1156,7 +1250,7 @@ fn icon_edges_have_no_dark_fringe() {
     let Some(mut rig) = Rig::new("icon_edges_have_no_dark_fringe", Map::default()) else {
         return;
     };
-    rig.mode.set_background_color([1.0; 4]);
+    rig.mode.set_background_color(Color::WHITE);
     let icon = icon_of(4, 4, |x, y| {
         if (1..3).contains(&x) && (1..3).contains(&y) {
             [255; 4]
@@ -1166,14 +1260,14 @@ fn icon_edges_have_no_dark_fringe() {
     });
     let icon = rig.core.add_icon(icon, None).unwrap();
     let set = rig.add_markers();
-    rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, [1.0; 4], 40.0)));
+    rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, Color::WHITE, 40.0)));
     let frame = rig.draw("fringe", View::Flat(Projection::Equirectangular), Overlays::default());
     let darkest = (SIZE / 2 - 48..SIZE / 2 + 48).map(|x| frame.at(x, SIZE / 2)[0]).min().unwrap();
     assert!(darkest >= 250, "the row across the icon stays white: {darkest}");
-    rig.mode.set_background_color([0.0, 0.0, 0.0, 1.0]);
+    rig.mode.set_background_color(Color::BLACK);
     let half = rig.core.add_icon(icon_of(4, 4, |_, _| [255, 255, 255, 128]), None).unwrap();
     rig.markers[set].clear();
-    rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(half, [1.0; 4], 40.0)));
+    rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(half, Color::WHITE, 40.0)));
     let frame = rig.draw("half_alpha", View::Flat(Projection::Equirectangular), Overlays::default());
     assert!(
         frame.center()[0].abs_diff(128) <= 2,
@@ -1343,8 +1437,8 @@ fn a_seam_crossing_line_does_not_streak() {
     }
 }
 
-const TEXT: [f32; 4] = [1.0, 1.0, 0.0, 1.0];
-const HALO: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const TEXT: Color = Color::rgb(1.0, 1.0, 0.0);
+const HALO: Color = Color::rgb(1.0, 0.0, 0.0);
 
 //Hack Regular: its stems are thick enough at test sizes to cover whole pixels
 fn test_font(rig: &mut Rig) -> FontId {
@@ -1352,7 +1446,7 @@ fn test_font(rig: &mut Rig) -> FontId {
 }
 
 //the bounding box (x0, y0, x1, y1) of a color's pixels, None without any
-fn extent(frame: &Frame, color: [f32; 4]) -> Option<(u32, u32, u32, u32)> {
+fn extent(frame: &Frame, color: Color) -> Option<(u32, u32, u32, u32)> {
     let mut b: Option<(u32, u32, u32, u32)> = None;
     for y in 0..SIZE {
         for x in 0..SIZE {

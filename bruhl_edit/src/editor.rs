@@ -5,14 +5,14 @@ use crate::{
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
 use bruhl::{
-    AreaId, Hit, HitTarget, Map, Marker, Markers,
+    AreaId, Color, Hit, HitTarget, Map, Marker, Markers,
     geo::{antipodal, nearest_point_on_arc},
 };
 use glam::DVec3;
 use slotmap::{Key, KeyData};
 use std::sync::Arc;
 
-const FACE_HIGHLIGHT_COLOR: [f32; 4] = [1.0, 0.9, 0.45, 0.28]; //translucent tint the Label tool paints over the picked face
+const FACE_HIGHLIGHT_COLOR: Color = Color::rgba(1.0, 0.9, 0.45, 0.28); //translucent tint the Label tool paints over the picked face
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tool {
@@ -363,7 +363,7 @@ impl<D: EditData> Editor<D> {
     }
 
     //the area of the current map the Label tool tints, and its tint; None with no pick. every other area stays at the MapMode's transparent default
-    pub fn tinted_area(&self) -> Option<(AreaId, [f32; 4])> {
+    pub fn tinted_area(&self) -> Option<(AreaId, Color)> {
         Some((self.face_area(self.selected_face?)?, FACE_HIGHLIGHT_COLOR))
     }
 

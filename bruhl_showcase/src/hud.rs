@@ -1,5 +1,5 @@
 //what the organic showcases (Demo::NuclearExchange, Demo::CivilWar) share: their csv tables, an interactive main view with an inset that recenters it, the switches at the top of the main view, the readout and the tooltip
-use bruhl::{OverlayArc, Rect, Viewport, cursor_to_surface, geo::unit_to_lat_lon};
+use bruhl::{Color, OverlayArc, Rect, Viewport, cursor_to_surface, geo::unit_to_lat_lon};
 use eframe::egui;
 use glam::{DVec3, Vec2};
 use std::sync::Arc;
@@ -33,8 +33,11 @@ pub(super) fn grouped(n: f64) -> String {
     out
 }
 
-pub(super) fn mix(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+//each channel of a toward b's by t, alpha too
+pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
+    let (a, b) = (a.to_array(), b.to_array());
+    let [r, g, b, a] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+    Color::rgba(r, g, b, a)
 }
 
 pub(super) fn bruhl_rect(r: egui::Rect) -> Rect {

@@ -2,20 +2,20 @@ use crate::{
     convert::{Purpose, to_builder},
     topo::graph::{EdgeId, Graph, VertexId, VertexKind},
 };
-use bruhl::{Dash, LineStyle, Map, Marker, MarkerStyle, OverlayArc, OverlayPoint};
+use bruhl::{Color, Dash, LineStyle, Map, Marker, MarkerStyle, OverlayArc, OverlayPoint};
 use glam::DVec3;
 
-//editor styles (rgba; widths and sprite radii in logical pixels). hover/ghost are drawn in the per-frame overlay on top of the static map
-pub const EDGE_STYLE: LineStyle = LineStyle::solid([0.78, 0.84, 0.92, 1.0], 1.5);
-pub const GRATICULE_STYLE: LineStyle = LineStyle::solid([0.75, 0.88, 1.0, 0.35], 1.0);
-const EDGE_HOVER_STYLE: LineStyle = LineStyle::solid([1.0, 0.86, 0.30, 1.0], 3.0);
-const GHOST_ARC_STYLE: LineStyle = LineStyle::solid([0.80, 0.90, 1.0, 0.55], 2.0);
-const GHOST_ARC_INVALID_STYLE: LineStyle = LineStyle::dashed([1.0, 0.35, 0.35, 0.8], 2.0, Dash { on_px: 6.0, off_px: 4.0 }); //a click/release that the committer would refuse
-const VERTEX_COLOR: [f32; 4] = [0.92, 0.93, 0.97, 1.0];
-const VERTEX_DERIVED_COLOR: [f32; 4] = [0.55, 0.85, 0.95, 1.0];
-const VERTEX_HOVER_COLOR: [f32; 4] = [1.0, 0.86, 0.30, 1.0];
-const GHOST_VERTEX_COLOR: [f32; 4] = [0.80, 0.90, 1.0, 0.65];
-const GHOST_VERTEX_INVALID_COLOR: [f32; 4] = [1.0, 0.35, 0.35, 0.8]; //a click/release that the committer would refuse
+//editor styles (sRGB; widths and sprite radii in logical pixels). hover/ghost are drawn in the per-frame overlay on top of the static map
+pub const EDGE_STYLE: LineStyle = LineStyle::solid(Color::rgb(0.78, 0.84, 0.92), 1.5);
+pub const GRATICULE_STYLE: LineStyle = LineStyle::solid(Color::rgba(0.75, 0.88, 1.0, 0.35), 1.0);
+const EDGE_HOVER_STYLE: LineStyle = LineStyle::solid(Color::rgb(1.0, 0.86, 0.30), 3.0);
+const GHOST_ARC_STYLE: LineStyle = LineStyle::solid(Color::rgba(0.80, 0.90, 1.0, 0.55), 2.0);
+const GHOST_ARC_INVALID_STYLE: LineStyle = LineStyle::dashed(Color::rgba(1.0, 0.35, 0.35, 0.8), 2.0, Dash { on_px: 6.0, off_px: 4.0 }); //a click/release that the committer would refuse
+const VERTEX_COLOR: Color = Color::rgb(0.92, 0.93, 0.97);
+const VERTEX_DERIVED_COLOR: Color = Color::rgb(0.55, 0.85, 0.95);
+const VERTEX_HOVER_COLOR: Color = Color::rgb(1.0, 0.86, 0.30);
+const GHOST_VERTEX_COLOR: Color = Color::rgba(0.80, 0.90, 1.0, 0.65);
+const GHOST_VERTEX_INVALID_COLOR: Color = Color::rgba(1.0, 0.35, 0.35, 0.8); //a click/release that the committer would refuse
 pub const VERTEX_RADIUS: f32 = 5.0;
 const VERTEX_HIGHLIGHT_RADIUS: f32 = 7.0;
 

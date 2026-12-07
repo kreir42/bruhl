@@ -1,7 +1,8 @@
 //how loading a .bruhl, or a baked map as include_map! embeds it, and the Map's lazy indexes scale with map size: time and heap per phase, and the cost of the per-call lookups, on lat/lon grids of growing size whose borders are split into `detail` edges each
 //cargo run --release -p bruhl_map --example map_scale [max areas]
 use bruhl_map::{
-    __private::MapData, Area, AreaId, Edge, EdgeId, Encoding, Group, GroupLayer, Map, MapBuilder, MapFile, Vertex, VertexId, geo::lat_lon_to_unit,
+    __private::MapData, Area, AreaId, Color, Edge, EdgeId, Encoding, Group, GroupLayer, Map, MapBuilder, MapFile, Vertex, VertexId,
+    geo::lat_lon_to_unit,
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -173,7 +174,7 @@ fn grid(rows: u32, detail: u32) -> MapData {
         .into_iter()
         .map(|(id, members)| Group {
             id,
-            color: Some([0.5, 0.5, 0.5, 1.0]),
+            color: Some(Color::rgb(0.5, 0.5, 0.5)),
             members,
         })
         .collect();

@@ -1,7 +1,14 @@
+use crate::Color;
 use crate::render::{View, buffer::GrowableBuffer, fill_grid::FillGrid, globe::LIMB_VERTEX_COUNT, renderer::CameraFrame};
 use bytemuck::{Pod, Zeroable};
 
-pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("faces.wgsl")); //shared projection math prepended to this pass's own source
+pub(crate) const SHADER_SOURCE: &str = concat!(
+    include_str!("projection.wgsl"),
+    "\n",
+    include_str!("color.wgsl"),
+    "\n",
+    include_str!("faces.wgsl")
+); //shared projection math and color decoding prepended to this pass's own source
 
 pub(crate) const DEFAULT_PATTERN_PERIOD_PX: f32 = 10.0;
 
@@ -30,11 +37,11 @@ impl Pattern {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaPattern {
     pub pattern: Pattern,
-    pub color: [f32; 4],
+    pub color: Color,
 }
 
 impl AreaPattern {
-    pub const fn new(pattern: Pattern, color: [f32; 4]) -> Self {
+    pub const fn new(pattern: Pattern, color: Color) -> Self {
         Self { pattern, color }
     }
 }
@@ -52,7 +59,7 @@ impl From<Option<AreaPattern>> for PatternInstance {
     fn from(pattern: Option<AreaPattern>) -> Self {
         match pattern {
             Some(p) => Self {
-                color: p.color,
+                color: p.color.to_array(),
                 id: p.pattern.shader_id(),
                 _pad: [0; 3],
             },
@@ -161,7 +168,7 @@ impl FacesProgram {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
+                compilation_options: super::target_options(target_format),
                 buffers: &[],
             },
             primitive: wgpu::PrimitiveState {
@@ -178,7 +185,7 @@ impl FacesProgram {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
+                compilation_options: super::target_options(target_format),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), //so a pattern's antialiased edge over a transparent fill fades in its own color
@@ -403,8 +410,8 @@ mod tests {
     #[test]
     fn a_pattern_shows_only_with_some_alpha() {
         assert!(!PatternInstance::from(None).visible());
-        assert!(!PatternInstance::from(Some(AreaPattern::new(Pattern::Dots, [1.0, 1.0, 1.0, 0.0]))).visible());
-        let shown = PatternInstance::from(Some(AreaPattern::new(Pattern::Crosshatch, [1.0, 0.0, 0.0, 0.5])));
+        assert!(!PatternInstance::from(Some(AreaPattern::new(Pattern::Dots, Color::rgba(1.0, 1.0, 1.0, 0.0)))).visible());
+        let shown = PatternInstance::from(Some(AreaPattern::new(Pattern::Crosshatch, Color::rgba(1.0, 0.0, 0.0, 0.5))));
         assert!(shown.visible());
         assert_eq!((shown.id, shown.color), (Pattern::Crosshatch.shader_id(), [1.0, 0.0, 0.0, 0.5]));
     }

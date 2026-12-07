@@ -1,4 +1,5 @@
 use super::*;
+use crate::Color;
 use crate::sphere::primitives::{lat_lon_to_unit, nearest_point_on_arc, point_in_spherical_polygon_eps, spherical_distance, unit_to_lat_lon};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -1153,23 +1154,23 @@ fn nested_squares_data() -> MapData {
             GroupLayer {
                 id: "terrain".to_owned(),
                 over: None,
-                groups: vec![group("dry", Some([0.5, 0.4, 0.2, 1.0]), &["land"]), group("wet", None, &["sea"])],
+                groups: vec![group("dry", Some(Color::rgb(0.5, 0.4, 0.2)), &["land"]), group("wet", None, &["sea"])],
             },
             GroupLayer {
                 id: "realm".to_owned(),
                 over: Some("terrain".to_owned()),
-                groups: vec![group("kingdom", Some([0.9, 0.1, 0.1, 1.0]), &["dry"])],
+                groups: vec![group("kingdom", Some(Color::rgb(0.9, 0.1, 0.1)), &["dry"])],
             },
         ],
-        area_colors: BTreeMap::from([("sea".to_owned(), [0.0, 0.0, 1.0, 1.0])]),
+        area_colors: BTreeMap::from([("sea".to_owned(), Color::rgb(0.0, 0.0, 1.0))]),
         place_kinds: vec![
             PlaceKind {
                 id: "city".to_owned(),
-                color: [1.0, 1.0, 1.0, 1.0],
+                color: Color::WHITE,
             },
             PlaceKind {
                 id: "light".to_owned(),
-                color: [1.0, 1.0, 0.0, 1.0],
+                color: Color::rgb(1.0, 1.0, 0.0),
             },
         ],
         places: vec![place("port", "city", 0.03, 0.02), place("beacon", "light", -0.25, -1.5)],
@@ -1298,19 +1299,24 @@ fn area_style_takes_id_colors_over_group_colors() {
     let (colors, groups) = file.area_style(Some("terrain"));
     assert_eq!(
         colors,
-        [[0.0, 0.0, 1.0, 1.0], [0.5, 0.4, 0.2, 1.0], [0.0; 4], [0.5, 0.4, 0.2, 1.0]],
+        [
+            Color::rgb(0.0, 0.0, 1.0),
+            Color::rgb(0.5, 0.4, 0.2),
+            Color::TRANSPARENT,
+            Color::rgb(0.5, 0.4, 0.2)
+        ],
         "sea, land, no id, land"
     );
     assert_eq!(groups, [2, 1, 0, 1], "group i is i + 1, no group is 0");
     let (colors, groups) = file.area_style(None);
-    assert_eq!(colors[0], [0.0, 0.0, 1.0, 1.0], "an id's color needs no layer");
-    assert_eq!((colors[1], groups), ([0.0; 4], vec![0; 4]));
+    assert_eq!(colors[0], Color::rgb(0.0, 0.0, 1.0), "an id's color needs no layer");
+    assert_eq!((colors[1], groups), (Color::TRANSPARENT, vec![0; 4]));
     let mut data = nested_squares_data();
     data.area_colors.clear();
     let (colors, groups) = data.build().area_style(Some("terrain"));
     assert_eq!(
         (colors[0], groups[0]),
-        ([0.0; 4], 2),
+        (Color::TRANSPARENT, 2),
         "the sea's group has no color: grouped, and unfilled"
     );
 }
@@ -1322,7 +1328,12 @@ fn nested_layers_group_areas_through_the_layer_they_are_over() {
     let (colors, groups) = file.area_style(Some("realm"));
     assert_eq!(
         colors,
-        [[0.0, 0.0, 1.0, 1.0], [0.9, 0.1, 0.1, 1.0], [0.0; 4], [0.9, 0.1, 0.1, 1.0]],
+        [
+            Color::rgb(0.0, 0.0, 1.0),
+            Color::rgb(0.9, 0.1, 0.1),
+            Color::TRANSPARENT,
+            Color::rgb(0.9, 0.1, 0.1)
+        ],
         "sea (its own color), land, no id, land"
     );
     assert_eq!(groups, [0, 1, 0, 1]);
@@ -1331,7 +1342,10 @@ fn nested_layers_group_areas_through_the_layer_they_are_over() {
     assert_eq!(file.area_group("terrain", "sea").map(|g| g.id.as_str()), Some("wet"));
     assert_eq!(area_groups(&file.layers, 1), HashMap::from([("land", 0)]));
     let port = file.place("port").unwrap();
-    assert_eq!((port.kind.as_str(), file.place_kind("city").map(|k| k.color)), ("city", Some([1.0; 4])));
+    assert_eq!(
+        (port.kind.as_str(), file.place_kind("city").map(|k| k.color)),
+        ("city", Some(Color::WHITE))
+    );
     assert_eq!(
         file.map.area_at(port.pos(), OFFSET).and_then(|a| file.map.area_id(a)),
         Some("land"),

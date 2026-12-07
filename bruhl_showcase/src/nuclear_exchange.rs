@@ -2,8 +2,8 @@
 use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
 use super::{ICON_SIDE, Rng, icon_image, in_polygon};
 use bruhl::{
-    AreaLabel, AreaLabelStyle, BorderClass, Bruhl, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, Map,
-    MapFile, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId,
+    AreaLabel, AreaLabelStyle, BorderClass, Bruhl, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle,
+    Map, MapFile, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId,
     PickOptions, Projection, Rect, View, Viewport,
     geo::{slerp, spherical_distance},
     pixel_radius_to_rad,
@@ -32,23 +32,23 @@ const FLASH_SECONDS: f64 = 1.2;
 const MAX_KILL_SHARE: f64 = 0.5; //the most of a city one warhead kills, however large
 
 const SEA_ID: &str = "sea"; //the land_sea layer's group
-const NATO_COLOR: [f32; 4] = [0.12, 0.24, 0.6, 1.0];
-const PACT_COLOR: [f32; 4] = [0.6, 0.1, 0.1, 1.0];
-const WEST_ALLY_COLOR: [f32; 4] = [0.25, 0.31, 0.45, 1.0]; //NATO's, muted
-const EAST_ALLY_COLOR: [f32; 4] = [0.45, 0.26, 0.26, 1.0]; //the Pact's, muted
-const LAND_COLOR: [f32; 4] = [0.27, 0.27, 0.28, 1.0];
-const SEA_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-const WEST_FORCES: [f32; 4] = [0.4, 0.68, 1.0, 1.0];
-const EAST_FORCES: [f32; 4] = [1.0, 0.32, 0.26, 1.0];
+const NATO_COLOR: Color = Color::rgb(0.12, 0.24, 0.6);
+const PACT_COLOR: Color = Color::rgb(0.6, 0.1, 0.1);
+const WEST_ALLY_COLOR: Color = Color::rgb(0.25, 0.31, 0.45); //NATO's, muted
+const EAST_ALLY_COLOR: Color = Color::rgb(0.45, 0.26, 0.26); //the Pact's, muted
+const LAND_COLOR: Color = Color::rgb(0.27, 0.27, 0.28);
+const SEA_COLOR: Color = Color::BLACK;
+const WEST_FORCES: Color = Color::rgb(0.4, 0.68, 1.0);
+const EAST_FORCES: Color = Color::rgb(1.0, 0.32, 0.26);
 const SPENT: f32 = 0.35; //a spent launcher's brightness
 const CITY_TINT: f32 = 0.45; //how far a city's disk is lightened from its country's fill toward white, so it stands out on it
 //a launcher's icon is sized on the surface, so a missile field's silos overlap zoomed out and come apart zoomed in, within these logical pixels of half side
 const SILO_SIZE: (f64, f32, f32) = (6.0, 2.5, 8.0); //km of surface, least and most logical pixels
 const SUB_SIZE: (f64, f32, f32) = (40.0, 4.0, 10.0);
 const POLAR_SCALE: f32 = 0.7; //the launchers' icons' pixel bounds on the polar map, against the main view's
-const ALLIANCE_INK: [f32; 4] = [1.0, 1.0, 1.0, 0.3];
-const COUNTRY_INK: [f32; 4] = [1.0, 1.0, 1.0, 0.6];
-const PAINT_SHADOW: [f32; 4] = [0.0, 0.0, 0.0, 0.45];
+const ALLIANCE_INK: Color = Color::WHITE.with_alpha(0.3);
+const COUNTRY_INK: Color = Color::WHITE.with_alpha(0.6);
+const PAINT_SHADOW: Color = Color::BLACK.with_alpha(0.45);
 const ALLIANCE_SPAN: f64 = 1.5; //radians of latitude on screen: the alliances' names show while the main view spans more than this, and give way to their members' as it zooms in. by zoom rather than by their size on screen, since each is fitted to its own room, NATO's four letters drawing far larger than WARSAW PACT's eleven
 const COUNTRY_PX: (f32, f32) = (3.5, 110.0); //a country's name shows while its em draws between these, leaving the cities' names alone zoomed far in
 const CITY_NAMES_SPAN: f64 = 1.9; //radians of latitude on screen: at this zoom, the starting one, the cities of CITY_NAMES_PEOPLE or more are named, and as the span narrows the least named city shrinks with its square
@@ -58,19 +58,19 @@ const CITY_NAME_REGAP: f64 = 0.05; //how far the zoom moves, as a share, before 
 const CITY_NAME_PX: f32 = 12.0;
 const LARGE_CITY_NAME_PX: f32 = 14.0;
 const LARGE_CITY: f64 = 5e6; //people
-const CITY_NAME: [f32; 4] = [0.95, 0.95, 0.97, 1.0];
-const CITY_HALO: [f32; 4] = [0.0, 0.0, 0.0, 0.75];
+const CITY_NAME: Color = Color::rgb(0.95, 0.95, 0.97);
+const CITY_HALO: Color = Color::BLACK.with_alpha(0.75);
 const CITY_KM: f64 = 15.0; //a city's disk on the surface: this, plus CITY_KM_PER_SQRT_M times the square root of its population in millions
 const CITY_KM_PER_SQRT_M: f64 = 25.0;
 const CITY_MIN_PX: f32 = 1.5;
 const CITY_MAX_PX: f32 = 20.0;
 const MISSILE_RADIUS: f32 = 2.0;
-const BORDER: LineStyle = LineStyle::solid([0.0, 0.0, 0.0, 0.7], 0.8);
-const GRATICULE: LineStyle = LineStyle::solid([1.0, 1.0, 1.0, 0.07], 0.75);
+const BORDER: LineStyle = LineStyle::solid(Color::BLACK.with_alpha(0.7), 0.8);
+const GRATICULE: LineStyle = LineStyle::solid(Color::WHITE.with_alpha(0.07), 0.75);
 const TRAIL_DASH: Dash = Dash { on_px: 3.0, off_px: 4.0 };
 const TRAIL_ALPHA: f32 = 0.35;
-const RANGE: LineStyle = LineStyle::dashed([1.0, 0.25, 0.2, 0.9], 1.5, Dash { on_px: 8.0, off_px: 6.0 });
-const FRAME: LineStyle = LineStyle::solid([1.0, 1.0, 1.0, 0.85], 1.5); //the main view's frame on the minimap
+const RANGE: LineStyle = LineStyle::dashed(Color::rgba(1.0, 0.25, 0.2, 0.9), 1.5, Dash { on_px: 8.0, off_px: 6.0 });
+const FRAME: LineStyle = LineStyle::solid(Color::WHITE.with_alpha(0.85), 1.5); //the main view's frame on the minimap
 pub(super) const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(30, 33, 42); //behind the panels, set off from the black sea
 const MINIMAP_MAX_LAT: f64 = 80.0 * PI / 180.0;
 const POLAR_REACH: f64 = PI / 3.0; //radians from the pole the polar map shows: to 30° N, about the US-Mexico border
@@ -82,7 +82,7 @@ enum Side {
 }
 
 impl Side {
-    fn forces(self) -> [f32; 4] {
+    fn forces(self) -> Color {
         match self {
             Side::West => WEST_FORCES,
             Side::East => EAST_FORCES,
@@ -126,7 +126,7 @@ struct City {
     names: [&'static str; 2], //English, Russian
     country: &'static str,
     pos: DVec3,
-    color: [f32; 4],
+    color: Color,
     start: f64, //its population before the war
     population: f64,
     marker: MarkerId,
@@ -190,7 +190,7 @@ fn city_radius_rad(population: f64) -> f64 {
     (CITY_KM + CITY_KM_PER_SQRT_M * (population / 1e6).sqrt()) / EARTH_KM
 }
 
-fn city_style(color: [f32; 4], population: f64) -> MarkerStyle {
+fn city_style(color: Color, population: f64) -> MarkerStyle {
     MarkerStyle::disk(color, CITY_MIN_PX).with_size(MarkerSize::Surface {
         radius_rad: city_radius_rad(population),
         min_px: CITY_MIN_PX,
@@ -239,10 +239,10 @@ fn in_sub(x: f32, y: f32) -> bool {
 
 //a launcher's icon in its side's color, dimmed once it is spent, sized on the surface within scale times the main view's pixel bounds
 fn launcher_style(icons: LauncherIcons, side: Side, sub: bool, spent: bool, scale: f32) -> MarkerStyle {
-    let [r, g, b, a] = side.forces();
+    let [r, g, b, a] = side.forces().to_array();
     let k = if spent { SPENT } else { 1.0 };
     let (icon, (km, min_px, max_px)) = if sub { (icons.sub, SUB_SIZE) } else { (icons.silo, SILO_SIZE) };
-    MarkerStyle::icon(icon, [r * k, g * k, b * k, a], max_px * scale).with_size(MarkerSize::Surface {
+    MarkerStyle::icon(icon, Color::rgba(r * k, g * k, b * k, a), max_px * scale).with_size(MarkerSize::Surface {
         radius_rad: km / EARTH_KM,
         min_px: min_px * scale,
         max_px: max_px * scale,
@@ -389,7 +389,7 @@ impl NuclearExchange {
             .map(|(i, r)| {
                 let pos = place(r[0], "city");
                 let population: f64 = r[4].parse().expect("a population");
-                let color = mix(country_color(r[3]), [1.0; 4], CITY_TINT);
+                let color = mix(country_color(r[3]), Color::WHITE, CITY_TINT);
                 let marker = city_set.add(Marker {
                     tag: i as u64,
                     ..Marker::new(pos, city_style(color, population))
@@ -784,12 +784,12 @@ impl NuclearExchange {
         for f in &self.flights {
             let t = ((self.sim - f.launched) * MISSILE_SPEED / f.length).clamp(0.0, 1.0);
             let pos = slerp(f.from, f.to, t);
-            let [r, g, b, _] = mix(f.side.forces(), [1.0; 4], 0.5);
+            let color = mix(f.side.forces(), Color::WHITE, 0.5).with_alpha(1.0);
             if (pos - f.from).length() > 1e-6 {
                 let trail = OverlayArc {
                     a: f.from,
                     b: pos,
-                    style: LineStyle::dashed([r, g, b, TRAIL_ALPHA], 1.0, TRAIL_DASH),
+                    style: LineStyle::dashed(color.with_alpha(TRAIL_ALPHA), 1.0, TRAIL_DASH),
                 };
                 arcs[0].push(trail);
                 arcs[2].push(trail);
@@ -797,7 +797,7 @@ impl NuclearExchange {
             for (panel, radius) in [(0, MISSILE_RADIUS), (1, MISSILE_RADIUS * 0.75), (2, MISSILE_RADIUS)] {
                 points[panel].push(OverlayPoint {
                     pos,
-                    color: [r, g, b, 1.0],
+                    color,
                     radius_px: radius,
                 });
             }
@@ -807,7 +807,7 @@ impl NuclearExchange {
             for (panel, size) in [(0, 14.0), (1, 6.0), (2, 9.0)] {
                 points[panel].push(OverlayPoint {
                     pos,
-                    color: [1.0, 0.85, 0.5, 0.9 * (1.0 - age)],
+                    color: Color::rgba(1.0, 0.85, 0.5, 0.9 * (1.0 - age)),
                     radius_px: 2.0 + size * age,
                 });
             }

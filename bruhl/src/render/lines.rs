@@ -1,3 +1,4 @@
+use crate::Color;
 use crate::{
     map::Map,
     render::{
@@ -11,33 +12,35 @@ use bytemuck::{Pod, Zeroable};
 use glam::{DVec2, DVec3};
 use std::ops::Range;
 
+pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("color.wgsl"), "\n", include_str!("lines.wgsl")); //color decoding prepended to this pass's own source
+
 const RENDER_MAX_DEV: f64 = 5e-4; //max sagitta deviation when tessellating an arc for display
 pub(crate) const OVERLAY_MAX_DEV_PX: f64 = 0.25; //how far a flat view's overlay arc may stray from its true curve, in physical pixels: overlays are tessellated afresh every frame, so for the zoom they are drawn at rather than the deepest one
 const OVERLAY_MAX_SAGITTA: f64 = 1e-2; //a flat view's overlay arc's pieces are at most about 0.28 radians long, so the projected midpoint test can't miss a whole bend of a long arc; the map deviation decides the rest
 
-pub(crate) const EDGE_STYLE: LineStyle = LineStyle::solid([0.78, 0.84, 0.92, 1.0], 1.0); //MapMode's default style for every border class
-pub(crate) const HIDDEN: LineStyle = LineStyle::solid([0.0, 0.0, 0.0, 0.0], 0.0); //an edge whose class is hidden: zero alpha, so the vertex shader collapses it
+pub(crate) const EDGE_STYLE: LineStyle = LineStyle::solid(Color::rgb(0.78, 0.84, 0.92), 1.0); //MapMode's default style for every border class
+pub(crate) const HIDDEN: LineStyle = LineStyle::solid(Color::rgba(0.0, 0.0, 0.0, 0.0), 0.0); //an edge whose class is hidden: zero alpha, so the vertex shader collapses it
 pub(crate) const RUN_GAP: u32 = 256; //hidden edge instances one draw may span to join two runs of shown ones: each spanned instance costs 6 vertex shader runs (12 on the flat map) collapsing it, each separate run a draw call
 
 //how a line draws: color, width in logical pixels (see MapView::set_pixels_per_point), and an optional dash pattern. the width stays constant on screen at any zoom; joins and caps are round
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LineStyle {
-    pub color: [f32; 4],
+    pub color: Color,
     pub width_px: f32,
     pub dash: Option<Dash>,
 }
 
 impl LineStyle {
-    pub const fn solid(color: [f32; 4], width_px: f32) -> Self {
+    pub const fn solid(color: Color, width_px: f32) -> Self {
         Self { color, width_px, dash: None }
     }
 
     //whether a line with this style covers any pixel: zero alpha collapses its quad in the vertex shader, zero width scales its coverage to nothing
     pub(crate) fn shows(&self) -> bool {
-        self.color[3] > 0.0 && self.width_px > 0.0
+        self.color.alpha() > 0.0 && self.width_px > 0.0
     }
 
-    pub const fn dashed(color: [f32; 4], width_px: f32, dash: Dash) -> Self {
+    pub const fn dashed(color: Color, width_px: f32, dash: Dash) -> Self {
         Self {
             color,
             width_px,
@@ -91,7 +94,7 @@ impl LineInstance {
     }
 
     pub(crate) fn set_style(&mut self, style: &LineStyle) {
-        self.color = style.color;
+        self.color = style.color.to_array();
         self.width_px = style.width_px;
         (self.dash_on_px, self.dash_off_px) = style.dash.map_or((0.0, 0.0), |d| (d.on_px, d.off_px));
     }
@@ -135,7 +138,7 @@ impl LineProgram {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lines.shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("lines.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lines.pl"),
@@ -148,7 +151,7 @@ impl LineProgram {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
+                compilation_options: super::target_options(target_format),
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<LineInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
@@ -169,7 +172,7 @@ impl LineProgram {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
+                compilation_options: super::target_options(target_format),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -416,7 +419,7 @@ mod tests {
     };
     use std::f64::consts::PI;
 
-    const STYLE: LineStyle = LineStyle::dashed([1.0, 0.5, 0.25, 1.0], 3.0, Dash { on_px: 4.0, off_px: 2.0 });
+    const STYLE: LineStyle = LineStyle::dashed(Color::rgb(1.0, 0.5, 0.25), 3.0, Dash { on_px: 4.0, off_px: 2.0 });
 
     //an edge crossing the antimeridian and one that doesn't
     fn two_edges() -> Map {
@@ -508,9 +511,12 @@ mod tests {
             ProjectionParams::default(),
         );
         let l = out[0];
-        assert_eq!((l.color, l.width_px, l.dash_on_px, l.dash_off_px), (STYLE.color, 3.0, 4.0, 2.0));
+        assert_eq!(
+            (l.color, l.width_px, l.dash_on_px, l.dash_off_px),
+            (STYLE.color.to_array(), 3.0, 4.0, 2.0)
+        );
         let mut solid = l;
-        solid.set_style(&LineStyle::solid([0.0, 0.0, 1.0, 1.0], 1.5));
+        solid.set_style(&LineStyle::solid(Color::rgb(0.0, 0.0, 1.0), 1.5));
         assert_eq!(
             (solid.width_px, solid.dash_on_px, solid.dash_off_px),
             (1.5, 0.0, 0.0),

@@ -1,3 +1,4 @@
+use crate::Color;
 use crate::{
     render::{
         fonts::FontId,
@@ -23,7 +24,7 @@ new_key_type! {
 //an outline drawn around text from the same distance field, so the text reads over any background. its width is in logical pixels on text sized in pixels (TextSize::Px) and in em on warped text, so it scales with the lettering; either way it is capped at what the glyph atlas's field reaches, a quarter of the em
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Halo {
-    pub color: [f32; 4],
+    pub color: Color,
     pub width: f32,
 }
 
@@ -41,13 +42,13 @@ pub(crate) const WARPED_MIN_PX: f32 = 1.5; //LabelStyle::warped's and MarkerSize
 pub struct LabelStyle {
     pub font: FontId,
     pub size: TextSize,
-    pub color: [f32; 4],
+    pub color: Color,
     pub halo: Option<Halo>,
 }
 
 impl LabelStyle {
     //flat text, an em of size_px logical pixels
-    pub const fn new(font: FontId, size_px: f32, color: [f32; 4]) -> Self {
+    pub const fn new(font: FontId, size_px: f32, color: Color) -> Self {
         Self {
             font,
             size: TextSize::Px(size_px),
@@ -57,7 +58,7 @@ impl LabelStyle {
     }
 
     //warped text, an em of em_rad radians of surface, hidden below 1.5 logical pixels
-    pub const fn warped(font: FontId, em_rad: f64, color: [f32; 4]) -> Self {
+    pub const fn warped(font: FontId, em_rad: f64, color: Color) -> Self {
         Self {
             size: TextSize::Warped {
                 em_rad,
@@ -68,7 +69,7 @@ impl LabelStyle {
     }
 
     //width in logical pixels, or in em on warped text
-    pub const fn with_halo(self, color: [f32; 4], width: f32) -> Self {
+    pub const fn with_halo(self, color: Color, width: f32) -> Self {
         Self {
             halo: Some(Halo { color, width }),
             ..self
@@ -204,7 +205,7 @@ fn path_is_valid(path: &[DVec3]) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaLabelStyle {
     pub font: FontId,
-    pub color: [f32; 4],
+    pub color: Color,
     pub halo: Option<Halo>,
     pub min_px: f32,
     pub max_px: f32,
@@ -217,7 +218,7 @@ pub struct AreaLabelStyle {
 }
 
 impl AreaLabelStyle {
-    pub const fn new(font: FontId, color: [f32; 4], min_px: f32, max_px: f32) -> Self {
+    pub const fn new(font: FontId, color: Color, min_px: f32, max_px: f32) -> Self {
         Self {
             font,
             color,
@@ -234,7 +235,7 @@ impl AreaLabelStyle {
     }
 
     //width in logical pixels, or in em on a warped name
-    pub const fn with_halo(self, color: [f32; 4], width: f32) -> Self {
+    pub const fn with_halo(self, color: Color, width: f32) -> Self {
         Self {
             halo: Some(Halo { color, width }),
             ..self
@@ -577,7 +578,7 @@ mod tests {
     };
 
     fn style() -> LabelStyle {
-        LabelStyle::new(FontId::default(), 12.0, [1.0; 4])
+        LabelStyle::new(FontId::default(), 12.0, Color::WHITE)
     }
 
     //a move or restyle stamps the label alone, a new text or font also marks it for a new layout, and the priority stamps nothing
@@ -600,7 +601,7 @@ mod tests {
         set.set_text(id, "Paris 2");
         let slot = set.slot(id).unwrap();
         assert_eq!((slot.stamp, slot.shape), (set.stamp(), set.stamp()));
-        set.set_style(other, LabelStyle::new(FontId::default(), 20.0, [1.0; 4]));
+        set.set_style(other, LabelStyle::new(FontId::default(), 20.0, Color::WHITE));
         assert!(
             set.slot(other).unwrap().shape < set.stamp(),
             "a new size keeps the layout, which is in em"

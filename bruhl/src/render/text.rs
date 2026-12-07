@@ -13,6 +13,8 @@ pub(crate) const SHADER_SOURCE: &str = concat!(
     "\n",
     include_str!("sprite_screen.wgsl"),
     "\n",
+    include_str!("color.wgsl"),
+    "\n",
     include_str!("text.wgsl")
 );
 
@@ -110,7 +112,7 @@ impl TextProgram {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
+                compilation_options: super::target_options(target_format),
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GlyphInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
@@ -129,7 +131,7 @@ impl TextProgram {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
+                compilation_options: super::target_options(target_format),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),

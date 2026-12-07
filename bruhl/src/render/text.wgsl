@@ -66,8 +66,8 @@ fn vs_main(
         let s = local_scales(f, unit);
         em = clamp(anchor_size.w * min(s.x, s.y) / u.px_scale, offset_clamp.z, offset_clamp.w);
     }
-    out.color = color;
-    out.halo = halo;
+    out.color = target_color(color);
+    out.halo = target_color(halo);
     if ((flags & WARPED) != 0u) {
         //a cell of the glyph's grid, laid out in the tangent plane at its anchor in radians (anchor_size.w per em, the offset in em) and walked onto the sphere
         let per_copy = GLYPH_CELLS * GLYPH_CELLS * 6u;

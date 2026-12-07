@@ -9,7 +9,13 @@ pub(crate) const LIMB_SEGMENTS: u32 = 64; //fan resolution; mirrored in projecti
 const LIMB_SAFETY: f64 = 1.01; //disk enlargement so the fan's straight edges still cover the limb circle; mirrored in projection.wgsl (only the tests read it on the Rust side)
 pub(crate) const LIMB_VERTEX_COUNT: u32 = LIMB_SEGMENTS * 3; //triangle-list fan: one triangle per segment
 
-pub(crate) const SHADER_SOURCE: &str = concat!(include_str!("projection.wgsl"), "\n", include_str!("globe.wgsl")); //shared projection math (render/projection.wgsl) prepended to this pass's own source
+pub(crate) const SHADER_SOURCE: &str = concat!(
+    include_str!("projection.wgsl"),
+    "\n",
+    include_str!("color.wgsl"),
+    "\n",
+    include_str!("globe.wgsl")
+); //shared projection math (render/projection.wgsl) and color decoding prepended to this pass's own source
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -63,7 +69,7 @@ impl GlobeProgram {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
+                compilation_options: super::target_options(target_format),
                 buffers: &[], //positions are generated from the vertex index, no vertex buffer
             },
             primitive: wgpu::PrimitiveState {
@@ -80,7 +86,7 @@ impl GlobeProgram {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
+                compilation_options: super::target_options(target_format),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
                     blend: None,

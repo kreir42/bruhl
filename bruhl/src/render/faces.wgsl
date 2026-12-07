@@ -160,8 +160,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         default: {}
     }
     //premultiplied, so where the fill is transparent a mark's antialiased edge fades in its own color
-    let fill = vec4<f32>(color.rgb * color.a, color.a);
-    let mark = vec4<f32>(pattern.color.rgb * pattern.color.a, pattern.color.a);
+    let fill = vec4<f32>(target_rgb(color.rgb) * color.a, color.a);
+    let mark = vec4<f32>(target_rgb(pattern.color.rgb) * pattern.color.a, pattern.color.a);
     return mix(fill, mark, cover);
 }
 

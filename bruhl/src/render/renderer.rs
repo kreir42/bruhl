@@ -1,3 +1,4 @@
+use crate::Color;
 use crate::{
     map::{AreaId, Background, BorderClass, EdgeId, Map, MapFile},
     pick::{Hit, PickOptions, Rect, Screen, pick},
@@ -33,8 +34,7 @@ use std::{
 };
 use web_time::Instant; //std's panics on wasm32
 
-const DEFAULT_BACKGROUND: [f32; 4] = [0.22, 0.38, 0.62, 1.0]; //the default surface color of the unlit globe/map
-const TRANSPARENT: [f32; 4] = [0.0; 4];
+const DEFAULT_BACKGROUND: Color = Color::rgb(0.22, 0.38, 0.62); //the default surface color of the unlit globe/map
 
 static NEXT_MODE_ID: AtomicU64 = AtomicU64::new(0); //hands each MapMode a process-unique id
 
@@ -60,17 +60,17 @@ pub struct Bruhl {
 pub struct MapMode {
     id: u64,                                                  //process-unique; a MapView re-syncs everything when a different mode is bound
     background: Option<String>,                               //which background pool id to draw, or None for no image
-    background_color: [f32; 4],                               //the unlit globe/flat-map surface
+    background_color: Color,                                  //the unlit globe/flat-map surface
     graticule: Option<LineStyle>,                             //None hides the graticule
     border_styles: [Option<LineStyle>; 3],                    //per BorderClass, indexed by its discriminant; None hides the class
-    area_colors: Tracked<[f32; 4]>, //per AreaId; transparent by default, so nothing is filled until the embedder colors an area
+    area_colors: Tracked<Color>, //per AreaId; transparent by default, so nothing is filled until the embedder colors an area
     area_patterns: Tracked<Option<AreaPattern>>, //per AreaId; none by default
-    pattern_period_px: f32,         //the patterns' period on screen, logical pixels
-    area_groups: Tracked<u32>,      //per AreaId; all in group 0 by default, so every border between two areas is WithinGroup
+    pattern_period_px: f32,      //the patterns' period on screen, logical pixels
+    area_groups: Tracked<u32>,   //per AreaId; all in group 0 by default, so every border between two areas is WithinGroup
     edge_styles: Tracked<Option<LineStyle>>, //per EdgeId; None takes the style of the edge's class
     area_labels: Tracked<Option<AreaLabel>>, //per AreaId; none by default
     group_labels: BTreeMap<u32, (AreaLabel, u64)>, //per labeled group, its label and the stamp of its latest change
-    group_labels_stamp: u64,        //the latest stamp handed to a group or bloc label, set or cleared
+    group_labels_stamp: u64,     //the latest stamp handed to a group or bloc label, set or cleared
     bloc_labels: BTreeMap<u32, (Arc<[u32]>, AreaLabel, u64)>, //per labeled bloc, its groups (sorted, deduplicated), its label and the stamp of its latest change
 }
 
@@ -315,7 +315,7 @@ impl Default for MapMode {
             background_color: DEFAULT_BACKGROUND,
             graticule: None,
             border_styles: [Some(EDGE_STYLE); 3],
-            area_colors: Tracked::new(TRANSPARENT),
+            area_colors: Tracked::new(Color::TRANSPARENT),
             area_patterns: Tracked::new(None),
             pattern_period_px: DEFAULT_PATTERN_PERIOD_PX,
             area_groups: Tracked::new(0),
@@ -354,17 +354,17 @@ impl MapMode {
     }
 
     //the unlit globe/flat-map surface color. pushed to the globe pass every frame, so no rebuild is needed
-    pub fn set_background_color(&mut self, color: [f32; 4]) {
+    pub fn set_background_color(&mut self, color: Color) {
         self.background_color = color;
     }
 
     //an area's fill; a transparent one (the default) is not drawn. a view uploads 16 bytes per changed area
-    pub fn set_area_color(&mut self, id: AreaId, color: [f32; 4]) {
+    pub fn set_area_color(&mut self, id: AreaId, color: Color) {
         self.area_colors.set(id.index(), color);
     }
 
     //every area's fill, indexed by AreaId; areas past the end of colors turn transparent
-    pub fn set_area_colors(&mut self, colors: &[[f32; 4]]) {
+    pub fn set_area_colors(&mut self, colors: &[Color]) {
         self.area_colors.set_all(colors);
     }
 
@@ -636,7 +636,7 @@ impl MapView {
                 .place_names(&core.map, &mut core.glyphs, screen, size, deadline, |id| glyphs.blocked(id));
         }
         self.sync_labels(core, labels, markers, screen.as_ref(), size, device, queue);
-        self.globe.prepare(queue, &cam, mode.background_color);
+        self.globe.prepare(queue, &cam, mode.background_color.to_array());
         match mode.background.as_deref().and_then(|id| Some((id, core.backgrounds.get(id)?))) {
             Some((id, bg)) => {
                 self.background.prepare(queue, &cam, bg);
@@ -757,7 +757,7 @@ impl MapView {
     //the per-area colors, whole when seen is None, else only the chunks written after the stamp seen
     fn sync_area_colors(&mut self, map: &Map, mode: &MapMode, seen: Option<u64>, device: &wgpu::Device, queue: &wgpu::Queue) {
         let count = map.area_count();
-        let colors = |run: std::ops::Range<usize>| run.map(|a| mode.area_colors.get(a)).collect::<Vec<_>>();
+        let colors = |run: std::ops::Range<usize>| run.map(|a| mode.area_colors.get(a).to_array()).collect::<Vec<_>>();
         match seen {
             None => self.faces.upload_colors(device, queue, &colors(0..count)),
             Some(stamp) => {

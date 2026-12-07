@@ -1,3 +1,4 @@
+use crate::Color;
 use crate::{
     render::{
         flat::FLAT_RENDER_MAX_DEV,
@@ -44,23 +45,23 @@ impl MarkerSize {
 //how a marker draws: with an icon, the icon's image multiplied by mix(color, secondary, mask), the mask being the one added with the icon (zero without one), so a white color keeps the art and secondary recolors only the masked part; the icon's longer side spans the size's diameter, keeping its aspect. without an icon, or once its icon is removed, a disk of the size in color. icons are sampled bilinearly without mipmaps, so they look best added at about the size they draw at
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkerStyle {
-    pub color: [f32; 4],
-    pub secondary: [f32; 4],
+    pub color: Color,
+    pub secondary: Color,
     pub size: MarkerSize,
     pub icon: Option<IconId>,
 }
 
 impl MarkerStyle {
-    pub const fn disk(color: [f32; 4], radius_px: f32) -> Self {
+    pub const fn disk(color: Color, radius_px: f32) -> Self {
         Self {
             color,
-            secondary: [1.0; 4],
+            secondary: Color::WHITE,
             size: MarkerSize::Px(radius_px),
             icon: None,
         }
     }
 
-    pub const fn icon(icon: IconId, color: [f32; 4], radius_px: f32) -> Self {
+    pub const fn icon(icon: IconId, color: Color, radius_px: f32) -> Self {
         Self {
             icon: Some(icon),
             ..Self::disk(color, radius_px)
@@ -71,7 +72,7 @@ impl MarkerStyle {
         Self { size, ..self }
     }
 
-    pub const fn with_secondary(self, secondary: [f32; 4]) -> Self {
+    pub const fn with_secondary(self, secondary: Color) -> Self {
         Self { secondary, ..self }
     }
 }
@@ -423,7 +424,7 @@ mod tests {
     use super::*;
     use crate::sphere::primitives::{lat_lon_to_unit, spherical_distance};
 
-    const STYLE: MarkerStyle = MarkerStyle::disk([1.0; 4], 4.0);
+    const STYLE: MarkerStyle = MarkerStyle::disk(Color::WHITE, 4.0);
 
     fn marker(lon: f64) -> Marker {
         Marker {
@@ -479,7 +480,7 @@ mod tests {
         let mut counts = Vec::new();
         for radius in [1e-4, 0.01, 0.1, 1.0, 1.7, 3.0] {
             let mut set = Markers::new();
-            let id = set.add_circle(center, radius, LineStyle::solid([1.0; 4], 1.0));
+            let id = set.add_circle(center, radius, LineStyle::solid(Color::WHITE, 1.0));
             let points = set.path_points(id).unwrap();
             assert_eq!(points.first(), points.last());
             for w in points.windows(2) {
@@ -499,12 +500,12 @@ mod tests {
     fn path_geometry_stamps_the_path_layout_and_a_restyle_the_path() {
         let mut set = Markers::new();
         let points = vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.3)];
-        let path = set.add_path(points.clone(), LineStyle::solid([1.0; 4], 2.0));
+        let path = set.add_path(points.clone(), LineStyle::solid(Color::WHITE, 2.0));
         let layout = set.path_layout();
         set.set_path_points(path, points);
-        set.set_path_style(path, LineStyle::solid([1.0; 4], 2.0));
+        set.set_path_style(path, LineStyle::solid(Color::WHITE, 2.0));
         assert_eq!(set.stamp(), layout, "unchanged writes stamp nothing");
-        set.set_path_style(path, LineStyle::solid([1.0; 4], 3.0));
+        set.set_path_style(path, LineStyle::solid(Color::WHITE, 3.0));
         assert_eq!(set.path_layout(), layout, "a restyle re-tessellates nothing");
         set.set_path_points(path, vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.2, 0.3)]);
         assert_eq!(set.path_layout(), set.stamp());
@@ -516,7 +517,7 @@ mod tests {
     fn clear_stales_every_id() {
         let mut set = Markers::new();
         let id = set.add(marker(0.1));
-        let path = set.add_path(vec![], LineStyle::solid([1.0; 4], 2.0));
+        let path = set.add_path(vec![], LineStyle::solid(Color::WHITE, 2.0));
         set.clear();
         assert!(set.is_empty() && set.path_count() == 0);
         assert!(set.get(id).is_none() && set.path_style(path).is_none());

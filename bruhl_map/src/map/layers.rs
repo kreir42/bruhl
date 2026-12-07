@@ -1,13 +1,14 @@
 //groups of areas, such as countries, and groups of those, such as alliances: a layer partitions area ids into groups, or, nested over an earlier layer, that layer's groups. a map can carry any number of layers (country, region, culture, alliance...). membership is by id, so all pieces of a province go together, and lives beside the Map, not in it, since a game changes it at runtime
 use super::{AreaId, Map};
+use crate::Color;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Group {
-    pub id: String,              //is_valid_id, unique in its layer
-    pub color: Option<[f32; 4]>, //its areas' fill, as MapMode takes it; None leaves them unfilled, as an area id without its own color is
-    pub members: Vec<String>,    //area ids, or in a nested layer the group ids of the layer it is over; a member is in at most one group of a layer
+    pub id: String,           //is_valid_id, unique in its layer
+    pub color: Option<Color>, //its areas' fill, as MapMode takes it; None leaves them unfilled, as an area id without its own color is
+    pub members: Vec<String>, //area ids, or in a nested layer the group ids of the layer it is over; a member is in at most one group of a layer
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -73,12 +74,7 @@ fn area_ids(map: &Map) -> Vec<Option<&str>> {
 }
 
 //each area's fill and border group from layers[layer] (through the layers it is over) and per-id colors, as MapMode's set_area_colors and set_area_groups take them. an id's own color wins over its group's; an area with neither is transparent. group i is i + 1, and every area in no group shares group 0, MapMode's default, so the borders among them draw as within a group
-pub(crate) fn area_style(
-    map: &Map,
-    layers: &[GroupLayer],
-    layer: Option<usize>,
-    area_colors: &BTreeMap<String, [f32; 4]>,
-) -> (Vec<[f32; 4]>, Vec<u32>) {
+pub(crate) fn area_style(map: &Map, layers: &[GroupLayer], layer: Option<usize>, area_colors: &BTreeMap<String, Color>) -> (Vec<Color>, Vec<u32>) {
     area_style_of(&area_ids(map), layers, layer, area_colors)
 }
 
@@ -87,14 +83,14 @@ pub fn area_style_of(
     ids: &[Option<&str>],
     layers: &[GroupLayer],
     layer: Option<usize>,
-    area_colors: &BTreeMap<String, [f32; 4]>,
-) -> (Vec<[f32; 4]>, Vec<u32>) {
+    area_colors: &BTreeMap<String, Color>,
+) -> (Vec<Color>, Vec<u32>) {
     let index = layer.map(|l| area_groups(layers, l)).unwrap_or_default();
     ids.iter()
         .map(|id| {
             let group = id.and_then(|id| index.get(id).copied());
             let own = id.and_then(|id| area_colors.get(id));
-            let color = own.copied().or_else(|| layers[layer?].groups[group?].color).unwrap_or([0.0; 4]);
+            let color = own.copied().or_else(|| layers[layer?].groups[group?].color).unwrap_or(Color::TRANSPARENT);
             (color, group.map_or(0, |g| g as u32 + 1))
         })
         .unzip()

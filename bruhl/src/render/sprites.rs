@@ -1,3 +1,4 @@
+use crate::Color;
 use crate::render::{
     buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
     flat::View,
@@ -14,6 +15,8 @@ pub(crate) const SHADER_SOURCE: &str = concat!(
     include_str!("projection.wgsl"),
     "\n",
     include_str!("sprite_screen.wgsl"),
+    "\n",
+    include_str!("color.wgsl"),
     "\n",
     include_str!("sprites.wgsl")
 );
@@ -61,7 +64,7 @@ impl SpriteInstance {
         let rotation = if size == SIZE_DECAL { 0 } else { rotation };
         Self {
             radius,
-            secondary: style.secondary,
+            secondary: style.secondary.to_array(),
             icon,
             angle,
             flags: rotation | size,
@@ -74,11 +77,11 @@ impl SpriteInstance {
         self.flags & SIZE_DECAL != 0
     }
 
-    pub(crate) fn disk(pos: DVec3, color: [f32; 4], radius_px: f32) -> Self {
+    pub(crate) fn disk(pos: DVec3, color: Color, radius_px: f32) -> Self {
         Self {
             pos: pos.as_vec3().into(),
             radius: radius_px,
-            color,
+            color: color.to_array(),
             secondary: [1.0; 4],
             icon: [0; 4],
             angle: 0.0,
@@ -117,7 +120,7 @@ pub(crate) fn sprite_runs(instances: &[SpriteInstance], zs: &[i32]) -> Vec<Sprit
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayPoint {
     pub pos: DVec3,
-    pub color: [f32; 4],
+    pub color: Color,
     pub radius_px: f32,
 }
 
@@ -212,7 +215,7 @@ impl SpriteProgram {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
+                compilation_options: super::target_options(target_format),
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<SpriteInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
@@ -235,7 +238,7 @@ impl SpriteProgram {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
+                compilation_options: super::target_options(target_format),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
@@ -374,9 +377,9 @@ mod tests {
     #[test]
     fn an_instance_keeps_the_unit_position_and_the_style() {
         let p = lat_lon_to_unit(0.3, -1.2);
-        let style = MarkerStyle::disk([0.1, 0.2, 0.3, 0.4], 5.0);
+        let style = MarkerStyle::disk(Color::rgba(0.1, 0.2, 0.3, 0.4), 5.0);
         let inst = SpriteInstance::new(&Marker::new(p, style), &IconAtlas::new(1024));
-        assert_eq!((inst.color, inst.radius, inst.icon, inst.flags), (style.color, 5.0, [0; 4], 0));
+        assert_eq!((inst.color, inst.radius, inst.icon, inst.flags), (style.color.to_array(), 5.0, [0; 4], 0));
         assert_eq!(inst.secondary, [1.0; 4], "white by default");
         let c = inst.pos;
         assert!((DVec3::new(c[0] as f64, c[1] as f64, c[2] as f64) - p).length() < 1e-6);
@@ -386,13 +389,13 @@ mod tests {
     //the rotation and the size mode ride in the flags, with their angle, radius and bounds beside them
     #[test]
     fn an_instance_carries_the_rotation_and_the_size_mode() {
-        let style = MarkerStyle::disk([1.0; 4], 0.0)
+        let style = MarkerStyle::disk(Color::WHITE, 0.0)
             .with_size(MarkerSize::Surface {
                 radius_rad: 0.02,
                 min_px: 3.0,
                 max_px: 20.0,
             })
-            .with_secondary([0.5; 4]);
+            .with_secondary(Color::rgba(0.5, 0.5, 0.5, 0.5));
         let marker = |rotation| Marker {
             rotation,
             ..Marker::new(DVec3::X, style)
@@ -411,7 +414,7 @@ mod tests {
     //a decal carries its radius in radians and its least size, its angle a bearing whatever its rotation (screen up reading as north up), and draws in runs apart from the flat sprites around it, as each z does
     #[test]
     fn a_decal_instance_reads_its_rotation_as_a_bearing() {
-        let style = MarkerStyle::disk([1.0; 4], 0.0).with_size(MarkerSize::Decal {
+        let style = MarkerStyle::disk(Color::WHITE, 0.0).with_size(MarkerSize::Decal {
             radius_rad: 0.05,
             min_px: 2.0,
         });
@@ -428,7 +431,7 @@ mod tests {
         let inst = decal(Rotation::Screen(0.7));
         assert_eq!((inst.flags, inst.angle, inst.radius, inst.clamp_px[0]), (SIZE_DECAL, 0.7, 0.05, 2.0));
         assert_eq!((decal(Rotation::ScreenUp).angle, decal(Rotation::Bearing(-1.0)).angle), (0.0, -1.0));
-        let flat = SpriteInstance::disk(DVec3::X, [1.0; 4], 4.0);
+        let flat = SpriteInstance::disk(DVec3::X, Color::WHITE, 4.0);
         let runs = sprite_runs(&[flat, flat, inst, inst, flat, flat], &[0, 0, 0, 0, 0, 1]);
         let run = |instances, decal, z| SpriteRun { instances, decal, z };
         assert_eq!(
@@ -469,7 +472,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let marker = Marker::new(DVec3::X, MarkerStyle::icon(id, [1.0; 4], 8.0));
+        let marker = Marker::new(DVec3::X, MarkerStyle::icon(id, Color::WHITE, 8.0));
         let r = atlas.rect(id).unwrap();
         assert_eq!(SpriteInstance::new(&marker, &atlas).icon, [r.x as u16, r.y as u16, 6, 3]);
         atlas.remove(id);

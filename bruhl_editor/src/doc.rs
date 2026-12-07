@@ -3,7 +3,7 @@ use crate::import::{Imported, slugify};
 use anyhow::{Result, anyhow, bail};
 use bruhl::{
     __private::{MapData, area_group, bruhl_header, image_format, layer_over},
-    Background, Encoding, Group, GroupLayer, ImagePlacement, Place, PlaceKind, is_valid_id,
+    Background, Color, Encoding, Group, GroupLayer, ImagePlacement, Place, PlaceKind, is_valid_id,
 };
 use bruhl_edit::{
     convert::{Purpose, from_builder, to_builder},
@@ -19,7 +19,7 @@ use std::{
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Styling {
     pub layers: Vec<GroupLayer>,
-    pub area_colors: BTreeMap<String, [f32; 4]>,
+    pub area_colors: BTreeMap<String, Color>,
     pub place_kinds: Vec<PlaceKind>,
     pub places: Vec<Place>, //each of one of place_kinds
     pub backgrounds: Vec<Background>,
@@ -351,7 +351,7 @@ impl Document {
         Some(layers[under].groups[area_group(layers, under, area_id)?].id.clone())
     }
 
-    pub fn add_group(&mut self, layer: usize, id: &str, color: Option<[f32; 4]>) -> Result<()> {
+    pub fn add_group(&mut self, layer: usize, id: &str, color: Option<Color>) -> Result<()> {
         let id = id.trim();
         check_id("the group id", id)?;
         if self.styling().layers[layer].groups.iter().any(|g| g.id == id) {
@@ -401,7 +401,7 @@ impl Document {
     }
 
     //a group's color, or none; a drag through many colors is one undo step
-    pub fn set_group_color(&mut self, layer: usize, group: usize, color: Option<[f32; 4]>) {
+    pub fn set_group_color(&mut self, layer: usize, group: usize, color: Option<Color>) {
         let key = merge_key(1, (layer as u64) << 28 | group as u64);
         self.editor
             .edit_merging(key, |_, s| std::mem::replace(&mut s.layers[layer].groups[group].color, color) != color);
@@ -451,7 +451,7 @@ impl Document {
     }
 
     //an id's own color, which wins over its groups', or none; a drag through many colors is one undo step
-    pub fn set_id_color(&mut self, id: &str, color: Option<[f32; 4]>) {
+    pub fn set_id_color(&mut self, id: &str, color: Option<Color>) {
         let key = merge_key(2, id.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)));
         self.editor.edit_merging(key, |_, s| match color {
             Some(c) => s.area_colors.insert(id.to_owned(), c) != Some(c),
@@ -459,7 +459,7 @@ impl Document {
         });
     }
 
-    pub fn add_place_kind(&mut self, id: &str, color: [f32; 4]) -> Result<()> {
+    pub fn add_place_kind(&mut self, id: &str, color: Color) -> Result<()> {
         let id = id.trim();
         check_id("the place kind id", id)?;
         if self.styling().place_kinds.iter().any(|k| k.id == id) {
@@ -499,7 +499,7 @@ impl Document {
     }
 
     //a place kind's color; a drag through many colors is one undo step
-    pub fn set_place_kind_color(&mut self, kind: usize, color: [f32; 4]) {
+    pub fn set_place_kind_color(&mut self, kind: usize, color: Color) {
         let key = merge_key(4, kind as u64);
         self.editor
             .edit_merging(key, |_, s| std::mem::replace(&mut s.place_kinds[kind].color, color) != color);
@@ -614,8 +614,8 @@ mod tests {
 
     fn countries(d: &mut Document) {
         d.add_layer("country", None).unwrap();
-        d.add_group(0, "fra", Some([0.0, 0.0, 1.0, 1.0])).unwrap();
-        d.add_group(0, "esp", Some([1.0, 0.0, 0.0, 1.0])).unwrap();
+        d.add_group(0, "fra", Some(Color::rgb(0.0, 0.0, 1.0))).unwrap();
+        d.add_group(0, "esp", Some(Color::rgb(1.0, 0.0, 0.0))).unwrap();
         d.assign(0, "France", Some(0));
         d.assign(0, "Spain", Some(1));
     }
@@ -662,7 +662,7 @@ mod tests {
         d.editor.undo();
         assert_eq!((d.styling(), d.pieces("France")), (&before, 2));
         for c in [0.1, 0.2, 0.3] {
-            d.set_group_color(0, 0, Some([c, 0.0, 1.0, 1.0]));
+            d.set_group_color(0, 0, Some(Color::rgb(c, 0.0, 1.0)));
         }
         d.editor.undo();
         assert_eq!(d.styling(), &before, "a dragged color is one step");
@@ -680,7 +680,7 @@ mod tests {
         assert!(d.set_id(face_of(&d, "France"), "Île-de-France", false).is_err());
         assert!(d.add_layer("country", None).is_err());
         assert!(d.add_layer("two words", None).is_err());
-        assert!(d.add_group(0, "fra", Some([0.0; 4])).is_err());
+        assert!(d.add_group(0, "fra", Some(Color::TRANSPARENT)).is_err());
         assert!(d.rename_group(0, 1, "fra").is_err());
         assert_eq!(d.editor.state_id(), state);
     }
@@ -689,7 +689,7 @@ mod tests {
     fn a_saved_document_opens_as_it_was_in_both_encodings() {
         let mut d = doc();
         countries(&mut d);
-        d.set_id_color("Spain", Some([0.5, 0.5, 0.5, 1.0]));
+        d.set_id_color("Spain", Some(Color::rgb(0.5, 0.5, 0.5)));
         assert!(d.dirty());
         for encoding in [Encoding::Binary, Encoding::Text] {
             d.encoding = encoding;
@@ -702,7 +702,11 @@ mod tests {
             let file = bruhl::MapFile::from_bruhl(&bytes).unwrap();
             assert_eq!(file.map.areas_by_id("France").len(), 2, "bruhl reads the ids back, pieces and all");
             assert_eq!(
-                file.area_style(Some("country")).0.iter().filter(|c| **c == [0.0, 0.0, 1.0, 1.0]).count(),
+                file.area_style(Some("country"))
+                    .0
+                    .iter()
+                    .filter(|c| **c == Color::rgb(0.0, 0.0, 1.0))
+                    .count(),
                 2
             );
         }
@@ -790,7 +794,7 @@ mod tests {
         let mut d = doc();
         countries(&mut d);
         d.add_layer("alliance", Some(0)).unwrap();
-        d.add_group(1, "west", Some([0.0, 0.0, 0.8, 1.0])).unwrap();
+        d.add_group(1, "west", Some(Color::rgb(0.0, 0.0, 0.8))).unwrap();
         let [unnamed] = d.faces_without_id()[..] else {
             panic!("one face without an id")
         };
@@ -821,7 +825,7 @@ mod tests {
         let mut d = doc();
         countries(&mut d);
         d.add_layer("alliance", Some(0)).unwrap();
-        d.add_group(1, "west", Some([0.0, 0.0, 0.8, 1.0])).unwrap();
+        d.add_group(1, "west", Some(Color::rgb(0.0, 0.0, 0.8))).unwrap();
         assert_eq!(
             d.member_for_area(1, "France").as_deref(),
             Some("fra"),
@@ -863,9 +867,9 @@ mod tests {
     #[test]
     fn places_are_added_moved_renamed_and_saved() {
         let mut d = doc();
-        d.add_place_kind("city", [1.0; 4]).unwrap();
-        d.add_place_kind("silo", [1.0, 0.0, 0.0, 1.0]).unwrap();
-        assert!(d.add_place_kind("city", [1.0; 4]).is_err());
+        d.add_place_kind("city", Color::WHITE).unwrap();
+        d.add_place_kind("silo", Color::rgb(1.0, 0.0, 0.0)).unwrap();
+        assert!(d.add_place_kind("city", Color::WHITE).is_err());
         assert_eq!(d.add_place(0, 0.1, 0.2), 0);
         d.add_place(0, 0.3, 0.4);
         d.add_place(1, -0.1, -0.2);

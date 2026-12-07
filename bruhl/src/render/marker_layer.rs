@@ -260,6 +260,7 @@ impl MarkerLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Color;
     use crate::{
         render::{
             lines::LineStyle,
@@ -272,7 +273,7 @@ mod tests {
     fn marker(lon: f64, z: i32) -> Marker {
         Marker {
             z,
-            ..Marker::new(lat_lon_to_unit(0.0, lon), MarkerStyle::disk([1.0; 4], 4.0))
+            ..Marker::new(lat_lon_to_unit(0.0, lon), MarkerStyle::disk(Color::WHITE, 4.0))
         }
     }
 
@@ -348,7 +349,7 @@ mod tests {
             )
             .unwrap();
         let mut set = Markers::new();
-        let id = set.add(Marker::new(DVec3::X, MarkerStyle::icon(icon, [1.0; 4], 8.0)));
+        let id = set.add(Marker::new(DVec3::X, MarkerStyle::icon(icon, Color::WHITE, 8.0)));
         let mut order = SpriteOrder::default();
         assert_eq!(order.sync(&set, None, &atlas), Upload::Whole);
         assert_ne!(order.instances[0].icon, [0; 4]);
@@ -379,7 +380,7 @@ mod tests {
     #[test]
     fn paths_tessellate_continuously_and_restyle_in_place() {
         let mut set = Markers::new();
-        let style = LineStyle::solid([1.0; 4], 2.0);
+        let style = LineStyle::solid(Color::WHITE, 2.0);
         let route = set.add_path(
             vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.2), lat_lon_to_unit(0.2, 0.2)],
             style,
@@ -397,7 +398,7 @@ mod tests {
         assert!((lines.last().unwrap().s1 - 0.4).abs() < 1e-3);
         assert!(paths.ranges[empty].is_empty(), "a single point draws nothing");
         let seen = set.stamp();
-        set.set_path_style(other, LineStyle::solid([0.5; 4], 3.0));
+        set.set_path_style(other, LineStyle::solid(Color::rgba(0.5, 0.5, 0.5, 0.5), 3.0));
         let o = paths.ranges[other].start as usize..paths.ranges[other].end as usize;
         assert_eq!(paths.sync(&set, Some(seen), View::Globe, params), Upload::Runs(vec![o.clone()]));
         assert!(paths.lines[o].iter().all(|l| l.width_px == 3.0));
@@ -414,7 +415,7 @@ mod tests {
     #[test]
     fn a_reshape_retessellates_only_that_path() {
         let mut set = Markers::new();
-        let style = LineStyle::solid([1.0; 4], 2.0);
+        let style = LineStyle::solid(Color::WHITE, 2.0);
         let a = set.add_path(vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.2)], style);
         let b = set.add_path(vec![lat_lon_to_unit(0.3, 0.0), lat_lon_to_unit(0.3, 0.2)], style);
         let mut paths = PathLines::default();

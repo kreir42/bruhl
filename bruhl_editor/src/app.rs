@@ -5,8 +5,8 @@ use crate::{
 use anyhow::Context;
 use bruhl::{
     __private::{area_group, area_groups, area_style_of, layer_over},
-    AreaId, AreaPattern, Background, BackgroundFrame, BorderClass, DecodedImage, Encoding, ImageBytes, LineStyle, MAX_EPSILON, MIN_EPSILON, MapMode,
-    MarkerStyle, Pattern,
+    AreaId, AreaPattern, Background, BackgroundFrame, BorderClass, Color, DecodedImage, Encoding, ImageBytes, LineStyle, MAX_EPSILON, MIN_EPSILON,
+    MapMode, MarkerStyle, Pattern,
     geo::unit_to_lat_lon,
     is_valid_id,
 };
@@ -28,18 +28,18 @@ const SELECT_TOOL: &str = "Select"; //the shared Label tool: here it picks the a
 const TOOLS: [(Tool, egui::Key); 5] = [canvas::TOOLS[0], canvas::TOOLS[1], canvas::TOOLS[2], canvas::TOOLS[3], canvas::PLACE_TOOL];
 const PLACE_RADIUS_PX: f32 = 4.0;
 const SELECTED_PLACE_RADIUS_PX: f32 = 6.5;
-const BORDER_STYLE: LineStyle = LineStyle::solid([0.85, 0.9, 0.96, 1.0], 1.5); //between areas of different ids or groups
-const PIECE_BORDER_STYLE: LineStyle = LineStyle::solid([0.85, 0.9, 0.96, 0.3], 1.0); //within one id, or one group
-const UNGROUPED_PATTERN: AreaPattern = AreaPattern::new(Pattern::Crosshatch, [0.9, 0.9, 0.9, 0.8]); //coloring by a nested layer, an area whose group below is in none of the layer's: grouped there, not here
-const SELECTED_COLOR: [f32; 4] = [1.0, 0.82, 0.25, 0.9];
-const SELECTED_PIECE_COLOR: [f32; 4] = [1.0, 0.82, 0.25, 0.5]; //the other pieces of the selected area's id
+const BORDER_STYLE: LineStyle = LineStyle::solid(Color::rgb(0.85, 0.9, 0.96), 1.5); //between areas of different ids or groups
+const PIECE_BORDER_STYLE: LineStyle = LineStyle::solid(Color::rgba(0.85, 0.9, 0.96, 0.3), 1.0); //within one id, or one group
+const UNGROUPED_PATTERN: AreaPattern = AreaPattern::new(Pattern::Crosshatch, Color::rgba(0.9, 0.9, 0.9, 0.8)); //coloring by a nested layer, an area whose group below is in none of the layer's: grouped there, not here
+const SELECTED_COLOR: Color = Color::rgba(1.0, 0.82, 0.25, 0.9);
+const SELECTED_PIECE_COLOR: Color = Color::rgba(1.0, 0.82, 0.25, 0.5); //the other pieces of the selected area's id
 const BRUHL_FILTER: (&str, &[&str]) = ("bruhl map (.bruhl)", &["bruhl"]);
 const IMPORT_FILTER: (&str, &[&str]) = ("GeoJSON or TopoJSON", &["geojson", "topojson", "json"]);
 const IMAGE_FILTER: (&str, &[&str]) = ("Images (PNG, JPEG)", &["png", "jpg", "jpeg"]);
 const SHOWN_BACKGROUND: &str = "shown"; //the one slot in the canvas's background pool: the shown background, whichever it is
 
 //a muted color fixed by an id's text, so its pieces match wherever they are and neighbors rarely do
-fn id_color(id: &str, alpha: f32) -> [f32; 4] {
+fn id_color(id: &str, alpha: f32) -> Color {
     let hash = id
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)); //FNV-1a
@@ -55,7 +55,7 @@ fn id_color(id: &str, alpha: f32) -> [f32; 4] {
         _ => (1.0, 0.0, x),
     };
     let channel = |c: f32| v * (1.0 - s + s * c);
-    [channel(r), channel(g), channel(b), alpha]
+    Color::rgba(channel(r), channel(g), channel(b), alpha)
 }
 
 //the id of a graph face
@@ -72,7 +72,7 @@ enum ColorBy {
 }
 
 //each area's fill, border group and pattern. an area with nothing to show (no id, or in none of the colored-by layer's groups) is left transparent, so no color of the map's own is mistaken for it; coloring by a nested layer, an area whose group in the layer below is in none of this layer's is crosshatched over that. the selection is drawn over the rest
-fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, Vec<u32>, Vec<Option<AreaPattern>>) {
+fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<Color>, Vec<u32>, Vec<Option<AreaPattern>>) {
     let map = editor.map();
     let ids: Vec<Option<&str>> = (0..map.area_count())
         .map(|a| face_id(editor, editor.area_face(AreaId(a as u32))))
@@ -84,7 +84,7 @@ fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, V
             let (_, groups) = area_style_of(&ids, &styling.layers, Some(l), &Default::default());
             let color = |g: u32| match g.checked_sub(1).map(|g| &styling.layers[l].groups[g as usize]) {
                 Some(group) => group.color.unwrap_or_else(|| id_color(&group.id, 0.8)), //a group without a color is told apart by its id, as an id is
-                None => [0.0; 4],
+                None => Color::TRANSPARENT,
             };
             if let Some(under) = layer_over(&styling.layers, l) {
                 let grouped_under = area_groups(&styling.layers, under);
@@ -106,7 +106,7 @@ fn area_styles(editor: &Editor<Styling>, color_by: ColorBy) -> (Vec<[f32; 4]>, V
                         let color = styling.area_colors.get(*id).copied().unwrap_or_else(|| id_color(id, 0.8));
                         (color, *group_of.entry(id).or_insert(next))
                     }
-                    None => ([0.0; 4], u32::MAX - a as u32), //a group of its own: full borders all round
+                    None => (Color::TRANSPARENT, u32::MAX - a as u32), //a group of its own: full borders all round
                 })
                 .unzip()
         }
@@ -1020,12 +1020,12 @@ impl EditorApp {
         }
         self.pointed = Some(key);
         let styling = self.doc.styling();
-        let color: HashMap<&str, [f32; 4]> = styling.place_kinds.iter().map(|k| (k.id.as_str(), k.color)).collect();
+        let color: HashMap<&str, Color> = styling.place_kinds.iter().map(|k| (k.id.as_str(), k.color)).collect();
         let selected = self.selected_place();
         let points = styling.places.iter().enumerate().filter(|_| self.show_places).map(|(p, place)| {
             let style = match selected == Some(p) {
                 true => MarkerStyle::disk(SELECTED_COLOR, SELECTED_PLACE_RADIUS_PX),
-                false => MarkerStyle::disk(color.get(place.kind.as_str()).copied().unwrap_or([1.0; 4]), PLACE_RADIUS_PX),
+                false => MarkerStyle::disk(color.get(place.kind.as_str()).copied().unwrap_or(Color::WHITE), PLACE_RADIUS_PX),
             };
             CanvasPoint {
                 pos: place.pos(),
@@ -1292,7 +1292,7 @@ impl EditorApp {
             if *styled != Some(key) {
                 let (mut colors, groups, mut patterns) = area_styles(editor, color_by);
                 for color in colors.iter_mut().chain(patterns.iter_mut().flatten().map(|p| &mut p.color)) {
-                    color[3] *= opacity;
+                    *color = color.with_alpha(color.alpha() * opacity);
                 }
                 mode.set_area_colors(&colors); //all three write only what changed
                 mode.set_area_groups(&groups);
@@ -1379,7 +1379,7 @@ impl eframe::App for EditorApp {
 
 //an rgba color button; true when the color changed
 //an optional color: a checkbox giving it (starting from fallback) or taking it away, then its picker while there is one. Some(the new color or none) when either changed it
-fn optional_color(ui: &mut egui::Ui, color: Option<[f32; 4]>, fallback: [f32; 4], hover: &str) -> Option<Option<[f32; 4]>> {
+fn optional_color(ui: &mut egui::Ui, color: Option<Color>, fallback: Color, hover: &str) -> Option<Option<Color>> {
     ui.horizontal(|ui| {
         let mut on = color.is_some();
         let mut changed = ui.checkbox(&mut on, "").on_hover_text(hover).changed().then(|| on.then_some(fallback));
@@ -1393,11 +1393,15 @@ fn optional_color(ui: &mut egui::Ui, color: Option<[f32; 4]>, fallback: [f32; 4]
     .inner
 }
 
-fn rgba_button(ui: &mut egui::Ui, color: &mut [f32; 4]) -> bool {
-    let mut rgba = egui::Rgba::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
+//egui's Rgba is linear and a Color sRGB, so the picker's swatch shows the color as the map draws it
+fn rgba_button(ui: &mut egui::Ui, color: &mut Color) -> bool {
+    use egui::ecolor::{gamma_from_linear, linear_from_gamma};
+    let [r, g, b, a] = color.to_array();
+    let mut rgba = egui::Rgba::from_rgba_unmultiplied(linear_from_gamma(r), linear_from_gamma(g), linear_from_gamma(b), a);
     let changed = egui::color_picker::color_edit_button_rgba(ui, &mut rgba, egui::color_picker::Alpha::OnlyBlend).changed();
     if changed {
-        *color = rgba.to_rgba_unmultiplied().map(|c| c.clamp(0.0, 1.0));
+        let [r, g, b, a] = rgba.to_rgba_unmultiplied().map(|c| c.clamp(0.0, 1.0));
+        *color = Color::rgba(gamma_from_linear(r), gamma_from_linear(g), gamma_from_linear(b), a);
     }
     changed
 }

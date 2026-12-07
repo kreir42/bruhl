@@ -5,9 +5,9 @@ use crate::{
     scene::{EDGE_STYLE, GRATICULE_STYLE, VERTEX_RADIUS, arcs, vertices},
 };
 use bruhl::{
-    AreaId, BorderClass, Bruhl, FontId, Hit, HitTarget, ImagePlacement, ImageProjection, LabelPlace, LabelStyle, Labels, MARKER_Z, MapMode, MapView,
-    Marker, MarkerId, MarkerRef, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PickOptions, Projection, ProjectionParams, SphereHit,
-    View, Viewport, cursor_to_surface, geo::unit_to_lat_lon, pixel_radius_to_rad,
+    AreaId, BorderClass, Bruhl, Color, FontId, Hit, HitTarget, ImagePlacement, ImageProjection, LabelPlace, LabelStyle, Labels, MARKER_Z, MapMode,
+    MapView, Marker, MarkerId, MarkerRef, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PickOptions, Projection, ProjectionParams,
+    SphereHit, View, Viewport, cursor_to_surface, geo::unit_to_lat_lon, pixel_radius_to_rad,
 };
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
 use glam::DVec3;
@@ -232,7 +232,7 @@ impl Canvas {
                     .add_font(epaint_default_fonts::UBUNTU_LIGHT.to_vec())
                     .expect("egui's default font parses")
             });
-            let style = LabelStyle::new(font, POINT_LABEL_STYLE_PX, [1.0; 4]).with_halo([0.0, 0.0, 0.0, 0.85], 2.0);
+            let style = LabelStyle::new(font, POINT_LABEL_STYLE_PX, Color::WHITE).with_halo(Color::BLACK.with_alpha(0.85), 2.0);
             let first = LabelPlace::around(POINT_LABEL_GAP_PX + radius)[0];
             r.point_labels.add(bruhl::Label {
                 offset: first.offset,
@@ -524,7 +524,7 @@ impl Canvas {
             if let Some(old) = *tinted
                 && want.is_none_or(|(area, _)| area != old)
             {
-                mode.set_area_color(old, [0.0; 4]);
+                mode.set_area_color(old, Color::TRANSPARENT);
             }
             if let Some((area, color)) = want {
                 mode.set_area_color(area, color);

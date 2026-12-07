@@ -7,6 +7,7 @@ use super::{
     layers::{Group, GroupLayer, layer_over},
     places::{Place, PlaceKind},
 };
+use crate::Color;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -86,7 +87,7 @@ pub const fn bruhl_header(data: &[u8]) -> Option<(Encoding, u32, usize)> {
 pub struct MapData {
     pub map: MapBuilder,
     pub layers: Vec<GroupLayer>,
-    pub area_colors: BTreeMap<String, [f32; 4]>, //by area id; wins over the id's group color
+    pub area_colors: BTreeMap<String, Color>, //by area id; wins over the id's group color
     pub place_kinds: Vec<PlaceKind>,
     pub places: Vec<Place>,
     pub backgrounds: Vec<Background>,
@@ -97,7 +98,7 @@ pub struct MapData {
 pub struct MapFile {
     pub map: Arc<Map>,
     pub layers: Vec<GroupLayer>,
-    pub area_colors: BTreeMap<String, [f32; 4]>,
+    pub area_colors: BTreeMap<String, Color>,
     pub place_kinds: Vec<PlaceKind>,
     pub places: Vec<Place>,
     pub backgrounds: Vec<Background>, //a baked file's images borrow from its blob
@@ -110,9 +111,9 @@ struct Body {
     #[serde(deserialize_with = "ordered_layers::deserialize")]
     layers: Vec<GroupLayer>,
     over: BTreeMap<String, String>,
-    area_colors: BTreeMap<String, [f32; 4]>,
+    area_colors: BTreeMap<String, Color>,
     #[serde(deserialize_with = "ordered_layers::pairs")]
-    place_kinds: Vec<(String, [f32; 4])>,
+    place_kinds: Vec<(String, Color)>,
     #[serde(deserialize_with = "ordered_layers::pairs")]
     places: Vec<(String, Vec<PlaceAt>)>,
     backgrounds: Vec<Background>,
@@ -126,9 +127,9 @@ struct BodyRef<'a> {
     #[serde(serialize_with = "ordered_layers::serialize")]
     layers: &'a [GroupLayer],
     over: BTreeMap<&'a str, &'a str>,
-    area_colors: &'a BTreeMap<String, [f32; 4]>,
+    area_colors: &'a BTreeMap<String, Color>,
     #[serde(serialize_with = "as_map")]
-    place_kinds: Vec<(&'a str, [f32; 4])>,
+    place_kinds: Vec<(&'a str, Color)>,
     #[serde(serialize_with = "as_map")]
     places: Vec<(&'a str, Vec<PlaceAt>)>,
     backgrounds: &'a [Background],
@@ -306,7 +307,7 @@ impl MapData {
         self.map.validate()?;
         let invalid = |msg: String| Err(MapError::Invalid(msg));
         let area_ids: HashSet<&str> = self.map.areas.iter().filter_map(|a| a.id.as_deref()).collect();
-        let color_ok = |c: &[f32; 4]| c.iter().all(|v| (0.0..=1.0).contains(v));
+        let color_ok = |c: &Color| c.to_array().iter().all(|v| (0.0..=1.0).contains(v));
         let mut layer_ids = HashSet::new();
         for (l, layer) in self.layers.iter().enumerate() {
             if !is_valid_id(&layer.id) || !layer_ids.insert(layer.id.as_str()) {
@@ -472,7 +473,7 @@ impl MapFile {
     }
 
     //each area's fill and border group from a layer of this file (or none, through the layers it is over) and its per-id colors, as MapMode's set_area_colors and set_area_groups take them. an id's own color wins over its group's; an area with neither is transparent. the layer's group i is group i + 1, and every area in no group shares group 0, MapMode's default
-    pub fn area_style(&self, layer: Option<&str>) -> (Vec<[f32; 4]>, Vec<u32>) {
+    pub fn area_style(&self, layer: Option<&str>) -> (Vec<Color>, Vec<u32>) {
         let layer = layer.and_then(|id| self.layers.iter().position(|l| l.id == id));
         super::layers::area_style(&self.map, &self.layers, layer, &self.area_colors)
     }

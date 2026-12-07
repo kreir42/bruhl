@@ -1,6 +1,9 @@
 //bruhl's GPU-free model: the Map (areas, shared edges, adjacency, bounds, spatial queries, label anchors, area ids), its .bruhl file, group layers, background images, and the sphere math as geo. bruhl re-exports all of it; use it alone for headless game logic or tools
+mod color;
 mod map;
 mod sphere;
+
+pub use color::Color;
 
 pub use map::{
     Area, AreaAnchor, AreaBounds, AreaId, Background, BorderClass, DEFAULT_EPSILON, Edge, EdgeId, EdgeSides, Encoding, Group, GroupLayer, ImageBytes,

@@ -163,7 +163,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         //explicit levels: this branch is not in uniform control flow
         let t = textureSampleLevel(atlas, atlas_sampler, in.tex, 0.0);
         let weight = textureSampleLevel(mask, atlas_sampler, in.tex, 0.0).r;
-        let tint = mix(in.color, in.secondary, weight);
+        let tint = target_color(mix(in.color, in.secondary, weight));
         return t * vec4<f32>(tint.rgb * tint.a, tint.a);
     }
     if (r > 1.0) {
@@ -177,5 +177,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (in.is_decal != 0u) {
         alpha = in.color.a * clamp((1.0 - r) / max(r_per_px, 1e-6), 0.0, 1.0);
     }
-    return vec4<f32>(rgb * alpha, alpha);
+    return vec4<f32>(target_rgb(rgb) * alpha, alpha);
 }

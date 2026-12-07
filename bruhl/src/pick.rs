@@ -108,7 +108,7 @@ fn pick_marker(
     for (set, markers) in markers.iter().enumerate() {
         for (id, marker, (z, seq), _) in markers.marker_slots() {
             let key = (z, set, seq);
-            if !marker.pickable || marker.style.color[3] <= 0.0 || best.is_some_and(|(b, _)| key < b) || hidden(set, id) {
+            if !marker.pickable || marker.style.color.alpha() <= 0.0 || best.is_some_and(|(b, _)| key < b) || hidden(set, id) {
                 continue;
             }
             let hit = match marker.style.size {
@@ -135,7 +135,7 @@ fn pick_path(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, markers: &[&
     let mut best: Option<(f64, HitTarget)> = None;
     for (set, markers) in markers.iter().enumerate() {
         for (id, points, style, ..) in markers.path_slots() {
-            if style.color[3] <= 0.0 || style.width_px <= 0.0 {
+            if style.color.alpha() <= 0.0 || style.width_px <= 0.0 {
                 continue;
             }
             for w in points.windows(2) {
@@ -437,7 +437,7 @@ impl Screen {
 
     //the box on screen (left, top, right, bottom; logical pixels, y down) a marker draws in, as sprites.wgsl draws it, given its icon's atlas rect (a zero width for a disk): a flat one's disk, or its icon at the icon's aspect where it stands upright (the circle's square where it turns), round its projection; a decal's disk on the surface, sampled at its center and round its rim and projected, only the samples on the drawn map counting. None where it draws nothing: transparent, of no size, behind the globe or off the map, or a decal under its least size
     pub(crate) fn marker_box(&self, marker: &Marker, icon: [u16; 4]) -> Option<[f64; 4]> {
-        if marker.style.color[3] <= 0.0 {
+        if marker.style.color.alpha() <= 0.0 {
             return None;
         }
         if let MarkerSize::Decal { radius_rad, min_px } = marker.style.size {
@@ -770,7 +770,7 @@ pub fn pixel_radius_to_rad(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Area, Edge, MARKER_Z, MapBuilder, Marker, MarkerStyle, Vertex, VertexId, sphere::primitives::lat_lon_to_unit};
+    use crate::{Area, Color, Edge, MARKER_Z, MapBuilder, Marker, MarkerStyle, Vertex, VertexId, sphere::primitives::lat_lon_to_unit};
     use std::f64::consts::PI;
 
     fn rect_100() -> Rect {
@@ -938,7 +938,7 @@ mod tests {
     }
 
     fn style(radius_px: f32) -> MarkerStyle {
-        MarkerStyle::disk([1.0; 4], radius_px)
+        MarkerStyle::disk(Color::WHITE, radius_px)
     }
 
     //the sphere cut in two along the equator: north is AreaId(0), south AreaId(1), and EdgeId(0) runs east from lon 0 to lon 120
@@ -1143,7 +1143,7 @@ mod tests {
             Some(HitTarget::Marker { set: 0, id: first })
         );
         for id in [raised, first] {
-            lower.set_style(id, MarkerStyle::disk([1.0, 1.0, 1.0, 0.0], 6.0));
+            lower.set_style(id, MarkerStyle::disk(Color::rgba(1.0, 1.0, 1.0, 0.0), 6.0));
         }
         assert_eq!(
             pick_at(at, &view, &map, &mode, &[&lower, &upper]),
@@ -1317,7 +1317,7 @@ mod tests {
             Some(HitTarget::Area(AreaId(0))),
             "a hidden edge is not hit"
         );
-        mode.set_edge_style(EdgeId(0), Some(crate::LineStyle::solid([1.0; 4], 2.0)));
+        mode.set_edge_style(EdgeId(0), Some(crate::LineStyle::solid(Color::WHITE, 2.0)));
         assert_eq!(
             pick_at(north(1.0), &view, &map, &mode, &[]),
             Some(HitTarget::Edge(EdgeId(0))),
@@ -1331,7 +1331,7 @@ mod tests {
         let mut set = Markers::new();
         let route = set.add_path(
             vec![deg(0.0, 10.0), deg(0.0, 30.0), deg(5.0, 40.0)],
-            crate::LineStyle::solid([1.0; 4], 2.0),
+            crate::LineStyle::solid(Color::WHITE, 2.0),
         );
         let at = screen_of(deg(0.0, 20.0), &view);
         assert_eq!(pick_at(at, &view, &map, &mode, &[&set]), Some(HitTarget::Path { set: 0, id: route }));
@@ -1340,7 +1340,7 @@ mod tests {
             Some(HitTarget::Path { set: 0, id: route }),
             "its second leg"
         );
-        set.set_path_style(route, crate::LineStyle::solid([1.0, 1.0, 1.0, 0.0], 2.0));
+        set.set_path_style(route, crate::LineStyle::solid(Color::rgba(1.0, 1.0, 1.0, 0.0), 2.0));
         assert_eq!(
             pick_at(at, &view, &map, &mode, &[&set]),
             Some(HitTarget::Edge(EdgeId(0))),

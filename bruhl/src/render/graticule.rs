@@ -106,9 +106,10 @@ fn push_sphere_curve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Color;
     use crate::render::flat::{MERCATOR_Y_MAX, Projection};
 
-    const STYLE: LineStyle = LineStyle::solid([1.0, 1.0, 1.0, 1.0], 1.0);
+    const STYLE: LineStyle = LineStyle::solid(Color::WHITE, 1.0);
 
     fn ends(lines: &[LineInstance]) -> impl Iterator<Item = [f32; 3]> + '_ {
         lines.iter().flat_map(|l| [l.a, l.b])

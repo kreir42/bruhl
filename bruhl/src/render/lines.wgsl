@@ -120,7 +120,7 @@ fn vs_main(
         out.clip_pos = vec4<f32>(2.0, 2.0, 0.0, 1.0); //invisible or wholly behind the globe: collapse the quad so it rasterizes nothing
     }
     out.local = vec2<f32>(along, across);
-    out.color = color;
+    out.color = target_color(color);
     out.seg = vec4<f32>(len, width, s.x, s.y);
     out.vis = vis;
     out.dash = style.yz * u.px_scale;

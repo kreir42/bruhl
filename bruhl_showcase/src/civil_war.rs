@@ -1,8 +1,8 @@
 //Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
 use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
 use bruhl::{
-    AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BorderClass, Camera2D, Collision, Dash, EdgeId, FontId, HitTarget, IconId, Label,
-    LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize,
+    AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId, HitTarget, IconId,
+    Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize,
     MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId, Pattern, PickOptions, Projection, Rect, Rotation, View, Viewport,
     geo::{lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon},
     pixel_radius_to_rad,
@@ -29,12 +29,12 @@ const RAILROADS_CSV: &str = include_str!("../civil_war/railroads.csv"); //id, na
 
 pub(super) const TERRAIN: &str = "terrain"; //the file's relief, under the Terrain look
 const START: (i64, i64, i64) = (1861, 4, 12); //Fort Sumter
-const HOVERED_COLOR: [f32; 4] = [1.0, 0.8, 0.25, 0.9];
-const NEIGHBOR_COLOR: [f32; 4] = [0.3, 0.7, 0.9, 0.6];
-const HOVER_BORDER: LineStyle = LineStyle::solid([1.0, 0.45, 0.1, 1.0], 2.5);
+const HOVERED_COLOR: Color = Color::rgba(1.0, 0.8, 0.25, 0.9);
+const NEIGHBOR_COLOR: Color = Color::rgba(0.3, 0.7, 0.9, 0.6);
+const HOVER_BORDER: LineStyle = LineStyle::solid(Color::rgb(1.0, 0.45, 0.1), 2.5);
 
 //the hovered county's styling: it and its neighbors filled, the borders it shares picked out. every lookup is a table the Map derived at build time
-fn county_highlight(map: &Map, area: AreaId) -> (Vec<(AreaId, [f32; 4])>, Vec<EdgeId>) {
+fn county_highlight(map: &Map, area: AreaId) -> (Vec<(AreaId, Color)>, Vec<EdgeId>) {
     let mut areas = vec![(area, HOVERED_COLOR)];
     let mut edges = Vec::new();
     for &neighbor in map.neighbors(area) {
@@ -64,28 +64,28 @@ const DRAWN_REACH: f64 = 0.6; //a drawn battle's reach, against a won one's
 const RAID_DAYS: f64 = 45.0; //how long the Confederacy holds what it wins in a state of the Union: its raids rode on, and the Union took the ground back
 const SOUTH_SEA_LON_DEG: f64 = -97.5; //a coastal edge of the South east of this is on the sea, west of it on the Rio Grande
 
-const UNION: [f32; 4] = [0.28, 0.42, 0.7, 1.0];
-const TERRITORY: [f32; 4] = [0.42, 0.5, 0.66, 1.0]; //the Union's territories, muted
-const CONFEDERACY: [f32; 4] = [0.6, 0.57, 0.52, 1.0];
-const BORDER_STATE: [f32; 4] = [0.5, 0.42, 0.62, 1.0];
-const NEUTRAL: [f32; 4] = [0.74, 0.68, 0.48, 1.0];
-const LAKE: [f32; 4] = [0.1, 0.16, 0.26, 1.0];
-const SEA: [f32; 4] = [0.05, 0.08, 0.13, 1.0];
+const UNION: Color = Color::rgb(0.28, 0.42, 0.7);
+const TERRITORY: Color = Color::rgb(0.42, 0.5, 0.66); //the Union's territories, muted
+const CONFEDERACY: Color = Color::rgb(0.6, 0.57, 0.52);
+const BORDER_STATE: Color = Color::rgb(0.5, 0.42, 0.62);
+const NEUTRAL: Color = Color::rgb(0.74, 0.68, 0.48);
+const LAKE: Color = Color::rgb(0.1, 0.16, 0.26);
+const SEA: Color = Color::rgb(0.05, 0.08, 0.13);
 const TERRAIN_ALPHA: f32 = 0.3; //the sides' fill over the relief
-const UNION_INK: [f32; 4] = [0.12, 0.25, 0.62, 0.85]; //occupation stripes, the holder's color
-const CONFEDERATE_INK: [f32; 4] = [0.42, 0.38, 0.33, 0.85];
-const CONTESTED_INK: [f32; 4] = [0.95, 0.8, 0.25, 0.85];
-const DRAWN: [f32; 4] = [0.95, 0.8, 0.25, 1.0]; //a drawn battle's swords
-const BLOCKADE_INK: [f32; 4] = [0.08, 0.12, 0.3, 0.45];
-const NEUTRAL_INK: [f32; 4] = [0.35, 0.28, 0.12, 0.6];
+const UNION_INK: Color = Color::rgba(0.12, 0.25, 0.62, 0.85); //occupation stripes, the holder's color
+const CONFEDERATE_INK: Color = Color::rgba(0.42, 0.38, 0.33, 0.85);
+const CONTESTED_INK: Color = Color::rgba(0.95, 0.8, 0.25, 0.85);
+const DRAWN: Color = Color::rgb(0.95, 0.8, 0.25); //a drawn battle's swords
+const BLOCKADE_INK: Color = Color::rgba(0.08, 0.12, 0.3, 0.45);
+const NEUTRAL_INK: Color = Color::rgba(0.35, 0.28, 0.12, 0.6);
 const PATTERN_PERIOD_PX: f32 = 7.0;
-const COUNTY_BORDER: LineStyle = LineStyle::solid([0.0, 0.0, 0.0, 0.22], 0.5);
-const STATE_BORDER: LineStyle = LineStyle::solid([0.04, 0.04, 0.07, 0.9], 1.6);
-const COAST: LineStyle = LineStyle::solid([0.02, 0.04, 0.1, 0.8], 1.0);
-const FRONT: LineStyle = LineStyle::dashed([0.85, 0.12, 0.1, 1.0], 2.5, Dash { on_px: 9.0, off_px: 5.0 });
+const COUNTY_BORDER: LineStyle = LineStyle::solid(Color::BLACK.with_alpha(0.22), 0.5);
+const STATE_BORDER: LineStyle = LineStyle::solid(Color::rgba(0.04, 0.04, 0.07, 0.9), 1.6);
+const COAST: LineStyle = LineStyle::solid(Color::rgba(0.02, 0.04, 0.1, 0.8), 1.0);
+const FRONT: LineStyle = LineStyle::dashed(Color::rgb(0.85, 0.12, 0.1), 2.5, Dash { on_px: 9.0, off_px: 5.0 });
 const HOVER_PULSE: f32 = 1.2; //logical pixels the hovered county's borders swell by, a second's sine
-const RIVER: LineStyle = LineStyle::solid([0.36, 0.6, 0.92, 0.85], 1.3);
-const RAILROAD: LineStyle = LineStyle::dashed([0.1, 0.08, 0.07, 0.75], 1.1, Dash { on_px: 4.0, off_px: 2.0 });
+const RIVER: LineStyle = LineStyle::solid(Color::rgba(0.36, 0.6, 0.92, 0.85), 1.3);
+const RAILROAD: LineStyle = LineStyle::dashed(Color::rgba(0.1, 0.08, 0.07, 0.75), 1.1, Dash { on_px: 4.0, off_px: 2.0 });
 const CAPITAL_DECAL_RAD: f64 = 0.0008; //a state capital's star, painted on the map: a radius of 5 km, hidden zoomed out to the whole country and about 20 pixels across a few counties
 const CAPITAL_Z: i32 = AREA_NAME_Z - 1; //a state capital's star, painted on the map: under the names painted on it and every line
 const CITY_NAME_REGAP: f64 = 0.05; //how far the zoom moves, as a share, before the state capitals' names are moved again to clear their stars' new size
@@ -93,21 +93,21 @@ const LINES_Z: i32 = MARKER_Z - 1; //the rivers', railroads' and armies' roads' 
 const LIT_WIDEN_PX: f32 = 2.0; //how much wider a hovered river, railroad or road draws, in HOVER_BORDER's color
 const RAILROAD_NAMED_DEG: f64 = 2.5; //a railroad's longest stretch is named from this long
 const LABEL_STEP_DEG: f64 = 0.12; //a path name follows its line through points at least this far apart: as smooth as text needs, and each point is projected every frame
-const UNION_FORCES: [f32; 4] = [0.25, 0.45, 1.0, 1.0]; //an army's banner and road
-const CONFEDERATE_FORCES: [f32; 4] = [0.85, 0.18, 0.15, 1.0];
+const UNION_FORCES: Color = Color::rgb(0.25, 0.45, 1.0); //an army's banner and road
+const CONFEDERATE_FORCES: Color = Color::rgb(0.85, 0.18, 0.15);
 const ARMY_PX: f32 = 11.0;
 const ROAD_DASH: Dash = Dash { on_px: 6.0, off_px: 4.0 };
-const CITY: [f32; 4] = [0.97, 0.95, 0.88, 1.0];
-const CAPITAL: [f32; 4] = [1.0, 0.85, 0.35, 1.0];
-const CAPITAL_GLOW: [f32; 4] = [1.0, 0.85, 0.35, 0.22];
-const CITY_NAME: [f32; 4] = [0.97, 0.96, 0.92, 1.0];
-const RIVER_NAME: [f32; 4] = [0.68, 0.84, 1.0, 1.0];
-const RAILROAD_NAME: [f32; 4] = [0.92, 0.86, 0.74, 1.0];
-const HALO: [f32; 4] = [0.0, 0.0, 0.0, 0.75];
+const CITY: Color = Color::rgb(0.97, 0.95, 0.88);
+const CAPITAL: Color = Color::rgb(1.0, 0.85, 0.35);
+const CAPITAL_GLOW: Color = Color::rgba(1.0, 0.85, 0.35, 0.22);
+const CITY_NAME: Color = Color::rgb(0.97, 0.96, 0.92);
+const RIVER_NAME: Color = Color::rgb(0.68, 0.84, 1.0);
+const RAILROAD_NAME: Color = Color::rgb(0.92, 0.86, 0.74);
+const HALO: Color = Color::BLACK.with_alpha(0.75);
 const NATIONAL_CAPITALS: [&str; 2] = ["washington_dc", "richmond_va"];
-const STATE_INK: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
-const NATION_INK: [f32; 4] = [1.0, 1.0, 1.0, 0.3];
-const PAINT_SHADOW: [f32; 4] = [0.0, 0.0, 0.0, 0.45];
+const STATE_INK: Color = Color::WHITE.with_alpha(0.5);
+const NATION_INK: Color = Color::WHITE.with_alpha(0.3);
+const PAINT_SHADOW: Color = Color::BLACK.with_alpha(0.45);
 const STATE_PX: (f32, f32) = (4.0, 90.0); //a state's name shows while its em draws between these
 const COUNTY_PX: (f32, f32) = (8.0, 14.0);
 const NATIONS_SPAN: f64 = 0.95; //radians of latitude on screen: the two nations' names show while the main view spans more than this
@@ -115,7 +115,7 @@ const CITY_NAMES_SPAN: f64 = 0.5; //radians of latitude on screen: zoomed out pa
 const CITY_NAMES_PEOPLE: f64 = 150_000.0;
 const DATE_AT_DEG: (f64, f64) = (31.5, -66.0); //where the date is painted, on the Atlantic
 const DATE_EM_RAD: f64 = 0.022;
-const DATE_INK: [f32; 4] = [0.95, 0.92, 0.82, 0.9];
+const DATE_INK: Color = Color::rgba(0.95, 0.92, 0.82, 0.9);
 const ANCHOR: (f64, f64, f64) = (0.65, -1.6, 0.75); //where the main view starts, over the Mississippi
 const OVERVIEW: (f64, f64, f64) = (0.66, -1.68, 0.5); //the overview's center and span, radians: the 1861 United States
 const OVERVIEW_ASPECT: f32 = 2.2;
@@ -158,14 +158,14 @@ enum Side {
 }
 
 impl Side {
-    fn ink(self) -> [f32; 4] {
+    fn ink(self) -> Color {
         match self {
             Side::Union => UNION_INK,
             Side::Confederacy => CONFEDERATE_INK,
         }
     }
 
-    fn forces(self) -> [f32; 4] {
+    fn forces(self) -> Color {
         match self {
             Side::Union => UNION_FORCES,
             Side::Confederacy => CONFEDERATE_FORCES,
@@ -236,7 +236,7 @@ impl State {
         if day >= self.from { self.side } else { self.before }
     }
 
-    fn fill(&self, day: f64) -> [f32; 4] {
+    fn fill(&self, day: f64) -> Color {
         match self.allegiance(day) {
             Allegiance::Union if self.id.ends_with("territory") => TERRITORY,
             Allegiance::Union => UNION,
@@ -396,7 +396,7 @@ enum Hovered {
 //the hovered county piece's highlight: its color and its neighbors', and the borders between them
 struct Highlight {
     area: AreaId,
-    areas: Vec<(AreaId, [f32; 4])>,
+    areas: Vec<(AreaId, Color)>,
     edges: Vec<EdgeId>,
 }
 
@@ -478,14 +478,14 @@ fn battle_style(b: &Battle, icon: IconId) -> MarkerStyle {
         Some(side) => side.forces(),
         None => DRAWN,
     };
-    MarkerStyle::icon(icon, mix(color, [1.0; 4], 0.2), [8.0, 7.0, 6.0, 5.0][b.significance])
+    MarkerStyle::icon(icon, mix(color, Color::WHITE, 0.2), [8.0, 7.0, 6.0, 5.0][b.significance])
 }
 
 fn army_style(icon: IconId, side: Side) -> MarkerStyle {
-    MarkerStyle::icon(icon, [1.0; 4], ARMY_PX).with_secondary(side.forces())
+    MarkerStyle::icon(icon, Color::WHITE, ARMY_PX).with_secondary(side.forces())
 }
 
-fn label_style(font: FontId, px: f32, color: [f32; 4]) -> LabelStyle {
+fn label_style(font: FontId, px: f32, color: Color) -> LabelStyle {
     LabelStyle::new(font, px, color).with_halo(HALO, 2.0)
 }
 
@@ -973,17 +973,14 @@ impl CivilWar {
     }
 
     //a county's fill under the current look, and its pattern
-    fn look_of(&self, county: &County) -> ([f32; 4], Option<AreaPattern>) {
+    fn look_of(&self, county: &County) -> (Color, Option<AreaPattern>) {
         let state = &self.states[county.state];
         if county.lake {
-            return (if self.look == Look::Terrain { [0.0; 4] } else { LAKE }, None);
+            return (if self.look == Look::Terrain { Color::TRANSPARENT } else { LAKE }, None);
         }
         let color = match self.look {
             Look::Sides => state.fill(self.day),
-            Look::Terrain => {
-                let [r, g, b, _] = state.fill(self.day);
-                [r, g, b, TERRAIN_ALPHA]
-            }
+            Look::Terrain => state.fill(self.day).with_alpha(TERRAIN_ALPHA),
         };
         let allegiance = state.allegiance(self.day);
         let pattern = if county.contested_until > self.day {
@@ -1016,7 +1013,7 @@ impl CivilWar {
         }
     }
 
-    fn highlighted(&self, a: AreaId) -> Option<[f32; 4]> {
+    fn highlighted(&self, a: AreaId) -> Option<Color> {
         let h = self.highlight.as_ref()?;
         h.areas.iter().find(|&&(x, _)| x == a).map(|&(_, color)| color)
     }
@@ -1160,7 +1157,7 @@ impl CivilWar {
                         align: [0.0, -1.0],
                         priority: 100_000 - battle.significance as i32,
                         attached: Some(MarkerRef::new(battle_set, marker)),
-                        ..Label::new(battle.pos, battle.name, label_style(self.font, 14.0, [1.0, 0.9, 0.7, 1.0]))
+                        ..Label::new(battle.pos, battle.name, label_style(self.font, 14.0, Color::rgb(1.0, 0.9, 0.7)))
                     }));
                 }
                 self.news = format!("Battle of {}", battle.name);
@@ -1272,13 +1269,13 @@ impl CivilWar {
                 match army.label {
                     Some(label) => live.set_text(label, text),
                     None => {
-                        let [r, g, b, _] = mix(army.side.forces(), [1.0; 4], 0.6);
+                        let color = mix(army.side.forces(), Color::WHITE, 0.6).with_alpha(1.0);
                         army.label = Some(live.add(Label {
                             offset: [ARMY_PX + 2.0, 0.0],
                             align: [-1.0, 0.0],
                             priority: 200_000,
                             attached: Some(MarkerRef::new(army_set, marker)),
-                            ..Label::new(pos, text, label_style(self.font, 13.0, [r, g, b, 1.0]))
+                            ..Label::new(pos, text, label_style(self.font, 13.0, color))
                         }));
                     }
                 }
@@ -1289,8 +1286,7 @@ impl CivilWar {
                 let mut road: Vec<DVec3> = army.waypoints[..passed].iter().map(|&(_, p)| p).collect();
                 road.dedup_by(|a, b| (*a - *b).length() < 1e-9);
                 if road.len() >= 2 {
-                    let [r, g, b, _] = army.side.forces();
-                    let style = LineStyle::dashed([r, g, b, 0.55], 2.0, ROAD_DASH);
+                    let style = LineStyle::dashed(army.side.forces().with_alpha(0.55), 2.0, ROAD_DASH);
                     match army.road {
                         Some(path) => army_set.set_path_points(path, road),
                         None => {
@@ -1550,14 +1546,14 @@ impl CivilWar {
             for (panel, scale) in [(0, 1.0), (1, 0.45)] {
                 points[panel].push(OverlayPoint {
                     pos: b.pos,
-                    color: [1.0, 0.85, 0.5, 0.85 * (1.0 - age) * fading],
+                    color: Color::rgba(1.0, 0.85, 0.5, 0.85 * (1.0 - age) * fading),
                     radius_px: (2.0 + size * age) * scale,
                 });
             }
         }
         polyline(
             &view_frame(&self.main, bruhl_rect(main)),
-            LineStyle::solid([1.0, 1.0, 1.0, 0.85], 1.5),
+            LineStyle::solid(Color::WHITE.with_alpha(0.85), 1.5),
             &mut arcs[1],
         );
     }

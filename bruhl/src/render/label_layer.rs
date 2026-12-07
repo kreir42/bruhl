@@ -1,3 +1,4 @@
+use crate::Color;
 use crate::{
     map::{AreaId, Map},
     pick::Screen,
@@ -527,7 +528,10 @@ fn base_instance(label: &Label, sizing: &Sizing, box_em: Vec2, visible: bool) ->
         (TextSize::Warped { em_rad, .. }, None) => (em_rad as f32, WARPED, [0.0; 2]),
         (TextSize::Warped { .. }, Some((clearance, ..))) => (fit_em_rad(clearance, box_em) as f32, WARPED, [0.0; 2]),
     };
-    let halo = style.halo.unwrap_or(Halo { color: [0.0; 4], width: 0.0 });
+    let halo = style.halo.unwrap_or(Halo {
+        color: Color::TRANSPARENT,
+        width: 0.0,
+    });
     let tangent = if flags == WARPED {
         local_east(label.anchor).as_vec3().into()
     } else {
@@ -543,8 +547,8 @@ fn base_instance(label: &Label, sizing: &Sizing, box_em: Vec2, visible: bool) ->
             [shift.x as f32, -shift.y as f32]
         },
         clamp_px,
-        color: style.color,
-        halo: halo.color,
+        color: style.color.to_array(),
+        halo: halo.color.to_array(),
         atlas: [0; 4],
         halo_px: halo.width,
         flags: flags | if visible { 0 } else { HIDDEN },
@@ -589,7 +593,7 @@ fn footprint(
     } else {
         REVEAL_SIZE
     };
-    if style.color[3] <= 0.0 && style.halo.is_none_or(|h| h.color[3] <= 0.0) {
+    if style.color.alpha() <= 0.0 && style.halo.is_none_or(|h| h.color.alpha() <= 0.0) {
         return None;
     }
     let range = slot.start as usize..(slot.start + slot.len) as usize;
@@ -2205,7 +2209,7 @@ mod tests {
     fn label(font: FontId, at: DVec3, text: &str, priority: i32) -> Label {
         Label {
             priority,
-            ..Label::new(at, text, LabelStyle::new(font, 14.0, [1.0; 4]))
+            ..Label::new(at, text, LabelStyle::new(font, 14.0, Color::WHITE))
         }
     }
 
@@ -2349,7 +2353,7 @@ mod tests {
         let s = screen(&viewport);
         let (north, east) = s.local_scales(deg(0.0, 0.0));
         let em = fit_em_rad(0.1, layout.size) * north.min(east);
-        let label = Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, 0.0, [1.0; 4]));
+        let label = Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, 0.0, Color::WHITE));
         let width = |sizing: Sizing| {
             label_rect(
                 &s,
@@ -2376,7 +2380,7 @@ mod tests {
         let s = screen(&centered(crate::View::Flat(Projection::Equirectangular), 1.0));
         let edge = s.screen_to_surface(DVec2::new(0.0, SIZE.y * 0.5));
         let at = |x: f64| s.surface_to_sphere(edge + DVec2::new(x, 0.0)).unwrap();
-        let label = |x: f64| Label::new(at(x), "Atlantis", LabelStyle::new(font, 20.0, [1.0; 4]));
+        let label = |x: f64| Label::new(at(x), "Atlantis", LabelStyle::new(font, 20.0, Color::WHITE));
         let fit = Sizing::Fit {
             clearance: 0.2,
             min_px: 1.0,
@@ -2451,7 +2455,7 @@ mod tests {
         let icons = crate::render::icons::IconAtlas::new(1024);
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
         let s = screen(&viewport);
-        let disk = crate::render::markers::MarkerStyle::disk([1.0; 4], 10.0);
+        let disk = crate::render::markers::MarkerStyle::disk(Color::WHITE, 10.0);
         let mut markers = Markers::new();
         let tower = markers.add(crate::render::markers::Marker::new(deg(0.0, 0.0), disk));
         let mut names = Labels::new();
@@ -2528,7 +2532,7 @@ mod tests {
         let icons = crate::render::icons::IconAtlas::new(1024);
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
         let s = screen(&viewport);
-        let disk = crate::render::markers::MarkerStyle::disk([1.0; 4], 4.0);
+        let disk = crate::render::markers::MarkerStyle::disk(Color::WHITE, 4.0);
         let mut markers = Markers::new();
         let army = markers.add(crate::render::markers::Marker::new(deg(0.0, 0.0), disk));
         let mut names = Labels::new();
@@ -2573,7 +2577,7 @@ mod tests {
         let (mut atlas, font) = atlas_with_font();
         let mut set = Labels::new();
         let at = deg(0.0, 0.0);
-        let flat = LabelStyle::new(font, 14.0, [1.0; 4]);
+        let flat = LabelStyle::new(font, 14.0, Color::WHITE);
         let top = set.add(Label {
             z: 1,
             ..Label::new(at, "ab", flat)
@@ -2585,7 +2589,7 @@ mod tests {
         set.add(Label::new(at, "d", flat));
         set.add(Label {
             z: 5,
-            ..Label::new(at, "ef", LabelStyle::warped(font, 0.01, [1.0; 4]))
+            ..Label::new(at, "ef", LabelStyle::warped(font, 0.01, Color::WHITE))
         });
         let mut glyphs = LabelGlyphs::default();
         glyphs.sync(&set, &mut atlas);
@@ -2616,7 +2620,7 @@ mod tests {
         let (own, covered, clear) = (deg(0.0, 0.0), deg(0.0, 20.0), deg(0.0, -20.0));
         let mut names = Labels::new();
         let name = names.add_sized(
-            Label::new(own, "Atlantis", LabelStyle::new(font, 30.0, [1.0; 4])),
+            Label::new(own, "Atlantis", LabelStyle::new(font, 30.0, Color::WHITE)),
             Sizing::Fit {
                 clearance: 0.06,
                 min_px: 4.0,
@@ -2626,7 +2630,7 @@ mod tests {
             },
         );
         let mut towns = Labels::new();
-        let big = LabelStyle::new(font, 30.0, [1.0; 4]);
+        let big = LabelStyle::new(font, 30.0, Color::WHITE);
         let blockers = [own, covered].map(|at| {
             towns.add(Label {
                 priority: 9,
@@ -2667,7 +2671,7 @@ mod tests {
                 let label = Label {
                     offset: place.offset,
                     align: place.align,
-                    ..Label::new(deg(0.0, 0.0), text, LabelStyle::new(font, 14.0, [1.0; 4]))
+                    ..Label::new(deg(0.0, 0.0), text, LabelStyle::new(font, 14.0, Color::WHITE))
                 };
                 label_rect(
                     &s,
@@ -2708,7 +2712,7 @@ mod tests {
         let (mut atlas, font) = atlas_with_font();
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
         let s = screen(&viewport);
-        let style = LabelStyle::new(font, 12.0, [1.0; 4]);
+        let style = LabelStyle::new(font, 12.0, Color::WHITE);
         let [right, below, left] = [
             LabelPlace::new([6.0, 0.0], [-1.0, 0.0]),
             LabelPlace::new([0.0, 6.0], [0.0, -1.0]),
@@ -2754,7 +2758,7 @@ mod tests {
     fn atlantis(font: FontId, clearance: f64, max_px: f32) -> (Labels, LabelId) {
         let mut names = Labels::new();
         let name = names.add_sized(
-            Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, max_px, [1.0; 4])),
+            Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, max_px, Color::WHITE)),
             Sizing::Fit {
                 clearance,
                 min_px: 4.0,
@@ -2808,7 +2812,7 @@ mod tests {
         let mut towns = Labels::new();
         let town = towns.add(Label {
             priority: 9,
-            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 10.0, [1.0; 4]))
+            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 10.0, Color::WHITE))
         });
         let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
         place_all(&[&names, &towns], &mut glyphs, &mut atlas, &viewport);
@@ -2860,7 +2864,7 @@ mod tests {
         assert!(own_em < 100.0, "fills its room: {own_em}");
         //a town whose left edge reaches a pixel into the name's right end
         let mut towns = Labels::new();
-        let style = LabelStyle::new(font, 10.0, [1.0; 4]);
+        let style = LabelStyle::new(font, 10.0, Color::WHITE);
         let half = atlas.lay_out(font, "T").size.x as f64 * 10.0 * 0.5;
         let at = s
             .surface_to_sphere(s.screen_to_surface(DVec2::new(own_rect[2] - 1.0 + half, 0.5 * (own_rect[1] + own_rect[3]))))
@@ -2907,14 +2911,14 @@ mod tests {
         let mut mode = MapMode::new();
         mode.set_area_label(
             AreaId(0),
-            Some(AreaLabel::new("Strip", AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0).curved())),
+            Some(AreaLabel::new("Strip", AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0).curved())),
         );
         let mirror = mirrored(&map, &mode, &[0], &viewport);
         let mut towns = Labels::new();
         let town = towns.add(Label {
             priority: 9,
             z: AREA_NAME_Z,
-            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 40.0, [1.0; 4]))
+            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 40.0, Color::WHITE))
         });
         let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
         let whole = {
@@ -2951,7 +2955,7 @@ mod tests {
         let (_, font) = atlas_with_font();
         let map = strip();
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
-        let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0)
+        let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0)
             .with_z(-2)
             .with_collision(Collision::Block);
         for style in [style, style.curved().warped()] {
@@ -2988,7 +2992,10 @@ mod tests {
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
         let s = screen(&viewport);
         let mut mode = MapMode::new();
-        mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0))));
+        mode.set_area_label(
+            AreaId(0),
+            Some(AreaLabel::new("Strip", AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0))),
+        );
         let mut mirror = ModeLabels::default();
         mirror.sync(&map, &mode, None, &[0], GroupChanges::All);
         let mut towns = Labels::new();
@@ -2996,7 +3003,7 @@ mod tests {
         let town = towns.add(Label {
             priority: 9,
             z: AREA_NAME_Z,
-            ..Label::new(pole, "T", LabelStyle::new(font, 30.0, [1.0; 4]))
+            ..Label::new(pole, "T", LabelStyle::new(font, 30.0, Color::WHITE))
         });
         let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
         let mut frame = |mirror: &mut ModeLabels, glyphs: &mut [LabelGlyphs; 2]| {
@@ -3054,7 +3061,7 @@ mod tests {
         let (_, font) = atlas_with_font();
         let map = two_quads();
         let (a0, a1) = (AreaId(0), AreaId(1));
-        let style = AreaLabelStyle::new(font, [1.0; 4], 6.0, 40.0);
+        let style = AreaLabelStyle::new(font, Color::WHITE, 6.0, 40.0);
         let mut mode = MapMode::new();
         mode.set_area_label(a0, Some(AreaLabel::new("West", style)));
         mode.set_group_label(7, Some(AreaLabel::new("Realm", style.with_priority(3))));
@@ -3102,7 +3109,7 @@ mod tests {
         let (_, font) = atlas_with_font();
         let map = two_quads();
         let (a0, a1) = (AreaId(0), AreaId(1));
-        let style = AreaLabelStyle::new(font, [1.0; 4], 6.0, 40.0);
+        let style = AreaLabelStyle::new(font, Color::WHITE, 6.0, 40.0);
         let mut mode = MapMode::new();
         mode.set_bloc_label(1, &[1, 4, 1], Some(AreaLabel::new("Pact", style)));
         let stamp = mode.group_labels_stamp();
@@ -3148,7 +3155,7 @@ mod tests {
     fn a_view_keeps_only_the_kinds_of_name_it_shows() {
         let (_, font) = atlas_with_font();
         let map = two_quads();
-        let style = AreaLabelStyle::new(font, [1.0; 4], 6.0, 40.0);
+        let style = AreaLabelStyle::new(font, Color::WHITE, 6.0, 40.0);
         let mut mode = MapMode::new();
         mode.set_area_label(AreaId(0), Some(AreaLabel::new("Shire", style)));
         mode.set_group_label(1, Some(AreaLabel::new("Realm", style)));
@@ -3193,7 +3200,7 @@ mod tests {
     fn names_are_placed_a_few_a_frame() {
         let (_, font) = atlas_with_font();
         let map = two_quads();
-        let style = AreaLabelStyle::new(font, [1.0; 4], 6.0, 40.0);
+        let style = AreaLabelStyle::new(font, Color::WHITE, 6.0, 40.0);
         let mut mode = MapMode::new();
         mode.set_area_label(AreaId(0), Some(AreaLabel::new("West", style)));
         mode.set_area_label(AreaId(1), Some(AreaLabel::new("East", style.with_priority(2))));
@@ -3296,7 +3303,7 @@ mod tests {
         let (mut atlas, font) = atlas_with_font();
         let em_rad = 0.04;
         let mut set = Labels::new();
-        let warped = |at| Label::new(at, "HHHH", LabelStyle::warped(font, em_rad, [1.0; 4]));
+        let warped = |at| Label::new(at, "HHHH", LabelStyle::warped(font, em_rad, Color::WHITE));
         let flat_first = set.add(label(font, deg(30.0, 30.0), "Flat", 0));
         let middle = set.add(warped(deg(0.0, 0.0)));
         let globe = centered(crate::View::Globe, 2.0);
@@ -3325,7 +3332,7 @@ mod tests {
         assert!(glyphs.instances[..20].iter().all(|g| g.flags & (WARPED | TURNED | SIZE_FIT) == WARPED));
         assert_eq!(glyphs.slots.last().unwrap().id, flat_first, "the flat label after them");
         let em_px = em_rad * screen(&globe).local_px_per_rad(deg(0.0, 0.0));
-        let flat = set.add(Label::new(deg(0.0, 0.0), "HHHH", LabelStyle::new(font, em_px as f32, [1.0; 4])));
+        let flat = set.add(Label::new(deg(0.0, 0.0), "HHHH", LabelStyle::new(font, em_px as f32, Color::WHITE)));
         let flat = footprint_of(&set, &mut glyphs, &mut atlas, flat, &globe).unwrap();
         let (_, size) = bounds(&f);
         let (_, flat_size) = bounds(&flat);
@@ -3366,7 +3373,7 @@ mod tests {
             b[0] < SIZE.x * 0.5 && b[2] > SIZE.x * 0.5,
             "it straddles the seam at the view's middle: {b:?}"
         );
-        let style = LabelStyle::warped(font, em_rad, [1.0; 4]);
+        let style = LabelStyle::warped(font, em_rad, Color::WHITE);
         set.set_style(
             middle,
             LabelStyle {
@@ -3389,7 +3396,7 @@ mod tests {
         let (mut atlas, font) = atlas_with_font();
         let path: Vec<DVec3> = (0..=8).map(|k| deg(60.0, 150.0 + 5.0 * k as f64)).collect();
         let reversed: Vec<DVec3> = path.iter().rev().copied().collect();
-        let style = LabelStyle::warped(font, 0.03, [1.0; 4]);
+        let style = LabelStyle::warped(font, 0.03, Color::WHITE);
         let mut set = Labels::new();
         let ahead = set.add(Label::along(path, "Northward", style));
         let back = set.add(Label::along(reversed, "Northward", style));
@@ -3442,7 +3449,7 @@ mod tests {
         let em_rad = 0.03;
         let path: Vec<DVec3> = (0..=12).map(|k| deg(10.0 * (k as f64 * 0.5).sin(), -30.0 + 5.0 * k as f64)).collect();
         let reversed: Vec<DVec3> = path.iter().rev().copied().collect();
-        let style = LabelStyle::warped(font, em_rad, [1.0; 4]);
+        let style = LabelStyle::warped(font, em_rad, Color::WHITE);
         let mut set = Labels::new();
         let ahead = set.add(Label::along(path.clone(), "Riverrun", style));
         let back = set.add(Label::along(reversed, "Riverrun", style));
@@ -3486,7 +3493,7 @@ mod tests {
     fn a_warped_area_name_is_fitted_once_on_the_surface() {
         let (mut atlas, font) = atlas_with_font();
         let map = strip();
-        let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0).warped();
+        let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0).warped();
         for curved in [false, true] {
             let style = if curved { style.curved() } else { style };
             let mut mode = MapMode::new();
@@ -3575,7 +3582,7 @@ mod tests {
     fn a_curved_area_label_spreads_along_its_area() {
         let (mut atlas, font) = atlas_with_font();
         let map = strip();
-        let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0);
+        let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0);
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
         let s = screen(&viewport);
         let shown = |style: AreaLabelStyle, atlas: &mut GlyphAtlas| {
@@ -3615,7 +3622,7 @@ mod tests {
     fn an_area_label_fits_its_room_on_screen() {
         let (mut atlas, font) = atlas_with_font();
         let map = strip();
-        let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0);
+        let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0);
         let mut fit = |style: AreaLabelStyle, view_kind: crate::View, lon: f64, span: f64| {
             let mut mode = MapMode::new();
             mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
@@ -3683,7 +3690,7 @@ mod tests {
         let s = screen(&viewport);
         for path in [eastward, westward] {
             let mut set = Labels::new();
-            let id = set.add(Label::along(path.clone(), "Riverrun", LabelStyle::new(font, 14.0, [1.0; 4])));
+            let id = set.add(Label::along(path.clone(), "Riverrun", LabelStyle::new(font, 14.0, Color::WHITE)));
             let mut glyphs = [LabelGlyphs::default()];
             place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
             assert!(glyphs[0].visible(id));
@@ -3717,7 +3724,7 @@ mod tests {
         let short = set.add(Label::along(
             vec![deg(0.0, 0.0), deg(0.0, 0.5)],
             "Much too long a name",
-            LabelStyle::new(font, 14.0, [1.0; 4]),
+            LabelStyle::new(font, 14.0, Color::WHITE),
         ));
         let mut glyphs = [LabelGlyphs::default()];
         place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
@@ -3740,7 +3747,7 @@ mod tests {
             let at = drawn(&glyphs[0], &glyphs[0].slots[0], &s);
             (at[0].0.x + at[at.len() - 1].0.x) * 0.5
         };
-        let style = LabelStyle::new(font, 14.0, [1.0; 4]);
+        let style = LabelStyle::new(font, 14.0, Color::WHITE);
         let at_start = center_x(Label {
             anchor: deg(0.0, 0.0),
             ..Label::along(path.clone(), "Shore", style)
@@ -3764,7 +3771,7 @@ mod tests {
         path.extend((1..=8).map(|k| deg(2.0 * k as f64 * bend.sin(), 2.0 * k as f64 * bend.cos())));
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 0.6);
         let s = screen(&viewport);
-        let style = LabelStyle::new(font, 14.0, [1.0; 4]);
+        let style = LabelStyle::new(font, 14.0, Color::WHITE);
         for down in [0.0, 6.0] {
             let mut set = Labels::new();
             let id = set.add(Label {
@@ -3796,7 +3803,7 @@ mod tests {
         let (mut atlas, font) = atlas_with_font();
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 0.6);
         let s = screen(&viewport);
-        let style = LabelStyle::new(font, 14.0, [1.0; 4]);
+        let style = LabelStyle::new(font, 14.0, Color::WHITE);
         let width = atlas.lay_out(font, "Riverrun").size.x as f64 * 14.0;
         let arc = |radius_deg: f64| -> Vec<DVec3> {
             (0..=40)
@@ -3832,7 +3839,7 @@ mod tests {
         let (mut atlas, font) = atlas_with_font();
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 0.6);
         let s = screen(&viewport);
-        let style = LabelStyle::new(font, 14.0, [1.0; 4]);
+        let style = LabelStyle::new(font, 14.0, Color::WHITE);
         let mut corner: Vec<DVec3> = (0..=10).map(|k| deg(0.0, -20.0 + 2.0 * k as f64)).collect();
         corner.extend((1..=10).map(|k| deg(2.0 * k as f64, 0.0)));
         let zigzag: Vec<DVec3> = (0..=40).map(|k| deg(if k % 2 == 0 { 0.0 } else { 1.5 }, -20.0 + k as f64)).collect();
@@ -3990,7 +3997,7 @@ mod tests {
                     .and_then(|id| glyphs.index.get(id))
                     .map(|&i| glyphs.slots[i as usize])
                     .filter(|slot| {
-                        let opacity = glyphs.instances[slot.start as usize].color[3] / name.label.style.color[3];
+                        let opacity = glyphs.instances[slot.start as usize].color[3] / name.label.style.color.alpha();
                         slot.visible && slot.len > 0 && opacity >= 0.25
                     });
                 history.entry(key).or_default().push(seen.is_some());
@@ -4044,9 +4051,9 @@ mod tests {
         let (_, font) = atlas_with_font();
         let (map, groups) = probe_provinces(7, 10, 10.0, -35.0, -50.0);
         let mut mode = MapMode::new();
-        let province = AreaLabelStyle::new(font, [1.0; 4], 9.0, 13.0).with_halo([0.0, 0.0, 0.0, 0.5], 1.5);
-        let country = AreaLabelStyle::new(font, [1.0; 4], 12.0, 44.0)
-            .with_halo([0.0, 0.0, 0.0, 0.7], 2.0)
+        let province = AreaLabelStyle::new(font, Color::WHITE, 9.0, 13.0).with_halo(Color::rgba(0.0, 0.0, 0.0, 0.5), 1.5);
+        let country = AreaLabelStyle::new(font, Color::WHITE, 12.0, 44.0)
+            .with_halo(Color::rgba(0.0, 0.0, 0.0, 0.7), 2.0)
             .with_priority(200)
             .curved();
         for a in 0..map.area_count() as u32 {
@@ -4123,7 +4130,7 @@ mod tests {
         let (mut atlas, font) = atlas_with_font();
         let map = strip();
         let mut mode = MapMode::new();
-        let style = AreaLabelStyle::new(font, [1.0; 4], 4.0, 400.0).curved().warped();
+        let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0).curved().warped();
         mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
         let facing = centered(crate::View::Globe, 2.0);
         let mirror = mirrored(&map, &mode, &[0], &facing);
@@ -4131,7 +4138,7 @@ mod tests {
         let town = towns.add(Label {
             priority: 9,
             z: AREA_NAME_Z,
-            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 20.0, [1.0; 4]))
+            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 20.0, Color::WHITE))
         });
         let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
         place_all(&[&mirror.store, &towns], &mut glyphs, &mut atlas, &facing);

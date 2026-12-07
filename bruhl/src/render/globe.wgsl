@@ -41,7 +41,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             discard; //past the azimuthal disk's rim
         }
         //flat map: an even, fully lit tone
-        return vec4<f32>(base * (ambient + 0.85), 1.0);
+        return vec4<f32>(target_rgb(base * (ambient + 0.85)), 1.0);
     }
     //the proxy disk is flat, so its rasterized position isn't on the true sphere. ray-cast the analytic unit sphere along this pixel's view ray instead, so the globe's silhouette is a true circle
     //the proxy only exists to generate fragments over the sphere's footprint
@@ -57,5 +57,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let l = u.light_dir; //unit direction toward the light
     let diff = dot(n, l); //near hemisphere only, light from the camera side, so this stays >0
     let shaded = base * (ambient + diff * 0.85);
-    return vec4<f32>(shaded, 1.0);
+    return vec4<f32>(target_rgb(shaded), 1.0); //shaded as given, then decoded, so the shading looks alike on every target
 }

@@ -43,6 +43,15 @@ pub(crate) use globe::{GlobeLayer, GlobeProgram, default_light_dir};
 pub(crate) use lines::{LineLayer, LineProgram};
 pub(crate) use sprites::{SpriteLayer, SpriteProgram};
 
+//the compilation options of a pipeline drawing to target_format: color.wgsl's SRGB_TARGET is set where the target is sRGB, so the colors given in sRGB are decoded for it
+pub(crate) fn target_options(target_format: wgpu::TextureFormat) -> wgpu::PipelineCompilationOptions<'static> {
+    let constants: &'static [(&'static str, f64)] = if target_format.is_srgb() { &[("SRGB_TARGET", 1.0)] } else { &[] };
+    wgpu::PipelineCompilationOptions {
+        constants,
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod offscreen;
 #[cfg(test)]
@@ -73,12 +82,13 @@ mod shader_tests {
         //the passes that use projection.wgsl validate the concatenated source, with it prepended
         //a const or function left behind in a per-pass file would fail here as a naga redefinition error
         validate("projection.wgsl", include_str!("projection.wgsl"));
-        validate("globe.wgsl (+projection)", super::globe::SHADER_SOURCE);
+        validate("globe.wgsl (+projection, color)", super::globe::SHADER_SOURCE);
         validate("background.wgsl (+projection)", super::background::SHADER_SOURCE);
         validate("mipmap.wgsl", super::background::MIPMAP_SHADER_SOURCE);
-        validate("faces.wgsl (+projection)", super::faces::SHADER_SOURCE);
-        validate("lines.wgsl", include_str!("lines.wgsl"));
-        validate("sprites.wgsl (+projection, sprite_screen)", super::sprites::SHADER_SOURCE);
-        validate("text.wgsl (+projection, sprite_screen)", super::text::SHADER_SOURCE);
+        validate("faces.wgsl (+projection, color)", super::faces::SHADER_SOURCE);
+        validate("color.wgsl", include_str!("color.wgsl"));
+        validate("lines.wgsl (+color)", super::lines::SHADER_SOURCE);
+        validate("sprites.wgsl (+projection, sprite_screen, color)", super::sprites::SHADER_SOURCE);
+        validate("text.wgsl (+projection, sprite_screen, color)", super::text::SHADER_SOURCE);
     }
 }
