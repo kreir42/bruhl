@@ -1,5 +1,5 @@
 //Demo::NuclearExchange: NATO and the Warsaw Pact trade their 1985 arsenals on a hand-traced world map (nuclear_exchange/). every silo and submarine fires its missiles one by one at enemy cities in its range, the larger ones more likely, and each warhead that lands kills a share of the city it hits. the main view is interactive and the other two are fixed: a Mercator minimap of the whole world and a north-polar map, where the ICBMs fly over. the map is named by zoom: the alliances' names painted over their members (bloc labels) when zoomed out, giving way to the countries' (group labels) as the view zooms in, while the polar map always shows the countries' and the minimap no names (MapView::set_names_shown), and the cities' names, the largest first, once there is room for them
-use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows};
+use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, push, rows};
 use super::{ICON_SIDE, Rng, icon_image, in_polygon};
 use bruhl::{
     AreaLabel, AreaLabelStyle, BorderClass, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle,
@@ -244,10 +244,19 @@ fn exponential(rng: &mut Rng, rate: f64) -> f64 {
     -(1.0 - rng.unit() as f64).ln() / rate
 }
 
+//the showcase's sets, each its index among the scene's marker or label sets
+#[derive(Clone, Copy)]
+struct Sets {
+    cities: usize,     //markers
+    launchers: usize,  //markers: the silos and subs
+    polar: usize,      //markers: the launchers again, smaller, for the polar map, the spent ones removed
+    range: usize,      //markers: the hovered launcher's range, a circle path
+    city_names: usize, //labels
+}
+
 pub(super) struct NuclearExchange {
-    pub(super) first_set: usize, //the cities' index among the showcase's marker sets. the silos and subs follow it, then the polar map's (smaller, the spent ones removed), then the hovered launcher's range
-    names: usize,                //the cities' names' index among the showcase's label sets
-    countries: Vec<(u32, [&'static str; 2])>, //each country's group (MapFile::group_number) and name
+    sets: Sets,
+    countries: Vec<(u32, [&'static str; 2])>,      //each country's group (MapFile::group_number) and name
     alliances: Vec<(Vec<u32>, [&'static str; 2])>, //each alliance's member countries' groups and its name, its bloc its index
     country_style: AreaLabelStyle,
     alliance_style: AreaLabelStyle,
@@ -358,7 +367,6 @@ impl NuclearExchange {
             .collect();
         let missile_index = |id: &str| missiles.iter().position(|m| m.0 == id).unwrap_or_else(|| panic!("no missile {id}"));
 
-        let first_set = sets.len();
         let mut city_set = Markers::new();
         let mut cities: Vec<City> = rows(CITIES_CSV, 5)
             .enumerate()
@@ -445,8 +453,13 @@ impl NuclearExchange {
                 }
             })
             .collect();
-        sets.extend([city_set, launcher_set, polar_set, Markers::new()]);
-        labels.push(city_names);
+        let named = Sets {
+            cities: push(sets, city_set),
+            launchers: push(sets, launcher_set),
+            polar: push(sets, polar_set),
+            range: push(sets, Markers::new()),
+            city_names: push(labels, city_names),
+        };
 
         let (lat, lon, span) = anchor;
         let mut main = Viewport {
@@ -455,8 +468,7 @@ impl NuclearExchange {
         };
         main.set_anchor(lat, lon, span);
         Self {
-            first_set,
-            names: labels.len() - 1,
+            sets: named,
             countries: country_names,
             alliances,
             country_style,
@@ -591,9 +603,10 @@ impl NuclearExchange {
             return;
         }
         self.sim += dt.min(MAX_STEP);
-        let [city_set, launcher_set, polar_set] = &mut sets[self.first_set..self.first_set + 3] else {
-            unreachable!()
-        };
+        let Sets {
+            cities, launchers, polar, ..
+        } = self.sets;
+        let [city_set, launcher_set, polar_set] = sets.get_disjoint_mut([cities, launchers, polar]).expect("distinct sets");
         for l in &mut self.launchers {
             while l.next <= self.sim {
                 //a target weighted by its people, so a struck city draws fewer missiles
@@ -646,13 +659,19 @@ impl NuclearExchange {
 
     //which sets each panel draws, the range under the launchers: everything on the main view, the cities on the minimap, the launchers with missiles left on the polar map
     pub(super) fn shown(&self) -> [Vec<usize>; 3] {
-        let [cities, launchers, polar, range] = std::array::from_fn(|i| self.first_set + i);
+        let Sets {
+            cities,
+            launchers,
+            polar,
+            range,
+            ..
+        } = self.sets;
         [vec![cities, range, launchers], vec![cities, range], vec![range, polar]]
     }
 
     //which label sets each panel draws: the cities' names on the main view alone, whose zoom picks them
     pub(super) fn shown_labels(&self) -> [Vec<usize>; 3] {
-        [vec![self.names], Vec::new(), Vec::new()]
+        [vec![self.sets.city_names], Vec::new(), Vec::new()]
     }
 
     //write the names in the current language when it changes: every country's, by a group label, the alliances', each a bloc label shown at ALLIANCE_SCALE or coarser, and the cities'
@@ -669,7 +688,7 @@ impl NuclearExchange {
         for (b, &(ref members, names)) in self.alliances.iter().enumerate() {
             mode.set_bloc_label(b as u32, members, Some(painted(names, alliance_style)));
         }
-        let names = &mut labels[self.names];
+        let names = &mut labels[self.sets.city_names];
         for c in &self.cities {
             names.set_text(c.label, language.of(c.names));
         }
@@ -690,13 +709,11 @@ impl NuclearExchange {
                 HitTarget::Label { attached: Some(m), .. } => (m.set, m.id), //a city's name hovers its city
                 _ => return None,
             };
-            let set = sets.iter().find(|s| s.id() == set)?;
-            let tag = set.get(id)?.tag as usize;
-            Some(if set.id() == sets[self.first_set].id() {
-                Hovered::City(tag)
-            } else {
-                Hovered::Launcher(tag)
-            })
+            let tag = |i: usize| (sets[i].id() == set).then(|| sets[i].get(id)).flatten().map(|m| m.tag as usize); //the marker's tag, if the hit names set i
+            let s = self.sets;
+            tag(s.cities)
+                .map(Hovered::City)
+                .or_else(|| tag(s.launchers).or_else(|| tag(s.polar)).map(Hovered::Launcher))
         });
         self.hovered = picked;
         let launcher = match picked {
@@ -704,7 +721,7 @@ impl NuclearExchange {
             _ => None,
         };
         if launcher != self.range.map(|(l, _)| l) {
-            let set = &mut sets[self.first_set + 3];
+            let set = &mut sets[self.sets.range];
             if let Some((_, path)) = self.range.take() {
                 set.remove_path(path);
             }

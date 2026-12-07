@@ -17,6 +17,12 @@ pub(super) fn rows(csv: &'static str, fields: usize) -> impl Iterator<Item = Vec
     })
 }
 
+//a set added to the scene's marker or label sets, returning its index there, which the showcase names it by
+pub(super) fn push<T>(sets: &mut Vec<T>, set: T) -> usize {
+    sets.push(set);
+    sets.len() - 1
+}
+
 //an integer with its thousands grouped
 pub(super) fn grouped(n: f64) -> String {
     let digits = format!("{:.0}", n.max(0.0));

@@ -234,8 +234,8 @@ struct ShowcaseApp {
     current: Demo,  //active showcase
     start: Instant, //animation clock
     rng: Rng,
-    nuclear: NuclearExchange, //Demo::NuclearExchange; its marker and label sets are the first in the scene
-    civil_war: CivilWar,      //Demo::CivilWar; its marker and label sets follow the nuclear exchange's
+    nuclear: NuclearExchange, //Demo::NuclearExchange; its marker and label sets, named in its own Sets, are the first in the scene
+    civil_war: CivilWar,      //Demo::CivilWar; its marker and label sets, named in its own Sets, follow the nuclear exchange's
     fps: Fps,
     bench: Option<Bench>,
     bench_table: Option<String>, //the finished bench's table, kept on screen where the window can't close

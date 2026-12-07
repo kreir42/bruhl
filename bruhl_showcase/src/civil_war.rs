@@ -1,5 +1,5 @@
 //Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen), following a marching army. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
-use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows};
+use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, push, rows};
 use bruhl::{
     AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, Background, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId,
     HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, Marker, MarkerId, MarkerRef,
@@ -455,10 +455,20 @@ fn label_style(font: FontId, px: f32, color: Color) -> LabelStyle {
     LabelStyle::new(font, px, color).with_halo(HALO, 2.0)
 }
 
+//the showcase's sets, each its index among the scene's marker or label sets
+#[derive(Clone, Copy)]
+struct Sets {
+    lines: usize,   //markers: the rivers and railroads, as paths
+    battles: usize, //markers
+    cities: usize,  //markers
+    armies: usize,  //markers: the armies and their roads so far, as paths
+    names: usize,   //labels: the cities', rivers' and railroads' names
+    live: usize,    //labels: those that come and go with the war: the date, the armies', the battles'
+}
+
 pub(super) struct CivilWar {
     pub(super) map: Arc<Map>,
-    pub(super) first_set: usize, //the rivers' and railroads' index among the showcase's marker sets; the battles, the cities and the armies follow
-    names: usize,                //the cities', rivers' and railroads' names' label set; the live labels (the date, the armies, the battles) follow
+    sets: Sets,
     font: FontId,
     army_icon: IconId,
     battle_icon: IconId,
@@ -599,7 +609,6 @@ impl CivilWar {
         }
 
         //rivers and railroads: drawn as paths, each named once along its longest stretch, and marking the counties they run through
-        let first_set = sets.len();
         let mut line_set = Markers::new();
         let mut names = Labels::new();
         let mut lines = Vec::new();
@@ -831,8 +840,14 @@ impl CivilWar {
             mode.set_area_label(c.largest, Some(AreaLabel::new(row[1], county_style))); //its bare name, which fits its county at a wider zoom than with County after it
         }
 
-        sets.extend([line_set, Markers::new(), city_set, Markers::new()]);
-        labels.extend([names, Labels::new()]);
+        let named = Sets {
+            lines: push(sets, line_set),
+            battles: push(sets, Markers::new()),
+            cities: push(sets, city_set),
+            armies: push(sets, Markers::new()),
+            names: push(labels, names),
+            live: push(labels, Labels::new()),
+        };
         let mut main = Viewport {
             min_span: bruhl::deepest_span(map.epsilon()),
             ..Viewport::default()
@@ -840,8 +855,7 @@ impl CivilWar {
         main.set_anchor(ANCHOR.0, ANCHOR.1, ANCHOR.2);
         let mut war = Self {
             map,
-            first_set,
-            names: labels.len() - 2,
+            sets: named,
             font,
             army_icon,
             battle_icon,
@@ -899,12 +913,10 @@ impl CivilWar {
         }
         self.contested.clear();
         self.raided.clear();
-        let [_, battle_set, _, army_set] = &mut sets[self.first_set..self.first_set + 4] else {
-            unreachable!()
-        };
+        let [battle_set, army_set] = sets.get_disjoint_mut([self.sets.battles, self.sets.armies]).expect("distinct sets");
         battle_set.clear();
         army_set.clear();
-        let live = &mut labels[self.names + 1];
+        let live = &mut labels[self.sets.live];
         live.clear();
         for b in &mut self.battles {
             b.marker = None;
@@ -1079,9 +1091,7 @@ impl CivilWar {
     }
 
     fn happen(&mut self, event: Event, mode: &mut MapMode, sets: &mut [Markers], labels: &mut [Labels]) {
-        let [_, battle_set, ..] = &mut sets[self.first_set..self.first_set + 4] else {
-            unreachable!()
-        };
+        let battle_set = &mut sets[self.sets.battles];
         match event {
             Event::Joins(s) => {
                 //its counties go with it, but for those a battle took
@@ -1123,7 +1133,7 @@ impl CivilWar {
                 });
                 battle.marker = Some(marker);
                 if battle.significance <= 1 {
-                    battle.label = Some(labels[self.names + 1].add(Label {
+                    battle.label = Some(labels[self.sets.live].add(Label {
                         offset: [0.0, -3.0],
                         align: [0.0, -1.0],
                         priority: 100_000 - battle.significance as i32,
@@ -1136,7 +1146,7 @@ impl CivilWar {
             Event::Ends(b) => self.take_ground(b),
             Event::Unname(b) => {
                 if let Some(label) = self.battles[b].label.take() {
-                    labels[self.names + 1].remove(label);
+                    labels[self.sets.live].remove(label);
                 }
             }
             Event::Surrender(i) => {
@@ -1194,7 +1204,7 @@ impl CivilWar {
             if today != self.dated
                 && let Some(date) = self.date
             {
-                labels[self.names + 1].set_text(date, &date_text(self.day)); //rewritten in place, its glyphs all cached
+                labels[self.sets.live].set_text(date, &date_text(self.day)); //rewritten in place, its glyphs all cached
                 self.dated = today;
             }
             self.paused = self.ended();
@@ -1208,8 +1218,8 @@ impl CivilWar {
 
     //each army in command on the day at its place between its battles, turned toward the next, named by its commander (the name, attached, follows it), its road drawn to the last battle it reached
     fn march(&mut self, sets: &mut [Markers], labels: &mut [Labels]) {
-        let army_set = &mut sets[self.first_set + 3];
-        let live = &mut labels[self.names + 1];
+        let army_set = &mut sets[self.sets.armies];
+        let live = &mut labels[self.sets.live];
         for (i, army) in self.armies.iter_mut().enumerate() {
             let command = army.command_on(self.day).filter(|_| !army.waypoints.is_empty());
             let Some(k) = command else {
@@ -1320,12 +1330,18 @@ impl CivilWar {
 
     //which marker sets each panel draws: everything on the main view, the battles and armies on the overview
     pub(super) fn shown(&self) -> [Vec<usize>; 3] {
-        let [lines, battles, cities, armies] = std::array::from_fn(|i| self.first_set + i);
+        let Sets {
+            lines,
+            battles,
+            cities,
+            armies,
+            ..
+        } = self.sets;
         [vec![lines, battles, cities, armies], vec![battles, armies], Vec::new()]
     }
 
     pub(super) fn shown_labels(&self) -> [Vec<usize>; 3] {
-        [vec![self.names, self.names + 1], Vec::new(), Vec::new()]
+        [vec![self.sets.names, self.sets.live], Vec::new(), Vec::new()]
     }
 
     fn switches(&self, painter: &egui::Painter, main: egui::Rect) -> [Switch; 2] {
@@ -1388,35 +1404,35 @@ impl CivilWar {
                 edges: false,
                 ..PickOptions::default()
             };
-            let ours = &sets[self.first_set..self.first_set + 4];
-            let which = |set: u64| ours.iter().position(|s| s.id() == set); //the set hit among the rivers and railroads, battles, cities and armies
+            let s = self.sets;
+            let ours = [s.lines, s.battles, s.cities, s.armies].map(|i| &sets[i]);
             let target = match views[panel].pick(cursor, rect, ours, options)?.target {
                 HitTarget::Label { attached: Some(m), .. } => HitTarget::Marker { set: m.set, id: m.id }, //a name attached to a marker hovers the marker
                 target => target,
             };
             Some(match target {
                 HitTarget::Marker { set, id } => {
-                    let which = which(set)?;
-                    let marker = ours[which].get(id)?;
+                    let named = [s.battles, s.cities, s.armies].into_iter().find(|&i| sets[i].id() == set)?;
+                    let marker = sets[named].get(id)?;
                     let tag = marker.tag as usize;
-                    let hovered = match which {
-                        1 => Hovered::Battle(tag),
-                        2 => Hovered::City(tag),
-                        _ => Hovered::Army(tag),
+                    let hovered = if named == s.battles {
+                        Hovered::Battle(tag)
+                    } else if named == s.cities {
+                        Hovered::City(tag)
+                    } else {
+                        Hovered::Army(tag)
                     };
                     pinned = Some((panel, marker.pos));
                     (hovered, None)
                 }
-                HitTarget::Path { set, id } => match which(set)? {
-                    0 => (Hovered::Line(*self.line_of.get(&id)?), None),
-                    3 => (Hovered::Army(self.armies.iter().position(|a| a.road == Some(id))?), None), //its road so far
-                    _ => return None,
-                },
-                HitTarget::Area(a) => (Hovered::County(self.county_of.get(a.index()).copied().flatten()?), Some(a)),
-                HitTarget::Label { set, id, .. } => {
-                    let names = labels.get(self.names).filter(|names| names.id() == set)?; //the rivers' and railroads' names, tagged with their lines
-                    (Hovered::Line(names.get(id)?.tag as usize), None)
+                HitTarget::Path { set, id } if set == sets[s.lines].id() => (Hovered::Line(*self.line_of.get(&id)?), None),
+                HitTarget::Path { set, id } if set == sets[s.armies].id() => {
+                    (Hovered::Army(self.armies.iter().position(|a| a.road == Some(id))?), None) //its road so far
                 }
+                HitTarget::Path { .. } => return None,
+                HitTarget::Area(a) => (Hovered::County(self.county_of.get(a.index()).copied().flatten()?), Some(a)),
+                HitTarget::Label { set, id, .. } if set == labels[s.names].id() => (Hovered::Line(labels[s.names].get(id)?.tag as usize), None), //the rivers' and railroads' names, tagged with their lines
+                HitTarget::Label { .. } => return None,
                 HitTarget::Edge(_) => return None,
             })
         });
@@ -1458,7 +1474,7 @@ impl CivilWar {
 
     //light the hovered line: every stretch of a river or railroad of its name, or an army's road, widened in HOVER_BORDER's color and raised over the other lines, and put back the one lit before
     fn light_line(&mut self, sets: &mut [Markers]) {
-        let (lines, roads) = (self.first_set, self.first_set + 3);
+        let (lines, roads) = (self.sets.lines, self.sets.armies);
         let wanted: Vec<(usize, PathId)> = match self.hovered {
             Some(Hovered::Line(l)) => {
                 let line = &self.lines[l];
@@ -1676,14 +1692,14 @@ mod tests {
         let stretches: Vec<PathId> = war.lines.iter().filter(|x| x.railroad && x.name == name).map(|x| x.path).collect();
         war.hovered = Some(Hovered::Line(l));
         war.light_line(&mut sets);
-        let lines = &sets[war.first_set];
+        let lines = &sets[war.sets.lines];
         for &p in &stretches {
             assert_eq!(lines.path_style(p).map(|s| s.color), Some(HOVER_BORDER.color));
             assert_eq!(lines.path_z(p), Some(MARKER_Z));
         }
         war.hovered = None;
         war.light_line(&mut sets);
-        let lines = &sets[war.first_set];
+        let lines = &sets[war.sets.lines];
         for &p in &stretches {
             assert_eq!(lines.path_style(p), Some(RAILROAD));
             assert_eq!(lines.path_z(p), Some(LINES_Z));
@@ -1770,7 +1786,7 @@ mod tests {
             war.step(MAX_STEP, &mut mode, &mut sets, &mut labels);
         }
         assert!(war.paused && war.day == end, "the war stops at its end");
-        assert_eq!(sets[war.first_set + 1].len(), war.battles.len(), "every battle keeps its marker");
+        assert_eq!(sets[war.sets.battles].len(), war.battles.len(), "every battle keeps its marker");
         war.paused = false;
         war.step(MAX_STEP, &mut mode, &mut sets, &mut labels);
         assert!(war.day < 5.0, "the war starts again");
