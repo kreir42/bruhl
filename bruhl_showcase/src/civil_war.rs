@@ -498,7 +498,7 @@ pub(super) struct CivilWar {
     battle_icon: IconId,
     states: Vec<State>,
     counties: Vec<County>,
-    county_of: Vec<u32>, //per area, its county; u32::MAX for none
+    county_of: Vec<Option<u32>>, //per area, its county; None for the sea, lakes and sounds no county covers
     battles: Vec<Battle>,
     armies: Vec<Army>,
     cities: Vec<City>,
@@ -588,11 +588,11 @@ impl CivilWar {
                 }
             })
             .collect();
-        let mut county_of = vec![u32::MAX; map.area_count()];
+        let mut county_of = vec![None; map.area_count()];
         for (a, of) in county_of.iter_mut().enumerate() {
             let area = AreaId(a as u32);
             if let Some(&c) = map.area_id(area).and_then(|id| row_of.get(id)) {
-                *of = c as u32;
+                *of = Some(c as u32);
                 counties[c].areas.push(area);
             }
         }
@@ -609,15 +609,15 @@ impl CivilWar {
                 .areas
                 .iter()
                 .flat_map(|&a| map.neighbors(a))
-                .map(|n| county_of[n.index()])
-                .filter(|&n| n != c as u32 && n != u32::MAX)
+                .filter_map(|n| county_of[n.index()])
+                .filter(|&n| n != c as u32)
                 .collect();
             neighbors.sort_unstable();
             neighbors.dedup();
             county.neighbors = neighbors;
         }
         //the coast: the edges between a county and the sea, the one area with no id round the map (and the sounds and bays no county covers), which is also where the map meets Canada and Mexico. a county on the South's sea is coastal, east of the Rio Grande's mouth
-        let county_on = |a: Option<AreaId>| a.map(|a| county_of[a.index()]).filter(|&c| c != u32::MAX);
+        let county_on = |a: Option<AreaId>| a.and_then(|a| county_of[a.index()]);
         let mut coast = vec![false; map.edges().len()];
         for (e, edge) in map.edges().iter().enumerate() {
             let sides = map.edge_sides(EdgeId(e as u32));
@@ -647,7 +647,8 @@ impl CivilWar {
                 }
                 for &p in &points {
                     if let Some(a) = map.area_at(p, offset)
-                        && let Some(county) = counties.get_mut(county_of[a.index()] as usize)
+                        && let Some(c) = county_of[a.index()]
+                        && let Some(county) = counties.get_mut(c as usize)
                     {
                         county.linked = true;
                     }
@@ -679,7 +680,7 @@ impl CivilWar {
             .map(EdgeId)
             .filter(|&e| {
                 let sides = map.edge_sides(e);
-                let state = |a: Option<AreaId>| a.and_then(|a| counties.get(county_of[a.index()] as usize)).map(|c| c.state);
+                let state = |a: Option<AreaId>| a.and_then(|a| county_of[a.index()]).map(|c| counties[c as usize].state);
                 let pair = [state(sides.left), state(sides.right)];
                 pair == [Some(pennsylvania), Some(maryland)] || pair == [Some(maryland), Some(pennsylvania)]
             })
@@ -747,17 +748,13 @@ impl CivilWar {
         let battles: Vec<Battle> = rows(BATTLES_CSV, 13)
             .map(|r| {
                 let pos = place(r[0], "battle");
-                let county = map
-                    .area_at(pos, offset)
-                    .map(|a| county_of[a.index()])
-                    .filter(|&c| c != u32::MAX)
-                    .or_else(|| {
-                        //a battle off the coast or on a river's far bank takes the nearest county's ground
-                        (0..counties.len() as u32).filter(|&c| !counties[c as usize].lake).min_by(|&a, &b| {
-                            pos.distance(counties[a as usize].center)
-                                .total_cmp(&pos.distance(counties[b as usize].center))
-                        })
-                    });
+                let county = map.area_at(pos, offset).and_then(|a| county_of[a.index()]).or_else(|| {
+                    //a battle off the coast or on a river's far bank takes the nearest county's ground
+                    (0..counties.len() as u32).filter(|&c| !counties[c as usize].lake).min_by(|&a, &b| {
+                        pos.distance(counties[a as usize].center)
+                            .total_cmp(&pos.distance(counties[b as usize].center))
+                    })
+                });
                 let commanders = |field: &'static str| field.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
                 Battle {
                     name: r[1],
@@ -845,7 +842,7 @@ impl CivilWar {
         //the borders by state and the coast; the names of the states painted, of the counties flat as they grow large enough
         let groups: Vec<u32> = county_of
             .iter()
-            .map(|&c| counties.get(c as usize).map_or(0, |c| states[c.state].group))
+            .map(|&c| c.map_or(0, |c| states[counties[c as usize].state].group))
             .collect();
         mode.set_area_groups(&groups);
         mode.set_border_style(BorderClass::BetweenGroups, Some(STATE_BORDER));
@@ -1035,11 +1032,11 @@ impl CivilWar {
                 mode.set_area_pattern(a, pattern);
             }
         }
-        let holder = |c: u32| self.counties.get(c as usize).and_then(|c| c.holder);
+        let holder = |c: Option<u32>| c.and_then(|c| self.counties[c as usize].holder);
         for &c in &dirty {
             for &a in &self.counties[c as usize].areas {
                 for &n in self.map.neighbors(a) {
-                    let (x, y) = (holder(c), holder(self.county_of[n.index()]));
+                    let (x, y) = (holder(Some(c)), holder(self.county_of[n.index()]));
                     let front = x.is_some() && y.is_some() && x != y;
                     for &e in self.map.border_edges(a, n) {
                         if self.front[e.index()] != front {
@@ -1452,7 +1449,7 @@ impl CivilWar {
                     3 => (Hovered::Army(self.armies.iter().position(|a| a.road == Some(id))?), None), //its road so far
                     _ => return None,
                 },
-                HitTarget::Area(a) => (Hovered::County(*self.county_of.get(a.index()).filter(|&&c| c != u32::MAX)?), Some(a)),
+                HitTarget::Area(a) => (Hovered::County(self.county_of.get(a.index()).copied().flatten()?), Some(a)),
                 HitTarget::Edge(_) => return None,
             })
         });
@@ -1463,8 +1460,7 @@ impl CivilWar {
         if area != self.highlight.as_ref().map(|h| h.area) {
             if let Some(old) = self.highlight.take() {
                 for &(a, _) in &old.areas {
-                    let county = self.county_of[a.index()];
-                    if county != u32::MAX {
+                    if let Some(county) = self.county_of[a.index()] {
                         self.dirty.push(county);
                     }
                 }
@@ -1475,7 +1471,7 @@ impl CivilWar {
             }
             if let Some(a) = area {
                 let (mut areas, edges) = county_highlight(&self.map, a);
-                areas.retain(|&(x, _)| self.county_of[x.index()] != u32::MAX); //the sea isn't a county: lit, nothing would paint it back
+                areas.retain(|&(x, _)| self.county_of[x.index()].is_some()); //the sea isn't a county: lit, nothing would paint it back
                 for &(x, color) in &areas {
                     mode.set_area_color(x, color);
                 }
