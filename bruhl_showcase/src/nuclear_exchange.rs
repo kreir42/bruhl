@@ -2,10 +2,11 @@
 use super::hud::{Switch, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
 use super::{ICON_SIDE, Rng, icon_image, in_polygon};
 use bruhl::{
-    AreaLabel, AreaLabelStyle, BorderClass, Bruhl, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle,
-    Map, MapFile, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId,
-    PickOptions, Point, Projection, Rect, ScreenPos, View, Viewport, pixel_radius_to_rad,
+    AreaLabel, AreaLabelStyle, BorderClass, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, Map,
+    MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId, PickOptions,
+    Point, Projection, Rect, ScreenPos, View, Viewport, pixel_radius_to_rad,
 };
+use bruhl_wgpu::{Bruhl, MapView};
 use eframe::egui;
 use std::{collections::HashMap, f64::consts::PI, sync::Arc};
 

@@ -1,4 +1,5 @@
-use bruhl::{Bruhl, DecodedImage, IconId, Labels, MapMode, MapView, Markers, OverlayArc, OverlayPoint, Overlays, Viewport};
+use bruhl::{IconId, Labels, MapMode, Markers, OverlayArc, OverlayPoint, Overlays, Viewport};
+use bruhl_wgpu::{Bruhl, DecodedImage, MapView};
 use eframe::{egui, egui_wgpu, wgpu};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 use std::collections::VecDeque;

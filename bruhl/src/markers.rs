@@ -1,12 +1,9 @@
 use crate::{Color, Point};
 use crate::{
-    render::{
-        flat::FLAT_RENDER_MAX_DEV,
-        icons::IconId,
-        labels::{Collision, MARKER_Z, WARPED_MIN_PX},
-        lines::LineStyle,
-    },
+    flat::FLAT_RENDER_MAX_DEV,
+    labels::{Collision, MARKER_Z, WARPED_MIN_PX},
     sphere::primitives::{arc_is_well_defined, dvec, dvecs, local_east, to_point},
+    style::{IconId, LineStyle},
 };
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
@@ -343,30 +340,36 @@ impl Markers {
         self.paths.keys()
     }
 
-    pub(crate) fn stamp(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn stamp(&self) -> u64 {
         self.stamp
     }
 
-    pub(crate) fn marker_layout(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn marker_layout(&self) -> u64 {
         self.marker_layout
     }
 
-    pub(crate) fn path_layout(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn path_layout(&self) -> u64 {
         self.path_layout
     }
 
     //every marker with its draw-order key (z, then order of addition) and the stamp of its latest change
-    pub(crate) fn marker_slots(&self) -> impl Iterator<Item = (MarkerId, &Marker, (i32, u64), u64)> {
+    #[doc(hidden)]
+    pub fn marker_slots(&self) -> impl Iterator<Item = (MarkerId, &Marker, (i32, u64), u64)> {
         self.markers.iter().map(|(id, s)| (id, &s.marker, (s.marker.z, s.seq), s.stamp))
     }
 
     //every path with its points, style, and the stamps of its latest restyle and of its points
-    pub(crate) fn path_slots(&self) -> impl Iterator<Item = (PathId, &[DVec3], &LineStyle, u64, u64)> {
+    #[doc(hidden)]
+    pub fn path_slots(&self) -> impl Iterator<Item = (PathId, &[DVec3], &LineStyle, u64, u64)> {
         self.paths.iter().map(|(id, s)| (id, dvecs(&s.points), &s.style, s.stamp, s.shape))
     }
 
     //every path's z
-    pub(crate) fn path_zs(&self) -> impl Iterator<Item = (PathId, i32)> + '_ {
+    #[doc(hidden)]
+    pub fn path_zs(&self) -> impl Iterator<Item = (PathId, i32)> + '_ {
         self.paths.iter().map(|(id, s)| (id, s.z))
     }
 

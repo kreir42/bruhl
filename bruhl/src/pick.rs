@@ -1,9 +1,7 @@
 use crate::{
+    Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
+    flat::azimuthal_stretch,
     map::{AreaId, EdgeId, Map, Point, Rect, ScreenPos},
-    render::{
-        Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
-        flat::azimuthal_stretch,
-    },
     sphere::primitives::{dvec, exp_map, local_east, nearest_point_on_arc, spherical_distance, to_point, unit_to_lat_lon},
 };
 use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, Vec2};
@@ -55,7 +53,7 @@ pub struct Hit {
 
 //what lies under the cursor in this viewport, in priority order: the topmost marker whose disk (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pick(
+pub fn pick(
     cursor: Vec2,
     rect: Rect,
     viewport: &Viewport,
@@ -181,7 +179,7 @@ fn pick_edge(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, map: &Map, m
 }
 
 //places sphere points on screen as the view's shaders do, in the cursor's logical points. the flat view draws everything once per period, so a point lands on its copy nearest the cursor
-pub(crate) struct Screen {
+pub struct Screen {
     cursor: DVec2,
     proj: ScreenProjection,
     rect: Rect,
@@ -192,7 +190,7 @@ pub(crate) struct Screen {
 
 //the drawn map as it lies in surface_point's plane: a disk centered on the origin holding the cap of sphere whose points p have dot(p, center) >= horizon (the globe's visible sphere about the point facing the eye, or the azimuthal map about its center), or the cylindrical flat map's band, |y| up to y_limit, repeating every period along x
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SurfaceKind {
+pub enum SurfaceKind {
     Disk { center: DVec3, horizon: f64, disk_radius: f64 },
     Flat { period: f64, y_limit: f64 },
 }
@@ -214,7 +212,7 @@ enum ScreenProjection {
 }
 
 impl Screen {
-    pub(crate) fn new(cursor: Vec2, rect: Rect, viewport: &Viewport) -> Option<Self> {
+    pub fn new(cursor: Vec2, rect: Rect, viewport: &Viewport) -> Option<Self> {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return None;
         }
@@ -251,7 +249,7 @@ impl Screen {
         Some(screen)
     }
 
-    pub(crate) fn surface_kind(&self) -> SurfaceKind {
+    pub fn surface_kind(&self) -> SurfaceKind {
         self.kind
     }
 
@@ -285,7 +283,7 @@ impl Screen {
     }
 
     //logical pixels across that no circle drawn within the view's rect over the box of these longitudes (lo to hi, radians, unwrapped; infinite for all of them) and latitudes can exceed, on a cylindrical map: the box's drawn copy cut to the rect, its smaller side, none of it giving a negative one. across longitudes only while the box and the rect each span less than half the period, so the rect meets at most one copy; infinite on the globe and the azimuthal map
-    pub(crate) fn box_room_px(&self, ((lon_lo, lon_hi), (lat_lo, lat_hi)): ((f64, f64), (f64, f64))) -> f64 {
+    pub fn box_room_px(&self, ((lon_lo, lon_hi), (lat_lo, lat_hi)): ((f64, f64), (f64, f64))) -> f64 {
         let ScreenProjection::Flat {
             proj, params, px_per_unit, ..
         } = self.proj
@@ -315,7 +313,7 @@ impl Screen {
     }
 
     //whether some of the cap of this center and angular radius may draw within the view's rect, false only where it surely lies wholly off it: on the globe, the ball holding the cap is wholly outside one of the view frustum's sides; on the azimuthal map, the cap lies wholly past the disk's rim, or the box holding its image (Projection::azimuthal_cap_box) misses the rect; on a cylindrical map, the cap's latitude band lies wholly above or below the rect, or its longitude span (all of them round a pole) misses every period's copy of the rect's
-    pub(crate) fn cap_may_reach_rect(&self, center: DVec3, radius: f64) -> bool {
+    pub fn cap_may_reach_rect(&self, center: DVec3, radius: f64) -> bool {
         match self.proj {
             ScreenProjection::Globe { view_proj, .. } => {
                 let (ball, ball_radius) = if radius < FRAC_PI_2 {
@@ -362,7 +360,7 @@ impl Screen {
     }
 
     //the surface_point position of the screen point s (the cursor's logical points, y down): surface_to_screen's inverse
-    pub(crate) fn screen_to_surface(&self, s: DVec2) -> DVec2 {
+    pub fn screen_to_surface(&self, s: DVec2) -> DVec2 {
         match self.proj {
             ScreenProjection::Globe { min, size, .. } => {
                 let d = s - min - size * 0.5;
@@ -376,12 +374,12 @@ impl Screen {
     }
 
     //the unit point drawn at the surface_point position q, or None where q is off the drawn map
-    pub(crate) fn surface_to_sphere(&self, q: DVec2) -> Option<DVec3> {
+    pub fn surface_to_sphere(&self, q: DVec2) -> Option<DVec3> {
         surface_hit(self.surface_to_screen(q), self.rect, &self.viewport)
     }
 
     //where the unit point p draws, as project, or None where it is off the drawn map: behind the globe's horizon, past the cylindrical flat map's top or bottom edge, or past the azimuthal disk's rim
-    pub(crate) fn project_on_map(&self, p: DVec3) -> Option<DVec2> {
+    pub fn project_on_map(&self, p: DVec3) -> Option<DVec2> {
         match self.proj {
             ScreenProjection::Globe { .. } => self.project(p),
             ScreenProjection::Flat { proj, params, .. } => {
@@ -392,7 +390,7 @@ impl Screen {
     }
 
     //where the unit point p draws, in the cursor's logical points, or None behind the globe
-    pub(crate) fn project(&self, p: DVec3) -> Option<DVec2> {
+    pub fn project(&self, p: DVec3) -> Option<DVec2> {
         match self.proj {
             ScreenProjection::Globe {
                 view_proj,
@@ -443,7 +441,7 @@ impl Screen {
     }
 
     //the box on screen (left, top, right, bottom; logical pixels, y down) a marker draws in, as sprites.wgsl draws it, given its icon's atlas rect (a zero width for a disk): a flat one's disk, or its icon at the icon's aspect where it stands upright (the circle's square where it turns), round its projection; a decal's disk on the surface, sampled at its center and round its rim and projected, only the samples on the drawn map counting. None where it draws nothing: transparent, of no size, behind the globe or off the map, or a decal under its least size
-    pub(crate) fn marker_box(&self, marker: &Marker, icon: [u16; 4]) -> Option<[f64; 4]> {
+    pub fn marker_box(&self, marker: &Marker, icon: [u16; 4]) -> Option<[f64; 4]> {
         if marker.style.color.alpha() <= 0.0 {
             return None;
         }
@@ -492,13 +490,13 @@ impl Screen {
     }
 
     //logical pixels per radian of surface around the unit point p: the larger of the north-south and east-west scales. mirrors local_px_per_rad in sprite_screen.wgsl, which works in physical pixels
-    pub(crate) fn local_px_per_rad(&self, p: DVec3) -> f64 {
+    pub fn local_px_per_rad(&self, p: DVec3) -> f64 {
         let (north, east) = self.local_scales(p);
         north.max(east)
     }
 
     //logical pixels per radian of surface that the smaller of local_scales' two, which a fitted label sizes by, exceeds at no point of the drawn map, with a percent to spare for their finite differences: the globe's scales peak at the point facing the eye, the equirectangular map's north-south scale is the same everywhere, and the Mercator map's scales peak at its top and bottom edges. the azimuthal map scales by 1 along its radius and by azimuthal_stretch across it, growing to its rim; of two perpendicular directions' scales, whose squares sum to the two's, the smaller is at most their root mean square
-    pub(crate) fn max_fit_px_per_rad(&self) -> f64 {
+    pub fn max_fit_px_per_rad(&self) -> f64 {
         self.max_fit_px_per_rad
     }
 
@@ -519,7 +517,7 @@ impl Screen {
     }
 
     //logical pixels per radian of surface that neither of local_scales' two exceeds anywhere in the cap of this center and angular radius, with a percent to spare: the globe's peak at the point facing the eye; the cylindrical maps' east-west scale grows with the secant of the latitude, so it peaks at the cap's point farthest from the equator (on the Mercator map, which scales north-south alike, no farther than its cut-off), over the equirectangular map's north-south scale; the azimuthal map's stretch peaks at the cap's point farthest from its center, no farther than its rim
-    pub(crate) fn max_px_per_rad_in_cap(&self, center: DVec3, radius: f64) -> f64 {
+    pub fn max_px_per_rad_in_cap(&self, center: DVec3, radius: f64) -> f64 {
         let bound = match self.proj {
             ScreenProjection::Globe { .. } => return self.max_fit_px_per_rad, //the same peak, with the same percent
             ScreenProjection::Flat {
@@ -545,7 +543,7 @@ impl Screen {
     }
 
     //logical pixels per radian of surface around the unit point p, north-south and east-west. mirrors local_scales in sprite_screen.wgsl
-    pub(crate) fn local_scales(&self, p: DVec3) -> (f64, f64) {
+    pub fn local_scales(&self, p: DVec3) -> (f64, f64) {
         let east = local_east(p);
         let north = p.cross(east);
         let (lon, at) = match self.proj {
@@ -583,7 +581,7 @@ impl Screen {
     }
 
     //where the unit point p draws, as surface_point, continuing a walk along a line from the previous point's: in the flat view unwrapped to the period nearest it, or for the walk's first point to the copy nearest the cursor
-    pub(crate) fn surface_near(&self, p: DVec3, prev: Option<DVec2>) -> DVec2 {
+    pub fn surface_near(&self, p: DVec3, prev: Option<DVec2>) -> DVec2 {
         let near_lon = match self.proj {
             ScreenProjection::Globe { .. } => 0.0,
             ScreenProjection::Flat { cursor_map, px_per_unit, .. } => prev.map_or(cursor_map.x, |q| q.x / px_per_unit),
@@ -592,7 +590,7 @@ impl Screen {
     }
 
     //a surface_point position in the cursor's logical points, y down, as project gives
-    pub(crate) fn surface_to_screen(&self, q: DVec2) -> DVec2 {
+    pub fn surface_to_screen(&self, q: DVec2) -> DVec2 {
         match self.proj {
             ScreenProjection::Globe { min, size, .. } => min + size * 0.5 + DVec2::new(q.x, -q.y),
             ScreenProjection::Flat { cursor_map, px_per_unit, .. } => {
@@ -601,15 +599,14 @@ impl Screen {
         }
     }
 
-    //the unit screen direction (y up) of the surface step from p along the unit tangent t, or None where it foreshortens to nothing. mirrors step_dir in sprite_screen.wgsl, which turns a glyph; tangent_toward inverts it
-    #[cfg(test)]
-    pub(crate) fn step_dir(&self, p: DVec3, t: DVec3) -> Option<DVec2> {
+    //the unit screen direction (y up) of the surface step from p along the unit tangent t, or None where it foreshortens to nothing. mirrors step_dir in sprite_screen.wgsl, which turns a glyph; tangent_toward inverts it. used by bruhl_wgpu's tests
+    pub fn step_dir(&self, p: DVec3, t: DVec3) -> Option<DVec2> {
         let d = self.surface_step(p, t);
         (d.length() >= 1e-9).then(|| d.normalize())
     }
 
     //logical pixels on screen per radian of surface stepped from p along the unit tangent t
-    pub(crate) fn step_px(&self, p: DVec3, t: DVec3) -> f64 {
+    pub fn step_px(&self, p: DVec3, t: DVec3) -> f64 {
         self.surface_step(p, t).length() / SURFACE_STEP_RAD
     }
 
@@ -623,7 +620,7 @@ impl Screen {
     }
 
     //the unit tangent at p whose step_dir is the unit screen direction dir (y up), solving the local map from surface steps to screen steps, or None where it foreshortens to a line
-    pub(crate) fn tangent_toward(&self, p: DVec3, dir: DVec2) -> Option<DVec3> {
+    pub fn tangent_toward(&self, p: DVec3, dir: DVec2) -> Option<DVec3> {
         let east = local_east(p);
         let north = p.cross(east);
         let lon = match self.proj {
@@ -662,15 +659,15 @@ impl Screen {
 }
 
 //the screen types as glam's vectors, which the math here works in
-pub(crate) fn vec2(p: ScreenPos) -> Vec2 {
+pub fn vec2(p: ScreenPos) -> Vec2 {
     Vec2::new(p.x, p.y)
 }
 
-pub(crate) fn screen_pos(v: Vec2) -> ScreenPos {
+pub fn screen_pos(v: Vec2) -> ScreenPos {
     ScreenPos::new(v.x, v.y)
 }
 
-pub(crate) fn rect_size(rect: Rect) -> Vec2 {
+pub fn rect_size(rect: Rect) -> Vec2 {
     Vec2::new(rect.width, rect.height)
 }
 
@@ -680,7 +677,7 @@ pub fn cursor_to_surface(cursor: ScreenPos, rect: Rect, viewport: &Viewport) -> 
 }
 
 //cursor_to_surface on an f64 cursor, so a point that is already f64 keeps its precision. like drawing, it sees the viewport kept in range at the rect's aspect
-pub(crate) fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport) -> Option<DVec3> {
+pub fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport) -> Option<DVec3> {
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return None;
     }
@@ -699,7 +696,7 @@ fn cursor_to_map(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D, proj: Pro
 }
 
 //the map-plane point (lon, y on the cylindrical maps) under the cursor, on or off the map; None for an empty rect
-pub(crate) fn cursor_map_point(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D) -> Option<DVec2> {
+pub fn cursor_map_point(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D) -> Option<DVec2> {
     let (ndc, aspect) = cursor_ndc(cursor_in_rect, rect)?;
     Some(DVec2::new(
         camera.center_lon + ndc.x * camera.height * aspect / 2.0,
@@ -1213,7 +1210,7 @@ mod tests {
             );
         }
         let far = Viewport::globe(Camera {
-            distance: crate::render::camera::MAX_DISTANCE,
+            distance: crate::camera::MAX_DISTANCE,
             ..Camera::default()
         });
         let screen = Screen::new(Vec2::ZERO, rect_400(), &far).unwrap();

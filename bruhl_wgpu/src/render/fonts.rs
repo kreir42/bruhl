@@ -1,18 +1,14 @@
+use crate::FontId;
 use crate::render::atlas::{AtlasRect, ShelfPacker, repack};
 use ab_glyph::{Font as _, FontVec, GlyphId, OutlineCurve};
 use glam::Vec2;
-use slotmap::{SlotMap, new_key_type};
+use slotmap::SlotMap;
 use std::collections::HashMap;
 
 pub(crate) const SDF_EM: f32 = 32.0; //texels per em a glyph's distance field is generated at; every drawn size samples this one entry. mirrored in text.wgsl
 pub(crate) const SDF_SPREAD: f32 = 8.0; //texels of distance the field encodes on each side of the outline, so a halo reaches at most SDF_SPREAD / SDF_EM em past it. mirrored in text.wgsl
 const INITIAL_SIDE: u32 = 512; //the glyph atlas starts this many texels square and doubles its side when a glyph does not fit
 const FLATTEN_TOLERANCE: f32 = 0.2; //texels a flattened outline curve may stray from the true curve
-
-new_key_type! {
-    //a font's handle on a Bruhl, from add_font
-    pub struct FontId;
-}
 
 //add_font's refusal: the bytes are not a TrueType or OpenType font ab_glyph can read
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

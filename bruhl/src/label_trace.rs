@@ -10,8 +10,8 @@ use std::{
     f64::consts::{FRAC_PI_4, FRAC_PI_8, PI, SQRT_2, TAU},
 };
 
-pub(crate) const CURVE_SAMPLES: usize = 33; //the clearance profile's samples along a label line, evenly spaced from end to end
-pub(crate) const LINE_POINTS: usize = 2 * (CURVE_SAMPLES - 1) + 1; //the line's points, two to each sample's one, so it bends smoothly between them on screen
+pub const CURVE_SAMPLES: usize = 33; //the clearance profile's samples along a label line, evenly spaced from end to end
+pub const LINE_POINTS: usize = 2 * (CURVE_SAMPLES - 1) + 1; //the line's points, two to each sample's one, so it bends smoothly between them on screen
 const DIRECTIONS: usize = 12; //candidate axes tried through the pole, evenly spread over a half turn
 const MAX_STATIONS: usize = 64; //cross-sections marched each way along an axis
 const MAX_GRID: usize = 64; //cells along each side of the grid an outline's segments are bucketed in
@@ -26,8 +26,8 @@ const NOMINAL_BOX: DVec2 = DVec2::new(5.0, 1.2); //the text box, em, candidate a
 const NOMINAL_GAPS: usize = 7;
 const BAND: f64 = 0.9; //the share of the clearance on each side of the curve the text may fill
 const FIT_BLEND: f64 = 0.93; //a text's size and place along its line blend every stretch holding text at least this share of the largest, weighted by how far past it they are
-pub(crate) const BASE_TRACKING: f64 = 0.1; //em of extra letter spacing every curved label gets
-pub(crate) const MAX_TRACKING: f64 = 1.5; //em; a short name in a long shape spreads its letters no farther apart than this, and centers instead
+pub const BASE_TRACKING: f64 = 0.1; //em of extra letter spacing every curved label gets
+pub const MAX_TRACKING: f64 = 1.5; //em; a short name in a long shape spreads its letters no farther apart than this, and centers instead
 const POLE_PRECISION_PX: f64 = 0.5; //the pole search stops once no cell can beat the best clearance found by more than this
 const MAX_CELLS: usize = 2048; //and in any case after evaluating this many cells
 const FLATNESS_PX: f64 = 0.25; //a boundary arc is halved until each piece strays from its chord on screen by no more than this
@@ -50,23 +50,23 @@ const ALTERNATE_PRECISION: f64 = 0.05; //each found to within this share of the 
 const ALTERNATE_CELLS: usize = MAX_CELLS / 8; //and after evaluating at most this many cells
 //the windows of its label line a curved name falls back to, should a label placed before it cover its text: shares of the run of the line inside its room, the whole first, then either side of its middle, then its thirds
 const FIT_MARGIN_EM: f32 = 0.15; //em of room a straight name keeps clear at either end of its text, as its box's height already holds the line's leading
-pub(crate) const WINDOWS: [(f64, f64); 6] = [(0.0, 1.0), (0.0, 0.6), (0.4, 1.0), (0.0, 0.4), (0.3, 0.7), (0.6, 1.0)];
+pub const WINDOWS: [(f64, f64); 6] = [(0.0, 1.0), (0.0, 0.6), (0.4, 1.0), (0.0, 0.4), (0.3, 0.7), (0.6, 1.0)];
 
 //the box (em) a straight name's text is fitted to its room by: its text box with FIT_MARGIN_EM more at either end
-pub(crate) fn fit_box(box_em: Vec2) -> DVec2 {
+pub fn fit_box(box_em: Vec2) -> DVec2 {
     DVec2::new((box_em.x + 2.0 * FIT_MARGIN_EM) as f64, box_em.y as f64)
 }
 
 //how a room measures the clearance at a point: the distance to its edge, the radius of the largest circle round the point inside it (a curved name's room, as its line takes the room either side of it); or the half height of the largest box of this aspect (width over height: a straight name's fit_box) centered on the point inside it. a box room is traced in the plane squeezed across by its aspect, where that box is a square and the clearance the distance by the greater of the two axes (Chebyshev), so the pole search, the climb and the fallback places carry over from the circle
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Fit {
+pub enum Fit {
     Circle,
     Box(f64),
 }
 
 impl Fit {
     //a straight name's, for its text box (em)
-    pub(crate) fn of_text(box_em: Vec2) -> Self {
+    pub fn of_text(box_em: Vec2) -> Self {
         let b = fit_box(box_em);
         Fit::Box((b.x / b.y.max(1e-9)).max(1e-3))
     }
@@ -104,7 +104,7 @@ impl Fit {
     }
 
     //the half height of the box (fit_box) of this text that a clearance of this room holds: a box room's own, and the box whose diagonal spans a circle room's
-    pub(crate) fn half_height(self, clearance: f64, box_em: Vec2) -> f64 {
+    pub fn half_height(self, clearance: f64, box_em: Vec2) -> f64 {
         match self {
             Fit::Circle => {
                 let b = fit_box(box_em);
@@ -117,27 +117,27 @@ impl Fit {
 
 //where an area's or a group's name goes in a view, found on screen and pinned to the sphere so it stays on the map as the view moves: at a point, sized by a clearance (radians, as Sizing::Fit takes it: the half height of its text's fit_box there), or along a line
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Placement {
+pub enum Placement {
     Point { anchor: DVec3, clearance: f64 },
     Line(Box<LabelLine>),
 }
 
 //a line to write a name along, traced as a circular arc on screen and pinned to the sphere: LINE_POINTS points of the sphere from end to end, evenly spaced on screen when traced, and at every other one (CURVE_SAMPLES samples) the tangent across the line there and the room either side of it, as radians of surface along that tangent, so the room on screen is that times the screen's scale across the line (Screen::step_px), as it was when traced; negative off the shape
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct LabelLine {
-    pub(crate) points: [DVec3; LINE_POINTS],
-    pub(crate) across: [DVec3; CURVE_SAMPLES],
-    pub(crate) clearance: [f64; CURVE_SAMPLES],
+pub struct LabelLine {
+    pub points: [DVec3; LINE_POINTS],
+    pub across: [DVec3; CURVE_SAMPLES],
+    pub clearance: [f64; CURVE_SAMPLES],
 }
 
 impl LabelLine {
-    pub(crate) fn middle(&self) -> DVec3 {
+    pub fn middle(&self) -> DVec3 {
         self.points[LINE_POINTS / 2]
     }
 }
 
 //whether a shape within the cap of this center and angular radius might hold a room least_px across in the view: not where the cap lies wholly behind the globe or off the view's rect (Screen::cap_may_reach_rect), nor where even its diameter at the largest scale the view draws at is less (no circle on screen inside the shape is wider than that: it spans a stretch of the shape along the direction the view scales least, which no projection here scales more than max_fit_px_per_rad)
-pub(crate) fn may_show(screen: &Screen, (center, radius): (DVec3, f64), least_px: f32) -> bool {
+pub fn may_show(screen: &Screen, (center, radius): (DVec3, f64), least_px: f32) -> bool {
     if 2.0 * radius * screen.max_fit_px_per_rad() < least_px as f64 || !screen.cap_may_reach_rect(center, radius) {
         return false;
     }
@@ -150,10 +150,10 @@ pub(crate) fn may_show(screen: &Screen, (center, radius): (DVec3, f64), least_px
 }
 
 //a straight name's fallback places, each an anchor and its clearance (radians, as Sizing::Fit takes them)
-pub(crate) type Alternates = Vec<(DVec3, f64)>;
+pub type Alternates = Vec<(DVec3, f64)>;
 
 //the room along a label line held to one of its WINDOWS: none outside that share of the run from its first sample with room to its last
-pub(crate) fn windowed(room: &[f64], (lo, hi): (f64, f64)) -> Vec<f64> {
+pub fn windowed(room: &[f64], (lo, hi): (f64, f64)) -> Vec<f64> {
     let (Some(first), Some(last)) = (room.iter().position(|&r| r > 0.0), room.iter().rposition(|&r| r > 0.0)) else {
         return room.to_vec();
     };
@@ -167,7 +167,7 @@ pub(crate) fn windowed(room: &[f64], (lo, hi): (f64, f64)) -> Vec<f64> {
 
 //where a name goes on screen in this view, given where it went before (see fresh_place): the previous placement is measured in the room as it is now, a point first moved uphill in it (Room::climb) so it keeps clear of a view edge closing in, and kept unless its room is no longer least_px across (logical pixels: the least the name shows in, by the room's measure: a straight name's fit_box's height in a box room of its text's aspect, Fit::of_text; a curved name's line's in a circle room) or the fresh placement fits the name (a curved one: a nominal name) KEEP times larger, so a name stays put while the camera moves instead of jumping between near-equal places. previous holds the name's placement before and whether to search as well: without, a previous placement that still fits is kept without the fresh one being looked for. a search asked for fallbacks also finds a point's fallback places (Room::alternates, keeping those of before that still hold; none for a line), which are otherwise None, the name keeping the ones it had. contains says whether a point of the sphere is in the shape
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn place_name(
+pub fn place_name(
     screen: &Screen,
     view: &ViewRoom,
     boundary: &[(DVec3, DVec3)],
@@ -513,7 +513,7 @@ fn intersect(a: &[(f64, f64)], b: &[(f64, f64)], out: &mut Vec<(f64, f64)>) {
 
 //a view's outline in the screen's surface plane (Screen::surface_near: logical pixels, y up), the same for every shape's room in it: the screen rect, of size logical pixels, cut to the globe's or the azimuthal map's disk (DISK_PIECES sides of this circumradius) or the cylindrical flat map's band, which leaves the box. None where the flat map's band misses the rect
 #[derive(Clone)]
-pub(crate) struct ViewRoom {
+pub struct ViewRoom {
     rect: (DVec2, DVec2),
     shape: ((DVec2, DVec2), Option<f64>), //the box and the disk's radius
     sides: Vec<DVec2>,                    //the disk's sides' outward normals, in turn from the +x axis
@@ -521,7 +521,7 @@ pub(crate) struct ViewRoom {
 }
 
 impl ViewRoom {
-    pub(crate) fn new(screen: &Screen, size: DVec2) -> Option<Self> {
+    pub fn new(screen: &Screen, size: DVec2) -> Option<Self> {
         let (a, b) = (screen.screen_to_surface(DVec2::ZERO), screen.screen_to_surface(size));
         let rect = (a.min(b), a.max(b));
         let (view, shape) = match screen.surface_kind() {
@@ -984,7 +984,7 @@ impl<'a> Room<'a> {
 }
 
 //a plane the sphere is laid on that a room is traced in: a view's screen, or the tangent plane at a shape's anchor (SpherePlane). what pinning a line traced there to the sphere reads of it
-pub(crate) trait Plane {
+pub trait Plane {
     //the unit point drawn at the plane point q, or None where q is off what the plane shows of the sphere
     fn surface_to_sphere(&self, q: DVec2) -> Option<DVec3>;
     //the unit tangent at p whose step runs the plane's unit direction dir, or None where it foreshortens to a line
@@ -1008,14 +1008,14 @@ impl Plane for Screen {
 }
 
 //the tangent plane at a shape's anchor, the sphere laid on it by log_map (distances and directions from the anchor kept, x east, y north), scaled so the shape reaches PLANE_SPAN units from it: the plane a warped name's room is traced in, once, the same for every view
-pub(crate) struct SpherePlane {
+pub struct SpherePlane {
     center: DVec3,
     east: DVec3,
     scale: f64, //units per radian
 }
 
 impl SpherePlane {
-    pub(crate) fn new(center: DVec3, boundary: &[(DVec3, DVec3)]) -> Self {
+    pub fn new(center: DVec3, boundary: &[(DVec3, DVec3)]) -> Self {
         let reach = boundary.iter().map(|&(u, _)| spherical_distance(center, u)).fold(0.0, f64::max);
         Self {
             center,
@@ -1084,7 +1084,7 @@ impl Room<'static> {
 }
 
 //where a warped name goes: fitted once to its whole shape on the surface, the same in every view, in the tangent plane at its area's anchor (its pole of inaccessibility on the sphere, clearance radians from its boundary). a straight name at the center of the largest box of its text's fit_box's shape in its room there (east and north on the plane), pinned to the sphere with its clearance in radians (as Placement holds it, for a text of this box, em); a curved one along a circular arc through the pole of its room, found as a flat curved name's is on screen (fresh_place: the march, the bow and its profile) and pinned to the sphere with its room in radians; where neither fits, at the anchor. a name at a point has its fallback places found in that plane too (Room::alternates). contains says whether a point of the sphere is in the shape
-pub(crate) fn place_on_sphere(
+pub fn place_on_sphere(
     (anchor, clearance): (DVec3, f64),
     boundary: &[(DVec3, DVec3)],
     contains: impl Fn(DVec3) -> bool,
@@ -1526,7 +1526,7 @@ fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> Option<[f64; 3]> {
 }
 
 //where d falls along a polyline of at least two points, given the ascending distance along it to each (along picks that out of a point): the segment from the kth point holding it and how far along that segment, held to the line's ends
-pub(crate) fn segment_at<T>(points: &[T], along: impl Fn(&T) -> f64, d: f64) -> (usize, f64) {
+pub fn segment_at<T>(points: &[T], along: impl Fn(&T) -> f64, d: f64) -> (usize, f64) {
     let k = points.partition_point(|p| along(p) <= d).clamp(1, points.len() - 1) - 1;
     let (a, b) = (along(&points[k]), along(&points[k + 1]));
     (k, if b > a { ((d - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 })
@@ -1540,7 +1540,7 @@ fn interpolate(at: &[f64], values: &[f64], x: f64) -> f64 {
 
 //where along a profiled line a text sits: the stretch it fills (from and to, in the profile's distances), its em size (in the same units) and its extra letter spacing, em per gap between characters
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Stretch {
+pub struct Stretch {
     pub from: f64,
     pub to: f64,
     pub em: f64,
@@ -1548,13 +1548,13 @@ pub(crate) struct Stretch {
 }
 
 impl Stretch {
-    pub(crate) fn middle(&self) -> f64 {
+    pub fn middle(&self) -> f64 {
         (self.from + self.to) * 0.5
     }
 }
 
 //the largest text of this box (em: its advance width and line height) with gaps gaps between characters that a line holds, given its room (the clearance on each side, negative off the shape) at ascending distances at along it: each stretch between two samples holds the text where its height fits BAND of the room on each side and its width (each gap BASE_TRACKING em wide) fits the length, up to max_em. the text's size and place blend those of every stretch holding at least FIT_BLEND of the largest, each weighted by its length and by how far past that share it is, so they shift smoothly as the room changes rather than jumping between near-equal stretches; it is spaced out over the room around that place where its height fits (the profile taken as straight between samples), up to MAX_TRACKING per gap. None when the room is nowhere positive
-pub(crate) fn fit_profile(at: &[f64], room: &[f64], size: DVec2, gaps: usize, max_em: f64) -> Option<Stretch> {
+pub fn fit_profile(at: &[f64], room: &[f64], size: DVec2, gaps: usize, max_em: f64) -> Option<Stretch> {
     let n = at.len().min(room.len());
     if n == 0 {
         return None;

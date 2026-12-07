@@ -7,6 +7,7 @@ edition = "2024"
 anyhow = "1.0.102"
 bruhl = { path = "../bruhl", features = ["glam"] } #glam: its own geometry is glam vectors, converted to and from bruhl's Point and ScreenPos
 bruhl_edit = { path = "../bruhl_edit" }
+bruhl_wgpu = { path = "../bruhl_wgpu" } #the background images' decoding and upload
 deunicode = "1.6.2" #slugifying import values: transliterates any script to ASCII (Île -> Ile, ß -> ss), which a hand-rolled accent table wouldn't
 eframe = { version = "0.34.2", default-features = false, features = ["default_fonts", "wayland", "wgpu", "x11"] }
 glam = "0.33.0"

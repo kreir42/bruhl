@@ -1,5 +1,4 @@
 use crate::Color;
-use crate::Point;
 use crate::render::{
     buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
     flat::View,
@@ -116,14 +115,6 @@ pub(crate) fn sprite_runs(instances: &[SpriteInstance], zs: &[i32]) -> Vec<Sprit
         }
     }
     runs
-}
-
-//one sprite overlay in world space, drawn for one frame
-#[derive(Clone, Copy, Debug)]
-pub struct OverlayPoint {
-    pub pos: Point,
-    pub color: Color,
-    pub radius_px: f32,
 }
 
 #[repr(C)]

@@ -1,0 +1,22 @@
+[package]
+name = "bruhl_wgpu"
+version = "0.1.0"
+edition = "2024"
+
+#bruhl's renderer on wgpu: Bruhl and MapView draw bruhl's maps, modes, markers and labels. its own crate so a wgpu major release is a release of this crate alone, not of bruhl
+[dependencies]
+ab_glyph = { version = "0.2.32", default-features = false, features = ["std"] }
+bruhl = { path = "../bruhl" } #what it draws, and the internals it draws them from (bruhl::__private), so it takes one minor version of bruhl
+bytemuck = { version = "1.25.0", features = ["derive"] }
+glam = "0.33.0" #the renderer's vector math, the glam bruhl computes in; kept out of the public API, as its 0.x releases break it
+image = { version = "0.25.5", default-features = false, features = ["png", "jpeg"] } #decodes a .bruhl file's background images (Bruhl::load_background); the version and formats the editors and showcase already decode with
+slotmap = "1.1.1"
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std", "opentype-layout"] } #the GPOS pair kerning ab_glyph does not read; the version ab_glyph already parses with
+web-time = "1.1.0" #the name budget's Instant: std's panics on wasm32, and off it this is std's
+wgpu = "29"
+
+[dev-dependencies]
+epaint_default_fonts = "0.34.3" #a real font (Ubuntu Light) for the text tests
+image = { version = "0.25.5", default-features = false, features = ["png"] } #writes the offscreen render tests' PNGs
+naga = { version = "29", features = ["wgsl-in"] } #matches the naga that wgpu 29 uses; lets us validate the WGSL shaders headless in tests
+pollster = "0.4"

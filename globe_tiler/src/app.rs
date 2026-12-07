@@ -8,11 +8,11 @@ use crate::{
     ui,
     ui::MenuAction,
 };
-use bruhl::{BackgroundFrame, DecodedImage};
 use bruhl_edit::{
     canvas::{self, Canvas},
     editor::{Editor, Tool},
 };
+use bruhl_wgpu::{BackgroundFrame, DecodedImage};
 use eframe::egui;
 use std::sync::Arc;
 

@@ -1,42 +1,30 @@
-use crate::Color;
+use crate::{FontId, IconId, NamesShown, Overlays};
 use crate::{
-    map::{AreaId, Background, BorderClass, EdgeId, Map, MapFile, Rect, ScreenPos},
+    map::{AreaId, Background, BorderClass, EdgeId, Map, Rect, ScreenPos},
     pick::{Hit, PickOptions, Screen, pick, vec2},
     render::{
         BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, ImageError, LineLayer,
-        LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, Projection, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport,
+        LineProgram, LineStyle, MapMode, Markers, Projection, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport,
         buffer::join_runs,
         default_light_dir,
-        faces::{AreaPattern, DEFAULT_PATTERN_PERIOD_PX, PatternInstance},
+        faces::PatternInstance,
         fill_grid::FillGrid,
         flat::FLAT_RENDER_MAX_DEV,
-        fonts::{FontId, GlyphAtlas, InvalidFont},
+        fonts::{GlyphAtlas, InvalidFont},
         graticule::graticule_lines,
-        icons::{AtlasFull, IconAtlas, IconId},
+        icons::{AtlasFull, IconAtlas},
         label_layer::{GroupChanges, LabelGlyphs, LabelLayer, LabelsSeen, ModeLabels, place},
-        labels::{AreaLabel, Labels, NamesShown},
-        lines::{self, EDGE_STYLE, HIDDEN, LineInstance, OVERLAY_MAX_DEV_PX, push_arc_within, tessellate_arcs},
+        labels::Labels,
+        lines::{self, LineInstance, OVERLAY_MAX_DEV_PX, push_arc_within, tessellate_arcs},
         marker_layer::{MarkerLayer, SpriteOrder},
         sprites::{SpriteInstance, SpriteRun},
         text::TextProgram,
-        tracked::Tracked,
     },
     sphere::primitives::{arc_is_well_defined, dvec},
 };
 use glam::{DVec2, Mat4, Vec2, Vec3};
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use web_time::Instant; //std's panics on wasm32
-
-const DEFAULT_BACKGROUND: Color = Color::rgb(0.22, 0.38, 0.62); //the default surface color of the unlit globe/map
-
-static NEXT_MODE_ID: AtomicU64 = AtomicU64::new(0); //hands each MapMode a process-unique id
 
 //the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the Map being drawn, the background image pool, the icon atlas, the fonts with their glyph atlas, and the baked face geometry (boundary rings plus one instance per area)
 pub struct Bruhl {
@@ -54,24 +42,6 @@ pub struct Bruhl {
     icons: IconAtlas,                              //the marker icons, packed into the sprite program's atlas texture
     glyphs: GlyphAtlas,                            //the fonts and every glyph laid out so far, packed into the text program's atlas texture
     faces_built_for: Option<u64>, //the map id the faces program's fill grid was baked from; color-independent, so a recolor never re-bakes
-}
-
-//one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colors, patterns, groups and labels, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
-pub struct MapMode {
-    id: u64,                                                  //process-unique; a MapView re-syncs everything when a different mode is bound
-    background: Option<String>,                               //which background pool id to draw, or None for no image
-    background_color: Color,                                  //the unlit globe/flat-map surface
-    graticule: Option<LineStyle>,                             //None hides the graticule
-    border_styles: [Option<LineStyle>; 3],                    //per BorderClass, indexed by its discriminant; None hides the class
-    area_colors: Tracked<Color>, //per AreaId; transparent by default, so nothing is filled until the embedder colors an area
-    area_patterns: Tracked<Option<AreaPattern>>, //per AreaId; none by default
-    pattern_period_px: f32,      //the patterns' period on screen, logical pixels
-    area_groups: Tracked<u32>,   //per AreaId; all in group 0 by default, so every border between two areas is WithinGroup
-    edge_styles: Tracked<Option<LineStyle>>, //per EdgeId; None takes the style of the edge's class
-    area_labels: Tracked<Option<AreaLabel>>, //per AreaId; none by default
-    group_labels: BTreeMap<u32, (AreaLabel, u64)>, //per labeled group, its label and the stamp of its latest change
-    group_labels_stamp: u64,     //the latest stamp handed to a group or bloc label, set or cleared
-    bloc_labels: BTreeMap<u32, (Arc<[u32]>, AreaLabel, u64)>, //per labeled bloc, its groups (sorted, deduplicated), its label and the stamp of its latest change
 }
 
 //one view of a shared Bruhl under a given MapMode, drawing the Markers and Labels sets it is handed: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line buffers + its area colors), one marker layer per marker set, one label layer per label set plus one for the mode's area and group labels, and the view-dependent edge tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
@@ -117,13 +87,6 @@ struct Synced {
     edge_styles: u64,
     border_styles: [Option<LineStyle>; 3],
     labels: LabelsSeen,
-}
-
-//one view's ephemeral, world-space overlays for a frame: interaction feedback (hover highlights, ghost geometry) tessellated fresh each frame, never retained, and drawn over everything else. empty by default
-#[derive(Clone, Copy, Default)]
-pub struct Overlays<'a> {
-    pub arcs: &'a [OverlayArc],
-    pub points: &'a [OverlayPoint],
 }
 
 //camera-derived uniforms shared across passes for one frame, built once by a MapView from its active view's camera and handed to every layer
@@ -304,200 +267,6 @@ impl Bruhl {
         self.background.sync(device, queue, &self.backgrounds);
         self.sprites.sync_atlas(device, queue, &mut self.icons);
         self.text.sync_atlas(device, queue, &mut self.glyphs);
-    }
-}
-
-impl Default for MapMode {
-    fn default() -> Self {
-        Self {
-            id: NEXT_MODE_ID.fetch_add(1, Ordering::Relaxed),
-            background: None,
-            background_color: DEFAULT_BACKGROUND,
-            graticule: None,
-            border_styles: [Some(EDGE_STYLE); 3],
-            area_colors: Tracked::new(Color::TRANSPARENT),
-            area_patterns: Tracked::new(None),
-            pattern_period_px: DEFAULT_PATTERN_PERIOD_PX,
-            area_groups: Tracked::new(0),
-            edge_styles: Tracked::new(None),
-            area_labels: Tracked::new(None),
-            group_labels: BTreeMap::new(),
-            group_labels_stamp: 0,
-            bloc_labels: BTreeMap::new(),
-        }
-    }
-}
-
-//every per-element setter below is a no-op when the value is unchanged, so an embedder can re-push unchanged state every tick; an id past the current map's end is kept for a later map that has it
-impl MapMode {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    //style the mode the way a .bruhl file says, by one of its layers (or none): every area's color and border group in one call
-    pub fn set_file_style(&mut self, file: &MapFile, layer: Option<&str>) {
-        let (colors, groups) = file.area_style(layer);
-        self.set_area_colors(&colors);
-        self.set_area_groups(&groups);
-    }
-
-    //which background pool id to draw, or None to draw only the plain shaded globe. an id not in the Bruhl's pool (set_background, load_background) draws nothing until it is
-    pub fn set_background(&mut self, id: Option<&str>) {
-        if self.background.as_deref() != id {
-            self.background = id.map(str::to_owned);
-        }
-    }
-
-    //the graticule line style, or None to hide it. each view rebuilds its graticule lines only when this (or its view/params) changes
-    pub fn set_graticule(&mut self, style: Option<LineStyle>) {
-        self.graticule = style;
-    }
-
-    //the unlit globe/flat-map surface color. pushed to the globe pass every frame, so no rebuild is needed
-    pub fn set_background_color(&mut self, color: Color) {
-        self.background_color = color;
-    }
-
-    //an area's fill; a transparent one (the default) is not drawn. a view uploads 16 bytes per changed area
-    pub fn set_area_color(&mut self, id: AreaId, color: Color) {
-        self.area_colors.set(id.index(), color);
-    }
-
-    //every area's fill, indexed by AreaId; areas past the end of colors turn transparent
-    pub fn set_area_colors(&mut self, colors: &[Color]) {
-        self.area_colors.set_all(colors);
-    }
-
-    //a pattern drawn over an area's fill in its own color (stripes for occupied territory, say), or None for a plain fill, the default. an area with a transparent fill and a pattern draws just the pattern. a view uploads 20 bytes per changed area
-    pub fn set_area_pattern(&mut self, id: AreaId, pattern: Option<AreaPattern>) {
-        self.area_patterns.set(id.index(), pattern);
-    }
-
-    //every area's pattern, indexed by AreaId; areas past the end of patterns return to a plain fill
-    pub fn set_area_patterns(&mut self, patterns: &[Option<AreaPattern>]) {
-        self.area_patterns.set_all(patterns);
-    }
-
-    //how far apart, in logical pixels, a pattern's stripes or dots sit on screen, measured across them; 10 by default. the spacing on the surface follows the zoom in steps of two, so the marks stay put on the map while panning and zooming, and each step fades into the next. pushed every frame, so a change rebuilds nothing
-    pub fn set_pattern_period(&mut self, period_px: f32) {
-        self.pattern_period_px = period_px;
-    }
-
-    //an area's group (e.g. its owner or country; one group can stand for water), which classifies the borders around it. a view reclassifies only the edges of areas whose group changed
-    pub fn set_area_group(&mut self, id: AreaId, group: u32) {
-        self.area_groups.set(id.index(), group);
-    }
-
-    //every area's group, indexed by AreaId; areas past the end of groups return to group 0
-    pub fn set_area_groups(&mut self, groups: &[u32]) {
-        self.area_groups.set_all(groups);
-    }
-
-    //the style of every edge of a class that has no per-edge style, or None to hide them. every class draws in bruhl's default edge style until set
-    pub fn set_border_style(&mut self, class: BorderClass, style: Option<LineStyle>) {
-        self.border_styles[class as usize] = style;
-    }
-
-    //one edge's own style, over its class's; None returns it to its class. a fully transparent style hides it
-    pub fn set_edge_style(&mut self, id: EdgeId, style: Option<LineStyle>) {
-        self.edge_styles.set(id.index(), style);
-    }
-
-    //every edge's own style, indexed by EdgeId; edges past the end of styles return to their class
-    pub fn set_edge_styles(&mut self, styles: &[Option<LineStyle>]) {
-        self.edge_styles.set_all(styles);
-    }
-
-    //an area's label, fitted to the largest box of its text's shape that stays inside it (see AreaLabelStyle), or None for none, the default
-    pub fn set_area_label(&mut self, id: AreaId, label: Option<AreaLabel>) {
-        self.area_labels.set(id.index(), label);
-    }
-
-    //every area's label, indexed by AreaId; areas past the end of labels lose theirs
-    pub fn set_area_labels(&mut self, labels: &[Option<AreaLabel>]) {
-        self.area_labels.set_all(labels);
-    }
-
-    //a group's label (a country's name over its provinces), or None for none, the default: fitted to the largest box of its text's shape that stays inside the group's areas, like an area label. a view finds that point again for a group only when its areas change, so the label follows the group's borders as areas change hands
-    pub fn set_group_label(&mut self, group: u32, label: Option<AreaLabel>) {
-        if self.group_labels.get(&group).map(|(l, _)| l) == label.as_ref() {
-            return;
-        }
-        self.group_labels_stamp += 1;
-        match label {
-            Some(label) => {
-                self.group_labels.insert(group, (label, self.group_labels_stamp));
-            }
-            None => {
-                self.group_labels.remove(&group);
-            }
-        }
-    }
-
-    //a bloc's label (an alliance's name over its member countries), or None for none, the default: fitted over the areas of all of its groups as a group label is over one group's, and found again when any of those groups' areas change. blocs are numbered apart from groups, so bloc 1 and group 1 are two labels
-    pub fn set_bloc_label(&mut self, bloc: u32, groups: &[u32], label: Option<AreaLabel>) {
-        let label = label.map(|l| {
-            let mut groups = groups.to_vec();
-            groups.sort_unstable();
-            groups.dedup(); //a group listed twice would count its areas twice
-            (Arc::<[u32]>::from(groups), l)
-        });
-        if self.bloc_labels.get(&bloc).map(|(g, l, _)| (g, l)) == label.as_ref().map(|(g, l)| (g, l)) {
-            return;
-        }
-        self.group_labels_stamp += 1;
-        match label {
-            Some((groups, label)) => {
-                self.bloc_labels.insert(bloc, (groups, label, self.group_labels_stamp));
-            }
-            None => {
-                self.bloc_labels.remove(&bloc);
-            }
-        }
-    }
-
-    pub(crate) fn area_label(&self, a: usize) -> Option<&AreaLabel> {
-        self.area_labels.get_ref(a).as_ref()
-    }
-
-    pub(crate) fn area_label_changes(&self, seen: u64, len: usize) -> Vec<std::ops::Range<usize>> {
-        self.area_labels.changed_since(seen, len)
-    }
-
-    pub(crate) fn group_label(&self, group: u32) -> Option<&AreaLabel> {
-        self.group_labels.get(&group).map(|(l, _)| l)
-    }
-
-    //every group label with the stamp of its latest change
-    pub(crate) fn group_labels(&self) -> impl Iterator<Item = (u32, &AreaLabel, u64)> {
-        self.group_labels.iter().map(|(&g, (l, stamp))| (g, l, *stamp))
-    }
-
-    pub(crate) fn bloc_label(&self, bloc: u32) -> Option<(&[u32], &AreaLabel)> {
-        self.bloc_labels.get(&bloc).map(|(g, l, _)| (&g[..], l))
-    }
-
-    //every bloc label with its groups and the stamp of its latest change
-    pub(crate) fn bloc_labels(&self) -> impl Iterator<Item = (u32, &[u32], u64)> {
-        self.bloc_labels.iter().map(|(&b, (g, _, stamp))| (b, &g[..], *stamp))
-    }
-
-    pub(crate) fn area_labels_stamp(&self) -> u64 {
-        self.area_labels.stamp()
-    }
-
-    pub(crate) fn group_labels_stamp(&self) -> u64 {
-        self.group_labels_stamp
-    }
-
-    fn edge_style(&self, e: usize, class: BorderClass) -> LineStyle {
-        self.edge_styles.get(e).or(self.border_styles[class as usize]).unwrap_or(HIDDEN)
-    }
-
-    //whether an edge of map draws under this mode, so a pick skips the hidden ones
-    pub(crate) fn edge_shown(&self, map: &Map, e: EdgeId) -> bool {
-        let class = map.edge_sides(e).class(|a| self.area_groups.get(a.index()));
-        self.edge_style(e.index(), class).shows()
     }
 }
 

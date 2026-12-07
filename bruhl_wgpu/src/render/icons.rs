@@ -1,15 +1,11 @@
+use crate::IconId;
 use crate::render::{
     atlas::{AtlasRect, PAD, ShelfPacker, atlas_texture, padded, repack, write_slot},
     background::{DecodedImage, image_format},
 };
-use slotmap::{SlotMap, new_key_type};
+use slotmap::SlotMap;
 
 const INITIAL_SIDE: u32 = 256; //the atlas starts this many texels square and doubles its side when an icon does not fit
-new_key_type! {
-    //an icon's handle in a Bruhl's atlas. generational, so the id of a removed icon never names a later one
-    pub struct IconId;
-}
-
 //add_icon's refusal: the icon does not fit even in an atlas of the device's largest texture size
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtlasFull;

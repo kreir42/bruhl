@@ -8,8 +8,8 @@ const DEEPEST_SPAN_EPSILONS: f64 = 25.0; //a map's deepest zoom shows this many 
 pub fn deepest_span(epsilon: f64) -> f64 {
     (DEEPEST_SPAN_EPSILONS * epsilon).max(MIN_SPAN)
 }
-pub(crate) const MAX_DISTANCE: f64 = 5.0;
-pub(crate) const PITCH_LIMIT: f64 = std::f64::consts::FRAC_PI_2 - 0.01; //to avoid gimbal flip
+pub const MAX_DISTANCE: f64 = 5.0;
+pub const PITCH_LIMIT: f64 = std::f64::consts::FRAC_PI_2 - 0.01; //to avoid gimbal flip
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
@@ -39,7 +39,8 @@ impl Default for Camera {
 //positive pitch raises the eye toward +Y (above the equator)
 impl Camera {
     //returns camera position with respect to the sphere
-    pub(crate) fn eye(&self) -> DVec3 {
+    #[doc(hidden)]
+    pub fn eye(&self) -> DVec3 {
         let cp = self.pitch.cos();
         let sp = self.pitch.sin();
         let cy = self.yaw.cos();
@@ -48,39 +49,46 @@ impl Camera {
     }
 
     //world -> camera space transformation matrix
-    pub(crate) fn view(&self) -> DMat4 {
+    #[doc(hidden)]
+    pub fn view(&self) -> DMat4 {
         view::look_at_mat4(self.eye(), DVec3::ZERO, DVec3::Y)
     }
 
     //camera -> clip space transformation matrix
-    pub(crate) fn projection(&self, aspect: f64) -> DMat4 {
+    #[doc(hidden)]
+    pub fn projection(&self, aspect: f64) -> DMat4 {
         //nothing is depth-tested, so the near plane only has to stay short of the surface, which at the deepest zoom is about a thousandth from the eye
         directx::perspective(self.fov_y_rad, aspect, self.near.min(0.5 * (self.distance - 1.0)), self.far)
     }
 
     //f32 version of view() for wgpu
-    pub(crate) fn view_proj_f32(&self, aspect: f64) -> Mat4 {
+    #[doc(hidden)]
+    pub fn view_proj_f32(&self, aspect: f64) -> Mat4 {
         let m = self.projection(aspect) * self.view();
         Mat4::from_cols_array(&m.to_cols_array().map(|v| v as f32))
     }
 
     //f32 version of eye() for wgpu
-    pub(crate) fn eye_f32(&self) -> Vec3 {
+    #[doc(hidden)]
+    pub fn eye_f32(&self) -> Vec3 {
         self.eye().as_vec3()
     }
 
     //return the sphere point under the screen center, as (lat, lon): eye().normalize() inverted through the coordinate convention gives lat = pitch, lon = -yaw
-    pub(crate) fn center_lat_lon(&self) -> (f64, f64) {
+    #[doc(hidden)]
+    pub fn center_lat_lon(&self) -> (f64, f64) {
         (self.pitch, -self.yaw)
     }
 
     //visible vertical span at the screen center, in radians of latitude (the shared zoom metric): the surface point sits at distance-1 from the eye, subtending 2*(distance-1)*tan(fov/2)
-    pub(crate) fn angular_span(&self) -> f64 {
+    #[doc(hidden)]
+    pub fn angular_span(&self) -> f64 {
         2.0 * (self.distance - 1.0).max(0.0) * (self.fov_y_rad * 0.5).tan()
     }
 
     //center the screen on (lat, lon) at the given vertical span (radians of latitude); pitch is clamped to its orbit range and the span to MIN_SPAN and MAX_DISTANCE's
-    pub(crate) fn set_anchor(&mut self, lat: f64, lon: f64, span: f64) {
+    #[doc(hidden)]
+    pub fn set_anchor(&mut self, lat: f64, lon: f64, span: f64) {
         self.pitch = lat.clamp(-PITCH_LIMIT, PITCH_LIMIT);
         self.yaw = -lon;
         self.distance = self.distance_for(span.max(MIN_SPAN)).min(MAX_DISTANCE);
@@ -92,7 +100,8 @@ impl Camera {
     }
 
     //keep the eye between the deepest zoom and MAX_DISTANCE, for a camera whose distance was set directly
-    pub(crate) fn clamp(&mut self) {
+    #[doc(hidden)]
+    pub fn clamp(&mut self) {
         self.distance = self.distance.clamp(self.distance_for(MIN_SPAN), MAX_DISTANCE);
     }
 }

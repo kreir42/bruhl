@@ -3,28 +3,13 @@ name = "bruhl"
 version = "0.1.0"
 edition = "2024"
 
+#the GPU-free engine: the model, map modes, markers, labels, viewports and picking. bruhl_wgpu draws them
 [features]
-default = ["render"]
-render = ["dep:wgpu", "dep:bytemuck", "dep:slotmap", "dep:ab_glyph", "dep:ttf-parser", "dep:web-time", "dep:image"]
-
 glam = ["bruhl_map/glam"] #From conversions between Point and ScreenPos and glam's DVec3 and Vec2, following the glam bruhl uses inside
 
 [dependencies]
-ab_glyph = { version = "0.2.32", default-features = false, features = ["std"], optional = true }
 bruhl_macros = { path = "../bruhl_macros" } #include_map!
 bruhl_map = { path = "../bruhl_map" } #the GPU-free model, re-exported
-bytemuck = { version = "1.25.0", features = ["derive"], optional = true }
-glam = { version = "0.33.0", features = ["serde"] } #the renderer's vector math; kept out of the public API, as its 0.x releases break it
-image = { version = "0.25.5", default-features = false, features = ["png", "jpeg"], optional = true } #decodes a .bruhl file's background images (Bruhl::load_background); the version and formats the editors and showcase already decode with
+glam = { version = "0.33.0", features = ["serde"] } #the vector math inside; kept out of the public API, as its 0.x releases break it
 serde = { version = "1.0.228", features = ["derive"] }
-slotmap = { version = "1.1.1", optional = true }
-tracing = "0.1.44"
-ttf-parser = { version = "0.25.1", default-features = false, features = ["std", "opentype-layout"], optional = true } #the GPOS pair kerning ab_glyph does not read; the version ab_glyph already parses with
-web-time = { version = "1.1.0", optional = true } #the name budget's Instant: std's panics on wasm32, and off it this is std's
-wgpu = { version = "29", optional = true }
-
-[dev-dependencies]
-epaint_default_fonts = "0.34.3" #a real font (Ubuntu Light) for the text tests
-image = { version = "0.25.5", default-features = false, features = ["png"] } #writes the offscreen render tests' PNGs
-naga = { version = "29", features = ["wgsl-in"] } #matches the naga that wgpu 29 uses; lets us validate the WGSL shaders headless in tests
-pollster = "0.4"
+slotmap = "1.1.1" #the generational marker, label, path, icon and font ids

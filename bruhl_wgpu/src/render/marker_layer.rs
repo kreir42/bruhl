@@ -261,14 +261,12 @@ impl MarkerLayer {
 mod tests {
     use super::*;
     use crate::Color;
-    use crate::{Point, sphere::primitives::to_point};
     use crate::{
-        render::{
-            lines::LineStyle,
-            markers::{Marker, MarkerStyle},
-        },
+        LineStyle,
+        render::markers::{Marker, MarkerStyle},
         sphere::primitives::lat_lon_to_unit,
     };
+    use crate::{Point, sphere::primitives::to_point};
     use glam::DVec3;
 
     fn marker(lon: f64, z: i32) -> Marker {

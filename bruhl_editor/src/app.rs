@@ -6,14 +6,15 @@ use anyhow::Context;
 use bruhl::{
     __private::geo::unit_to_lat_lon,
     __private::{area_group, area_groups, area_style_of, layer_over},
-    AreaId, AreaPattern, Background, BackgroundFrame, BorderClass, Color, DecodedImage, Encoding, ImageBytes, LineStyle, MAX_EPSILON, MIN_EPSILON,
-    MapMode, MarkerStyle, Pattern, is_valid_id,
+    AreaId, AreaPattern, Background, BorderClass, Color, Encoding, ImageBytes, LineStyle, MAX_EPSILON, MIN_EPSILON, MapMode, MarkerStyle, Pattern,
+    is_valid_id,
 };
 use bruhl_edit::{
     canvas::{self, Canvas, CanvasPoint},
     editor::{Editor, Tool},
     topo::graph::FaceId,
 };
+use bruhl_wgpu::{BackgroundFrame, DecodedImage};
 use eframe::egui;
 use std::{
     collections::HashMap,

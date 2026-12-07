@@ -5,10 +5,11 @@ use crate::{
     scene::{EDGE_STYLE, GRATICULE_STYLE, VERTEX_RADIUS, arcs, vertices},
 };
 use bruhl::{
-    __private::geo::unit_to_lat_lon, AreaId, BorderClass, Bruhl, Color, FontId, Hit, HitTarget, ImagePlacement, ImageProjection, LabelPlace,
-    LabelStyle, Labels, MARKER_Z, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays,
-    PickOptions, Projection, ProjectionParams, View, Viewport, cursor_to_surface, pixel_radius_to_rad,
+    __private::geo::unit_to_lat_lon, AreaId, BorderClass, Color, FontId, Hit, HitTarget, ImagePlacement, ImageProjection, LabelPlace, LabelStyle,
+    Labels, MARKER_Z, MapMode, Marker, MarkerId, MarkerRef, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PickOptions, Projection,
+    ProjectionParams, View, Viewport, cursor_to_surface, pixel_radius_to_rad,
 };
+use bruhl_wgpu::{Bruhl, MapView};
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
 use glam::DVec3;
 use std::ops::RangeInclusive;

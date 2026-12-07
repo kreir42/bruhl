@@ -1,7 +1,8 @@
 use crate::{
     render::{
+        LineStyle,
         flat::{Projection, ProjectionParams, View},
-        lines::{LineInstance, LineStyle, push_arc, push_polyline},
+        lines::{LineInstance, push_arc, push_polyline},
     },
     sphere::primitives::lat_lon_to_unit,
 };

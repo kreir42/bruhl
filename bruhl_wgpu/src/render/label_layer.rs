@@ -3,6 +3,7 @@ use crate::{
     map::{AreaId, Map},
     pick::Screen,
     render::{
+        MapMode,
         buffer::{GrowableBuffer, join_runs},
         fonts::{GlyphAtlas, SDF_EM, SDF_SPREAD, TextLayout},
         label_trace::{
@@ -15,7 +16,6 @@ use crate::{
         },
         marker_layer::{SpriteOrder, Upload},
         markers::{MarkerId, MarkerRef, Markers},
-        renderer::MapMode,
         text::{GlyphInstance, HIDDEN, SIZE_FIT, TURNED, WARPED},
     },
     sphere::primitives::{dvec, dvecs, exp_map, local_east, slerp, spherical_distance, to_point},
@@ -1673,12 +1673,12 @@ fn labeled_groups(mode: &MapMode) -> Vec<Named> {
     groups.chain(mode.bloc_labels().map(|(b, ..)| Named::Bloc(b))).collect()
 }
 
-impl NamesShown {
-    fn of(self, k: Named) -> bool {
-        match k {
-            Named::Area(_) => self.areas,
-            Named::Group(_) => self.groups,
-            Named::Bloc(_) => self.blocs,
+impl Named {
+    fn shown_in(self, shown: NamesShown) -> bool {
+        match self {
+            Named::Area(_) => shown.areas,
+            Named::Group(_) => shown.groups,
+            Named::Bloc(_) => shown.blocs,
         }
     }
 }
@@ -1776,7 +1776,7 @@ impl ModeLabels {
                 }
             }
             let mut labeled = labeled_groups(mode);
-            labeled.retain(|&k| shown.of(k));
+            labeled.retain(|&k| k.shown_in(shown));
             self.sync_groups(map, mode, &labeled, groups);
             return;
         };
@@ -1827,7 +1827,7 @@ impl ModeLabels {
         }
         regroup.sort_unstable();
         regroup.dedup();
-        regroup.retain(|&k| shown.of(k) && mode_label(mode, k).is_some());
+        regroup.retain(|&k| k.shown_in(shown) && mode_label(mode, k).is_some());
         self.sync_groups(map, mode, &regroup, groups);
     }
 
@@ -2170,13 +2170,10 @@ fn upsert(
 mod tests {
     use super::*;
     use crate::{
-        Projection, Viewport,
+        FontId, Projection, Viewport,
         map::{Area, Edge, EdgeId, MapBuilder, Vertex, VertexId},
         render::{
-            fonts::{
-                FontId,
-                tests::{atlas_with_font, small_atlas_with_font},
-            },
+            fonts::tests::{atlas_with_font, small_atlas_with_font},
             labels::{AREA_NAME_Z, AreaLabelStyle, LABEL_Z, MARKER_Z},
         },
         sphere::primitives::lat_lon_to_unit,

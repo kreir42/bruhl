@@ -1,10 +1,8 @@
 use crate::{
+    Camera, Camera2D, Projection, View,
+    camera::{PITCH_LIMIT, deepest_span},
     map::{DEFAULT_EPSILON, Rect, ScreenPos},
     pick::{Screen, cursor_map_point, surface_hit, vec2},
-    render::{
-        Camera, Camera2D, Projection, View,
-        camera::{PITCH_LIMIT, deepest_span},
-    },
 };
 use glam::{DVec2, Vec2};
 
@@ -76,7 +74,8 @@ impl Viewport {
     }
 
     //keep the active camera's zoom in range (no deeper than min_span), and the flat camera's pan center too, at the window's aspect (the projection comes from the active view). the gestures keep the stored camera in range, and drawing and picking use a copy clamped to their own rect (clamped), so an embedder never needs to call it, even after a resize
-    pub(crate) fn clamp(&mut self, aspect: f64) {
+    #[doc(hidden)]
+    pub fn clamp(&mut self, aspect: f64) {
         let clamp_camera = |viewport: &mut Self| match viewport.view {
             View::Globe => viewport.globe.clamp(),
             View::Flat(proj) => viewport.flat.clamp(proj, aspect),
@@ -90,7 +89,8 @@ impl Viewport {
     }
 
     //this viewport kept in range at the aspect, as clamp
-    pub(crate) fn clamped(&self, aspect: f64) -> Self {
+    #[doc(hidden)]
+    pub fn clamped(&self, aspect: f64) -> Self {
         let mut viewport = *self;
         viewport.clamp(aspect);
         viewport

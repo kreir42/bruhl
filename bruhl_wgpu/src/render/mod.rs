@@ -1,42 +1,29 @@
 pub(crate) mod atlas;
-pub mod background;
+pub(crate) mod background;
 pub(crate) mod buffer;
-pub mod camera;
-pub mod faces;
+pub(crate) mod faces;
 pub(crate) mod fill_grid;
-pub mod flat;
-pub mod fonts;
-pub mod globe;
+pub(crate) mod fonts;
+pub(crate) mod globe;
 pub(crate) mod graticule;
-pub mod icons;
+pub(crate) mod icons;
 pub(crate) mod label_layer;
-pub(crate) mod label_trace;
-pub mod labels;
-pub mod lines;
+pub(crate) mod lines;
 pub(crate) mod marker_layer;
-pub mod markers;
 pub(crate) mod renderer;
-pub mod sprites;
-pub mod text;
-pub(crate) mod tracked;
-pub mod viewport;
+pub(crate) mod sprites;
+pub(crate) mod text;
+
+//the GPU-free halves the passes draw from, which live in bruhl: named here, where they lived before the split
+pub(crate) use bruhl::__private::{flat, label_trace, labels, markers, style};
+pub(crate) use bruhl::{Camera, LineStyle, MapMode, Markers, Projection, ProjectionParams, View, Viewport};
 
 pub use background::{BackgroundFrame, DecodedImage, ImageError};
-pub use camera::{Camera, MIN_SPAN, deepest_span};
-pub use faces::{AreaPattern, Pattern};
-pub use flat::{Camera2D, Projection, ProjectionParams, View};
-pub use fonts::{FontId, InvalidFont};
-pub use icons::{AtlasFull, IconId};
-pub use labels::{
-    AREA_NAME_Z, AreaLabel, AreaLabelStyle, Collision, Halo, LABEL_Z, Label, LabelId, LabelPlace, LabelStyle, Labels, MARKER_Z, NamesShown, TextSize,
-};
-pub use lines::{Dash, LineStyle, OverlayArc};
-pub use markers::{Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, PathId, Rotation};
-pub use renderer::{Bruhl, MapMode, MapView, Overlays};
-pub use sprites::OverlayPoint;
-pub use viewport::Viewport;
+pub use fonts::InvalidFont;
+pub use icons::AtlasFull;
+pub use renderer::{Bruhl, MapView};
 
-//internal to Bruhl/MapView; not part of the public surface
+//internal to Bruhl/MapView
 pub(crate) use background::{BackgroundLayer, BackgroundProgram};
 pub(crate) use faces::{FacesLayer, FacesProgram};
 pub(crate) use globe::{GlobeLayer, GlobeProgram, default_light_dir};

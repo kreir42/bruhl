@@ -1,5 +1,5 @@
 use crate::{
-    render::camera::MIN_SPAN,
+    camera::MIN_SPAN,
     sphere::primitives::{lat_lon_to_unit, spherical_distance, unit_to_lat_lon},
 };
 use glam::dcamera::rh::proj::directx;
@@ -9,10 +9,10 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 //flat map space convention: on the cylindrical maps (equirectangular, Mercator) x = lon in [-PI, PI], y = lat_to_y(lat), z = 0; on the azimuthal map x, y are the disk's plane, in radians of great-circle distance from its center at the origin
 
-pub(crate) const MAX_HEIGHT_2D: f64 = 4.0; //equirectangular: whole map visible with margin even at narrow aspects
+pub const MAX_HEIGHT_2D: f64 = 4.0; //equirectangular: whole map visible with margin even at narrow aspects
 
 //Mercator clamps the poles (y->infinity) at a max latitude. y_max = PI gives a square [-PI, PI]^2 world, matching the equirectangular [-PI, PI] x [-PI/2, PI/2] convention; the whole map then fits at aspect <= 1 under the "cap visible width at one period" rule. MERCATOR_MAX_LAT ~= 85.05 deg.
-pub(crate) const MERCATOR_Y_MAX: f64 = PI;
+pub const MERCATOR_Y_MAX: f64 = PI;
 
 //the azimuthal map's deepest zoom-out shows its whole disk, this much wider than the disk on the window's shorter side
 const AZIMUTHAL_ZOOM_OUT_MARGIN: f64 = 1.1;
@@ -20,10 +20,10 @@ const AZIMUTHAL_ZOOM_OUT_MARGIN: f64 = 1.1;
 const AZIMUTHAL_MAX_CHORD: f64 = 1.0;
 const AZIMUTHAL_RIM_BISECTIONS: u32 = 48; //halvings locating where a chord leaves the azimuthal disk, well below f64 resolution at a chord's length
 
-pub(crate) const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map): a few pixels at the deepest zoom, which only long arcs (a graticule, a route) come near; TODO derive from others
+pub const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map): a few pixels at the deepest zoom, which only long arcs (a graticule, a route) come near; TODO derive from others
 const FLAT_DENSIFY_MAX_DEPTH: u32 = 24; //cap the bisection depth so an arc through/near a pole can't recurse without bound
 
-//a 2D flat-map projection of the sphere; the projection math lives here as methods (mirrored by render/projection.wgsl on the GPU). also the source-image projection in BackgroundConfig
+//a 2D flat-map projection of the sphere; the projection math lives here as methods (mirrored by bruhl_wgpu's projection.wgsl on the GPU). also the source-image projection in BackgroundConfig
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Projection {
     #[default]
@@ -43,12 +43,14 @@ pub enum View {
 
 impl View {
     //whether the view is a flat map repeating every turn of longitude, which the passes draw twice, the copy one period over (see lines.wgsl)
-    pub(crate) fn repeats(self) -> bool {
+    #[doc(hidden)]
+    pub fn repeats(self) -> bool {
         matches!(self, View::Flat(proj) if proj.repeats())
     }
 
     //the WGSL "mode" uniform consumed by projection.wgsl
-    pub(crate) fn shader_mode(self) -> u32 {
+    #[doc(hidden)]
+    pub fn shader_mode(self) -> u32 {
         match self {
             View::Globe => 0,
             View::Flat(Projection::Equirectangular) => 1,
@@ -59,17 +61,18 @@ impl View {
 }
 
 //maximum latitude shown by the Mercator map (y = MERCATOR_Y_MAX) at the default setting. poles are at infinity
-pub(crate) fn mercator_max_lat() -> f64 {
+pub fn mercator_max_lat() -> f64 {
     MERCATOR_Y_MAX.sinh().atan()
 }
 
 //per-projection parameters the user can tune; held alongside the active projection so each projection keeps its own value across view switches
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjectionParams {
-    pub mercator_max_lat: f64,            //latitude of the Mercator map's top/bottom edge in radians
-    pub equirect_std_parallel: f64,       //equirectangular standard parallel φ1, radians; 0 = Plate Carrée
-    pub(crate) azimuthal_rotation: DQuat, //turns the sphere into the azimuthal map's frame: its center to +Z, the map's up to +Y and its right to +X; set through set_azimuthal_frame
-    pub azimuthal_max_dist: f64,          //the azimuthal map's radius, radians of great-circle distance from its center; PI shows the whole sphere
+    pub mercator_max_lat: f64,      //latitude of the Mercator map's top/bottom edge in radians
+    pub equirect_std_parallel: f64, //equirectangular standard parallel φ1, radians; 0 = Plate Carrée
+    #[doc(hidden)]
+    pub azimuthal_rotation: DQuat, //turns the sphere into the azimuthal map's frame: its center to +Z, the map's up to +Y and its right to +X; set through set_azimuthal_frame
+    pub azimuthal_max_dist: f64, //the azimuthal map's radius, radians of great-circle distance from its center; PI shows the whole sphere
 }
 
 impl Default for ProjectionParams {
@@ -84,7 +87,7 @@ impl Default for ProjectionParams {
 }
 
 //the azimuthal map's rotation (ProjectionParams::azimuthal_rotation) centered on (lat, lon) with the compass bearing (radians clockwise from north) pointing up
-pub(crate) fn azimuthal_rotation(lat: f64, lon: f64, bearing: f64) -> DQuat {
+pub fn azimuthal_rotation(lat: f64, lon: f64, bearing: f64) -> DQuat {
     let center = lat_lon_to_unit(lat, lon);
     let north = azimuthal_north(center);
     let east = north.cross(center);
@@ -115,7 +118,7 @@ fn azimuthal_inverse(m: DVec2) -> DVec3 {
 }
 
 //how far the azimuthal map stretches across a circle rho from its center (its scale along the circle; along the radius it is true): rho / sin(rho), unbounded at the antipode
-pub(crate) fn azimuthal_stretch(rho: f64) -> f64 {
+pub fn azimuthal_stretch(rho: f64) -> f64 {
     if rho >= PI {
         f64::INFINITY
     } else if rho < 1e-6 {
@@ -127,17 +130,20 @@ pub(crate) fn azimuthal_stretch(rho: f64) -> f64 {
 
 impl ProjectionParams {
     //the Mercator map's edge in map-y: y = asinh(tan(max_lat)); the poles sit beyond it at infinity
-    pub(crate) fn mercator_edge_y(self) -> f64 {
+    #[doc(hidden)]
+    pub fn mercator_edge_y(self) -> f64 {
         self.mercator_max_lat.tan().asinh()
     }
 
     //equirectangular y-scale for the standard parallel φ1: map-y = lat / cos(φ1). keeps x = lon in [-PI, PI] while giving the 2cos(φ1):1 map shape
-    pub(crate) fn equirect_scale(self) -> f64 {
+    #[doc(hidden)]
+    pub fn equirect_scale(self) -> f64 {
         1.0 / self.equirect_std_parallel.cos()
     }
 
     //the scalar the analytic-sphere shaders read as proj_param (see projection.wgsl flat_half_height): Mercator map edge, equirectangular y-scale, or the azimuthal map's radius
-    pub(crate) fn shader_param(self, proj: Projection) -> f32 {
+    #[doc(hidden)]
+    pub fn shader_param(self, proj: Projection) -> f32 {
         match proj {
             Projection::Mercator => self.mercator_edge_y() as f32,
             Projection::Equirectangular => self.equirect_scale() as f32,
@@ -146,12 +152,14 @@ impl ProjectionParams {
     }
 
     //the azimuthal rotation as the shaders read it (proj_rot): the quaternion's (x, y, z, w)
-    pub(crate) fn shader_rotation(self) -> [f32; 4] {
+    #[doc(hidden)]
+    pub fn shader_rotation(self) -> [f32; 4] {
         self.azimuthal_rotation.as_quat().to_array()
     }
 
     //the sphere point at the azimuthal map's center
-    pub(crate) fn azimuthal_center(self) -> DVec3 {
+    #[doc(hidden)]
+    pub fn azimuthal_center(self) -> DVec3 {
         self.azimuthal_rotation.inverse() * DVec3::Z
     }
 
@@ -172,12 +180,14 @@ impl ProjectionParams {
 
 impl Projection {
     //whether the map repeats every turn of longitude along x: the cylindrical maps do, the azimuthal map is one disk
-    pub(crate) fn repeats(self) -> bool {
+    #[doc(hidden)]
+    pub fn repeats(self) -> bool {
         self != Projection::AzimuthalEquidistant
     }
 
     //latitude -> flat map y. equirectangular scales by the standard parallel; Mercator is asinh(tan(lat)) = ln(tan(PI/4 + lat/2)). the cylindrical maps only
-    pub(crate) fn lat_to_y(self, lat: f64, params: ProjectionParams) -> f64 {
+    #[doc(hidden)]
+    pub fn lat_to_y(self, lat: f64, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => lat.tan().asinh(),
             Projection::Equirectangular => lat * params.equirect_scale(),
@@ -186,7 +196,8 @@ impl Projection {
     }
 
     //flat map y -> latitude, the inverse of lat_to_y. Mercator uses the Gudermannian atan(sinh(y)), see https://en.wikipedia.org/wiki/Gudermannian_function. the cylindrical maps only
-    pub(crate) fn y_to_lat(self, y: f64, params: ProjectionParams) -> f64 {
+    #[doc(hidden)]
+    pub fn y_to_lat(self, y: f64, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => y.sinh().atan(),
             Projection::Equirectangular => y / params.equirect_scale(),
@@ -195,7 +206,8 @@ impl Projection {
     }
 
     //return the local vertical map scale d(map-y)/d(lat) at the given latitude: the equirectangular y-scale, or sec(lat) for Mercator. used to convert between a flat "height" and a geographic vertical span. the cylindrical maps only
-    pub(crate) fn map_y_per_lat(self, lat: f64, params: ProjectionParams) -> f64 {
+    #[doc(hidden)]
+    pub fn map_y_per_lat(self, lat: f64, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => 1.0 / lat.cos(),
             Projection::Equirectangular => params.equirect_scale(),
@@ -204,7 +216,8 @@ impl Projection {
     }
 
     //the map's top/bottom edge in y: the azimuthal disk's radius
-    pub(crate) fn y_limit(self, params: ProjectionParams) -> f64 {
+    #[doc(hidden)]
+    pub fn y_limit(self, params: ProjectionParams) -> f64 {
         match self {
             Projection::Mercator => params.mercator_edge_y(),
             Projection::Equirectangular => FRAC_PI_2 * params.equirect_scale(),
@@ -213,7 +226,8 @@ impl Projection {
     }
 
     //deepest zoom-out (largest visible vertical span) at the window's aspect: the azimuthal disk fits whole, with a margin
-    pub(crate) fn max_height(self, params: ProjectionParams, aspect: f64) -> f64 {
+    #[doc(hidden)]
+    pub fn max_height(self, params: ProjectionParams, aspect: f64) -> f64 {
         match self {
             Projection::Mercator => 2.0 * params.mercator_edge_y(), //the full square world is twice the edge tall
             Projection::Equirectangular => MAX_HEIGHT_2D * params.equirect_scale(),
@@ -225,7 +239,8 @@ impl Projection {
     }
 
     //unit vector -> map-plane position; on the cylindrical maps poles get lon = 0 (convention)
-    pub(crate) fn unit_to_map(self, p: DVec3, params: ProjectionParams) -> DVec2 {
+    #[doc(hidden)]
+    pub fn unit_to_map(self, p: DVec3, params: ProjectionParams) -> DVec2 {
         if self == Projection::AzimuthalEquidistant {
             return azimuthal_forward(params.azimuthal_rotation * p);
         }
@@ -242,7 +257,8 @@ impl Projection {
     }
 
     //whether the map-plane position m lies on the drawn map: within the cylindrical maps' band (longitude wraps, so any x is), or the azimuthal disk
-    pub(crate) fn on_map(self, m: DVec2, params: ProjectionParams) -> bool {
+    #[doc(hidden)]
+    pub fn on_map(self, m: DVec2, params: ProjectionParams) -> bool {
         match self {
             Projection::AzimuthalEquidistant => m.length() <= params.azimuthal_max_dist,
             _ => m.y.abs() <= self.y_limit(params),
@@ -250,12 +266,14 @@ impl Projection {
     }
 
     //map-plane position -> the unit vector drawn there, or None off the map
-    pub(crate) fn map_to_unit(self, m: DVec2, params: ProjectionParams) -> Option<DVec3> {
+    #[doc(hidden)]
+    pub fn map_to_unit(self, m: DVec2, params: ProjectionParams) -> Option<DVec3> {
         self.on_map(m, params).then(|| self.map_to_unit_unclipped(m, params))
     }
 
     //a box (min, max corners) in the map plane holding the azimuthal image of the cap of this center and angular radius, cut to the disk's square: round the center's image, as far each way as the radius stretched by the most the map stretches over the cap (azimuthal_stretch at its farthest from the map's center), as no path within the cap is drawn longer than that; the whole square where the cap reaches the antipode
-    pub(crate) fn azimuthal_cap_box(center: DVec3, radius: f64, params: ProjectionParams) -> (DVec2, DVec2) {
+    #[doc(hidden)]
+    pub fn azimuthal_cap_box(center: DVec3, radius: f64, params: ProjectionParams) -> (DVec2, DVec2) {
         let r = params.azimuthal_max_dist;
         let disk = (DVec2::splat(-r), DVec2::splat(r));
         let c = azimuthal_forward(params.azimuthal_rotation * center);
@@ -269,7 +287,8 @@ impl Projection {
     //project the short chord a->b to the map plane, splitting it at lon = +-PI when it crosses the antimeridian
     //the crossing latitude comes from linearly interpolating the 3D chord to the z = 0, x < 0 half-plane; chords from arc_densify are <~0.07 rad, so the lerp error is below pixel size
     //on the azimuthal map it is cut where it leaves the disk instead, or split where it passes the antipode with its ends on opposite sides of the rim. on the cylindrical maps it is cut at the map's top and bottom edges, where the map itself ends (Mercator's, short of the poles)
-    pub(crate) fn split_chord(self, a: DVec3, b: DVec3, params: ProjectionParams) -> FlatChord {
+    #[doc(hidden)]
+    pub fn split_chord(self, a: DVec3, b: DVec3, params: ProjectionParams) -> FlatChord {
         let ma = self.unit_to_map(a, params);
         let mb = self.unit_to_map(b, params);
         if self == Projection::AzimuthalEquidistant {
@@ -301,7 +320,8 @@ impl Projection {
     }
 
     //densify the great-circle arc a->b for the flat map: returns ordered sphere points whose projected polyline stays within max_map_dev (map-plane units) of the true projected arc
-    pub(crate) fn densify_for_map(self, a: DVec3, b: DVec3, max_map_dev: f64, max_sagitta: f64, params: ProjectionParams) -> Vec<DVec3> {
+    #[doc(hidden)]
+    pub fn densify_for_map(self, a: DVec3, b: DVec3, max_map_dev: f64, max_sagitta: f64, params: ProjectionParams) -> Vec<DVec3> {
         let mut out = vec![a];
         self.densify_map_recurse(a, b, max_map_dev, max_sagitta, FLAT_DENSIFY_MAX_DEPTH, params, &mut out);
         out.push(b);
@@ -359,7 +379,8 @@ impl Default for Camera2D {
 
 impl Camera2D {
     //map space -> clip space: an orthographic window of "height" map-y units centered on (center_lon, center_y)
-    pub(crate) fn view_proj(&self, aspect: f64) -> DMat4 {
+    #[doc(hidden)]
+    pub fn view_proj(&self, aspect: f64) -> DMat4 {
         let half_h = self.height / 2.0;
         let half_w = half_h * aspect;
         directx::orthographic(
@@ -373,13 +394,15 @@ impl Camera2D {
     }
 
     //f32 version of view_proj() for wgpu
-    pub(crate) fn view_proj_f32(&self, aspect: f64) -> Mat4 {
+    #[doc(hidden)]
+    pub fn view_proj_f32(&self, aspect: f64) -> Mat4 {
         let m = self.view_proj(aspect);
         Mat4::from_cols_array(&m.to_cols_array().map(|v| v as f32))
     }
 
     //return the sphere point under the screen center, as (lat, lon)
-    pub(crate) fn center_lat_lon(&self, proj: Projection) -> (f64, f64) {
+    #[doc(hidden)]
+    pub fn center_lat_lon(&self, proj: Projection) -> (f64, f64) {
         match proj {
             Projection::AzimuthalEquidistant => unit_to_lat_lon(proj.map_to_unit_unclipped(DVec2::new(self.center_lon, self.center_y), self.params)),
             _ => (proj.y_to_lat(self.center_y, self.params), self.center_lon),
@@ -387,7 +410,8 @@ impl Camera2D {
     }
 
     //visible vertical span at the screen center, in radians of latitude (the shared zoom metric): height is in map-y units, divided by the local map-y-per-lat scale at the center. the azimuthal map is true to scale at its center
-    pub(crate) fn angular_span(&self, proj: Projection) -> f64 {
+    #[doc(hidden)]
+    pub fn angular_span(&self, proj: Projection) -> f64 {
         match proj {
             Projection::AzimuthalEquidistant => self.height,
             _ => {
@@ -398,7 +422,8 @@ impl Camera2D {
     }
 
     //center the screen on (lat, lon) at the given vertical span (radians of latitude), expressed in the given projection. the azimuthal map is centered there instead, keeping the bearing it has up
-    pub(crate) fn set_anchor(&mut self, proj: Projection, lat: f64, lon: f64, span: f64) {
+    #[doc(hidden)]
+    pub fn set_anchor(&mut self, proj: Projection, lat: f64, lon: f64, span: f64) {
         if proj == Projection::AzimuthalEquidistant {
             let (_, _, bearing) = self.params.azimuthal_frame();
             self.params.set_azimuthal_frame(lat, lon, bearing);
@@ -411,7 +436,8 @@ impl Camera2D {
     }
 
     //keep the pan center on the map and the zoom in range: the vertical center clamps to the projection's map edge, longitude wraps, and the visible width is capped at one full period so no feature can show up twice. the azimuthal map pans by turning (roll_azimuthal), so its window stays on the disk's center
-    pub(crate) fn clamp(&mut self, proj: Projection, aspect: f64) {
+    #[doc(hidden)]
+    pub fn clamp(&mut self, proj: Projection, aspect: f64) {
         let proj_max = proj.max_height(self.params, aspect);
         if proj.repeats() {
             self.center_lon = (self.center_lon + PI).rem_euclid(TAU) - PI;
@@ -433,7 +459,8 @@ impl Camera2D {
     }
 
     //turn the azimuthal map as a trackball rolls, so the sphere point drawn at the map-plane point from is drawn at to. a point past the disk's rim stands at the rim
-    pub(crate) fn roll_azimuthal(&mut self, from: DVec2, to: DVec2) {
+    #[doc(hidden)]
+    pub fn roll_azimuthal(&mut self, from: DVec2, to: DVec2) {
         let r = self.params.azimuthal_max_dist;
         let frame_point = |m: DVec2| azimuthal_inverse(m.clamp_length_max(r));
         let turn = DQuat::from_rotation_arc(frame_point(from), frame_point(to));
@@ -442,7 +469,7 @@ impl Camera2D {
 }
 
 //a densified chord projected to the map plane: one segment, or two when it crosses the antimeridian or passes the azimuthal map's antipode, or none where it lies wholly off the azimuthal disk
-pub(crate) enum FlatChord {
+pub enum FlatChord {
     Off,
     One([DVec2; 2]),
     Two([DVec2; 2], [DVec2; 2]),
@@ -849,7 +876,7 @@ mod tests {
     //an anchor read from the globe camera, applied to each flat camera, reproduces the same center and zoom (and back)
     #[test]
     fn cross_camera_anchor_transfer() {
-        use crate::render::camera::Camera;
+        use crate::camera::Camera;
         let globe = Camera {
             yaw: 0.5,
             pitch: 0.4,

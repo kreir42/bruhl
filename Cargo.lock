@@ -264,21 +264,11 @@ dependencies = [
 name = "bruhl"
 version = "0.1.0"
 dependencies = [
- "ab_glyph",
  "bruhl_macros",
  "bruhl_map",
- "bytemuck",
- "epaint_default_fonts",
  "glam",
- "image",
- "naga",
- "pollster",
  "serde",
  "slotmap",
- "tracing",
- "ttf-parser",
- "web-time",
- "wgpu",
 ]
 
 [[package]]
@@ -286,6 +276,7 @@ name = "bruhl_edit"
 version = "0.1.0"
 dependencies = [
  "bruhl",
+ "bruhl_wgpu",
  "egui",
  "egui-wgpu",
  "epaint_default_fonts",
@@ -304,6 +295,7 @@ dependencies = [
  "anyhow",
  "bruhl",
  "bruhl_edit",
+ "bruhl_wgpu",
  "deunicode",
  "eframe",
  "glam",
@@ -338,12 +330,31 @@ name = "bruhl_showcase"
 version = "0.1.0"
 dependencies = [
  "bruhl",
+ "bruhl_wgpu",
  "eframe",
  "egui",
  "epaint_default_fonts",
  "image",
  "log",
  "wasm-bindgen-futures",
+ "web-time",
+ "wgpu",
+]
+
+[[package]]
+name = "bruhl_wgpu"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "bruhl",
+ "bytemuck",
+ "epaint_default_fonts",
+ "glam",
+ "image",
+ "naga",
+ "pollster",
+ "slotmap",
+ "ttf-parser",
  "web-time",
  "wgpu",
 ]
@@ -1164,6 +1175,7 @@ dependencies = [
  "base64",
  "bruhl",
  "bruhl_edit",
+ "bruhl_wgpu",
  "eframe",
  "egui",
  "geojson",

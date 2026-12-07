@@ -4,7 +4,7 @@ const CHUNK: usize = 64; //elements per change stamp: a view re-uploads whole ch
 
 //a per-element array on a MapMode, indexed by a dense id. elements past the end read as the default, so a mode needs no map to be written to. every write that changes a value stamps its chunk with a fresh, increasing number, so any number of readers (one MapView each) can catch up on what changed since the stamp they last saw, without the mode knowing who reads it
 #[derive(Debug)]
-pub(crate) struct Tracked<T> {
+pub struct Tracked<T> {
     values: Vec<T>,
     default: T,
     stamp: u64,       //the latest stamp handed out
@@ -12,13 +12,13 @@ pub(crate) struct Tracked<T> {
 }
 
 impl<T: Copy + PartialEq> Tracked<T> {
-    pub(crate) fn get(&self, i: usize) -> T {
+    pub fn get(&self, i: usize) -> T {
         *self.get_ref(i)
     }
 }
 
 impl<T: Clone + PartialEq> Tracked<T> {
-    pub(crate) fn new(default: T) -> Self {
+    pub fn new(default: T) -> Self {
         Self {
             values: Vec::new(),
             default,
@@ -27,12 +27,12 @@ impl<T: Clone + PartialEq> Tracked<T> {
         }
     }
 
-    pub(crate) fn get_ref(&self, i: usize) -> &T {
+    pub fn get_ref(&self, i: usize) -> &T {
         self.values.get(i).unwrap_or(&self.default)
     }
 
     //a write of the value already held changes nothing, so an embedder can re-push unchanged state every tick
-    pub(crate) fn set(&mut self, i: usize, value: T) {
+    pub fn set(&mut self, i: usize, value: T) {
         if *self.get_ref(i) == value {
             return;
         }
@@ -49,19 +49,19 @@ impl<T: Clone + PartialEq> Tracked<T> {
     }
 
     //replace every element: those past the end of values return to the default
-    pub(crate) fn set_all(&mut self, values: &[T]) {
+    pub fn set_all(&mut self, values: &[T]) {
         for i in 0..values.len().max(self.values.len()) {
             self.set(i, values.get(i).unwrap_or(&self.default).clone());
         }
         self.values.truncate(values.len());
     }
 
-    pub(crate) fn stamp(&self) -> u64 {
+    pub fn stamp(&self) -> u64 {
         self.stamp
     }
 
     //the elements below len written after the stamp seen, as runs of whole chunks
-    pub(crate) fn changed_since(&self, seen: u64, len: usize) -> Vec<Range<usize>> {
+    pub fn changed_since(&self, seen: u64, len: usize) -> Vec<Range<usize>> {
         let mut runs: Vec<Range<usize>> = Vec::new();
         if self.stamp <= seen {
             return runs;

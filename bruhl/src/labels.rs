@@ -1,11 +1,9 @@
 use crate::{Color, Point};
 use crate::{
-    render::{
-        fonts::FontId,
-        label_trace::{LINE_POINTS, LabelLine, Stretch},
-        markers::MarkerRef,
-    },
+    label_trace::{LINE_POINTS, LabelLine, Stretch},
+    markers::MarkerRef,
     sphere::primitives::{arc_is_well_defined, dvec, dvecs, nearest_point_on_arc, slerp, spherical_distance, to_point},
+    style::FontId,
 };
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
@@ -35,7 +33,7 @@ pub enum TextSize {
     Warped { em_rad: f64, min_px: f32 },
 }
 
-pub(crate) const WARPED_MIN_PX: f32 = 1.5; //LabelStyle::warped's and MarkerSize::decal's least size on screen: below about this, lettering is a smudge
+pub const WARPED_MIN_PX: f32 = 1.5; //LabelStyle::warped's and MarkerSize::decal's least size on screen: below about this, lettering is a smudge
 
 //how a point or path label's text draws: its font (from Bruhl::add_font), its size, its color and an optional halo
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,7 +74,8 @@ impl LabelStyle {
         }
     }
 
-    pub(crate) const fn is_warped(&self) -> bool {
+    #[doc(hidden)]
+    pub const fn is_warped(&self) -> bool {
         matches!(self.size, TextSize::Warped { .. })
     }
 }
@@ -172,7 +171,7 @@ impl Label {
 }
 
 //the point halfway along a polyline of great-circle arcs, by arc length
-pub(crate) fn path_midpoint(path: &[DVec3]) -> DVec3 {
+pub fn path_midpoint(path: &[DVec3]) -> DVec3 {
     let total: f64 = path.windows(2).map(|w| spherical_distance(w[0], w[1])).sum();
     let mut left = total * 0.5;
     for w in path.windows(2) {
@@ -186,7 +185,7 @@ pub(crate) fn path_midpoint(path: &[DVec3]) -> DVec3 {
 }
 
 //where along a path its nearest point to p lies: the arc's index and the nearest point on it
-pub(crate) fn nearest_on_path(path: &[DVec3], p: DVec3) -> (usize, DVec3) {
+pub fn nearest_on_path(path: &[DVec3], p: DVec3) -> (usize, DVec3) {
     path.windows(2)
         .enumerate()
         .map(|(i, w)| {
@@ -312,7 +311,7 @@ impl AreaLabel {
 
 //how a label's em size is found: the style's pixels, or fitted to a clearance around its anchor (an area label: the half height of the largest box of its text's shape there, label_trace::fit_box), or along a label line (a curved area label). a fitted label's alternates are its fallback places, each an anchor and its clearance, tried in turn where the one before is covered
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Sizing {
+pub enum Sizing {
     Px,
     Fit {
         clearance: f64, //radians
@@ -332,10 +331,10 @@ pub(crate) enum Sizing {
 
 //a warped curved name's text fitted to its line on the surface, which is view-independent, so it is found once when the name is placed: the arc length to each of the line's points, the text's stretch along them (fit_profile), radians, and its fallback stretches, each fitted to a window of the line (label_trace::WINDOWS)
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SurfaceFit {
-    pub(crate) lengths: [f64; LINE_POINTS],
-    pub(crate) stretch: Stretch,
-    pub(crate) alternates: Vec<Stretch>,
+pub struct SurfaceFit {
+    pub lengths: [f64; LINE_POINTS],
+    pub stretch: Stretch,
+    pub alternates: Vec<Stretch>,
 }
 
 struct LabelSlot {
@@ -347,7 +346,7 @@ struct LabelSlot {
 }
 
 //what the layer that draws a label reads of it
-pub(crate) struct SlotView<'a> {
+pub struct SlotView<'a> {
     pub id: LabelId,
     pub label: &'a Label,
     pub anchor: DVec3, //where it shows: its own anchor, or where a view places it, its marker's (see place)
@@ -488,7 +487,8 @@ impl Labels {
         }
     }
 
-    pub(crate) fn add_sized(&mut self, label: Label, sizing: Sizing) -> LabelId {
+    #[doc(hidden)]
+    pub fn add_sized(&mut self, label: Label, sizing: Sizing) -> LabelId {
         debug_assert!(
             label.path.as_deref().is_none_or(path_is_valid),
             "Labels::add: the path needs two or more points joined by well-defined arcs"
@@ -507,7 +507,8 @@ impl Labels {
     }
 
     //a new sizing stamps the label, but one curved line for another does not: a curved label's glyphs hold nothing of its line, which placement reads from the set every frame to lay them
-    pub(crate) fn set_sizing(&mut self, id: LabelId, sizing: Sizing) {
+    #[doc(hidden)]
+    pub fn set_sizing(&mut self, id: LabelId, sizing: Sizing) {
         let Some(slot) = self.labels.get_mut(id) else { return };
         if slot.sizing == sizing {
             return;
@@ -520,19 +521,23 @@ impl Labels {
         }
     }
 
-    pub(crate) fn stamp(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn stamp(&self) -> u64 {
         self.stamp
     }
 
-    pub(crate) fn layout(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn layout(&self) -> u64 {
         self.layout
     }
 
-    pub(crate) fn slot(&self, id: LabelId) -> Option<SlotView<'_>> {
+    #[doc(hidden)]
+    pub fn slot(&self, id: LabelId) -> Option<SlotView<'_>> {
         self.labels.get(id).map(|s| view(id, s))
     }
 
-    pub(crate) fn slots(&self) -> impl Iterator<Item = SlotView<'_>> {
+    #[doc(hidden)]
+    pub fn slots(&self) -> impl Iterator<Item = SlotView<'_>> {
         self.labels.iter().map(|(id, s)| view(id, s))
     }
 
@@ -570,8 +575,8 @@ fn view(id: LabelId, s: &LabelSlot) -> SlotView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::label_trace::{CURVE_SAMPLES, LINE_POINTS};
     use crate::map::Point;
-    use crate::render::label_trace::{CURVE_SAMPLES, LINE_POINTS};
 
     fn style() -> LabelStyle {
         LabelStyle::new(FontId::default(), 12.0, Color::WHITE)

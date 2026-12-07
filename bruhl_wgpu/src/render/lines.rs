@@ -1,5 +1,4 @@
-use crate::Color;
-use crate::Point;
+use crate::{LineStyle, render::style::HIDDEN};
 use crate::{
     map::Map,
     render::{
@@ -19,51 +18,7 @@ const RENDER_MAX_DEV: f64 = 5e-4; //max sagitta deviation when tessellating an a
 pub(crate) const OVERLAY_MAX_DEV_PX: f64 = 0.25; //how far a flat view's overlay arc may stray from its true curve, in physical pixels: overlays are tessellated afresh every frame, so for the zoom they are drawn at rather than the deepest one
 const OVERLAY_MAX_SAGITTA: f64 = 1e-2; //a flat view's overlay arc's pieces are at most about 0.28 radians long, so the projected midpoint test can't miss a whole bend of a long arc; the map deviation decides the rest
 
-pub(crate) const EDGE_STYLE: LineStyle = LineStyle::solid(Color::rgb(0.78, 0.84, 0.92), 1.0); //MapMode's default style for every border class
-pub(crate) const HIDDEN: LineStyle = LineStyle::solid(Color::rgba(0.0, 0.0, 0.0, 0.0), 0.0); //an edge whose class is hidden: zero alpha, so the vertex shader collapses it
 pub(crate) const RUN_GAP: u32 = 256; //hidden edge instances one draw may span to join two runs of shown ones: each spanned instance costs 6 vertex shader runs (12 on the flat map) collapsing it, each separate run a draw call
-
-//how a line draws: color, width in logical pixels (see MapView::set_pixels_per_point), and an optional dash pattern. the width stays constant on screen at any zoom; joins and caps are round
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LineStyle {
-    pub color: Color,
-    pub width_px: f32,
-    pub dash: Option<Dash>,
-}
-
-impl LineStyle {
-    pub const fn solid(color: Color, width_px: f32) -> Self {
-        Self { color, width_px, dash: None }
-    }
-
-    //whether a line with this style covers any pixel: zero alpha collapses its quad in the vertex shader, zero width scales its coverage to nothing
-    pub(crate) fn shows(&self) -> bool {
-        self.color.alpha() > 0.0 && self.width_px > 0.0
-    }
-
-    pub const fn dashed(color: Color, width_px: f32, dash: Dash) -> Self {
-        Self {
-            color,
-            width_px,
-            dash: Some(dash),
-        }
-    }
-}
-
-//a dash pattern in logical pixels, measured at the view center: the pattern follows the line's arc length on the sphere, so it keeps its phase while panning and stretches where the projection does (toward the Mercator poles, the globe's limb). the dash ends are square
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Dash {
-    pub on_px: f32,
-    pub off_px: f32,
-}
-
-//one great-circle arc overlay in world space; bruhl tessellates and projects it for the active view each frame
-#[derive(Clone, Copy, Debug)]
-pub struct OverlayArc {
-    pub a: Point,
-    pub b: Point,
-    pub style: LineStyle,
-}
 
 //one line segment, expanded to a quad in the vertex shader. positions are unit vectors on the globe and map-plane points (z = 0) on the flat view; s0/s1 are the arc length along the whole line at each end, which the dash phase reads
 #[repr(C)]
@@ -415,7 +370,7 @@ mod tests {
     use super::*;
     use crate::sphere::primitives::to_point;
     use crate::{
-        Projection,
+        Color, Dash, Projection,
         map::{Edge, MapBuilder, Vertex, VertexId},
         sphere::primitives::lat_lon_to_unit,
     };

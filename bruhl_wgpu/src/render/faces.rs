@@ -1,5 +1,5 @@
-use crate::Color;
 use crate::render::{View, buffer::GrowableBuffer, fill_grid::FillGrid, globe::LIMB_VERTEX_COUNT, renderer::CameraFrame};
+use crate::{AreaPattern, Pattern};
 use bytemuck::{Pod, Zeroable};
 
 pub(crate) const SHADER_SOURCE: &str = concat!(
@@ -10,39 +10,13 @@ pub(crate) const SHADER_SOURCE: &str = concat!(
     include_str!("faces.wgsl")
 ); //shared projection math and color decoding prepended to this pass's own source
 
-pub(crate) const DEFAULT_PATTERN_PERIOD_PX: f32 = 10.0;
-
-//a pattern drawn over an area's fill in a second color, to mark territory that is occupied, contested or claimed while keeping its own color. every pattern lies in one coordinate system on the surface shared by every area, so the marks of neighboring areas run on across their borders: the stripes follow rhumb lines on a bearing of 45° (straight diagonals on the Mercator map; they spiral into the poles, where they fade to their mean color), spaced about MapMode::set_pattern_period apart on screen at any zoom
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Pattern {
-    Stripes,     //"/": north-east to south-west, half the period wide
-    BackStripes, //"\": north-west to south-east, half the period wide
-    Crosshatch,  //both diagonals, a quarter of the period wide each
-    Dots,        //dots half the period across, the period apart along both diagonals
-}
-
-impl Pattern {
-    //the id faces.wgsl tells the patterns apart by; 0 is a plain fill
-    fn shader_id(self) -> u32 {
-        match self {
-            Pattern::Stripes => 1,
-            Pattern::BackStripes => 2,
-            Pattern::Crosshatch => 3,
-            Pattern::Dots => 4,
-        }
-    }
-}
-
-//an area's pattern and the color its marks draw in (rgba, over the area's own color, which may be transparent)
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AreaPattern {
-    pub pattern: Pattern,
-    pub color: Color,
-}
-
-impl AreaPattern {
-    pub const fn new(pattern: Pattern, color: Color) -> Self {
-        Self { pattern, color }
+//the id faces.wgsl tells the patterns apart by; 0 is a plain fill
+fn shader_id(pattern: Pattern) -> u32 {
+    match pattern {
+        Pattern::Stripes => 1,
+        Pattern::BackStripes => 2,
+        Pattern::Crosshatch => 3,
+        Pattern::Dots => 4,
     }
 }
 
@@ -51,7 +25,7 @@ impl AreaPattern {
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct PatternInstance {
     color: [f32; 4],
-    id: u32, //Pattern::shader_id, or 0 for none
+    id: u32, //shader_id, or 0 for none
     _pad: [u32; 3],
 }
 
@@ -60,7 +34,7 @@ impl From<Option<AreaPattern>> for PatternInstance {
         match pattern {
             Some(p) => Self {
                 color: p.color.to_array(),
-                id: p.pattern.shader_id(),
+                id: shader_id(p.pattern),
                 _pad: [0; 3],
             },
             None => Self::zeroed(),
@@ -356,6 +330,7 @@ impl FacesLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Color;
     use crate::sphere::primitives::to_point;
     use crate::{
         map::{Area, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
@@ -409,7 +384,7 @@ mod tests {
             (Pattern::Dots, "DOTS"),
         ];
         for (pattern, name) in names {
-            let line = format!("const {name}: u32 = {}u;", pattern.shader_id());
+            let line = format!("const {name}: u32 = {}u;", shader_id(pattern));
             assert!(SHADER_SOURCE.contains(&line), "faces.wgsl lacks `{line}`");
         }
     }
@@ -421,7 +396,7 @@ mod tests {
         assert!(!PatternInstance::from(Some(AreaPattern::new(Pattern::Dots, Color::rgba(1.0, 1.0, 1.0, 0.0)))).visible());
         let shown = PatternInstance::from(Some(AreaPattern::new(Pattern::Crosshatch, Color::rgba(1.0, 0.0, 0.0, 0.5))));
         assert!(shown.visible());
-        assert_eq!((shown.id, shown.color), (Pattern::Crosshatch.shader_id(), [1.0, 0.0, 0.0, 0.5]));
+        assert_eq!((shown.id, shown.color), (shader_id(Pattern::Crosshatch), [1.0, 0.0, 0.0, 0.5]));
     }
 
     #[test]
