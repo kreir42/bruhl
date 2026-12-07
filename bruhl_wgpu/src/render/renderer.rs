@@ -1,4 +1,4 @@
-use crate::{FontId, IconId, NamesShown, Overlays};
+use crate::{FontId, IconId, NamesShown, ViewContent};
 use crate::{
     map::{AreaId, Background, BorderClass, EdgeId, Map, Rect, ScreenPos},
     pick::{Hit, PickOptions, Screen, pick, vec2},
@@ -47,6 +47,7 @@ pub struct Bruhl {
 //one view of a shared Bruhl under a given MapMode, drawing the Markers and Labels sets it is handed: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line buffers + its area colors), one marker layer per marker set, one label layer per label set plus one for the mode's area and group labels, and the view-dependent edge tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
 pub struct MapView {
     viewport: Viewport,    //this view's active view plus both cameras
+    map: Option<Arc<Map>>, //the map the last prepare drew, which pick reads along with edge_shown and the marker layers' sets
     pixels_per_point: f32, //physical pixels per logical pixel; scales every _px width, radius and dash length
     globe: GlobeLayer,
     background: BackgroundLayer,
@@ -275,6 +276,7 @@ impl MapView {
         let mode_labels = ModeLabels::default();
         Self {
             viewport: Viewport::default(),
+            map: None,
             pixels_per_point: 1.0,
             globe: GlobeLayer::new(device, &core.globe),
             background: BackgroundLayer::new(device, &core.background),
@@ -323,31 +325,34 @@ impl MapView {
         self.mode_labels.set_shown(shown);
     }
 
-    //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, so it matches what the view draws: the topmost marker this view's placement shows, else the nearest path, else the nearest edge, else the area (see pick::pick). map, mode and markers should be what this view draws: the mode decides which edges are hidden and so unpickable, and a Hit::Marker or Hit::Path names its set by its index in markers
-    pub fn pick(&self, cursor: ScreenPos, rect: Rect, map: &Map, mode: &MapMode, markers: &[&Markers], options: PickOptions) -> Option<Hit> {
-        //a marker this view's placement hides is not picked, the layer found by its set's id
-        let hidden = |set: usize, id| {
-            self.marker_layers
-                .iter()
-                .find(|l| l.id == markers[set].id())
-                .is_some_and(|l| l.sprites().hidden(id))
-        };
-        pick(vec2(cursor), rect, &self.viewport, map, mode, markers, hidden, options)
+    //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, as the view last drew: the topmost marker this view's placement shows, else the nearest path, else the nearest edge the mode drew, else the area of the map it drew (see pick::pick), and None before its first prepare. a marker or path is looked for only in the sets among markers this view's last prepare was handed, in the draw order it was handed them in, so markers may hold every set an app has, or only those to pick from; a hit names its set by its id (Markers::id). a set's markers are read as they are now, but the mode's edges and the map as the last prepare took them in, so a pick after a map change and before the view's next prepare finds the old map's ids (see map)
+    pub fn pick<'a>(&self, cursor: ScreenPos, rect: Rect, markers: impl IntoIterator<Item = &'a Markers>, options: PickOptions) -> Option<Hit> {
+        let map = self.map.as_deref()?;
+        let handed: Vec<&Markers> = markers.into_iter().collect();
+        let (layers, sets): (Vec<&MarkerLayer>, Vec<&Markers>) = self
+            .marker_layers
+            .iter()
+            .filter_map(|layer| Some((layer, *handed.iter().find(|set| set.id() == layer.id)?)))
+            .unzip();
+        let hidden = |set: usize, id| layers[set].sprites().hidden(id); //a marker this view's placement hides is not picked
+        let edge_shown = |e: EdgeId| self.edge_shown.get(e.index()).copied().unwrap_or(false);
+        pick(vec2(cursor), rect, &self.viewport, map, edge_shown, &sets, hidden, options)
     }
 
-    //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: by z first, then a later set over an earlier one; see Label) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colors, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare(
-        &mut self,
-        core: &mut Bruhl,
-        mode: &MapMode,
-        markers: &[&Markers],
-        labels: &[&Labels],
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        viewport_px: [u32; 2],
-        overlays: Overlays,
-    ) {
+    //the map this view last prepared, whose ids its picks name; None before its first prepare
+    pub fn map(&self) -> Option<&Arc<Map>> {
+        self.map.as_ref()
+    }
+
+    //upload this view's retained state for what it draws this frame: the content's mode, its marker and label sets (in draw order: by z first, then a later set over an earlier one; see Label) and its ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colors, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view. the view keeps the map, which edges the mode draws and the marker sets' order for its picks (see pick)
+    pub fn prepare(&mut self, core: &mut Bruhl, device: &wgpu::Device, queue: &wgpu::Queue, viewport_px: [u32; 2], content: ViewContent) {
+        let ViewContent {
+            mode,
+            markers,
+            labels,
+            arcs,
+            points,
+        } = content;
         let viewport_px = Vec2::new(viewport_px[0] as f32, viewport_px[1] as f32);
         let aspect = if viewport_px.y > 0.0 {
             (viewport_px.x / viewport_px.y) as f64
@@ -372,6 +377,9 @@ impl MapView {
         let edges_seen = same_map.filter(|s| !tessellate && s.border_styles == mode.border_styles);
         let regrouped = self.sync_edges(map, mode, edges_seen, device, queue);
         self.mode_labels.sync(map, mode, same_map.map(|s| s.labels), &self.area_groups, regrouped);
+        if self.map.as_ref().is_none_or(|m| !Arc::ptr_eq(m, map)) {
+            self.map = Some(map.clone());
+        }
         self.synced = Some(Synced {
             mode: mode.id,
             map: map.id(),
@@ -424,16 +432,12 @@ impl MapView {
         let mut arc_lines = Vec::new();
         let px_height = self.viewport.clamped(aspect).flat.height / viewport_px.y.max(1.0) as f64; //map-plane units per physical pixel, on a flat view
         let overlay_dev = (OVERLAY_MAX_DEV_PX * px_height).max(FLAT_RENDER_MAX_DEV);
-        for o in overlays.arcs {
+        for o in arcs {
             let (a, b) = (dvec(o.a), dvec(o.b));
             debug_assert!(arc_is_well_defined(a, b), "overlay arc has coincident or antipodal endpoints");
             push_arc_within(&mut arc_lines, a, b, 0.0, &o.style, view, params, Some(overlay_dev));
         }
-        let sprites: Vec<SpriteInstance> = overlays
-            .points
-            .iter()
-            .map(|o| SpriteInstance::disk(dvec(o.pos), o.color, o.radius_px))
-            .collect();
+        let sprites: Vec<SpriteInstance> = points.iter().map(|o| SpriteInstance::disk(dvec(o.pos), o.color, o.radius_px)).collect();
         self.overlay_line_count = self.lines.prepare(device, queue, &cam, &arc_lines);
         self.overlay_sprite_count = self.sprites.prepare(device, queue, &cam, &sprites);
     }

@@ -40,10 +40,10 @@ const VERTICES: usize = 0;
 const POINTS: usize = 1;
 const POINT_LABELS: usize = 0;
 
-//an edit (or a load) bakes a map with a new id, renumbering its dense ids: hand it to the core and refill the vertex sprites from it. the area colors go back to transparent, for the app's style to fill again
-fn sync_map<D: EditData>(scene: &mut Scene, editor: &Editor<D>) {
+//an edit (or a load) bakes a map with a new id, renumbering its dense ids: hand it to the core and refill the vertex sprites from it. the area colors go back to transparent, for the app's style to fill again. returns whether the map was new
+fn sync_map<D: EditData>(scene: &mut Scene, editor: &Editor<D>) -> bool {
     if scene.core.map().id() == editor.map().id() {
-        return;
+        return false;
     }
     scene.core.set_map(editor.map());
     let vertices = &mut scene.markers[VERTICES];
@@ -52,6 +52,7 @@ fn sync_map<D: EditData>(scene: &mut Scene, editor: &Editor<D>) {
         vertices.add(marker);
     }
     scene.modes[MODE].set_area_colors(&[]);
+    true
 }
 
 //the Move and Remove tools pick what they act on: a vertex sprite reaches DEFAULT_SNAP_RADIUS_PX from its center, an edge as far from its center line, as snapping's pixel term does
@@ -235,7 +236,7 @@ impl Canvas {
         }
     }
 
-    //pick under the cursor through the view, over the editor's current map (synced first, so a pick right after an edit sees the new map) and one of the scene's marker sets, then read the hit with that set
+    //pick under the cursor through the view, among one of the scene's marker sets, then read the hit with that set. the view picks on the map it last drew, so until it has drawn the editor's current map (a frame after an edit, which asks for that frame) nothing is picked, as the hit's ids would name the old map's
     fn pick<D: EditData, R>(
         &self,
         editor: &Editor<D>,
@@ -246,11 +247,13 @@ impl Canvas {
         read: impl FnOnce(Hit, &Markers) -> Option<R>,
     ) -> Option<R> {
         self.scene.with(|scene| {
-            sync_map(scene, editor);
             let view = &mut scene.views[VIEW];
+            if view.map()?.id() != editor.map().id() {
+                return None;
+            }
             view.set_viewport(self.viewport);
             let markers = &scene.markers[set];
-            let hit = view.pick(screen_pos(cursor), rect, &editor.map(), &scene.modes[MODE], &[markers], options)?;
+            let hit = view.pick(screen_pos(cursor), rect, [markers], options)?;
             read(hit, markers)
         })
     }
@@ -432,8 +435,8 @@ impl Canvas {
         let vertex_overlay = vertices::build_overlay(&editor.graph, hovered_vertex, ghost_vertex);
         //push the retained draw state into the scene, then queue the view's callback with this frame's ephemeral overlays
         let tinted = &mut self.tinted;
-        self.scene.with(|scene| {
-            sync_map(scene, editor);
+        let new_map = self.scene.with(|scene| {
+            let new_map = sync_map(scene, editor);
             let map = scene.core.map().id();
             let Scene { core, modes, views, .. } = scene;
             let mode = &mut modes[MODE];
@@ -452,7 +455,11 @@ impl Canvas {
             views[VIEW].set_viewport(self.viewport);
             mode.set_graticule(self.show_graticule.then_some(GRATICULE_STYLE));
             style(core, mode, editor);
+            new_map
         });
+        if new_map {
+            ui.ctx().request_repaint(); //the view draws the new map this frame, so the next one picks on it
+        }
         //the vertex sprites draw only with a tool that edits the geometry, so they don't clutter the map otherwise. a set left out drops its layer in the view, and comes back whole: a cost on a tool switch, not per frame
         let markers = if editor.tool.edits_geometry() {
             vec![VERTICES, POINTS]

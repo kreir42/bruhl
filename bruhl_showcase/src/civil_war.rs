@@ -1424,19 +1424,20 @@ impl CivilWar {
         sets: &mut [Markers],
         seconds: f64,
     ) {
-        let shown = self.shown();
         let mut pinned = None;
         let picked = under_cursor.and_then(|(panel, cursor, rect)| {
-            let panel_sets: Vec<&Markers> = shown[panel].iter().map(|&i| &sets[i]).collect();
             let options = PickOptions {
                 edges: false,
                 ..PickOptions::default()
             };
-            Some(match views[panel].pick(cursor, rect, &self.map, mode, &panel_sets, options)?.target {
+            let ours = &sets[self.first_set..self.first_set + 4];
+            let which = |set: u64| ours.iter().position(|s| s.id() == set); //the set hit among the rivers and railroads, battles, cities and armies
+            Some(match views[panel].pick(cursor, rect, ours, options)?.target {
                 HitTarget::Marker { set, id } => {
-                    let marker = panel_sets[set].get(id)?;
+                    let which = which(set)?;
+                    let marker = ours[which].get(id)?;
                     let tag = marker.tag as usize;
-                    let hovered = match shown[panel][set] - self.first_set {
+                    let hovered = match which {
                         1 => Hovered::Battle(tag),
                         2 => Hovered::City(tag),
                         _ => Hovered::Army(tag),
@@ -1444,7 +1445,7 @@ impl CivilWar {
                     pinned = Some((panel, marker.pos));
                     (hovered, None)
                 }
-                HitTarget::Path { set, id } => match shown[panel][set] - self.first_set {
+                HitTarget::Path { set, id } => match which(set)? {
                     0 => (Hovered::Line(*self.line_of.get(&id)?), None),
                     3 => (Hovered::Army(self.armies.iter().position(|a| a.road == Some(id))?), None), //its road so far
                     _ => return None,

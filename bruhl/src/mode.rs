@@ -1,5 +1,5 @@
 use crate::{
-    AreaId, BorderClass, Color, EdgeId, Map, MapFile,
+    AreaId, BorderClass, Color, EdgeId, MapFile,
     labels::AreaLabel,
     style::{AreaPattern, DEFAULT_PATTERN_PERIOD_PX, EDGE_STYLE, HIDDEN, LineStyle},
     tracked::Tracked,
@@ -241,9 +241,9 @@ impl MapMode {
         self.edge_styles.get(e).or(self.border_styles[class as usize]).unwrap_or(HIDDEN)
     }
 
-    //whether an edge of map draws under this mode, so a pick skips the hidden ones
-    #[doc(hidden)]
-    pub fn edge_shown(&self, map: &Map, e: EdgeId) -> bool {
+    //whether an edge of map draws under this mode, as a view resolves it for its pick
+    #[cfg(test)]
+    pub(crate) fn edge_shown(&self, map: &crate::Map, e: EdgeId) -> bool {
         let class = map.edge_sides(e).class(|a| self.area_groups.get(a.index()));
         self.edge_style(e.index(), class).shows()
     }

@@ -7,8 +7,8 @@ use crate::{
 
 use crate::{
     AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Collision, Color, Dash, DecodedImage, FontId, Label, LabelStyle,
-    Labels, LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Pattern, Projection,
-    Rotation, View, Viewport,
+    Labels, LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Pattern, Projection, Rotation,
+    View, ViewContent, Viewport,
     map::{Area, AreaId, Background, BorderClass, DEFAULT_EPSILON, Edge, EdgeId, ImagePlacement, ImageProjection, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
@@ -28,6 +28,7 @@ const VIEWS: [View; 4] = [
     View::Flat(Projection::AzimuthalEquidistant),
 ];
 const FILL: Color = Color::rgb(0.0, 1.0, 0.0);
+const FRAME_RECT: Rect = Rect::new(ScreenPos::new(0.0, 0.0), SIZE as f32, SIZE as f32); //the frame in logical pixels, at a pixels per point of 1
 const OTHER_FILL: Color = Color::rgb(1.0, 0.0, 1.0);
 
 fn gpu(test: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -41,6 +42,13 @@ fn gpu(test: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
         return None;
     };
     Some(device)
+}
+
+//one frame's overlays, which a draw hands its view
+#[derive(Clone, Copy, Default)]
+struct Overlays<'a> {
+    arcs: &'a [OverlayArc],
+    points: &'a [OverlayPoint],
 }
 
 //the renderer trio over one Map, viewing the middle of the map, plus a second view of it sharing the mode, and the marker sets each view is handed (by index into markers, in draw order)
@@ -116,7 +124,14 @@ impl Rig {
         self.core.prepare(&self.device, &self.queue);
         let sets: Vec<&Markers> = self.shown[which].iter().map(|&i| &self.markers[i]).collect();
         let labels: Vec<&Labels> = self.labels.iter().collect();
-        view.prepare(&mut self.core, &self.mode, &sets, &labels, &self.device, &self.queue, [SIZE; 2], overlays);
+        let content = ViewContent {
+            markers: &sets,
+            labels: &labels,
+            arcs: overlays.arcs,
+            points: overlays.points,
+            ..ViewContent::new(&self.mode)
+        };
+        view.prepare(&mut self.core, &self.device, &self.queue, [SIZE; 2], content);
         let extent = wgpu::Extent3d {
             width: SIZE,
             height: SIZE,
@@ -987,6 +1002,63 @@ fn each_view_draws_only_its_own_marker_sets() {
     rig.shown[1] = vec![];
     let frame = rig.draw_on(1, "sets_dropped", View::Globe, Overlays::default());
     assert_eq!(frame.count(FILL) + frame.count(OTHER_FILL), 0);
+}
+
+//a view picks what it last drew: only the sets it was handed, in the order it was handed them, named by their ids; the mode's edges and the map as its last prepare took them in; nothing before its first
+#[test]
+fn a_view_picks_what_it_last_drew() {
+    let Some(mut rig) = Rig::new("a_view_picks_what_it_last_drew", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    let (drawn, other) = (rig.add_markers(), rig.add_markers());
+    rig.shown[0] = vec![drawn];
+    let under = rig.markers[drawn].add(disk(DVec3::X, FILL, 0));
+    let over = rig.markers[other].add(disk(DVec3::X, OTHER_FILL, 0));
+    let center = FRAME_RECT.center();
+    let marker = |rig: &Rig, handed: &[usize]| {
+        let hit = rig.views[0].pick(center, FRAME_RECT, handed.iter().map(|&i| &rig.markers[i]), crate::PickOptions::default());
+        match hit?.target {
+            crate::HitTarget::Marker { set, id } => Some((set, id)),
+            _ => None,
+        }
+    };
+    assert_eq!(marker(&rig, &[drawn, other]), None, "nothing before the first prepare");
+    assert!(rig.views[0].map().is_none());
+    style_all_edges(&mut rig.mode, Some(LineStyle::solid(FILL, 2.0)));
+    rig.draw("pick_one_set", View::Globe, Overlays::default());
+    let (drawn_id, other_id) = (rig.markers[drawn].id(), rig.markers[other].id());
+    assert_eq!(
+        marker(&rig, &[drawn, other]),
+        Some((drawn_id, under)),
+        "a set the view didn't draw isn't picked"
+    );
+    rig.shown[0] = vec![drawn, other];
+    rig.draw("pick_both_sets", View::Globe, Overlays::default());
+    assert_eq!(marker(&rig, &[drawn, other]), Some((other_id, over)), "the later set drawn wins a tie");
+    assert_eq!(marker(&rig, &[other, drawn]), Some((other_id, over)), "in the order drawn, not handed");
+    assert_eq!(marker(&rig, &[drawn]), Some((drawn_id, under)), "only the sets handed");
+    let mut viewport = Viewport::default();
+    viewport.set_anchor(0.0, 0.0, SPAN);
+    viewport.clamp(1.0);
+    //under half a pixel inside the square's east side, so within an edge's reach but clear of the other area
+    let east = crate::surface_to_screen(Point::from_lat_lon(0.0, 7.9f64.to_radians()), FRAME_RECT, &viewport).unwrap();
+    let target = |rig: &Rig| {
+        rig.views[0]
+            .pick(east, FRAME_RECT, &rig.markers, crate::PickOptions::default())
+            .map(|h| h.target)
+    };
+    assert_eq!(target(&rig), Some(crate::HitTarget::Edge(EdgeId(1))));
+    style_all_edges(&mut rig.mode, None);
+    assert_eq!(target(&rig), Some(crate::HitTarget::Edge(EdgeId(1))), "the mode's edges as last drawn");
+    rig.draw("pick_hidden_edges", View::Globe, Overlays::default());
+    assert_eq!(target(&rig), Some(crate::HitTarget::Area(AreaId(0))), "a hidden edge isn't picked");
+    let old = rig.core.map().id();
+    rig.core.set_map(Arc::new(square_on_a_sphere(4.0)));
+    assert_eq!(rig.views[0].map().map(|m| m.id()), Some(old), "the map as last drawn");
+    assert_eq!(target(&rig), Some(crate::HitTarget::Area(AreaId(0))));
+    rig.draw("pick_new_map", View::Globe, Overlays::default());
+    assert_eq!(rig.views[0].map().map(|m| m.id()), Some(rig.core.map().id()));
+    assert_eq!(target(&rig), Some(crate::HitTarget::Area(AreaId(1))), "outside the smaller square");
 }
 
 //at the Mercator full zoom-out the window spans one whole period, and a marker on the seam behind the camera shows on both edges

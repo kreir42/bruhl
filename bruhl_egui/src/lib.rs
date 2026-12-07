@@ -1,5 +1,5 @@
 //bruhl's maps in egui. a Scene holds what the GPU draws from: the Bruhl core, the modes, the views and the marker and label sets. it lives in egui_wgpu's callback resources, where the paint callbacks reach it, and the app reaches it through its MapScene handle. each frame the app writes what changed into the scene (with), then queues each view's callback (paint) with what that view draws this frame
-use bruhl::{Labels, MapMode, Markers, OverlayArc, OverlayPoint, Overlays};
+use bruhl::{Labels, MapMode, Markers, OverlayArc, OverlayPoint, ViewContent};
 use bruhl_wgpu::{Bruhl, MapView};
 use egui_wgpu::{CallbackResources, CallbackTrait, RenderState, ScreenDescriptor, wgpu};
 
@@ -21,7 +21,7 @@ impl Scene {
     }
 }
 
-//what one view draws this frame: the mode, the marker and label sets (indices into the scene's, in draw order: see MapView::prepare) and the overlays. a set left out drops its GPU buffers in the view and uploads whole when it comes back, so leave one out for a while rather than every other frame
+//what one view draws this frame: the mode, the marker and label sets (indices into the scene's, in draw order: see ViewContent) and the overlays. a set left out drops its GPU buffers in the view and uploads whole when it comes back, so leave one out for a while rather than every other frame
 #[derive(Default)]
 pub struct ViewFrame {
     pub view: usize,
@@ -154,20 +154,14 @@ impl CallbackTrait for ViewCallback {
         view.set_pixels_per_point(screen_descriptor.pixels_per_point);
         let sets: Vec<&Markers> = frame.markers.iter().map(|&i| &markers[i]).collect();
         let label_sets: Vec<&Labels> = frame.labels.iter().map(|&i| &labels[i]).collect();
-        let overlays = Overlays {
+        let content = ViewContent {
+            mode: &modes[frame.mode],
+            markers: &sets,
+            labels: &label_sets,
             arcs: &frame.arcs,
             points: &frame.points,
         };
-        view.prepare(
-            core,
-            &modes[frame.mode],
-            &sets,
-            &label_sets,
-            device,
-            queue,
-            [px.width_px as u32, px.height_px as u32],
-            overlays,
-        );
+        view.prepare(core, device, queue, [px.width_px as u32, px.height_px as u32], content);
         Vec::new()
     }
 

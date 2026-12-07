@@ -583,7 +583,7 @@ impl eframe::App for ShowcaseApp {
                         shown = self.nuclear.shown();
                         shown_labels = self.nuclear.shown_labels();
                         self.nuclear.update_names(mode, labels, hud::bruhl_rect(sub_rects[0]));
-                        self.nuclear.hover(under_cursor, views, mode, markers);
+                        self.nuclear.hover(under_cursor, views, markers);
                         self.nuclear.overlays(sub_rects[0], &mut arcs, &mut points);
                         tooltip = self.nuclear.tooltip(); //drawn by its draw_hud, with its readout, clear of the minimap
                     }

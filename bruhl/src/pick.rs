@@ -1,5 +1,5 @@
 use crate::{
-    Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
+    Camera, Camera2D, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
     flat::azimuthal_stretch,
     map::{AreaId, EdgeId, Map, Point, Rect, ScreenPos},
     sphere::primitives::{dvec, exp_map, local_east, nearest_point_on_arc, spherical_distance, to_point, unit_to_lat_lon},
@@ -36,11 +36,11 @@ impl Default for PickOptions {
     }
 }
 
-//what a pick hit. a marker or path names its set by its index in the slice of sets the pick was handed
+//what a pick hit. a marker or path names its set by the set's id (Markers::id), as a MarkerRef does
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitTarget {
-    Marker { set: usize, id: MarkerId },
-    Path { set: usize, id: PathId },
+    Marker { set: u64, id: MarkerId },
+    Path { set: u64, id: PathId },
     Edge(EdgeId),
     Area(AreaId),
 }
@@ -51,14 +51,14 @@ pub struct Hit {
     pub point: Option<Point>, //the surface point under the cursor; None only for a marker hit where its disk overhangs the globe's limb or the map's top or bottom edge
 }
 
-//what lies under the cursor in this viewport, in priority order: the topmost marker whose disk (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
+//what lies under the cursor in this viewport, in priority order: the topmost marker whose disk (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set in markers over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the view draws (edge_shown) within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths. paths and edges are hit only with the cursor on the surface
 #[allow(clippy::too_many_arguments)]
 pub fn pick(
     cursor: Vec2,
     rect: Rect,
     viewport: &Viewport,
     map: &Map,
-    mode: &MapMode,
+    edge_shown: impl Fn(EdgeId) -> bool,
     markers: &[&Markers],
     hidden: impl Fn(usize, MarkerId) -> bool,
     options: PickOptions,
@@ -88,7 +88,7 @@ pub fn pick(
             return hit(target);
         }
         if options.edges
-            && let Some(target) = pick_edge(&screen, p, reach, tolerance, map, mode)
+            && let Some(target) = pick_edge(&screen, p, reach, tolerance, map, &edge_shown)
         {
             return hit(target);
         }
@@ -128,7 +128,7 @@ fn pick_marker(
                 }
             };
             if hit {
-                best = Some((key, HitTarget::Marker { set, id }));
+                best = Some((key, HitTarget::Marker { set: markers.id(), id }));
             }
         }
     }
@@ -138,7 +138,7 @@ fn pick_marker(
 //p is the surface point under the cursor; reach bounds the angular distance a path within tolerance pixels can be from it
 fn pick_path(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, markers: &[&Markers]) -> Option<HitTarget> {
     let mut best: Option<(f64, HitTarget)> = None;
-    for (set, markers) in markers.iter().enumerate() {
+    for markers in markers {
         for (id, points, style, ..) in markers.path_slots() {
             if style.color.alpha() <= 0.0 || style.width_px <= 0.0 {
                 continue;
@@ -152,7 +152,7 @@ fn pick_path(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, markers: &[&
                     && d <= tolerance
                     && best.is_none_or(|(b, _)| d <= b)
                 {
-                    best = Some((d, HitTarget::Path { set, id }));
+                    best = Some((d, HitTarget::Path { set: markers.id(), id }));
                 }
             }
         }
@@ -160,10 +160,10 @@ fn pick_path(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, markers: &[&
     best.map(|(_, target)| target)
 }
 
-fn pick_edge(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, map: &Map, mode: &MapMode) -> Option<HitTarget> {
+fn pick_edge(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, map: &Map, edge_shown: &impl Fn(EdgeId) -> bool) -> Option<HitTarget> {
     let mut best: Option<(f64, EdgeId)> = None;
     for (e, q) in map.edges_within(to_point(p), reach) {
-        if !mode.edge_shown(map, e) {
+        if !edge_shown(e) {
             continue;
         }
         let edge = &map.edges()[e.index()];
@@ -771,7 +771,7 @@ pub fn pixel_radius_to_rad(cursor: ScreenPos, rect: Rect, viewport: &Viewport, p
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Area, Color, Edge, MARKER_Z, MapBuilder, Marker, MarkerStyle, Vertex, VertexId, sphere::primitives::lat_lon_to_unit};
+    use crate::{Area, Color, Edge, MARKER_Z, MapBuilder, MapMode, Marker, MarkerStyle, Vertex, VertexId, sphere::primitives::lat_lon_to_unit};
     use crate::{
         map::{Rect, ScreenPos},
         pick::{screen_pos, vec2},
@@ -1011,7 +1011,18 @@ mod tests {
     }
 
     fn pick_at(cursor: Vec2, viewport: &Viewport, map: &Map, mode: &MapMode, markers: &[&Markers]) -> Option<HitTarget> {
-        pick(cursor, rect_400(), viewport, map, mode, markers, |_, _| false, PickOptions::default()).map(|hit| hit.target)
+        let edge_shown = |e| mode.edge_shown(map, e);
+        pick(
+            cursor,
+            rect_400(),
+            viewport,
+            map,
+            edge_shown,
+            markers,
+            |_, _| false,
+            PickOptions::default(),
+        )
+        .map(|hit| hit.target)
     }
 
     fn flat(center_lat: f64, center_lon: f64, height: f64, proj: Projection) -> Viewport {
@@ -1161,10 +1172,20 @@ mod tests {
         let at = screen_of(pos, &view);
         let reach = 6.0 + PickOptions::default().marker_margin_px;
         let hit = pick_at(at + Vec2::new(reach - 0.5, 0.0), &view, &map, &mode, &[&set]);
-        assert_eq!(hit, Some(HitTarget::Marker { set: 0, id }));
+        assert_eq!(hit, Some(HitTarget::Marker { set: set.id(), id }));
         let miss = pick_at(at + Vec2::new(reach + 0.5, 0.0), &view, &map, &mode, &[&set]);
         assert_eq!(miss, Some(HitTarget::Area(AreaId(0))), "past the disk the pick falls through to the area");
-        let full = pick(at, rect_400(), &view, &map, &mode, &[&set], |_, _| false, PickOptions::default()).unwrap();
+        let full = pick(
+            at,
+            rect_400(),
+            &view,
+            &map,
+            |e| mode.edge_shown(&map, e),
+            &[&set],
+            |_, _| false,
+            PickOptions::default(),
+        )
+        .unwrap();
         assert!(
             spherical_distance(dvec(full.point.unwrap()), pos) < 1e-6,
             "the hit carries the surface point"
@@ -1189,25 +1210,31 @@ mod tests {
             z: MARKER_Z - 5,
             ..Marker::new(to_point(pos), style(6.0))
         });
-        assert_eq!(pick_at(at, &view, &map, &mode, &[&lower]), Some(HitTarget::Marker { set: 0, id: raised }));
+        assert_eq!(
+            pick_at(at, &view, &map, &mode, &[&lower]),
+            Some(HitTarget::Marker { set: lower.id(), id: raised })
+        );
         assert_eq!(
             pick_at(at, &view, &map, &mode, &[&lower, &upper]),
-            Some(HitTarget::Marker { set: 0, id: raised }),
+            Some(HitTarget::Marker { set: lower.id(), id: raised }),
             "a higher z wins whatever its set"
         );
         upper.set_z(sunk, MARKER_Z + 1);
         assert_eq!(
             pick_at(at, &view, &map, &mode, &[&lower, &upper]),
-            Some(HitTarget::Marker { set: 1, id: sunk }),
+            Some(HitTarget::Marker { set: upper.id(), id: sunk }),
             "the later set wins a tie"
         );
         lower.set_z(raised, MARKER_Z);
-        assert_eq!(pick_at(at, &view, &map, &mode, &[&lower]), Some(HitTarget::Marker { set: 0, id: later }));
+        assert_eq!(
+            pick_at(at, &view, &map, &mode, &[&lower]),
+            Some(HitTarget::Marker { set: lower.id(), id: later })
+        );
         upper.set_pickable(sunk, false);
         lower.set_pickable(later, false);
         assert_eq!(
             pick_at(at, &view, &map, &mode, &[&lower, &upper]),
-            Some(HitTarget::Marker { set: 0, id: first })
+            Some(HitTarget::Marker { set: lower.id(), id: first })
         );
         for id in [raised, first] {
             lower.set_style(id, MarkerStyle::disk(Color::rgba(1.0, 1.0, 1.0, 0.0), 6.0));
@@ -1242,11 +1269,11 @@ mod tests {
             let reach = (radius + PickOptions::default().marker_margin_px as f64) as f32;
             assert_eq!(
                 pick_at(at + Vec2::new(reach - 0.5, 0.0), &view, &map, &mode, &[&set]),
-                Some(HitTarget::Marker { set: 0, id })
+                Some(HitTarget::Marker { set: set.id(), id })
             );
             assert_ne!(
                 pick_at(at + Vec2::new(reach + 0.5, 0.0), &view, &map, &mode, &[&set]),
-                Some(HitTarget::Marker { set: 0, id })
+                Some(HitTarget::Marker { set: set.id(), id })
             );
         }
         let far = Viewport::globe(Camera {
@@ -1294,7 +1321,7 @@ mod tests {
         let mut set = Markers::new();
         let pos = deg(60.0, 10.0);
         let id = set.add(Marker::new(to_point(pos), style(0.0).with_size(MarkerSize::decal(radius))));
-        let hit = Some(HitTarget::Marker { set: 0, id });
+        let hit = Some(HitTarget::Marker { set: set.id(), id });
         let mercator = flat(55.0, 10.0, 0.6, Projection::Mercator);
         let rect = rect_400();
         let screen = Screen::new(vec2(rect.center()), rect, &mercator).unwrap();
@@ -1320,7 +1347,7 @@ mod tests {
             to_point(deg(0.0, horizon + 2.0)),
             style(0.0).with_size(MarkerSize::decal(4f64.to_radians())),
         ));
-        let hit = Some(HitTarget::Marker { set: 0, id: behind });
+        let hit = Some(HitTarget::Marker { set: set.id(), id: behind });
         assert_eq!(
             pick_at(screen_of(deg(0.0, horizon - 1.0), &globe), &globe, &map, &mode, &[&set]),
             hit,
@@ -1374,7 +1401,17 @@ mod tests {
             edges: false,
             ..PickOptions::default()
         };
-        let hit = pick(north(1.0), rect_400(), &view, &map, &mode, &[], |_, _| false, areas_only).map(|hit| hit.target);
+        let hit = pick(
+            north(1.0),
+            rect_400(),
+            &view,
+            &map,
+            |e| mode.edge_shown(&map, e),
+            &[],
+            |_, _| false,
+            areas_only,
+        )
+        .map(|hit| hit.target);
         assert_eq!(hit, Some(HitTarget::Area(AreaId(0))));
         for class in crate::BorderClass::ALL {
             mode.set_border_style(class, None);
@@ -1401,10 +1438,13 @@ mod tests {
             crate::LineStyle::solid(Color::WHITE, 2.0),
         );
         let at = screen_of(deg(0.0, 20.0), &view);
-        assert_eq!(pick_at(at, &view, &map, &mode, &[&set]), Some(HitTarget::Path { set: 0, id: route }));
+        assert_eq!(
+            pick_at(at, &view, &map, &mode, &[&set]),
+            Some(HitTarget::Path { set: set.id(), id: route })
+        );
         assert_eq!(
             pick_at(screen_of(deg(4.0, 38.0), &view), &view, &map, &mode, &[&set]),
-            Some(HitTarget::Path { set: 0, id: route }),
+            Some(HitTarget::Path { set: set.id(), id: route }),
             "its second leg"
         );
         set.set_path_style(route, crate::LineStyle::solid(Color::rgba(1.0, 1.0, 1.0, 0.0), 2.0));
@@ -1425,7 +1465,7 @@ mod tests {
         let px_per_rad = SIDE / 1.0;
         let center = vec2(rect_400().center());
         let at = center + Vec2::new(0.05 * px_per_rad, -0.1 * px_per_rad);
-        assert_eq!(pick_at(at, &view, &map, &mode, &[&set]), Some(HitTarget::Marker { set: 0, id }));
+        assert_eq!(pick_at(at, &view, &map, &mode, &[&set]), Some(HitTarget::Marker { set: set.id(), id }));
     }
 
     //the tolerance holds on screen whatever the projection's distortion: at 80° north on an equirectangular map a pixel east spans a sixth of the arc a pixel north does

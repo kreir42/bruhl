@@ -2494,7 +2494,6 @@ mod tests {
         place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
         assert!(glyphs.visible(town) && sprites.hidden(tower), "the hiding marker gives way to the label");
         let map = two_quads();
-        let mode = MapMode::new();
         let at = s.project(deg(0.0, 0.0)).unwrap().as_vec2();
         let rect = Rect::new(ScreenPos::new(0.0, 0.0), SIZE.x as f32, SIZE.y as f32);
         let pick = |hidden: bool| {
@@ -2503,7 +2502,7 @@ mod tests {
                 rect,
                 &viewport,
                 &map,
-                &mode,
+                |_| true,
                 &[&markers],
                 |_, _| hidden,
                 crate::PickOptions::default(),
@@ -2622,7 +2621,7 @@ mod tests {
             rect,
             &viewport,
             &map,
-            &MapMode::new(),
+            |_| true,
             &[&markers],
             |_, id| sprites.hidden(id),
             crate::PickOptions::default(),

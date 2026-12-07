@@ -1,4 +1,4 @@
-use crate::{Color, Point};
+use crate::{Color, Labels, MapMode, Markers, Point};
 use slotmap::new_key_type;
 
 pub const EDGE_STYLE: LineStyle = LineStyle::solid(Color::rgb(0.78, 0.84, 0.92), 1.0); //MapMode's default style for every border class
@@ -112,11 +112,27 @@ new_key_type! {
     pub struct FontId;
 }
 
-//one view's ephemeral, world-space overlays for a frame: interaction feedback (hover highlights, ghost geometry) tessellated fresh each frame, never retained, and drawn over everything else. empty by default
-#[derive(Clone, Copy, Default)]
-pub struct Overlays<'a> {
+//what one view draws this frame (bruhl_wgpu's MapView::prepare): the mode, the marker and label sets in draw order (by z first, then a later set over an earlier one; see Label), and its ephemeral world-space overlays, interaction feedback (hover highlights, ghost geometry) tessellated fresh each frame, never retained, and drawn over everything else. the view's pick then sees this mode's edges and these marker sets in this order
+#[derive(Clone, Copy)]
+pub struct ViewContent<'a> {
+    pub mode: &'a MapMode,
+    pub markers: &'a [&'a Markers],
+    pub labels: &'a [&'a Labels],
     pub arcs: &'a [OverlayArc],
     pub points: &'a [OverlayPoint],
+}
+
+impl<'a> ViewContent<'a> {
+    //the mode alone, with no sets or overlays
+    pub fn new(mode: &'a MapMode) -> Self {
+        Self {
+            mode,
+            markers: &[],
+            labels: &[],
+            arcs: &[],
+            points: &[],
+        }
+    }
 }
 
 //one great-circle arc overlay in world space; the renderer tessellates and projects it for the active view each frame

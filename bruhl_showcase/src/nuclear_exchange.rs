@@ -711,10 +711,8 @@ impl NuclearExchange {
     }
 
     //the city or launcher under the cursor in the panel it is over, picked through that panel's view, and a hovered launcher's range drawn as a circle path, its dashes running on round it, tessellated once rather than every frame
-    pub(super) fn hover(&mut self, under_cursor: Option<(usize, ScreenPos, Rect)>, views: &[MapView], mode: &MapMode, sets: &mut [Markers]) {
-        let shown = self.shown();
+    pub(super) fn hover(&mut self, under_cursor: Option<(usize, ScreenPos, Rect)>, views: &[MapView], sets: &mut [Markers]) {
         let picked = under_cursor.and_then(|(panel, cursor, rect)| {
-            let panel_sets: Vec<&Markers> = shown[panel].iter().map(|&i| &sets[i]).collect();
             let options = PickOptions {
                 markers: true,
                 paths: false,
@@ -722,11 +720,12 @@ impl NuclearExchange {
                 areas: false,
                 ..PickOptions::default()
             };
-            let HitTarget::Marker { set, id } = views[panel].pick(cursor, rect, &self.map, mode, &panel_sets, options)?.target else {
+            let HitTarget::Marker { set, id } = views[panel].pick(cursor, rect, &*sets, options)?.target else {
                 return None;
             };
-            let tag = panel_sets[set].get(id)?.tag as usize;
-            Some(if shown[panel][set] == self.first_set {
+            let set = sets.iter().find(|s| s.id() == set)?;
+            let tag = set.get(id)?.tag as usize;
+            Some(if set.id() == sets[self.first_set].id() {
                 Hovered::City(tag)
             } else {
                 Hovered::Launcher(tag)
