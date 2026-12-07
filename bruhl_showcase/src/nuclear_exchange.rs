@@ -1,10 +1,11 @@
 //Demo::NuclearExchange: NATO and the Warsaw Pact trade their 1985 arsenals on a hand-traced world map (nuclear_exchange/). every silo and submarine fires its missiles one by one at enemy cities in its range, the larger ones more likely, and each warhead that lands kills a share of the city it hits. the main view is interactive and the other two are fixed: a Mercator minimap of the whole world and a north-polar map, where the ICBMs fly over. the map is named by zoom: the alliances' names painted over their members (bloc labels) when zoomed out, giving way to the countries' (group labels) as the view zooms in, while the polar map always shows the countries' and the minimap no names (MapView::set_names_shown), and the cities' names, the largest first, once there is room for them
-use super::{Rng, icon_image, in_polygon};
+use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
+use super::{ICON_SIDE, Rng, icon_image, in_polygon};
 use bruhl::{
     AreaLabel, AreaLabelStyle, BorderClass, Bruhl, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, Map,
     MapFile, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId,
-    PickOptions, Projection, Rect, View, Viewport, cursor_to_surface,
-    geo::{slerp, spherical_distance, unit_to_lat_lon},
+    PickOptions, Projection, Rect, View, Viewport,
+    geo::{slerp, spherical_distance},
     pixel_radius_to_rad,
 };
 use eframe::egui;
@@ -70,12 +71,9 @@ const TRAIL_DASH: Dash = Dash { on_px: 3.0, off_px: 4.0 };
 const TRAIL_ALPHA: f32 = 0.35;
 const RANGE: LineStyle = LineStyle::dashed([1.0, 0.25, 0.2, 0.9], 1.5, Dash { on_px: 8.0, off_px: 6.0 });
 const FRAME: LineStyle = LineStyle::solid([1.0, 1.0, 1.0, 0.85], 1.5); //the main view's frame on the minimap
-const FRAME_SAMPLES: usize = 32; //per side of the main view
-const FRAME_BISECTIONS: usize = 12; //finding the last point of a sample's ray that lands on the map
 pub(super) const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(30, 33, 42); //behind the panels, set off from the black sea
 const MINIMAP_MAX_LAT: f64 = 80.0 * PI / 180.0;
 const POLAR_REACH: f64 = PI / 3.0; //radians from the pole the polar map shows: to 30° N, about the US-Mexico border
-const ZOOM_PER_SCROLL: f32 = 0.003; //the main view's zoom per logical pixel of scroll, as a power of e
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Side {
@@ -173,15 +171,6 @@ enum Hovered {
     Launcher(usize),
 }
 
-//a csv table without quoting, as the showcase's are written: its rows past the header, each split into exactly fields fields
-fn rows(csv: &'static str, fields: usize) -> impl Iterator<Item = Vec<&'static str>> {
-    csv.lines().skip(1).filter(|l| !l.is_empty()).map(move |l| {
-        let row: Vec<&str> = l.split(',').collect();
-        assert_eq!(row.len(), fields, "a row of {fields} fields: {l}");
-        row
-    })
-}
-
 //an id as a reader would write it: a country's or a silo field's
 fn display_name(id: &str) -> String {
     match id {
@@ -195,23 +184,6 @@ fn display_name(id: &str) -> String {
             .collect::<Vec<_>>()
             .join(" "),
     }
-}
-
-//an integer with its thousands grouped
-fn grouped(n: f64) -> String {
-    let digits = format!("{:.0}", n.max(0.0));
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn mix(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
 fn city_radius_rad(population: f64) -> f64 {
@@ -235,7 +207,7 @@ pub(super) struct LauncherIcons {
 
 impl LauncherIcons {
     pub(super) fn add(core: &mut Bruhl) -> Self {
-        let mut add = |inside| core.add_icon(icon_image(inside), None).expect("a small icon fits the atlas");
+        let mut add = |inside| core.add_icon(icon_image(inside, ICON_SIDE), None).expect("a small icon fits the atlas");
         Self {
             silo: add(in_missile),
             sub: add(in_sub),
@@ -280,23 +252,6 @@ fn launcher_style(icons: LauncherIcons, side: Side, sub: bool, spent: bool, scal
 //a time drawn from the exponential distribution of the given rate
 fn exponential(rng: &mut Rng, rate: f64) -> f64 {
     -(1.0 - rng.unit() as f64).ln() / rate
-}
-
-//arcs joining consecutive points, skipping any two too close (or opposite) for an arc
-fn polyline(points: &[DVec3], style: LineStyle, out: &mut Vec<OverlayArc>) {
-    out.extend(
-        points
-            .windows(2)
-            .filter(|w| (w[0] - w[1]).length() > 1e-9 && (w[0] + w[1]).length() > 1e-9)
-            .map(|w| OverlayArc { a: w[0], b: w[1], style }),
-    );
-}
-
-pub(super) fn bruhl_rect(r: egui::Rect) -> Rect {
-    Rect {
-        min: Vec2::new(r.min.x, r.min.y),
-        size: Vec2::new(r.width(), r.height()),
-    }
 }
 
 pub(super) struct NuclearExchange {
@@ -502,7 +457,10 @@ impl NuclearExchange {
         labels.push(Labels::new());
 
         let (lat, lon, span) = anchor;
-        let mut main = Viewport::default();
+        let mut main = Viewport {
+            min_span: bruhl::deepest_span(map.epsilon()),
+            ..Viewport::default()
+        };
         main.set_anchor(lat, lon, span);
         Self {
             map,
@@ -585,27 +543,20 @@ impl NuclearExchange {
         [self.main, minimap, polar]
     }
 
-    //the main view's two switches at the top middle of it, each fitted round its texts, which come laid out, the current choice lit: the view's, centered, and the language's to its right
-    fn switches(&self, painter: &egui::Painter, main: egui::Rect) -> [(egui::Rect, [Arc<egui::Galley>; 3]); 2] {
-        const PAD: f32 = 12.0;
-        const GAP: f32 = 8.0;
-        let lit = |on: bool| egui::Color32::from_white_alpha(if on { 240 } else { 110 });
-        let switch = |[a, b]: [&str; 2], first: bool, at: egui::Pos2, align: egui::Align2| {
-            let text = |s: &str, on: bool| painter.layout_no_wrap(s.to_owned(), egui::FontId::proportional(14.0), lit(on));
-            let texts = [text(a, first), text("|", true), text(b, !first)];
-            let width = 2.0 * PAD + 2.0 * GAP + texts.iter().map(|t| t.size().x).sum::<f32>();
-            (align.anchor_size(at, egui::vec2(width, 26.0)), texts)
-        };
-        let view = switch(
-            ["Globe", "Equirectangular"],
-            self.main.view == View::Globe,
+    //the main view's two switches at the top middle of it, the current choice lit: the view's, centered, and the language's to its right
+    fn switches(&self, painter: &egui::Painter, main: egui::Rect) -> [Switch; 2] {
+        let view = Switch::new(
+            painter,
+            &["Globe", "Equirectangular"],
+            usize::from(self.main.view != View::Globe),
             egui::pos2(main.center().x, main.min.y + 7.0),
             egui::Align2::CENTER_TOP,
         );
-        let language = switch(
-            ["English", "Русский"],
-            self.language == Language::English,
-            view.0.right_top() + egui::vec2(GAP, 0.0),
+        let language = Switch::new(
+            painter,
+            &["English", "Русский"],
+            usize::from(self.language != Language::English),
+            view.rect.right_top() + egui::vec2(8.0, 0.0),
             egui::Align2::LEFT_TOP,
         );
         [view, language]
@@ -629,54 +580,21 @@ impl NuclearExchange {
     //space pauses, V or its switch toggles the main view between globe and equirectangular, L or its switch the names between English and Russian; a drag or scroll in the main view moves or zooms it, and a click or drag on the minimap centers the main view on that point
     pub(super) fn input(&mut self, ui: &egui::Ui, response: &egui::Response, panels: &[egui::Rect; 3]) {
         let [main, minimap, _] = *panels;
-        let (space, v, l, scroll, origin) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::Space),
-                i.key_pressed(egui::Key::V),
-                i.key_pressed(egui::Key::L),
-                i.smooth_scroll_delta.y,
-                i.pointer.press_origin(),
-            )
-        });
+        let (space, v, l) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::V), i.key_pressed(egui::Key::L)));
         if space {
             self.paused = !self.paused;
         }
-        let in_main = |p: egui::Pos2| Self::panel_at(panels, p) == Some(0);
-        let [(view, _), (language, _)] = self.switches(ui.painter(), main);
-        let clicked = |r: egui::Rect| response.clicked() && response.interact_pointer_pos().is_some_and(|p| r.contains(p));
-        if v || clicked(view) {
+        let [view, language] = self.switches(ui.painter(), main);
+        if v || view.clicked(response) {
             self.switch_view();
         }
-        if l || clicked(language) {
+        if l || language.clicked(response) {
             self.switch_language();
         }
-        let rect = bruhl_rect(main);
-        if let (Some(origin), Some(pos)) = (origin.or(response.interact_pointer_pos()), response.interact_pointer_pos())
-            && (response.dragged() || response.clicked())
-        {
-            if minimap.contains(origin) {
-                let [_, minimap_view, _] = self.viewports();
-                let cursor = Vec2::new(pos.x, pos.y).clamp(
-                    Vec2::new(minimap.min.x, minimap.min.y),
-                    Vec2::new(minimap.max.x - 0.01, minimap.max.y - 0.01),
-                );
-                if let Some(hit) = cursor_to_surface(cursor, bruhl_rect(minimap), &minimap_view) {
-                    let (lat, lon) = unit_to_lat_lon(hit.point);
-                    let span = self.main.angular_span();
-                    self.main.set_anchor(lat, lon, span);
-                }
-            } else if in_main(origin) && response.dragged() {
-                let delta = response.drag_delta();
-                self.main.drag(Vec2::new(pos.x - delta.x, pos.y - delta.y), Vec2::new(pos.x, pos.y), rect);
-            }
-        }
-        if scroll != 0.0
-            && let Some(hover) = response.hover_pos()
-            && in_main(hover)
-        {
-            self.main
-                .zoom((-scroll * ZOOM_PER_SCROLL).exp() as f64, Some(Vec2::new(hover.x, hover.y)), rect);
-        }
+        let [_, minimap_view, _] = self.viewports();
+        navigate(ui, response, &mut self.main, main, (&minimap_view, minimap), |p| {
+            Self::panel_at(panels, p) == Some(0)
+        });
     }
 
     //advance the war by dt seconds unless paused: launchers whose time has come fire, flights move on, and those arriving strike their city
@@ -944,59 +862,29 @@ impl NuclearExchange {
         let frame = egui::Stroke::new(1.0_f32, egui::Color32::from_gray(140));
         painter.rect_stroke(minimap, 0.0, frame, egui::StrokeKind::Outside);
         painter.circle_stroke(polar.center(), polar.width() / 2.0 + 0.5, frame);
-        let font = egui::FontId::proportional(14.0);
         painter.text(
             polar.center_bottom() + egui::vec2(0.0, 6.0),
             egui::Align2::CENTER_TOP,
             "North pole",
-            font.clone(),
+            egui::FontId::proportional(14.0),
             egui::Color32::from_white_alpha(200),
         );
-        let [view, language] = self.switches(painter, main);
-        let view_rect = view.0;
-        for (switch, texts) in [view, language] {
-            let hovered = cursor.is_some_and(|c| switch.contains(c));
-            painter.rect_filled(switch, 4.0, egui::Color32::from_black_alpha(if hovered { 230 } else { 170 }));
-            let mut x = switch.min.x + 12.0;
-            for text in texts {
-                let width = text.size().x;
-                painter.galley(egui::pos2(x, switch.center().y - text.size().y / 2.0), text, egui::Color32::WHITE);
-                x += width + 8.0;
-            }
+        let switches = self.switches(painter, main);
+        for switch in &switches {
+            switch.draw(painter, cursor);
         }
         if self.paused {
             painter.text(
-                egui::pos2(view_rect.center().x, view_rect.max.y + 8.0),
+                egui::pos2(switches[0].rect.center().x, switches[0].rect.max.y + 8.0),
                 egui::Align2::CENTER_TOP,
                 "Paused",
                 egui::FontId::proportional(18.0),
                 egui::Color32::from_rgb(255, 210, 120),
             );
         }
-        let readout = painter.layout_no_wrap(self.readout(), font.clone(), egui::Color32::from_white_alpha(210));
-        let at = main.left_bottom() + egui::vec2(12.0, -10.0 - readout.size().y);
-        painter.rect_filled(
-            egui::Rect::from_min_size(at, readout.size()).expand(6.0),
-            4.0,
-            egui::Color32::from_black_alpha(170),
-        );
-        painter.galley(at, readout, egui::Color32::WHITE);
+        draw_readout(painter, main, self.readout());
         if let (Some(text), Some(cursor)) = (tooltip, cursor) {
-            let galley = painter.layout_no_wrap(text.to_owned(), font, egui::Color32::from_white_alpha(235));
-            let mut at = cursor + egui::vec2(16.0, 16.0);
-            //kept on screen: flipped to the cursor's other side near the right and bottom edges
-            if at.x + galley.size().x + 8.0 > painter.clip_rect().max.x {
-                at.x = cursor.x - 16.0 - galley.size().x;
-            }
-            if at.y + galley.size().y + 8.0 > painter.clip_rect().max.y {
-                at.y = cursor.y - 16.0 - galley.size().y;
-            }
-            painter.rect_filled(
-                egui::Rect::from_min_size(at, galley.size()).expand(6.0),
-                4.0,
-                egui::Color32::from_black_alpha(220),
-            );
-            painter.galley(at, galley, egui::Color32::WHITE);
+            draw_tooltip(painter, cursor, text);
         }
     }
 
@@ -1014,43 +902,6 @@ impl NuclearExchange {
             start / 1e6
         )
     }
-}
-
-//the outline of what a view shows, as sphere points: along each ray from the rect's middle to a point on its border, the farthest point that lands on the map, so a globe whose limb fits inside the rect gives its limb
-fn view_frame(viewport: &Viewport, rect: Rect) -> Vec<DVec3> {
-    let center = rect.min + rect.size * 0.5;
-    let land = |p: Vec2| cursor_to_surface(p, rect, viewport).map(|h| h.point);
-    if land(center).is_none() {
-        return Vec::new();
-    }
-    let corners = [
-        rect.min,
-        rect.min + Vec2::new(rect.size.x, 0.0),
-        rect.min + rect.size,
-        rect.min + Vec2::new(0.0, rect.size.y),
-    ];
-    let inset = Vec2::splat(0.5); //the border's own pixels are the rect's last
-    (0..4 * FRAME_SAMPLES + 1)
-        .filter_map(|k| {
-            let (side, t) = ((k / FRAME_SAMPLES) % 4, (k % FRAME_SAMPLES) as f32 / FRAME_SAMPLES as f32);
-            let border = corners[side]
-                .lerp(corners[(side + 1) % 4], t)
-                .clamp(rect.min + inset, rect.min + rect.size - inset);
-            if let Some(p) = land(border) {
-                return Some(p);
-            }
-            let (mut lo, mut hi) = (0.0, 1.0);
-            for _ in 0..FRAME_BISECTIONS {
-                let mid = 0.5 * (lo + hi);
-                if land(center.lerp(border, mid)).is_some() {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            land(center.lerp(border, lo))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1113,9 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn numbers_read_grouped() {
-        assert_eq!(grouped(1234567.4), "1,234,567");
-        assert_eq!(grouped(999.0), "999");
+    fn ids_read_as_names() {
         assert_eq!(display_name("west_germany"), "West Germany");
         assert_eq!(display_name("ussr"), "USSR");
     }

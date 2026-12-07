@@ -1,0 +1,37 @@
+id,side,name,commander,short,from,to
+potomac,union,Army of the Potomac,Irvin McDowell,McDowell,1861-05-27,1861-07-25
+potomac,union,Army of the Potomac,George B. McClellan,McClellan,1861-07-26,1862-11-07
+potomac,union,Army of the Potomac,Ambrose E. Burnside,Burnside,1862-11-08,1863-01-26
+potomac,union,Army of the Potomac,Joseph Hooker,Hooker,1863-01-27,1863-06-27
+potomac,union,Army of the Potomac,George G. Meade,Meade,1863-06-28,1865-06-28
+virginia,union,Army of Virginia,John Pope,Pope,1862-06-26,1862-09-12
+tennessee,union,Army of the Tennessee,Ulysses S. Grant,Grant,1861-09-01,1863-10-24
+tennessee,union,Army of the Tennessee,William T. Sherman,Sherman,1863-10-25,1865-05-01
+ohio,union,Army of the Ohio,Don Carlos Buell,Buell,1861-11-15,1862-10-24
+cumberland,union,Army of the Cumberland,William S. Rosecrans,Rosecrans,1862-10-24,1863-10-19
+cumberland,union,Army of the Cumberland,George H. Thomas,Thomas,1863-10-20,1865-06-01
+ohio,union,Army of the Ohio,John M. Schofield,Schofield,1864-02-09,1865-04-26
+gulf,union,Army of the Gulf,Nathaniel P. Banks,Banks,1862-12-17,1864-05-18
+gulf,union,Army of the Gulf,E. R. S. Canby,Canby,1864-05-19,1865-05-26
+james,union,Army of the James,Benjamin Butler,Butler,1864-04-01,1865-01-07
+shenandoah,union,Army of the Shenandoah,Philip Sheridan,Sheridan,1864-08-07,1865-04-09
+southwest,union,Army of the Southwest,Nathaniel Lyon,Lyon,1861-06-01,1861-08-10
+southwest,union,Army of the Southwest,Samuel R. Curtis,Curtis,1861-12-25,1862-08-29
+frontier,union,Army of the Frontier,James G. Blunt,Blunt,1862-10-12,1864-10-28
+arkansas,union,Army of Arkansas,Frederick Steele,Steele,1864-01-06,1864-12-22
+northern_virginia,confederate,Army of Northern Virginia,P.G.T. Beauregard,Beauregard,1861-06-01,1861-07-20
+northern_virginia,confederate,Army of Northern Virginia,Joseph E. Johnston,J. E. Johnston,1861-07-21,1862-05-31
+northern_virginia,confederate,Army of Northern Virginia,Robert E. Lee,Lee,1862-06-01,1865-04-12
+valley,confederate,Army of the Valley,Thomas J. Jackson,Jackson,1861-11-04,1862-06-09
+valley,confederate,Army of the Valley,Jubal A. Early,Early,1864-06-13,1865-03-02
+tennessee_cs,confederate,Army of Mississippi,Albert Sidney Johnston,A. S. Johnston,1862-03-29,1862-04-06
+tennessee_cs,confederate,Army of Mississippi,P.G.T. Beauregard,Beauregard,1862-04-07,1862-06-17
+tennessee_cs,confederate,Army of Tennessee,Braxton Bragg,Bragg,1862-06-17,1863-12-02
+tennessee_cs,confederate,Army of Tennessee,Joseph E. Johnston,J. E. Johnston,1863-12-27,1864-07-17
+tennessee_cs,confederate,Army of Tennessee,John Bell Hood,Hood,1864-07-18,1865-01-23
+tennessee_cs,confederate,Army of Tennessee,Joseph E. Johnston,J. E. Johnston,1865-02-22,1865-04-26
+west,confederate,Army of the West,Earl Van Dorn,Van Dorn,1862-01-29,1862-10-14
+vicksburg,confederate,Army of Mississippi,John C. Pemberton,Pemberton,1862-10-14,1863-07-04
+missouri,confederate,Army of Missouri,Sterling Price,Price,1861-05-12,1864-12-02
+louisiana,confederate,Army of Western Louisiana,Richard Taylor,Taylor,1862-08-20,1864-06-10
+forrest,confederate,Forrest's Cavalry Corps,Nathan Bedford Forrest,Forrest,1862-07-13,1865-05-09

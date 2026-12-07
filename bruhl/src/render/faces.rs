@@ -453,6 +453,7 @@ mod tests {
             vertices: verts(positions),
             edges,
             areas,
+            ..MapBuilder::default()
         }
         .build()
     }

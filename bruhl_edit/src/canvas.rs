@@ -70,7 +70,6 @@ fn hover_pick(edges: bool) -> PickOptions {
         areas: false,
         marker_margin_px: DEFAULT_SNAP_RADIUS_PX as f32 - VERTEX_RADIUS,
         line_tolerance_px: DEFAULT_SNAP_RADIUS_PX as f32,
-        ..PickOptions::default()
     }
 }
 
@@ -344,7 +343,6 @@ impl Canvas {
             paths: false,
             edges: false,
             areas: true,
-            area_offset: editor.graph.probe_offset(),
             ..PickOptions::default()
         };
         self.pick(editor, cursor, rect, options, |hit, _| match hit.target {
@@ -361,6 +359,7 @@ impl Canvas {
         style: impl FnOnce(&mut Bruhl, &mut MapMode, &Editor<D>),
     ) -> CanvasResponse {
         let mut out = CanvasResponse::default();
+        self.viewport.min_span = bruhl::deepest_span(editor.graph.epsilon()); //the map's, which a file can change
         let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
         let rect = response.rect;
         painter.rect_filled(rect, 0.0, BACKDROP);
@@ -531,7 +530,6 @@ impl Canvas {
                 mode.set_area_color(area, color);
             }
             *tinted = want.map(|(area, _)| area);
-            core.set_epsilon(editor.graph.epsilon());
             view.set_viewport(self.viewport);
             view.set_pixels_per_point(ui.ctx().pixels_per_point());
             mode.set_graticule(self.show_graticule.then_some(GRATICULE_STYLE));

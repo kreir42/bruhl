@@ -222,10 +222,10 @@ fn grid_cell(p: vec3<f32>, side: u32) -> u32 {
     return (face * side + u32(rc.y)) * side + u32(rc.x);
 }
 
-//whether the short arc q->p crosses edge a-b: q and p on opposite sides of the edge's great circle, its ends on opposite sides of the arc's (an end on it counting as the negative side, alike for every edge meeting there), and the two great circles meeting on both arcs rather than at the antipode. both areas along the edge run this on the same stored edge, so they agree on it to the last bit. mirrors crossed in fill_grid.rs
+//whether the short arc q->p crosses edge a-b: q and p on opposite sides of the edge's great circle, its ends on opposite sides of the arc's (an end on it counting as the negative side, alike for every edge meeting there), and the two great circles meeting on both arcs rather than at the antipode. both areas along the edge run this on the same stored edge, so they agree on it to the last bit. each plane's normal crosses an end with the difference of the ends, which f32 holds exactly for near ends: cross(a, b) of two unit vectors under a kilometer apart cancels to a normal tilted enough to move the edge pixels off its own line at a county's zoom, and leave specks along the arcs from the anchor through its corners. mirrors crossed in fill_grid.rs
 fn edge_crossed(q: vec3<f32>, p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> bool {
-    let n_qp = cross(q, p);
-    let n_ab = cross(a, b);
+    let n_qp = cross(q, p - q);
+    let n_ab = cross(a, b - a);
     if (dot(p, n_ab) > 0.0) == (dot(q, n_ab) > 0.0) || (dot(a, n_qp) > 0.0) == (dot(b, n_qp) > 0.0) {
         return false;
     }

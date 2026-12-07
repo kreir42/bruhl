@@ -1,7 +1,13 @@
 use glam::dcamera::rh::{proj::directx, view};
 use glam::{DMat4, DVec3, Mat4, Vec3};
 
-pub const MIN_DISTANCE: f64 = 1.15;
+pub const MIN_SPAN: f64 = 1e-3; //the deepest any view zooms, as the angular span it shows (radians, 6.4 km on the Earth): there a GPU unit vector's f32 rounding (6e-8) is under a tenth of a pixel at 1200 pixels tall
+const DEEPEST_SPAN_EPSILONS: f64 = 25.0; //a map's deepest zoom shows this many of its minimum feature size top to bottom: its smallest features about 50 pixels across at 1200 pixels tall, enough to read and edit them, and no deeper, where there is nothing left to see
+
+//the deepest zoom for a map of minimum feature size epsilon (radians), as Viewport::min_span takes it
+pub fn deepest_span(epsilon: f64) -> f64 {
+    (DEEPEST_SPAN_EPSILONS * epsilon).max(MIN_SPAN)
+}
 pub const MAX_DISTANCE: f64 = 5.0;
 pub const PITCH_LIMIT: f64 = std::f64::consts::FRAC_PI_2 - 0.01; //to avoid gimbal flip
 
@@ -22,7 +28,7 @@ impl Default for Camera {
             pitch: 0.0,
             distance: 3.0,
             fov_y_rad: 45.0_f64.to_radians(),
-            near: 0.1, //MIN_DISTANCE - 1.0 = 0.15
+            near: 0.1, //projection() brings it closer when the eye is nearer the surface than twice this
             far: 7.0,  //MAX_DISTANCE + 1.0 = 6.0
         }
     }
@@ -48,7 +54,8 @@ impl Camera {
 
     //camera -> clip space transformation matrix
     pub(crate) fn projection(&self, aspect: f64) -> DMat4 {
-        directx::perspective(self.fov_y_rad, aspect, self.near, self.far)
+        //nothing is depth-tested, so the near plane only has to stay short of the surface, which at the deepest zoom is about a thousandth from the eye
+        directx::perspective(self.fov_y_rad, aspect, self.near.min(0.5 * (self.distance - 1.0)), self.far)
     }
 
     //f32 version of view() for wgpu
@@ -72,11 +79,21 @@ impl Camera {
         2.0 * (self.distance - 1.0).max(0.0) * (self.fov_y_rad * 0.5).tan()
     }
 
-    //center the screen on (lat, lon) at the given vertical span (radians of latitude); pitch and distance are clamped to their orbit ranges
+    //center the screen on (lat, lon) at the given vertical span (radians of latitude); pitch is clamped to its orbit range and the span to MIN_SPAN and MAX_DISTANCE's
     pub(crate) fn set_anchor(&mut self, lat: f64, lon: f64, span: f64) {
         self.pitch = lat.clamp(-PITCH_LIMIT, PITCH_LIMIT);
         self.yaw = -lon;
-        self.distance = (1.0 + span / (2.0 * (self.fov_y_rad * 0.5).tan())).clamp(MIN_DISTANCE, MAX_DISTANCE);
+        self.distance = self.distance_for(span.max(MIN_SPAN)).min(MAX_DISTANCE);
+    }
+
+    //the eye's distance from the sphere center that shows the span
+    fn distance_for(&self, span: f64) -> f64 {
+        1.0 + span / (2.0 * (self.fov_y_rad * 0.5).tan())
+    }
+
+    //keep the eye between the deepest zoom and MAX_DISTANCE, for a camera whose distance was set directly
+    pub(crate) fn clamp(&mut self) {
+        self.distance = self.distance.clamp(self.distance_for(MIN_SPAN), MAX_DISTANCE);
     }
 }
 
@@ -126,6 +143,6 @@ mod tests {
         assert!(cam.pitch <= PITCH_LIMIT && cam.pitch >= -PITCH_LIMIT);
         assert!(cam.distance <= MAX_DISTANCE);
         cam.set_anchor(0.0, 0.0, 1e-6); //absurd zoom-in
-        assert!(cam.distance >= MIN_DISTANCE);
+        assert!((cam.angular_span() - MIN_SPAN).abs() < 1e-12);
     }
 }

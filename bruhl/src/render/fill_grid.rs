@@ -10,7 +10,7 @@ use glam::DVec3;
 use std::collections::VecDeque;
 
 pub(crate) const NO_AREA: u32 = u32::MAX; //an anchor in no area, or an edge with no area on a side
-const CELLS_PER_EDGE: f64 = 1.0; //the grid has about this many cells per edge of the map, so a cell holds a few edges on average
+const CELLS_PER_EDGE: f64 = 1.0; //the grid has about this many cells per edge of the map where its edges lie, so a cell holds a few edges on average
 const MAX_SIDE: u32 = 256; //cells along a cube face's side at most: 393k cells, 9 MB
 const PAD: f64 = 1e-4; //slack in face coordinates (which span [-1, 1]) round each piece of an edge when listing the cells it passes, so a fragment whose f32 cell lookup lands a rounding off its cell still finds every edge near it
 const ANCHOR_CLEARANCE: f64 = 1e-4; //radians an anchor keeps from every edge in its cell where it can, so f32 rounding can't put it on the other side of one
@@ -28,7 +28,6 @@ pub(crate) struct FillGrid {
 //the axes a cube face's (u, v) run along, per axis it faces
 const UV_AXES: [(usize, usize); 3] = [(1, 2), (2, 0), (0, 1)];
 
-#[cfg(test)]
 //the cube face p lies on: 2 * the axis of its largest coordinate (ties to the earlier axis) + 1 if that coordinate is negative
 fn cube_face(p: DVec3) -> usize {
     let a = p.abs();
@@ -66,7 +65,6 @@ fn grid_step(t: f64, side: u32) -> u32 {
     (((t + 1.0) * 0.5 * side as f64).floor() as i64).clamp(0, side as i64 - 1) as u32
 }
 
-#[cfg(test)]
 //the cell holding p, as faces.wgsl's grid_cell finds it
 pub(crate) fn cube_cell(p: DVec3, side: u32) -> usize {
     let f = cube_face(p);
@@ -81,8 +79,8 @@ fn cell_index(f: usize, row: u32, col: u32, side: u32) -> usize {
 #[cfg(test)]
 //whether the short arc q->p crosses edge a-b, as faces.wgsl's edge_crossed decides it: q and p on opposite sides of the edge's great circle, its ends on opposite sides of the arc's (an end on it counting as the negative side, alike for every edge meeting there), and the two great circles meeting on both arcs rather than at the antipode
 pub(crate) fn crossed(q: DVec3, p: DVec3, a: DVec3, b: DVec3) -> bool {
-    let n_qp = q.cross(p);
-    let n_ab = a.cross(b);
+    let n_qp = q.cross(p - q);
+    let n_ab = a.cross(b - a);
     if (p.dot(n_ab) > 0.0) == (q.dot(n_ab) > 0.0) || (a.dot(n_qp) > 0.0) == (b.dot(n_qp) > 0.0) {
         return false;
     }
@@ -90,11 +88,28 @@ pub(crate) fn crossed(q: DVec3, p: DVec3, a: DVec3, b: DVec3) -> bool {
     (x.dot(q + p) > 0.0) == (x.dot(a + b) > 0.0)
 }
 
+//cells along a cube face's side for map: about CELLS_PER_EDGE cells per edge over the part of the sphere its edges cover. at the side that would give spread out edges that many, the cells their midpoints fall in are counted against the cells edges spread at random would fill, and the side grows by the root of their ratio: a map whose edges crowd a small part of the sphere (a country's counties, under a sea round them) gets cells as small there as one whose edges cover the whole sphere
+fn grid_side(map: &Map) -> u32 {
+    let edge_count = map.edges().len();
+    let uniform = (((edge_count as f64 * CELLS_PER_EDGE) / 6.0).sqrt().ceil() as u32).clamp(1, MAX_SIDE);
+    let mut held = vec![false; 6 * (uniform * uniform) as usize];
+    for edge in map.edges() {
+        let mid = map.vertices()[edge.v0.index()].pos + map.vertices()[edge.v1.index()].pos;
+        if mid.length_squared() > 0.0 {
+            held[cube_cell(mid.normalize(), uniform)] = true;
+        }
+    }
+    let occupied = held.iter().filter(|&&h| h).count().max(1) as f64;
+    let cells = held.len() as f64;
+    let spread = cells * (1.0 - (-(edge_count as f64) / cells).exp()); //the cells edge_count edges at random places would fall in
+    ((uniform as f64 * (spread / occupied).max(1.0).sqrt()).ceil() as u32).clamp(1, MAX_SIDE)
+}
+
 impl FillGrid {
     //the grid for map. offset is the probe nudge Map::area_at takes, for the few anchors looked up rather than walked to
     pub(crate) fn build(map: &Map, offset: f64) -> Self {
         let edge_count = map.edges().len();
-        let side = (((edge_count as f64 * CELLS_PER_EDGE) / 6.0).sqrt().ceil() as u32).clamp(1, MAX_SIDE);
+        let side = grid_side(map);
         let pos = |e: EdgeId| {
             let edge = &map.edges()[e.index()];
             (map.vertices()[edge.v0.index()].pos, map.vertices()[edge.v1.index()].pos)
@@ -335,11 +350,9 @@ mod tests {
         }
     }
 
-    //a ring of lat/lon squares round the equator plus two polar caps: the grid's walked anchors and its per-fragment test agree with Map::area_at everywhere off the borders
-    #[test]
-    fn grid_membership_matches_area_at() {
-        let (rows, cols) = (6, 12); //latitude bands from -60 to 60 degrees, longitude columns
-        let lat = |r: usize| (-60.0 + 120.0 * r as f64 / rows as f64).to_radians();
+    //a band of rows x cols lat/lon squares between two latitudes (degrees), plus the two caps beyond it
+    fn band_map(rows: usize, cols: usize, (south, north): (f64, f64)) -> Map {
+        let lat = |r: usize| (south + (north - south) * r as f64 / rows as f64).to_radians();
         let lon = |c: usize| (-180.0 + 360.0 * c as f64 / cols as f64).to_radians();
         let mut vertices = Vec::new();
         for r in 0..=rows {
@@ -389,7 +402,41 @@ mod tests {
             tag: areas.len() as u64,
             id: None,
         }); //the south cap
-        let map = MapBuilder { vertices, edges, areas }.build();
+        MapBuilder {
+            vertices,
+            edges,
+            areas,
+            ..MapBuilder::default()
+        }
+        .build()
+    }
+
+    //a map whose edges spread over the sphere gets about a cell per edge, and one whose edges crowd a narrow band as many cells per edge within the band, up to MAX_SIDE
+    #[test]
+    fn crowded_edges_get_smaller_cells() {
+        let side = |map: &Map| grid_side(map) as f64;
+        let uniform = |map: &Map| ((map.edges().len() as f64 / 6.0).sqrt()).ceil();
+        let spread = band_map(24, 48, (-75.0, 75.0));
+        assert!(
+            side(&spread) <= 1.3 * uniform(&spread),
+            "{} cells a side against {}",
+            side(&spread),
+            uniform(&spread)
+        );
+        let crowded = band_map(6, 360, (30.0, 33.0)); //a degree square apart, in a band covering 2.6% of the sphere
+        assert!(
+            side(&crowded) >= 3.0 * uniform(&crowded),
+            "{} cells a side against {}",
+            side(&crowded),
+            uniform(&crowded)
+        );
+        assert!(side(&crowded) <= MAX_SIDE as f64);
+    }
+
+    //a ring of lat/lon squares round the equator plus two polar caps: the grid's walked anchors and its per-fragment test agree with Map::area_at everywhere off the borders
+    #[test]
+    fn grid_membership_matches_area_at() {
+        let map = band_map(6, 12, (-60.0, 60.0));
         let grid = FillGrid::build(&map, 1e-7);
         //every anchor's walked area is the one Map::area_at finds, and every edge is listed in each cell it passes
         let point = |w: [u32; 4]| DVec3::new(f32::from_bits(w[0]) as f64, f32::from_bits(w[1]) as f64, f32::from_bits(w[2]) as f64);

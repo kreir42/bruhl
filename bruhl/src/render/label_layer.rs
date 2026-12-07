@@ -470,12 +470,12 @@ struct PointAt {
     fit: Option<(f64, f32, f32, bool)>,
 }
 
-//where a point label shows at one of its places (see candidates): a fitted one (an area's name) at its own anchor or an alternate, shifted by its offset; any other at its own place round its anchor or a fallback (LabelPlace), its align read off its box (em) at its style's size
-fn point_at(label: &Label, sizing: &Sizing, box_em: Vec2, candidate: usize) -> PointAt {
+//where a point label shows at one of its places (see candidates), anchor being where it shows (SlotView::anchor): a fitted one (an area's name) at anchor or an alternate, shifted by its offset; any other at its own place round anchor or a fallback (LabelPlace), its align read off its box (em) at its style's size
+fn point_at(label: &Label, anchor: DVec3, sizing: &Sizing, box_em: Vec2, candidate: usize) -> PointAt {
     let offset = |offset: [f32; 2]| DVec2::from(offset.map(|v| v as f64));
     match (fitting(sizing), sizing) {
         (Some((clearance, min_px, max_px, hide_above)), Sizing::Fit { alternates, .. }) => {
-            let (anchor, clearance) = candidate.checked_sub(1).map_or((label.anchor, clearance), |k| alternates[k]);
+            let (anchor, clearance) = candidate.checked_sub(1).map_or((anchor, clearance), |k| alternates[k]);
             PointAt {
                 anchor,
                 shift: offset(label.offset),
@@ -491,7 +491,7 @@ fn point_at(label: &Label, sizing: &Sizing, box_em: Vec2, candidate: usize) -> P
                 TextSize::Warped { .. } => 1.0,
             };
             PointAt {
-                anchor: label.anchor,
+                anchor,
                 shift: offset(place.offset) - offset(place.align) * box_em.as_dvec2() * em * 0.5,
                 fit: None,
             }
@@ -539,7 +539,7 @@ fn base_instance(label: &Label, sizing: &Sizing, box_em: Vec2, visible: bool) ->
         min: [0.0; 2],
         extent: [0.0; 2],
         offset: {
-            let shift = point_at(label, sizing, box_em, 0).shift;
+            let shift = point_at(label, label.anchor, sizing, box_em, 0).shift;
             [shift.x as f32, -shift.y as f32]
         },
         clamp_px,
@@ -603,7 +603,13 @@ fn footprint(
     if slot.warped {
         let reveal_px = |min_px: f32| min_px * reveal;
         return match slot.kind {
-            Kind::Point => warped_point(screen, s.label, point_at(s.label, s.sizing, slot.box_em, candidate), &text, reveal_px),
+            Kind::Point => warped_point(
+                screen,
+                s.label,
+                point_at(s.label, s.anchor, s.sizing, slot.box_em, candidate),
+                &text,
+                reveal_px,
+            ),
             Kind::Curved => match s.sizing {
                 Sizing::Curve {
                     line,
@@ -636,7 +642,7 @@ fn footprint(
             screen,
             max_fit_px_per_rad,
             s.label,
-            point_at(s.label, s.sizing, slot.box_em, candidate),
+            point_at(s.label, s.anchor, s.sizing, slot.box_em, candidate),
             slot.box_em,
             size,
             reveal,
@@ -720,10 +726,10 @@ struct Slide {
 
 impl Slide {
     //None for a label not fitted, off the map, or hidden past its size bounds (hide_above)
-    fn new(screen: &Screen, label: &Label, sizing: &Sizing, box_em: Vec2) -> Option<Self> {
+    fn new(screen: &Screen, label: &Label, anchor: DVec3, sizing: &Sizing, box_em: Vec2) -> Option<Self> {
         let (clearance, min_px, max_px, hide_above) = fitting(sizing)?;
-        let center = screen.project_on_map(label.anchor)? + point_at(label, sizing, box_em, 0).shift;
-        let (north, east) = screen.local_scales(label.anchor);
+        let center = screen.project_on_map(anchor)? + point_at(label, anchor, sizing, box_em, 0).shift;
+        let (north, east) = screen.local_scales(anchor);
         let fit = fit_box(box_em);
         let room = DVec2::new(fit.x / fit.y, 1.0) * clearance * north.min(east);
         let em = fit_em_rad(clearance, box_em) * north.min(east);
@@ -1476,7 +1482,7 @@ enum Item {
 //the order the hiding items are placed in: higher priority first; ties to markers, then to the later set, then to the earlier added. a label attached to a hiding marker comes straight after it, by its own set and order
 type PlaceKey = (Reverse<i32>, u8, Reverse<usize>, u64, u8, Reverse<usize>, u64);
 
-//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realizes, in the order they were handed in (see Collision): each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates, a flat fitted point label trying its slides within its own room's box, see Slide, after its own place; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, and hidden while that marker, hiding, is. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it, and that no slide clears, is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
+//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realizes, in the order they were handed in (see Collision): each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates, a flat fitted point label trying its slides within its own room's box, see Slide, after its own place; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, hidden while that marker, hiding, is, and anchored at the marker's position, wherever it has moved, when the marker's set is one of those handed in. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it, and that no slide clears, is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
 pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(&mut SpriteOrder, &Markers)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
     let mut contested: HashSet<i32> = HashSet::new();
@@ -1559,6 +1565,12 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                 let (layer, set) = &labels[l];
                 let slot = layer.slots[i];
                 let Some(s) = set.slot(slot.id) else { continue };
+                //a label attached to a marker of a set this view draws shows at that marker, wherever it moves
+                let follows = s.label.attached.and_then(|a| markers.iter().find(|(_, m)| m.id() == a.set)?.1.get(a.id));
+                let s = SlotView {
+                    anchor: follows.map_or(s.anchor, |m| m.pos),
+                    ..s
+                };
                 let owner = Owner::Label(s.label.attached);
                 let collision = s.label.collision;
                 let mut blocked = false;
@@ -1575,7 +1587,10 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                         let here = slot.visible && slot.candidate as usize == k;
                         let reveal = if here { 1.0 } else { REVEAL_SIZE };
                         let slide = (k >= SLIDE_BASE)
-                            .then(|| own.get_or_insert_with(|| Slide::new(screen, s.label, s.sizing, slot.box_em)).as_ref())
+                            .then(|| {
+                                own.get_or_insert_with(|| Slide::new(screen, s.label, s.anchor, s.sizing, slot.box_em))
+                                    .as_ref()
+                            })
                             .flatten();
                         let found = match slide {
                             Some(b) => b.footprint(k - SLIDE_BASE, &s.label.style, slot.box_em, size, reveal),
@@ -1596,11 +1611,17 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                             continue;
                         }
                         let point = match slide {
-                            Some(b) => match b.point(screen, point_at(s.label, s.sizing, slot.box_em, 0), k - SLIDE_BASE, slot.box_em, reveal) {
+                            Some(b) => match b.point(
+                                screen,
+                                point_at(s.label, s.anchor, s.sizing, slot.box_em, 0),
+                                k - SLIDE_BASE,
+                                slot.box_em,
+                                reveal,
+                            ) {
                                 Some(point) => Some(point),
                                 None => continue,
                             },
-                            None => (slot.kind == Kind::Point).then(|| point_at(s.label, s.sizing, slot.box_em, k)),
+                            None => (slot.kind == Kind::Point).then(|| point_at(s.label, s.anchor, s.sizing, slot.box_em, k)),
                         };
                         //a name slid clear of its cover needs no fallback places
                         blocked &= slide.is_none();
@@ -2334,7 +2355,7 @@ mod tests {
                 &s,
                 s.max_fit_px_per_rad(),
                 &label,
-                point_at(&label, &sizing, layout.size, 0),
+                point_at(&label, label.anchor, &sizing, layout.size, 0),
                 layout.size,
                 SIZE,
                 1.0,
@@ -2369,7 +2390,7 @@ mod tests {
                 &s,
                 s.max_fit_px_per_rad(),
                 &label,
-                point_at(&label, sizing, layout.size, 0),
+                point_at(&label, label.anchor, sizing, layout.size, 0),
                 layout.size,
                 SIZE,
                 1.0,
@@ -2500,6 +2521,52 @@ mod tests {
         assert!(!glyphs.visible(big), "before the label of lower priority than the marker");
     }
 
+    //a label attached to a marker shows at the marker as it moves, its own anchor left where it was; detached, or in a view not handed the marker's set, it shows at its own anchor again
+    #[test]
+    fn an_attached_label_follows_its_marker() {
+        let (mut atlas, font) = atlas_with_font();
+        let icons = crate::render::icons::IconAtlas::new(1024);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let s = screen(&viewport);
+        let disk = crate::render::markers::MarkerStyle::disk([1.0; 4], 4.0);
+        let mut markers = Markers::new();
+        let army = markers.add(crate::render::markers::Marker::new(deg(0.0, 0.0), disk));
+        let mut names = Labels::new();
+        let name = names.add(Label {
+            attached: Some(MarkerRef::new(&markers, army)),
+            ..label(font, deg(0.0, 0.0), "Grant", 0)
+        });
+        let (mut glyphs, mut sprites) = (LabelGlyphs::default(), SpriteOrder::default());
+        let mut drawn_at = |names: &Labels, markers: Option<&Markers>| {
+            glyphs.sync(names, &mut atlas);
+            let mut sets = Vec::new();
+            if let Some(markers) = markers {
+                sprites.sync(markers, None, &icons);
+                sets.push((&mut sprites, markers));
+            }
+            place(&mut [(&mut glyphs, names)], &mut sets, &s, SIZE);
+            assert!(glyphs.visible(name));
+            let slot = glyphs.slots[glyphs.index[name] as usize];
+            let anchors: Vec<[f32; 3]> = glyphs.instances[slot.start as usize..(slot.start + slot.len) as usize]
+                .iter()
+                .map(|g| g.anchor)
+                .collect();
+            assert!(anchors.windows(2).all(|w| w[0] == w[1]), "every glyph at one anchor");
+            glam::Vec3::from(anchors[0]).as_dvec3()
+        };
+        let near = |a: DVec3, b: DVec3| (a - b).length() < 1e-6;
+        assert!(near(drawn_at(&names, Some(&markers)), deg(0.0, 0.0)));
+        markers.set_pos(army, deg(3.0, 4.0));
+        assert!(near(drawn_at(&names, Some(&markers)), deg(3.0, 4.0)), "it follows the marker");
+        assert_eq!(names.get(name).unwrap().anchor, deg(0.0, 0.0), "its own anchor is left as it was");
+        assert!(
+            near(drawn_at(&names, None), deg(0.0, 0.0)),
+            "at its own anchor where the marker's set is not drawn"
+        );
+        names.set_attached(name, None);
+        assert!(near(drawn_at(&names, Some(&markers)), deg(0.0, 0.0)), "and once detached");
+    }
+
     //a set's glyphs run warped first, then by z, each run in order of addition; a new z moves a label to its run
     #[test]
     fn glyphs_run_by_z() {
@@ -2606,7 +2673,7 @@ mod tests {
                     &s,
                     s.max_fit_px_per_rad(),
                     &label,
-                    point_at(&label, &Sizing::Px, box_em, 0),
+                    point_at(&label, label.anchor, &Sizing::Px, box_em, 0),
                     box_em,
                     SIZE,
                     1.0,
@@ -2668,7 +2735,7 @@ mod tests {
         assert!(blockers.iter().all(|&b| glyphs[1].visible(b)) && glyphs[0].visible(city));
         let slot = glyphs[0].slots[0];
         assert_eq!(slot.candidate, 2, "at its left, the first clear fallback");
-        let at = point_at(cities.get(city).unwrap(), &Sizing::Px, slot.box_em, 2);
+        let at = point_at(cities.get(city).unwrap(), cities.get(city).unwrap().anchor, &Sizing::Px, slot.box_em, 2);
         let inst = glyphs[0].instances[slot.start as usize];
         assert_eq!(inst.offset, [at.shift.x as f32, -at.shift.y as f32], "drawn there");
         let rect = label_rect(&s, s.max_fit_px_per_rad(), cities.get(city).unwrap(), at, slot.box_em, SIZE, 1.0).unwrap();
@@ -2679,7 +2746,7 @@ mod tests {
         place_all(&[&cities, &towns], &mut glyphs, &mut atlas, &viewport);
         let slot = glyphs[0].slots[0];
         assert_eq!(slot.candidate, 0, "back at its own place");
-        let own = point_at(cities.get(city).unwrap(), &Sizing::Px, slot.box_em, 0).shift;
+        let own = point_at(cities.get(city).unwrap(), cities.get(city).unwrap().anchor, &Sizing::Px, slot.box_em, 0).shift;
         assert_eq!(glyphs[0].instances[slot.start as usize].offset, [own.x as f32, -own.y as f32]);
     }
 
@@ -2762,7 +2829,13 @@ mod tests {
             &s,
             s.max_fit_px_per_rad(),
             towns.get(town).unwrap(),
-            point_at(towns.get(town).unwrap(), &Sizing::Px, glyphs[1].slots[0].box_em, 0),
+            point_at(
+                towns.get(town).unwrap(),
+                towns.get(town).unwrap().anchor,
+                &Sizing::Px,
+                glyphs[1].slots[0].box_em,
+                0,
+            ),
             glyphs[1].slots[0].box_em,
             SIZE,
             1.0,
@@ -2809,7 +2882,13 @@ mod tests {
             &s,
             s.max_fit_px_per_rad(),
             towns.get(town).unwrap(),
-            point_at(towns.get(town).unwrap(), &Sizing::Px, glyphs[1].slots[0].box_em, 0),
+            point_at(
+                towns.get(town).unwrap(),
+                towns.get(town).unwrap().anchor,
+                &Sizing::Px,
+                glyphs[1].slots[0].box_em,
+                0,
+            ),
             glyphs[1].slots[0].box_em,
             SIZE,
             1.0,

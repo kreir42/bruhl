@@ -36,6 +36,10 @@ use std::{
 
 static NEXT_MAP_ID: AtomicU64 = AtomicU64::new(0); //hands each Map a process-unique id
 
+pub const DEFAULT_EPSILON: f64 = 1e-3; //radians (6.4 km on the Earth): a map's minimum feature size unless it names its own
+pub const MIN_EPSILON: f64 = 1.4901161193847656e-8; //radians: f64::EPSILON.sqrt(), as a const; below it the sphere math can't tell features apart
+pub const MAX_EPSILON: f64 = 0.1; //radians: a coarser minimum would leave no room for a map
+
 //dense element ids: indices in build order, so game state and cost tables can be plain Vecs indexed by id
 macro_rules! dense_id {
     ($name:ident) => {
@@ -298,12 +302,24 @@ impl Rings {
     }
 }
 
-//the inputs of a Map. every point is a unit vector and every edge has non-coincident, non-antipodal endpoints; tags are unique per element kind. an area's cycles are closed chains of edges with the interior on the left. validate checks all of it
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+//the inputs of a Map. every point is a unit vector and every edge has non-coincident, non-antipodal endpoints; tags are unique per element kind. an area's cycles are closed chains of edges with the interior on the left. validate checks all of it. epsilon is the map's minimum feature size, the one tolerance its editing, picking and drawing derive theirs from: no two features of the map should come closer
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MapBuilder {
+    pub epsilon: f64, //radians, in MIN_EPSILON..=MAX_EPSILON
     pub vertices: Vec<Vertex>,
     pub edges: Vec<Edge>,
     pub areas: Vec<Area>,
+}
+
+impl Default for MapBuilder {
+    fn default() -> Self {
+        Self {
+            epsilon: DEFAULT_EPSILON,
+            vertices: Vec::new(),
+            edges: Vec::new(),
+            areas: Vec::new(),
+        }
+    }
 }
 
 const NO_AREA: u32 = u32::MAX; //an empty side in Map::sides
@@ -316,7 +332,12 @@ impl MapBuilder {
         {
             panic!("MapBuilder::build: {e}");
         }
-        let MapBuilder { vertices, edges, areas } = self;
+        let MapBuilder {
+            epsilon,
+            vertices,
+            edges,
+            areas,
+        } = self;
         //taken over every cycle, the whole-filament ones too: a dangling chain still has its area on both sides
         let sides = edge_sides(&edges, &areas);
         let rings = Rings::build(&edges, &vertices, &areas);
@@ -340,6 +361,7 @@ impl MapBuilder {
         let by_id: Vec<AreaId> = by_id;
         Map {
             id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
+            epsilon,
             vertex_by_tag: TagIndex::build(&vertices, |v| v.tag),
             edge_by_tag: TagIndex::build(&edges, |e| e.tag),
             area_by_tag: TagIndex::build(&areas, |a| a.tag),
@@ -370,6 +392,12 @@ impl MapBuilder {
     //check everything build relies on, naming the first element that breaks it
     pub fn validate(&self) -> Result<(), MapError> {
         let invalid = |msg: String| Err(MapError::Invalid(msg));
+        if !(MIN_EPSILON..=MAX_EPSILON).contains(&self.epsilon) {
+            return invalid(format!(
+                "minimum feature size {} rad, outside {MIN_EPSILON}..={MAX_EPSILON}",
+                self.epsilon
+            ));
+        }
         if let Some(i) = self.vertices.iter().position(|v| !is_unit(v.pos)) {
             return invalid(format!("vertex {i} is not a unit vector"));
         }
@@ -524,6 +552,7 @@ fn sorted_pair(a: AreaId, b: AreaId) -> (AreaId, AreaId) {
 #[derive(Debug)]
 pub struct Map {
     id: u64,
+    epsilon: f64, //radians: the minimum feature size it was built with
     vertices: Table<Vertex>,
     edges: Table<Edge>,
     area_tags: Table<u64>, //per area
@@ -557,6 +586,7 @@ impl Default for Map {
 //the run tables, written and read in one order
 impl Map {
     fn put_tables<'a>(&'a self, w: &mut BlobWriter<'a>) {
+        w.put(std::slice::from_ref(&self.epsilon));
         w.put(&self.vertices);
         w.put(&self.edges);
         w.put(&self.area_tags);
@@ -585,6 +615,9 @@ impl Map {
 
     //a map borrowing every table from a baked blob. besides the sizes checked here, a blob is trusted to hold what put_tables wrote: a damaged one can panic or answer wrongly, but not misbehave beyond that, as every table is plain data
     fn take_tables(r: &mut BlobReader) -> Result<Map, MapError> {
+        let &[epsilon] = r.take::<f64>()? else {
+            return Err(MapError::Parse("baked map: no minimum feature size".to_owned()));
+        };
         let vertices: &[Vertex] = r.take()?;
         let edges: &[Edge] = r.take()?;
         let area_tags: &[u64] = r.take()?;
@@ -598,6 +631,7 @@ impl Map {
         let offsets = |r: &mut BlobReader| r.take().map(|o| Offsets(Cow::Borrowed(o)));
         let map = Map {
             id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
+            epsilon,
             vertices: Cow::Borrowed(vertices),
             edges: Cow::Borrowed(edges),
             area_tags: Cow::Borrowed(area_tags),
@@ -674,6 +708,11 @@ impl Map {
     //process-unique; a renderer keys what it baked from this map on it
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    //radians: the map's minimum feature size (MapBuilder::epsilon), which editing, picking and drawing it derive their tolerances from
+    pub fn epsilon(&self) -> f64 {
+        self.epsilon
     }
 
     pub fn vertices(&self) -> &[Vertex] {

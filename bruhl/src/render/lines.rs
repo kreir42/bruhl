@@ -108,7 +108,8 @@ struct Uniforms {
     mode: u32,       //View::shader_mode()
     px_scale: f32,
     px_per_rad: f32,
-    _pad: [f32; 2],
+    view_cap_cos: f32, //CameraFrame::view_cap's cosine, -1 for none
+    view_cap: f32,
 }
 
 //shared GPU program for the line pass: the pipeline + its bind-group layout, reused by every view's LineLayer
@@ -248,7 +249,8 @@ impl LineLayer {
             mode: cam.view.shader_mode(),
             px_scale: cam.px_scale,
             px_per_rad: cam.px_per_rad,
-            _pad: [0.0, 0.0],
+            view_cap_cos: if cam.view_cap > 0.0 { cam.view_cap.cos() } else { -1.0 },
+            view_cap: cam.view_cap,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         self.dynamic_buffer.upload(device, queue, ephemeral)
@@ -437,6 +439,7 @@ mod tests {
                 },
             ],
             areas: vec![],
+            ..MapBuilder::default()
         }
         .build()
     }

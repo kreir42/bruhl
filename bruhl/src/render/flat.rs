@@ -1,4 +1,7 @@
-use crate::sphere::primitives::{lat_lon_to_unit, spherical_distance, unit_to_lat_lon};
+use crate::{
+    render::camera::MIN_SPAN,
+    sphere::primitives::{lat_lon_to_unit, spherical_distance, unit_to_lat_lon},
+};
 use glam::dcamera::rh::proj::directx;
 use glam::{DMat3, DMat4, DQuat, DVec2, DVec3, Mat4};
 use serde::{Deserialize, Serialize};
@@ -6,7 +9,6 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 //flat map space convention: on the cylindrical maps (equirectangular, Mercator) x = lon in [-PI, PI], y = lat_to_y(lat), z = 0; on the azimuthal map x, y are the disk's plane, in radians of great-circle distance from its center at the origin
 
-pub(crate) const MIN_HEIGHT_2D: f64 = 0.01; //deepest zoom: visible vertical span in radians
 pub(crate) const MAX_HEIGHT_2D: f64 = 4.0; //equirectangular: whole map visible with margin even at narrow aspects
 
 //Mercator clamps the poles (y->infinity) at a max latitude. y_max = PI gives a square [-PI, PI]^2 world, matching the equirectangular [-PI, PI] x [-PI/2, PI/2] convention; the whole map then fits at aspect <= 1 under the "cap visible width at one period" rule. MERCATOR_MAX_LAT ~= 85.05 deg.
@@ -18,7 +20,7 @@ const AZIMUTHAL_ZOOM_OUT_MARGIN: f64 = 1.1;
 const AZIMUTHAL_MAX_CHORD: f64 = 1.0;
 const AZIMUTHAL_RIM_BISECTIONS: u32 = 48; //halvings locating where a chord leaves the azimuthal disk, well below f64 resolution at a chord's length
 
-pub(crate) const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map); TODO derive from others
+pub(crate) const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map): a few pixels at the deepest zoom, which only long arcs (a graticule, a route) come near; TODO derive from others
 const FLAT_DENSIFY_MAX_DEPTH: u32 = 24; //cap the bisection depth so an arc through/near a pole can't recurse without bound
 
 //a 2D flat-map projection of the sphere; the projection math lives here as methods (mirrored by render/projection.wgsl on the GPU). also the source-image projection in BackgroundConfig
@@ -423,7 +425,11 @@ impl Camera2D {
         } else {
             proj_max
         };
-        self.height = self.height.clamp(MIN_HEIGHT_2D, max_height.max(MIN_HEIGHT_2D));
+        let min_height = match proj {
+            Projection::AzimuthalEquidistant => MIN_SPAN,
+            _ => MIN_SPAN * proj.map_y_per_lat(proj.y_to_lat(self.center_y, self.params), self.params),
+        };
+        self.height = self.height.clamp(min_height, max_height.max(min_height));
     }
 
     //turn the azimuthal map as a trackball rolls, so the sphere point drawn at the map-plane point from is drawn at to. a point past the disk's rim stands at the rim
@@ -542,7 +548,7 @@ mod tests {
         assert_eq!(cam.height, MAX_HEIGHT_2D); //at aspect 1, TAU/aspect > MAX_HEIGHT_2D
         cam.height = 0.0;
         cam.clamp(Projection::Equirectangular, 1.0);
-        assert_eq!(cam.height, MIN_HEIGHT_2D);
+        assert!((cam.angular_span(Projection::Equirectangular) - MIN_SPAN).abs() < 1e-12);
     }
 
     #[test]

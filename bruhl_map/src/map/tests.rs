@@ -56,6 +56,7 @@ fn build(positions: &[DVec3], edges: Vec<Edge>, areas: Vec<Area>) -> Map {
         vertices: verts(positions),
         edges,
         areas,
+        ..MapBuilder::default()
     }
     .build()
 }
@@ -1082,6 +1083,7 @@ fn nested_squares_with_ids() -> MapBuilder {
             area(vec![inside(hole), outside(island)], 12),
             with_id(area(vec![inside(island)], 13), Some("land")),
         ],
+        ..MapBuilder::default()
     }
 }
 
@@ -1120,6 +1122,9 @@ fn validate_names_what_a_builder_breaks() {
     assert!(broken(&|b| b.areas[1].id = Some("Île".into())).contains("id"));
     assert!(broken(&|b| b.areas[3].cycles = b.areas[1].cycles.clone()).contains("same direction"));
     assert!(broken(&|b| b.areas[3].tag = 10).contains("share a tag"));
+    for epsilon in [0.0, -1e-3, f64::NAN, 0.5] {
+        assert!(broken(&|b| b.epsilon = epsilon).contains("minimum feature size"), "{epsilon}");
+    }
     assert!(broken(&|b| b.areas[3].cycles[0].pop().map_or((), drop)).contains("closed chain"));
     assert!(broken(&|b| b.edges[0].v1 = VertexId(999)).contains("names a vertex"));
     assert!(broken(&|b| b.vertices[0].pos *= 2.0).contains("unit vector"));
@@ -1183,7 +1188,8 @@ fn nested_squares_data() -> MapData {
 
 #[test]
 fn bruhl_files_round_trip_in_both_encodings() {
-    let data = nested_squares_data();
+    let mut data = nested_squares_data();
+    data.map.epsilon = 2.5e-4;
     let (binary, text) = (data.to_bruhl(Encoding::Binary), data.to_bruhl(Encoding::Text));
     assert!(binary.len() * 3 < text.len(), "binary {} bytes, text {}", binary.len(), text.len());
     for bytes in [&binary, &text] {
@@ -1198,14 +1204,23 @@ fn bruhl_files_round_trip_in_both_encodings() {
         let file = MapFile::from_bruhl(bytes).unwrap();
         assert_eq!(file.map.areas_by_id("land").len(), 2);
         assert_eq!(file.map.vertices()[5].pos, data.map.vertices[5].pos, "positions are exact");
+        assert_eq!(
+            (loaded.map.epsilon, file.map.epsilon()),
+            (2.5e-4, 2.5e-4),
+            "the map's own minimum feature size"
+        );
     }
     let text = String::from_utf8(text).unwrap();
-    assert!(text.starts_with("//bruhl 4\n"), "{}", &text[..40]);
+    assert!(text.starts_with("//bruhl 5\n"), "{}", &text[..40]);
     assert!(
         text.contains("        image: \"iVBORw0KGgoAAAANSUhEUg==\",\n"),
         "an image in base64 on one line: {text}"
     );
     assert!(text.contains("    layers: {\n        \"terrain\": [\n"), "{text}");
+    assert!(
+        text.contains("    map: (\n        epsilon: 0.00025,\n"),
+        "the minimum feature size first: {text}"
+    );
     assert!(
         text.lines()
             .any(|l| l.trim() == r#"(id: "dry", color: (0.5, 0.4, 0.2, 1.0), members: ["land"]),"#),
@@ -1235,14 +1250,14 @@ fn bruhl_headers_name_encoding_and_version() {
 fn bruhl_files_reject_what_they_cannot_load() {
     let text = String::from_utf8(nested_squares_data().to_bruhl(Encoding::Text)).unwrap();
     let load = |s: &str| MapData::from_bruhl(s.as_bytes()).err();
-    assert_eq!(load(&text.replacen("//bruhl 4", "//bruhl 99", 1)), Some(MapError::Version(99)));
+    assert_eq!(load(&text.replacen("//bruhl 5", "//bruhl 99", 1)), Some(MapError::Version(99)));
     assert_eq!(
-        load(&text.replacen("//bruhl 4", "//bruhl 3", 1)),
+        load(&text.replacen("//bruhl 5", "//bruhl 3", 1)),
         Some(MapError::Version(3)),
         "the version before groups without a color"
     );
     assert!(matches!(load("not a map at all"), Some(MapError::Parse(_))));
-    assert!(matches!(load("//bruhl 4\n(not: ron"), Some(MapError::Parse(_))));
+    assert!(matches!(load("//bruhl 5\n(not: ron"), Some(MapError::Parse(_))));
     let mut binary = nested_squares_data().to_bruhl(Encoding::Binary);
     binary.truncate(binary.len() / 2);
     assert!(matches!(MapData::from_bruhl(&binary), Err(MapError::Parse(_))), "a cut-off binary file");
@@ -1348,6 +1363,7 @@ fn leak_aligned(bytes: &[u8]) -> &'static [u8] {
 
 //every query answers the same on both maps
 fn assert_same_map(built: &Map, baked: &Map) {
+    assert_eq!(baked.epsilon(), built.epsilon());
     let n = built.area_count();
     assert_eq!(baked.area_count(), n);
     assert_eq!(baked.vertices().len(), built.vertices().len());
@@ -1421,11 +1437,13 @@ fn a_baked_map_answers_as_the_built_one() {
             vertices: verts(&[a, b, c, tip]),
             edges,
             areas: vec![pa, outside],
+            ..MapBuilder::default()
         }
     };
     let grid = {
         let (vertices, edges, areas) = lat_lon_grid_parts(30.0);
         MapBuilder {
+            epsilon: 1e-4, //not the default, so the blob is seen to keep it
             vertices: verts(&vertices),
             edges,
             areas,

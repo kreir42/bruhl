@@ -1,0 +1,383 @@
+id,name,start,end,result,significance,enemy,campaign,union_commanders,enemy_commanders,union_casualties,enemy_casualties,casualties
+sc001,Fort Sumter,1861-04-12,1861-04-14,confederate,A,confederate,Operations in Charleston Harbor [April 1861],Robert Anderson,P.G.T. Beauregard,0,0,
+va001,Sewell's Point,1861-05-18,1861-05-19,inconclusive,D,confederate,Blockade of the Chesapeake Bay [May-June 1861],D.L. Braine,Walter Gwynn;Peyton Colquitt,,,10
+va002,Aquia Creek,1861-05-29,1861-06-01,inconclusive,D,confederate,Blockade of the Chesapeake Bay [May-June 1861],James H. Ward,Daniel Ruggles,,,10
+wv001,Philippi,1861-06-03,1861-06-03,union,D,confederate,Operations in Western Virginia [June-December 1861],Thomas A. Morris,George A. Porterfield,4,26,30
+va003,Big Bethel,1861-06-10,1861-06-10,confederate,C,confederate,Blockade of the Chesapeake Bay [May-June 1861],Ebenezer Pierce,John B. Magruder;D.H. Hill,79,8,87
+mo001,Boonville,1861-06-17,1861-06-17,union,C,confederate,Operations to Control Missouri [June-October 1861],Nathaniel Lyon,John S. Marmaduke,31,50,81
+wv002,Hoke's Run,1861-07-02,1861-07-02,union,D,confederate,Manassas Campaign [July 1861],Robert Patterson,Thomas J. Jackson,23,91,114
+mo002,Carthage,1861-07-05,1861-07-05,confederate,C,confederate,Operations to Control Missouri [June-October 1861],Franz Sigel,Clairborne Jackson,44,200,244
+wv003,Rich Mountain,1861-07-11,1861-07-11,union,B,confederate,Operations in Western Virginia [June-December 1861],George B. McClellan;William S. Rosecrans,John Pegram;Robert S. Garnett,46,300,346
+va004,Blackburn's Ford,1861-07-18,1861-07-18,confederate,C,confederate,Manassas Campaign [July 1861],Irvin McDowell,P.G.T. Beauregard,83,68,151
+va005,Manassas First,1861-07-21,1861-07-21,confederate,A,confederate,Manassas Campaign [July 1861],Irvin McDowell,Joseph E. Johnston;P.G.T. Beauregard,2950,1750,4700
+mo004,Wilson's Creek,1861-08-10,1861-08-10,confederate,A,confederate,Operations to Control Missouri [June-October 1861],Nathaniel Lyon;Samuel D. Sturgis,Sterling Price;Ben McCulloch,1235,1095,2330
+wv004,Kessler's Cross Lanes,1861-08-26,1861-08-26,confederate,D,confederate,Operations in Western Virginia [June-December 1861],Erastus Tyler,John Floyd,245,40,285
+nc001,Hatteras Inlet Batteries,1861-08-28,1861-08-29,union,C,confederate,Blockade of the Carolina Coast [August 1861],Benjamin Butler,William F. Martin,3,770,773
+mo005,Dry Wood Creek,1861-09-02,1861-09-02,confederate,D,confederate,Operations to Control Missouri [June-October 1861],J.H. Lane,Sterling Price;James S. Rains,14,,
+wv006,Carnifex Ferry,1861-09-10,1861-09-10,union,B,confederate,Operations in Western Virginia [June-December 1861],William S. Rosecrans,John Floyd,,,250
+wv005,Cheat Mountain,1861-09-12,1861-09-15,union,B,confederate,Operations in Western Virginia [June-December 1861],Joseph Reynolds,Robert E. Lee;Albert Rust,80,90,170
+mo006,Lexington,1861-09-13,1861-09-20,confederate,C,confederate,Operations to Control Missouri [June-October 1861],James A. Mulligan,Sterling Price,1774,100,1874
+mo003,Liberty,1861-09-17,1861-09-17,confederate,D,confederate,Operations to Control Missouri [June-October 1861],John Scott,D. R. Atchison,56,70,126
+ky001,Barbourville,1861-09-19,1861-09-19,confederate,D,confederate,Operations in Eastern Kentucky [September-December 1861],Isaac J. Black,Joel A. Battle,15,5,20
+wv007,Greenbrier River,1861-10-03,1861-10-03,inconclusive,D,confederate,Operations in Western Virginia [June-December 1861],Joseph Reynolds,Henry R. Jackson,40,40,80
+fl001,Santa Rosa Island,1861-10-09,1861-10-09,union,C,confederate,Operations of the Gulf Blockading Squadron [October 1861],Harvey Brown,Richard H. Anderson,67,87,154
+ky002,Camp Wildcat,1861-10-21,1861-10-21,union,C,confederate,Operations in Eastern Kentucky [September-December 1861],Albin F. Schoepf,Felix Zollicoffer,25,53,78
+mo007,Fredericktown,1861-10-21,1861-10-21,union,D,confederate,Operations to Control Missouri [June-October 1861],J.B. Plummer;William P. Carlin,M. Jeff Thompson,,62,
+va006,Ball's Bluff,1861-10-21,1861-10-21,confederate,B,confederate,McClellan's Operations in Northern Virginia [October-December 1861],Charles P. Stone;Edward Baker,Nathan Evans,921,149,1070
+mo008,Springfield,1861-10-25,1861-10-25,union,D,confederate,Operations to Control Missouri [June-October 1861],James Zagonyi,James Frazier,85,133,218
+mo009,Belmont,1861-11-07,1861-11-07,union,C,confederate,Operations at the Ohio and Mississippi River Confluence [November 1861],Ulysses S. Grant,Gideon J. Pillow,498,966,1464
+ky003,Ivy Mountain,1861-11-08,1861-11-09,union,D,confederate,Operations in Eastern Kentucky [September-December 1861],William Nelson;Joshua W. Sill,John S. Williams,30,263,293
+ok001,Round Mountain,1861-11-19,1861-11-19,confederate,D,confederate,Operations in the Indian Territory [November-December 1861],,Douglas H. Cooper,,,
+ok002,Chusto-Talasah,1861-12-09,1861-12-09,confederate,D,confederate,Operations in the Indian Territory [November-December 1861],,Douglas H. Cooper,,,
+wv008,Camp Alleghany,1861-12-13,1861-12-13,inconclusive,C,confederate,Operations in Western Virginia [June-December 1861],Robert Milroy,"Edward ""Allegheny"" Johnson",137,146,283
+ky004,Rowlett's Station,1861-12-17,1861-12-17,inconclusive,D,confederate,Operations in Eastern Kentucky [September-December 1861],August Willich,Thomas C. Hindman,40,91,131
+va007,Dranesville,1861-12-20,1861-12-20,union,C,confederate,McClellan's Operations in Northern Virginia [October-December 1861],Edward O.C. Ord,J.E.B. Stuart,71,230,301
+ok003,Chustenahlah,1861-12-26,1861-12-26,confederate,B,confederate,Operations in the Indian Territory [November-December 1861],,James McQueen McIntosh,,,
+mo010,Mount Zion Church,1861-12-28,1861-12-28,union,D,confederate,Operations in Northeast Missouri [December 1861],Benjamin M. Prentiss,Caleb Dorsey,72,210,282
+va100,Cockpit Point,1862-01-03,1862-01-03,inconclusive,C,confederate,Blockade of the Potomac River [October 1861-January 1862],R.H. Wyman,Samuel G. French,0,0,
+md001,Hancock,1862-01-05,1862-01-06,inconclusive,D,confederate,Jackson's Operations Against the B&O Railroad [January 1862],F.W. Lander,Thomas J. Jackson,,,25
+mo011,Roan's Tan Yard,1862-01-08,1862-01-08,union,D,confederate,Operations in Northeast Missouri [December 1861],W.M.G. Torrence,J.A. Poindexter,11,80,91
+ky005,Middle Creek,1862-01-10,1862-01-10,union,C,confederate,Offensive in Eastern Kentucky [January 1862],James Garfield,Humphrey Marshall,27,65,92
+ky006,Mill Springs,1862-01-19,1862-01-19,union,B,confederate,Offensive in Eastern Kentucky [January 1862],George H. Thomas,George B. Crittenden,232,439,671
+tn001,Fort Henry,1862-02-06,1862-02-06,union,B,confederate,Federal Penetration up the Cumberland and Tennessee Rivers [February-June 1862],Ulysses S. Grant;Andrew H. Foote,Lloyd Tilghman,40,79,119
+nc002,Roanoke Island,1862-02-07,1862-02-08,union,B,confederate,Burnside's North Carolina Expedition [February-June 1862],Ambrose E. Burnside,Henry Wise,264,2643,2907
+tn002,Fort Donelson,1862-02-11,1862-02-16,union,A,confederate,Federal Penetration up the Cumberland and Tennessee Rivers [February-June 1862],Ulysses S. Grant;Andrew H. Foote,John B. Floyd;Gideon Pillow;Simon B. Buckner,2331,15067,17398
+nm001,Valverde,1862-02-20,1862-02-21,confederate,B,confederate,Sibley's New Mexico Campaign [February-March 1862],E. R. S. Canby,Henry Hastings Sibley;Tom Green,202,187,389
+mo012,New Madrid/Island No. 10,1862-02-28,1862-04-08,union,A,confederate,Joint Operations Against New Madrid Island No. 10 and Memphis [February-June 1862],John Pope;Andrew H. Foote,John P. McCown;William W. Mackall,,,
+ar001,Pea Ridge,1862-03-06,1862-03-08,union,A,confederate,Pea Ridge Campaign [March 1862],Samuel R. Curtis,Earl Van Dorn,1349,4600,5949
+va008,Hampton Roads,1862-03-08,1862-03-09,inconclusive,B,confederate,Peninsula Campaign [March-July 1862],John Worden,Franklin Buchanan;Catesby R. Jones,409,24,433
+nc003,New Berne,1862-03-14,1862-03-14,union,B,confederate,Burnside's North Carolina Expedition [February-June 1862],Ambrose E. Burnside,Lawrence O'Bryan Branch,,,1080
+nc004,Fort Macon,1862-03-23,1862-04-26,union,C,confederate,Burnside's North Carolina Expedition [February-June 1862],John G. Parke,Moses J. White,10,480,490
+va101,Kernstown First,1862-03-23,1862-03-23,union,B,confederate,Jackson's Valley Campaign [March-June 1862],Nathan Kimball,Thomas J. Jackson,590,718,1308
+nm002,Glorieta Pass,1862-03-26,1862-03-28,union,A,confederate,Sibley's New Mexico Campaign [February-March 1862],John Chivington;John P. Slough,Charles L. Pyron;William R. Scurry,142,189,331
+va009,Yorktown,1862-04-05,1862-05-04,inconclusive,B,confederate,Peninsula Campaign [March-July 1862],George B. McClellan,John B. Magruder;Joseph E. Johnston,,,320
+tn003,Shiloh,1862-04-06,1862-04-07,union,A,confederate,Federal Penetration up the Cumberland and Tennessee Rivers [February-June 1862],Ulysses S. Grant;Don Carlos Buell,Albert Sidney Johnston;P.G.T. Beauregard,13047,10699,23746
+ga001,Fort Pulaski,1862-04-10,1862-04-11,union,B,confederate,Operations Against Fort Pulaski [April 1862],David Hunter;Quincy A. Gillmore,Charles H. Olmstead,1,364,365
+la001,Forts Jackson and St. Philip,1862-04-16,1862-04-28,union,A,confederate,Expedition to and Capture of New Orleans [April-May 1862],David G. Farragut,Johnson K. Duncan;John K. Mitchell,229,782,1011
+nc005,South Mills,1862-04-19,1862-04-19,inconclusive,D,confederate,Burnside's North Carolina Expedition [February-June 1862],Jesse Lee Reno,Ambrose Wright,,,150
+la002,New Orleans,1862-04-25,1862-05-01,union,B,confederate,Expedition to and Capture of New Orleans [April-May 1862],David G. Farragut;Benjamin Franklin Butler,Mansfield Lovell,0,0,
+ms016,Corinth,1862-04-29,1862-06-10,union,B,confederate,Federal Penetration up the Cumberland and Tennessee Rivers [February-June 1862],Henry W. Halleck,P.G.T. Beauregard,,,
+va010,Williamsburg,1862-05-05,1862-05-05,inconclusive,B,confederate,Peninsula Campaign [March-July 1862],George B. McClellan,James Longstreet,2283,1560,3843
+va011,Eltham's Landing,1862-05-07,1862-05-07,inconclusive,D,confederate,Peninsula Campaign [March-July 1862],William B. Franklin,Gustavius W. Smith,194,48,242
+va102,McDowell,1862-05-08,1862-05-08,confederate,C,confederate,Jackson's Valley Campaign [March-June 1862],Robert Milroy;Robert Schenck,Thomas J. Jackson,,,720
+va012,Drewry's Bluff,1862-05-15,1862-05-15,confederate,B,confederate,Peninsula Campaign [March-July 1862],John Rodgers,E. Farrand;William Mahone;S. S. Lee;John Taylor Wood,,,41
+wv009,Princeton Court House,1862-05-15,1862-05-17,confederate,C,confederate,Jackson's Valley Campaign [March-June 1862],Jacob D. Cox,Humphery Marshall,113,16,129
+va103,Front Royal,1862-05-23,1862-05-23,confederate,C,confederate,Jackson's Valley Campaign [March-June 1862],John R. Kenly,Thomas J. Jackson,904,56,960
+va104,Winchester First,1862-05-25,1862-05-25,confederate,A,confederate,Jackson's Valley Campaign [March-June 1862],Nathaniel P. Banks,Thomas J. Jackson,2019,400,2419
+va013,Hanover Court House,1862-05-27,1862-05-27,union,C,confederate,Peninsula Campaign [March-July 1862],Fitz John Porter,Lawrence O'B. Branch,397,930,1327
+va014,Seven Pines,1862-05-31,1862-06-01,inconclusive,B,confederate,Peninsula Campaign [March-July 1862],George B. McClellan,Joseph E. Johnston;Gustavius W. Smith,5739,7997,13736
+nc006,Tranter's Creek,1862-06-05,1862-06-05,union,D,confederate,Burnside's North Carolina Expedition [February-June 1862],F. A. Osborn,George Singletary,,,40
+tn004,Memphis,1862-06-06,1862-06-06,union,B,confederate,Joint Operations Against New Madrid Island No. 10 and Memphis [February-June 1862],Charles H. Davis;Charles Ellet,James E. Montgomery;M. Jeff Thompson,1,180,181
+tn005,Chattanooga,1862-06-07,1862-06-08,union,D,confederate,Confederate Heartland Offensive [June-October 1862],James Negley,E. Kirby Smith,23,65,88
+va105,Cross Keys,1862-06-08,1862-06-08,confederate,B,confederate,Jackson's Valley Campaign [March-June 1862],John C. Frémont,Richard S. Ewell,664,287,951
+va106,Port Republic,1862-06-09,1862-06-09,confederate,B,confederate,Jackson's Valley Campaign [March-June 1862],Erastus Tyler,Thomas J. Jackson,1002,816,1818
+sc002,Secessionville,1862-06-16,1862-06-16,confederate,B,confederate,Operations Against Charleston [June 1862],Henry Benham,Nathan Evans,685,204,889
+ar002,Saint Charles,1862-06-17,1862-06-17,union,C,confederate,Operations on the White River [June 1862],Graham N. Fitch;Augustus H. Kilty,Joseph Fry,135,155,290
+sc003,Simmon's Bluff,1862-06-21,1862-06-21,union,D,confederate,Operations Against Charleston [June 1862],A.C. Rhind,James McCullough,0,0,
+va015,Oak Grove,1862-06-25,1862-06-25,inconclusive,D,confederate,Peninsula Campaign [March-July 1862],George B. McClellan,Robert E. Lee,516,541,1057
+va016,Beaver Dam Creek,1862-06-26,1862-06-26,union,B,confederate,Peninsula Campaign [March-July 1862],Fitz John Porter,Robert E. Lee,400,1300,1700
+va017,Gaines' Mill,1862-06-27,1862-06-27,confederate,A,confederate,Peninsula Campaign [March-July 1862],Fitz John Porter,Robert E. Lee,6800,8700,15500
+va018,Garnett's & Golding's Farms,1862-06-27,1862-06-28,inconclusive,D,confederate,Peninsula Campaign [March-July 1862],George B. McClellan,John B. Magruder,,,830
+va019,Savage's Station,1862-06-29,1862-06-29,inconclusive,C,confederate,Peninsula Campaign [March-July 1862],Edwin Sumner,John B. Magruder,,,4700
+fl002,Tampa,1862-06-30,1862-07-01,confederate,D,confederate,Operations Against Tampa [June-July 1862],A.J. Drake,John W. Pearson,0,0,
+va020,Glendale/White Oak Swamp,1862-06-30,1862-06-30,inconclusive,B,confederate,Peninsula Campaign [March-July 1862],William Franklin;George B. McClellan,Robert E. Lee;Thomas J. Jackson,,,7000
+va021,Malvern Hill,1862-07-01,1862-07-01,union,A,confederate,Peninsula Campaign [March-July 1862],George B. McClellan,Robert E. Lee,,,8500
+ar003,Hill's Plantation,1862-07-07,1862-07-07,union,D,confederate,Operations Near Cache River Arkansas [July 1862],Charles Hovey;William P. Benton,Thomas C. Hindman;William H. Parsons,63,245,308
+tn006,Murfreesboro,1862-07-13,1862-07-13,confederate,C,confederate,Confederate Heartland Offensive [June-October 1862],Thomas T. Crittenden,Nathan Bedford Forrest,890,150,1040
+la003,Baton Rouge,1862-08-05,1862-08-05,union,B,confederate,Operations Against Baton Rouge [July-August 1862],Thomas Williams,John C. Breckinridge,371,478,849
+mo013,Kirksville,1862-08-06,1862-08-09,union,D,confederate,Operations North of Boston Mountains [August-November 1862],John McNeil,Joseph C. Porter,88,368,456
+la004,Donaldsonville,1862-08-09,1862-08-09,union,D,confederate,Operations Against Baton Rouge [July-August 1862],David G. Farragut,Phillippe Landry,0,0,
+va022,Cedar Mountain,1862-08-09,1862-08-09,confederate,B,confederate,Northern Virginia Campaign [August 1862],Nathaniel P. Banks,Thomas J. Jackson,1400,1307,2707
+mo014,Independence,1862-08-11,1862-08-11,confederate,D,confederate,Operations North of Boston Mountains [August-November 1862],James T. Buel,J.T. Hughes;G.W. Thompson,344,,
+mo015,Lone Jack,1862-08-15,1862-08-16,confederate,D,confederate,Operations North of Boston Mountains [August-November 1862],Emory S. Foster,Jeremiah Vard Cockrell;G.W. Thompson;Upton Hays,160,110,270
+mn001,Fort Ridgely,1862-08-20,1862-08-22,union,C,native,Operations to Suppress the Sioux Uprising [August-September 1862],Timothy J. Sheehan,Little Crow,16,,
+va023,Rappahannock Station,1862-08-22,1862-08-25,inconclusive,D,confederate,Northern Virginia Campaign [August 1862],John Pope,Thomas J. Jackson,,,225
+va024,Manassas Station Operations,1862-08-25,1862-08-27,confederate,B,confederate,Northern Virginia Campaign [August 1862],G.W. Taylor,Thomas J. Jackson,,,1100
+va025,Thoroughfare Gap,1862-08-28,1862-08-28,confederate,C,confederate,Northern Virginia Campaign [August 1862],James Ricketts,James Longstreet,,,100
+va026,Manassas Second,1862-08-28,1862-08-30,confederate,A,confederate,Northern Virginia Campaign [August 1862],John Pope,Robert E. Lee;Thomas J. Jackson,13830,8350,22180
+ky007,Richmond,1862-08-29,1862-08-30,confederate,B,confederate,Confederate Heartland Offensive [June-October 1862],William Nelson,E. Kirby Smith,4900,750,5650
+va027,Chantilly,1862-09-01,1862-09-01,inconclusive,B,confederate,Northern Virginia Campaign [August 1862],Philip Kearny;Isaac Stevens,Thomas J. Jackson,1300,800,2100
+wv010,Harpers Ferry,1862-09-12,1862-09-15,confederate,B,confederate,Maryland Campaign [September 1862],Dixon S. Miles,Thomas J. Jackson,12636,286,12922
+ky008,Munfordville,1862-09-14,1862-09-17,confederate,B,confederate,Confederate Heartland Offensive [June-October 1862],Cyrus L. Dunham;John T. Wilder,James R. Chalmers;Braxton Bragg,4148,714,4862
+md002,South Mountain,1862-09-14,1862-09-14,union,B,confederate,Maryland Campaign [September 1862],George B. McClellan,Robert E. Lee,,,4500
+md003,Antietam,1862-09-16,1862-09-18,inconclusive,A,confederate,Maryland Campaign [September 1862],George B. McClellan,Robert E. Lee,,,23100
+ms001,Iuka,1862-09-19,1862-09-19,union,C,confederate,Iuka and Corinth Operations [September-October 1862],William S. Rosecrans,Sterling Price,782,700,1482
+wv016,Shepherdstown,1862-09-19,1862-09-20,confederate,C,confederate,Maryland Campaign [September 1862],Fitz John Porter,William Pendleton;A.P. Hill,,,625
+mn002,Wood Lake,1862-09-23,1862-09-23,union,C,native,Operations to Suppress the Sioux Uprising [August-September 1862],Henry Hastings Sibley,Little Crow,37,,
+tx001,Sabine Pass,1862-09-24,1862-09-25,union,C,confederate,Operations to Blockade the Texas Coast [September 1862-January 1863],Frederick Crocker,J.S. Irvine,,,
+mo016,Newtonia,1862-09-30,1862-09-30,confederate,C,confederate,Operations North of Boston Mountains [August-November 1862],Friedrich Salomon,Douglas H. Cooper,245,100,345
+fl003,St. John's Bluff,1862-10-01,1862-10-03,union,D,confederate,Expedition to St. John's Bluff [September-October 1862],John M. Brannan,Charles F. Hopkins,,,
+ms002,Corinth,1862-10-03,1862-10-04,union,A,confederate,Iuka and Corinth Operations [September-October 1862],William S. Rosecrans,Earl Van Dorn,2359,4838,7197
+tx002,Galveston,1862-10-04,1862-10-04,union,D,confederate,Operations to Blockade the Texas Coast [September 1862-January 1863],W.B. Renshaw,Joseph J. Cook;X.B. Debray,0,0,
+tn007,Hatchie's Bridge,1862-10-05,1862-10-05,union,C,confederate,Iuka and Corinth Operations [September-October 1862],Edward O.C. Ord;Stephen A. Hurlbut,Earl Van Dorn,500,400,900
+ky009,Perryville,1862-10-08,1862-10-08,union,A,confederate,Confederate Heartland Offensive [June-October 1862],Don Carlos Buell,Braxton Bragg,4211,3196,7407
+ok004,Old Fort Wayne,1862-10-22,1862-10-22,union,D,confederate,Operations North of Boston Mountains [August-November 1862],James G. Blunt,Douglas H. Cooper,14,150,164
+la005,Georgia Landing,1862-10-27,1862-10-27,union,C,confederate,Operations in LaFourche District [October 1862],Godfrey Weitzel,Alfred Mouton,86,229,315
+mo017,Clark's Mill,1862-11-07,1862-11-07,confederate,D,confederate,Operations North of Boston Mountains [August-November 1862],Hiram E. Barstow,John Q. Burbridge;Colton Greene,113,,
+ar004,Cane Hill,1862-11-28,1862-11-28,confederate,C,confederate,Prairie Grove Campaign [November 1862],James G. Blunt,John S. Marmaduke,40,435,475
+ar005,Prairie Grove,1862-12-07,1862-12-07,union,B,confederate,Prairie Grove Campaign [November 1862],Francis J. Herron;James G. Blunt,Thomas C. Hindman,1251,1317,2568
+tn008,Hartsville,1862-12-07,1862-12-07,confederate,C,confederate,Stones River Campaign [December 1862-January 1863],Absalom B. Moore,John Hunt Morgan,1855,149,2004
+va028,Fredericksburg I,1862-12-11,1862-12-15,confederate,A,confederate,Fredericksburg Campaign [November-December 1862],Ambrose E. Burnside,Robert E. Lee,13353,4576,17929
+nc007,Kinston,1862-12-14,1862-12-14,union,D,confederate,Goldsboro Expedition [December 1862],John G. Foster,Nathan Evans,,,685
+nc008,White Hall,1862-12-16,1862-12-16,inconclusive,D,confederate,Goldsboro Expedition [December 1862],John G. Foster,Beverly Robertson,,,150
+nc009,Goldsborough Bridge,1862-12-17,1862-12-17,union,C,confederate,Goldsboro Expedition [December 1862],John G. Foster,Thomas Clingman,,,220
+tn009,Jackson,1862-12-19,1862-12-19,confederate,D,confederate,Forrest's Expedition into West Tennessee [December 1862-January 1863],Adolph Englemann,Nathan Bedford Forrest,6,,
+ms003,Chickasaw Bayou,1862-12-26,1862-12-29,confederate,B,confederate,Operations Against Vicksburg [December 1862-January 1863],William T. Sherman,John C. Pemberton,1776,207,1983
+tn010,Stones River,1862-12-31,1863-01-02,union,A,confederate,Stones River Campaign [December 1862-January 1863],William S. Rosecrans,Braxton Bragg,13249,10266,23515
+tn011,Parker's Cross Roads,1862-12-31,1862-12-31,confederate,C,confederate,Forrest's Expedition into West Tennessee [December 1862-January 1863],Jeremiah C. Sullivan,Nathan Bedford Forrest,237,500,737
+tx003,Galveston,1863-01-01,1863-01-01,confederate,B,confederate,Operations Against Galveston [December 1862-January 1863],Isaac S. Burrell;W.B. Renshaw,John B. Magruder,600,50,650
+mo018,Springfield,1863-01-08,1863-01-08,union,D,confederate,Marmaduke's First Expedition into Missouri [January 1863],Egbert B. Brown,John S. Marmaduke,163,240,403
+ar006,Arkansas Post,1863-01-09,1863-01-11,union,C,confederate,Operations Against Vicksburg [December 1862-January 1863],David D. Porter;John A. McClernand,Thomas J. Churchill,1047,5500,6547
+mo019,Hartville,1863-01-09,1863-01-11,confederate,D,confederate,Marmaduke's First Expedition into Missouri [January 1863],Samuel Merrill,John S. Marmaduke,78,329,407
+id001,Bear River,1863-01-29,1863-01-29,union,C,native,Expedition from Camp Douglas Utah to Cache Valley Idaho [January 1863],Patrick Edward Connor,Bear Hunter,67,384,451
+tn012,Dover,1863-02-03,1863-02-03,union,D,confederate,Middle Tennessee Operations [February-April 1863],A.C. Harding,Joseph Wheeler,126,670,796
+ga002,Fort McAllister I,1863-03-03,1863-03-03,confederate,C,confederate,Naval Attacks on Fort McAllister [March 1863],P. Drayton,George A. Anderson,,,
+tn013,Thompson's Station,1863-03-05,1863-03-05,confederate,C,confederate,Middle Tennessee Operations [February-April 1863],John Coburn,Earl Van Dorn,1906,300,2206
+nc010,Fort Anderson,1863-03-13,1863-03-15,union,D,confederate,Longstreet's Tidewater Operations [March-April 1863],Hiram Anderson,D.H. Hill,,,7
+va029,Kelly's Ford,1863-03-17,1863-03-17,inconclusive,C,confederate,Cavalry Operations along the Rappahannock [March 1863],William W. Averell,Fitzhugh Lee,,,200
+tn014,Vaught's Hill,1863-03-20,1863-03-20,union,D,confederate,Middle Tennessee Operations [February-April 1863],Albert S. Hall,John Hunt Morgan,62,373,435
+tn015,Brentwood,1863-03-25,1863-03-25,confederate,D,confederate,Middle Tennessee Operations [February-April 1863],Edward Bloodgood,Nathan Bedford Forrest,305,6,311
+nc011,Washington,1863-03-30,1863-04-20,inconclusive,D,confederate,Longstreet's Tidewater Operations [March-April 1863],John G. Foster,D.H. Hill,,,100
+sc004,Charleston Harbor,1863-04-07,1863-04-07,confederate,C,confederate,Operations Against the Defenses of Charleston [April-September 1863],S. F. Du Pont,P.G.T. Beauregard,22,14,36
+tn016,Franklin,1863-04-10,1863-04-10,union,D,confederate,Middle Tennessee Operations [February-April 1863],Gordon Granger,Earl Van Dorn,100,137,237
+va031,Suffolk,1863-04-11,1863-05-04,inconclusive,C,confederate,Longstreet's Tidewater Operations [March-April 1863],John Peck,James Longstreet,,,152
+la006,Fort Bisland,1863-04-12,1863-04-13,union,D,confederate,Operations in West Louisiana [April 1863],Nathaniel P. Banks,Richard Taylor,234,450,684
+va030,Suffolk,1863-04-13,1863-04-15,inconclusive,C,confederate,Longstreet's Tidewater Operations [March-April 1863],John Peck,James Longstreet,,,
+la007,Irish Bend,1863-04-14,1863-04-14,union,C,confederate,Operations in West Louisiana [April 1863],Cuvier Grover,Richard Taylor,353,,
+la008,Vermillion Bayou,1863-04-17,1863-04-17,union,D,confederate,Operations in West Louisiana [April 1863],Cuvier Grover,Richard Taylor,,,
+mo020,Cape Girardeau,1863-04-26,1863-04-26,union,D,confederate,Marmaduke's Second Expedition into Missouri [April-May 1863],John McNeil,John S. Marmaduke,12,325,337
+ms004,Grand Gulf,1863-04-29,1863-04-29,confederate,C,confederate,Grant's Operations Against Vicksburg [March-July 1863],David D. Porter,John S. Bowen,80,,
+ms005,Snyder's Bluff,1863-04-29,1863-05-01,confederate,D,confederate,Grant's Operations Against Vicksburg [March-July 1863],William T. Sherman,Louis Hebert,,,
+al001,Day's Gap,1863-04-30,1863-04-30,union,C,confederate,Streight's Raid in Alabama and Georgia [April 1863],Abel Streight,Nathan Bedford Forrest,23,65,88
+va032,Chancellorsville,1863-04-30,1863-05-06,confederate,A,confederate,Chancellorsville Campaign [April-May 1863],Joseph Hooker,Robert E. Lee;Thomas J. Jackson,14000,10000,24000
+ar007,Chalk Bluff,1863-05-01,1863-05-02,confederate,D,confederate,Marmaduke's Second Expedition into Missouri [April-May 1863],William Vandever,John S. Marmaduke,,,
+ms006,Port Gibson,1863-05-01,1863-05-01,union,B,confederate,Grant's Operations Against Vicksburg [March-July 1863],Ulysses S. Grant,John S. Bowen,861,787,1648
+va033,Salem Church,1863-05-03,1863-05-04,confederate,B,confederate,Chancellorsville Campaign [April-May 1863],John Sedgwick,Robert E. Lee,,,5000
+va034,Fredericksburg II,1863-05-03,1863-05-03,union,B,confederate,Chancellorsville Campaign [April-May 1863],John Sedgwick,Jubal A. Early,,,2000
+ms007,Raymond,1863-05-12,1863-05-12,union,B,confederate,Grant's Operations Against Vicksburg [March-July 1863],James B. McPherson,John Gregg,442,569,1011
+ms008,Jackson,1863-05-14,1863-05-14,union,B,confederate,Grant's Operations Against Vicksburg [March-July 1863],Ulysses S. Grant,Joseph E. Johnston;John Gregg,286,850,1136
+ms009,Champion Hill,1863-05-16,1863-05-16,union,A,confederate,Grant's Operations Against Vicksburg [March-July 1863],Ulysses S. Grant,John C. Pemberton,2457,4300,6757
+ms010,Big Black River Bridge,1863-05-17,1863-05-17,union,B,confederate,Grant's Operations Against Vicksburg [March-July 1863],John A. McClernand,John S. Bowen,273,2000,2273
+ms011,Vicksburg,1863-05-18,1863-07-04,union,A,confederate,Grant's Operations Against Vicksburg [March-July 1863],Ulysses S. Grant,John C. Pemberton,10142,9091,19233
+la009,Plains Store,1863-05-21,1863-05-21,union,C,confederate,Siege of Port Hudson [May-July 1863],Christopher C. Augur,Frank P. Powers;William R. Miles,150,100,250
+la010,Port Hudson,1863-05-21,1863-07-09,union,A,confederate,Siege of Port Hudson [May-July 1863],Nathaniel P. Banks,Franklin Gardner,5000,7208,12208
+la011,Milliken's Bend,1863-06-07,1863-06-07,union,C,confederate,Grant's Operations Against Vicksburg [March-July 1863],Hermann Lieb,Henry E. McCulloch,652,185,837
+va035,Brandy Station,1863-06-09,1863-06-09,inconclusive,B,confederate,Gettysburg Campaign [June-July 1863],Alfred Pleasonton,J.E.B. Stuart,,,1090
+va107,Winchester Second,1863-06-13,1863-06-15,confederate,B,confederate,Gettysburg Campaign [June-July 1863],Robert Milroy,Richard S. Ewell,4443,266,4709
+va036,Aldie,1863-06-17,1863-06-17,inconclusive,C,confederate,Gettysburg Campaign [June-July 1863],H. Judson Kilpatrick,Thomas Munford,,,250
+va037,Middleburg,1863-06-17,1863-06-19,inconclusive,C,confederate,Gettysburg Campaign [June-July 1863],David M. Gregg,J.E.B. Stuart,,,390
+la012,LaFourche Crossing,1863-06-20,1863-06-21,union,D,confederate,Taylor's Operations in West Louisiana [June-September 1863],Albert Stickney,James P. Major,48,219,267
+va038,Upperville,1863-06-21,1863-06-21,inconclusive,C,confederate,Gettysburg Campaign [June-July 1863],Alfred Pleasonton,Wade Hampton;Beverly Robertson,,,400
+tn017,Hoover's Gap,1863-06-24,1863-06-26,union,C,confederate,Tullahoma or Middle Tennessee Campaign [June 1863],George H. Thomas,Alexander P. Stewart,,,
+la013,Donaldsonville,1863-06-28,1863-06-28,union,D,confederate,Taylor's Operations in West Louisiana [June-September 1863],Joseph D. Bullen,Tom Green,23,301,324
+la014,Goodrich's Landing,1863-06-29,1863-06-30,inconclusive,D,confederate,Grant's Operations Against Vicksburg [March-July 1863],Alfred W. Ellet,William H. Parsons,120,,
+pa001,Hanover,1863-06-30,1863-06-30,inconclusive,C,confederate,Gettysburg Campaign [June-July 1863],H. Judson Kilpatrick,J.E.B. Stuart,,,330
+ok006,Cabin Creek,1863-07-01,1863-07-02,union,C,confederate,Operations to Control Indian Territory [June-September 1863],James M. Williams,Stand Watie,23,65,88
+pa002,Gettysburg,1863-07-01,1863-07-03,union,A,confederate,Gettysburg Campaign [June-July 1863],George G. Meade,Robert E. Lee,23000,28000,51000
+ar008,Helena,1863-07-04,1863-07-04,union,B,confederate,Grant's Operations Against Vicksburg [March-July 1863],Benjamin M. Prentiss,Theophilus H. Holmes,206,1636,1842
+md004,Williamsport,1863-07-06,1863-07-16,inconclusive,C,confederate,Gettysburg Campaign [June-July 1863],George G. Meade,Robert E. Lee,,,1730
+md006,Boonsboro,1863-07-08,1863-07-08,inconclusive,D,confederate,Gettysburg Campaign [June-July 1863],Alfred Pleasonton,J.E.B. Stuart,,,100
+in001,Corydon,1863-07-09,1863-07-09,confederate,C,confederate,Morgan's Raid in Kentucky Indiana and Ohio [July 1863],Lewis Jordan,John Hunt Morgan,360,41,401
+sc005,Fort Wagner,1863-07-10,1863-07-11,confederate,D,confederate,Operations Against the Defenses of Charleston [April-September 1863],Qunicy Gillmore,P.G.T. Beauregard,339,12,351
+la015,Kock's Plantation,1863-07-12,1863-07-13,confederate,C,confederate,Taylor's Operations in West Louisiana [June-September 1863],Godfrey Weitzel;Cuvier Grover,Tom Green,430,33,463
+sc006,Grimball's Landing,1863-07-16,1863-07-16,inconclusive,D,confederate,Operations Against the Defenses of Charleston [April-September 1863],Alfred H. Terry,Johnson Hagood,,18,
+ok007,Honey Springs,1863-07-17,1863-07-17,union,B,confederate,Operations to Control Indian Territory [June-September 1863],James G. Blunt,Douglas H. Cooper,79,637,716
+sc007,Fort Wagner/Morris Island,1863-07-18,1863-09-07,confederate,B,confederate,Operations Against the Defenses of Charleston [April-September 1863],Quincy Gillmore,P.G.T. Beauregard,1515,174,1689
+oh001,Buffington Island,1863-07-19,1863-07-19,union,C,confederate,Morgan's Raid in Kentucky Indiana and Ohio [July 1863],Edward H. Hobson,John Hunt Morgan,25,900,925
+va108,Manassas Gap,1863-07-23,1863-07-23,inconclusive,D,confederate,Gettysburg Campaign [June-July 1863],William H. French,Richard Anderson,,,440
+nd001,Big Mound,1863-07-24,1863-07-25,union,C,native,Operations Against the Sioux in North Dakota [July 1863],Henry Hastings Sibley,Inkpaduta,,13,
+nd002,Dead Buffalo Lake,1863-07-26,1863-07-26,union,D,native,Operations Against the Sioux in North Dakota [July 1863],Henry Hastings Sibley,Inkpaduta,,,
+oh002,Salineville,1863-07-26,1863-07-26,union,D,confederate,Morgan's Raid in Kentucky Indiana and Ohio [July 1863],James Shackelford,John Hunt Morgan,0,364,364
+nd003,Stony Lake,1863-07-28,1863-07-28,union,D,native,Operations Against the Sioux in North Dakota [July 1863],Henry Hastings Sibley,Inkpaduta,,,
+sc008,Fort Sumter,1863-08-17,1863-12-31,inconclusive,B,confederate,Operations Against the Defenses of Charleston [April-September 1863],Quincy Gillmore,P.G.T. Beauregard,,,
+ks001,Lawrence,1863-08-21,1863-08-21,confederate,C,confederate,Quantrill's Raid into Kansas [August 1863],,William C. Quantrill,164,40,204
+tn018,Chattanooga,1863-08-21,1863-08-21,union,D,confederate,Chickamauga Campaign [August-September 1863],John T. Wilder,D. H. Hill,,,
+ar009,Devil's Backbone,1863-09-01,1863-09-01,union,C,confederate,Operations to Control Indian Territory [June-September 1863],William F. Cloud,W.L. Cabell,16,65,81
+nd004,Whitestone Hill,1863-09-03,1863-09-05,union,D,native,Operations Against the Sioux in North Dakota [July 1863],Alfred Sully,Inkpaduta,72,750,822
+sc009,Charleston Harbor,1863-09-07,1863-09-08,confederate,B,confederate,Operations Against the Defenses of Charleston [April-September 1863],Quincy Gilmore,P.G.T. Beauregard,117,,
+tx006,Sabine Pass II,1863-09-08,1863-09-08,confederate,B,confederate,Operations to Blockade the Texas Coast [September 1863],William B. Franklin;Frederick Crocker,Richard W. Dowling,230,,
+ar010,Bayou Forche,1863-09-10,1863-09-10,union,B,confederate,Advance on Little Rock [September-October 1863],John W. Davidson,John S. Marmaduke,72,,
+ga003,Davis' Cross Roads,1863-09-10,1863-09-11,union,C,confederate,Chickamauga Campaign [August-September 1863],James Negley,Thomas C. Hindman;John C. Breckinridge,,,
+ga004,Chickamauga,1863-09-18,1863-09-20,confederate,A,confederate,Chickamauga Campaign [August-September 1863],William S. Rosecrans;George H. Thomas,Braxton Bragg;James Longstreet,16170,18454,34624
+tn019,Blountsville,1863-09-22,1863-09-22,union,D,confederate,East Tennessee Campaign [September-October 1863],John W. Foster,James E. Carter,27,165,192
+la016,Stirling's Plantation,1863-09-29,1863-09-29,confederate,D,confederate,Taylor's Operations in West Louisiana [June-September 1863],Napoleon J.T. Dana,Tom Green,454,121,575
+ks002,Baxter Springs,1863-10-06,1863-10-06,confederate,C,confederate,Occupation of Indian Territory North of the Arkansas River [October 1863],James B. Pond;James G. Blunt,William C. Quantrill,103,3,106
+tn020,Blue Springs,1863-10-10,1863-10-10,union,D,confederate,East Tennessee Campaign [September-October 1863],Ambrose E. Burnside,John S. Williams,100,216,316
+va039,Auburn,1863-10-13,1863-10-13,inconclusive,D,confederate,Bristoe Campaign [October-November 1863],William H. French,J.E.B. Stuart,,,50
+va040,Bristoe Station,1863-10-14,1863-10-14,union,B,confederate,Bristoe Campaign [October-November 1863],G.K. Warren,A.P. Hill,,,1980
+va041,Auburn,1863-10-14,1863-10-14,inconclusive,D,confederate,Bristoe Campaign [October-November 1863],G.K. Warren,J.E.B. Stuart,,,113
+fl004,Fort Brooke,1863-10-16,1863-10-18,union,D,confederate,Expedition to Hillsboro River [October 1863],A. A. Semmes,John Westcott,,,
+va042,Buckland Mills,1863-10-19,1863-10-19,confederate,D,confederate,Bristoe Campaign [October-November 1863],H. Judson Kilpatrick,J.E.B. Stuart,,,230
+ar011,Pine Bluff,1863-10-25,1863-10-25,union,D,confederate,Advance on Little Rock [September-October 1863],Powell Clayton,John S. Marmaduke,56,,
+tn021,Wauhatchie,1863-10-28,1863-10-29,union,B,confederate,Reopening the Tennessee River [October 1863],Joseph Hooker,Micah Jenkins,420,408,828
+tn022,Collierville,1863-11-03,1863-11-03,union,D,confederate,Operations on the Memphis & Charleston Railroad [November 1863],Edward Hatch,James R. Chalmers,60,95,155
+wv012,Droop Mountain,1863-11-06,1863-11-06,union,C,confederate,Averell's Raid on the Virginia & Tennessee Railroad [November 1863],William W. Averell,John Echols,,,526
+va043,Rappahannock Station,1863-11-07,1863-11-07,inconclusive,B,confederate,Bristoe Campaign [October-November 1863],George G. Meade,Robert E. Lee,,,2537
+tn023,Campbell's Station,1863-11-16,1863-11-16,union,D,confederate,Longstreet's Knoxville Campaign [November-December 1863],Ambrose E. Burnside,James Longstreet,400,570,970
+tn024,Chattanooga,1863-11-23,1863-11-25,union,A,confederate,Chattanooga-Ringgold Campaign [November 1863],Ulysses S. Grant,Braxton Bragg,5815,6670,12485
+ga005,Ringgold Gap,1863-11-27,1863-11-27,confederate,B,confederate,Chattanooga-Ringgold Campaign [November 1863],Joseph Hooker,Patrick R. Cleburne,432,480,912
+va044,Mine Run,1863-11-27,1863-12-02,inconclusive,B,confederate,Mine Run Campaign [November-December 1863],George G. Meade,Robert E. Lee,1272,680,1952
+tn025,Fort Sanders,1863-11-29,1863-11-29,union,B,confederate,Longstreet's Knoxville Campaign [November-December 1863],Ambrose E. Burnside,James Longstreet,100,780,880
+tn026,Bean's Station,1863-12-14,1863-12-14,confederate,D,confederate,Longstreet's Knoxville Campaign [November-December 1863],James Shackelford,James Longstreet,700,900,1600
+tn027,Mossy Creek,1863-12-29,1863-12-29,union,D,confederate,Operations about Dandridge [December 1863-January 1864],Samuel D. Sturgis,William T. Martin,151,,
+tn028,Dandridge,1864-01-17,1864-01-17,confederate,C,confederate,Operations about Dandridge [December 1863-January 1864],Samuel D. Sturgis,James Longstreet,150,,
+al002,Athens,1864-01-26,1864-01-26,union,D,confederate,Operations in North Alabama [January 1864],Emil Adams,Moses W. Hannon,20,30,50
+tn029,Fair Garden,1864-01-27,1864-01-27,union,C,confederate,Operations about Dandridge [December 1863-January 1864],Samuel D. Sturgis;Edward M. McCook,William T. Martin,100,165,265
+va045,Morton's Ford,1864-02-06,1864-02-07,inconclusive,D,confederate,Demonstration on the Rapidan River [February 1864],J.C. Caldwell,Richard S. Ewell,,,723
+ok005,Middle Boggy Depot,1864-02-13,1864-02-13,union,D,confederate,Operations in the Indian Territory [February 1864],Charles Willette,John Jumper,,,
+ms012,Meridian,1864-02-14,1864-02-20,union,C,confederate,Meridian and Yazoo River Expeditions [February 1864],William T. Sherman,Leonidas Polk,,,
+fl005,Olustee,1864-02-20,1864-02-20,confederate,B,confederate,Florida Expedition [February 1864],Truman Seymour,Joseph Finegan,1860,946,2806
+ga006,Dalton I,1864-02-22,1864-02-27,confederate,C,confederate,Demonstration on Dalton [February 1864],George H. Thomas,Joseph E. Johnston,,,
+ms013,Okolona,1864-02-22,1864-02-22,confederate,B,confederate,Meridian and Yazoo River Expeditions [February 1864],William Sooy Smith,Nathan Bedford Forrest,100,50,150
+va125,Walkerton,1864-03-02,1864-03-02,confederate,C,confederate,Kilpatrick-Dahlgren Raid [March 1864],H. Judson Kilpatrick;Ulric Dahlgren,Wade Hampton,,,
+la017,Fort DeRussy,1864-03-14,1864-03-14,union,B,confederate,Red River Campaign [March-April 1864],A.J. Smith;Joseph A. Mower,William Byrd,48,269,317
+ky010,Paducah,1864-03-25,1864-03-25,confederate,C,confederate,Forrest's Expedition into West Tennessee and Kentucky [March-April 1864],Stephen G. Hicks;James W. Shirk,Nathan Bedford Forrest,90,50,140
+ar012,Elkin's Ferry,1864-04-03,1864-04-04,union,C,confederate,Camden Expedition [April 1864],Frederick Steele,John S. Marmaduke,38,54,92
+la018,Mansfield,1864-04-08,1864-04-08,confederate,A,confederate,Red River Campaign [March-April 1864],Nathaniel P. Banks,Richard Taylor,2900,1500,4400
+ar013,Prairie D'Ane,1864-04-09,1864-04-13,union,B,confederate,Camden Expedition [April 1864],Frederick Steele,Sterling Price,,,
+la019,Pleasant Hill,1864-04-09,1864-04-09,union,B,confederate,Red River Campaign [March-April 1864],Nathaniel P. Banks,Richard Taylor,1100,2000,3100
+la020,Blair's Landing,1864-04-12,1864-04-13,union,C,confederate,Red River Campaign [March-April 1864],Thomas Kilby Smith;David D. Porter,Tom Green,7,200,207
+tn030,Fort Pillow,1864-04-12,1864-04-12,confederate,B,confederate,Forrest's Expedition into West Tennessee and Kentucky [March-April 1864],Lionel F. Booth;William F. Bradford,Nathan Bedford Forrest,574,80,654
+nc012,Plymouth,1864-04-17,1864-04-20,confederate,C,confederate,Operations Against Plymouth [April-May 1864],Henry W. Wessells,Robert Hoke,,,2834
+ar014,Poison Spring,1864-04-18,1864-04-18,confederate,C,confederate,Camden Expedition [April 1864],James M. Williams,John S. Marmaduke;Samuel Bell Maxey,301,114,415
+la021,Monett's Ferry,1864-04-23,1864-04-23,union,D,confederate,Red River Campaign [March-April 1864],Nathaniel P. Banks,Hamilton P. Bee,200,400,600
+ar015,Marks' Mills,1864-04-25,1864-04-25,confederate,D,confederate,Camden Expedition [April 1864],Francis Drake,James B. Fagan,1500,293,1793
+ar016,Jenkins' Ferry,1864-04-30,1864-04-30,union,C,confederate,Camden Expedition [April 1864],Frederick Steele,E. Kirby Smith,521,443,964
+nc013,Albemarle Sound,1864-05-05,1864-05-05,inconclusive,C,confederate,Operations Against Plymouth [April-May 1864],Melancton Smith,J.W. Cooke,,,88
+va046,Wilderness,1864-05-05,1864-05-07,inconclusive,A,confederate,Grant's Overland Campaign [May-June 1864],Ulysses S. Grant;George G. Meade,Robert E. Lee,18400,11400,29800
+va047,Port Walthall Junction,1864-05-06,1864-05-07,union,C,confederate,Bermuda Hundred Campaign [May 1864],Benjamin Butler,Johnson Hagood,,,550
+ga007,Rocky Face Ridge,1864-05-07,1864-05-13,union,C,confederate,Atlanta Campaign [May-September 1864],William T. Sherman,Joseph E. Johnston,,,
+va048,Spotsylvania Court House,1864-05-08,1864-05-21,inconclusive,A,confederate,Grant's Overland Campaign [May-June 1864],Ulysses S. Grant;George G. Meade,Robert E. Lee,18000,12000,30000
+va049,Cloyd's Mountain,1864-05-09,1864-05-09,union,C,confederate,Crook-Averell Raid on the Virginia & Tennessee Railroad [May 1864],George Crook,Albert Jenkins,,,1500
+va050,Swift Creek,1864-05-09,1864-05-09,inconclusive,C,confederate,Bermuda Hundred Campaign [May 1864],Benjamin Butler,P.G.T. Beauregard,,,990
+va051,Chester Station,1864-05-10,1864-05-10,inconclusive,D,confederate,Bermuda Hundred Campaign [May 1864],Benjamin Butler,P.G.T. Beauregard,,,569
+va109,Cove Mountain,1864-05-10,1864-05-10,inconclusive,D,confederate,Crook-Averell Raid on the Virginia & Tennessee Railroad [May 1864],William W. Averell,William E. Jones,,,300
+va052,Yellow Tavern,1864-05-11,1864-05-11,union,C,confederate,Grant's Overland Campaign [May-June 1864],Philip Sheridan,J.E.B. Stuart,,,800
+va053,Proctor's Creek,1864-05-12,1864-05-16,confederate,B,confederate,Bermuda Hundred Campaign [May 1864],Benjamin Butler,P.G.T. Beauregard,,,6660
+ga008,Resaca,1864-05-13,1864-05-15,inconclusive,C,confederate,Atlanta Campaign [May-September 1864],William T. Sherman,Joseph E. Johnston,2747,2800,5547
+va110,New Market,1864-05-15,1864-05-15,confederate,B,confederate,Lynchburg Campaign [May-June 1864],Franz Sigel,John C. Breckinridge,840,540,1380
+la022,Mansura,1864-05-16,1864-05-16,union,C,confederate,Red River Campaign [March-April 1864],Nathaniel P. Banks,Richard Taylor,,,
+ga009,Adairsville,1864-05-17,1864-05-17,confederate,C,confederate,Atlanta Campaign [May-September 1864],William T. Sherman,Joseph E. Johnston,200,,
+la023,Yellow Bayou,1864-05-18,1864-05-18,union,C,confederate,Red River Campaign [March-April 1864],Joseph A. Mower,Richard Taylor,360,500,860
+va054,Ware Bottom Church,1864-05-20,1864-05-20,confederate,C,confederate,Bermuda Hundred Campaign [May 1864],Benjamin Butler,P.G.T. Beauregard,,,1500
+va055,North Anna,1864-05-23,1864-05-26,inconclusive,B,confederate,Grant's Overland Campaign [May-June 1864],Ulysses S. Grant;George G. Meade,Robert E. Lee,,,4000
+va056,Wilson's Wharf,1864-05-24,1864-05-24,union,D,confederate,Grant's Overland Campaign [May-June 1864],Edward Wild,Fitzhugh Lee,,,165
+ga010,New Hope Church,1864-05-25,1864-05-26,confederate,C,confederate,Atlanta Campaign [May-September 1864],William T. Sherman;Joseph Hooker,Joseph E. Johnston,1600,,
+ga011,Dallas,1864-05-26,1864-06-01,union,C,confederate,Atlanta Campaign [May-September 1864],William T. Sherman,Joseph E. Johnston,2400,3000,5400
+ga012,Pickett's Mill,1864-05-27,1864-05-27,confederate,C,confederate,Atlanta Campaign [May-September 1864],Oliver O. Howard,Patrick R. Cleburne,1600,500,2100
+va057,Totopotomoy Creek,1864-05-28,1864-05-30,inconclusive,B,confederate,Grant's Overland Campaign [May-June 1864],Ulysses S. Grant;George G. Meade,Robert E. Lee,1100,1100,2200
+va058,Haw's Shop,1864-05-28,1864-05-28,inconclusive,C,confederate,Grant's Overland Campaign [May-June 1864],David M. Gregg,Fitzhugh Lee;Wade Hampton,344,400,744
+va059,Old Church,1864-05-30,1864-05-30,union,C,confederate,Grant's Overland Campaign [May-June 1864],Alfred Torbert,Matthew C. Butler,,,900
+va062,Cold Harbor,1864-05-31,1864-06-12,confederate,A,confederate,Grant's Overland Campaign [May-June 1864],Ulysses S. Grant;George G. Meade,Robert E. Lee,13000,2500,15500
+va111,Piedmont,1864-06-05,1864-06-06,union,B,confederate,Lynchburg Campaign [May-June 1864],David Hunter,William E. Jones,875,1500,2375
+ar017,Old River Lake,1864-06-06,1864-06-06,union,D,confederate,Expedition to Lake Village [June 1864],Joseph A. Mower,Colton Greene,180,100,280
+ga013,Marietta [Operations],1864-06-09,1864-07-03,union,B,confederate,Atlanta Campaign [May-September 1864],William T. Sherman,Joseph E. Johnston,,,
+va098,Petersburg,1864-06-09,1864-06-09,confederate,D,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Quincy Gillmore,P.G.T. Beauregard,,,120
+ms014,Brice's Cross Roads,1864-06-10,1864-06-10,confederate,B,confederate,Forrest's Defense of Mississippi [June-August 1864],Samuel D. Sturgis,Nathan Bedford Forrest,2610,495,3105
+ky011,Cynthiana,1864-06-11,1864-06-12,union,C,confederate,Morgan's Raid into Kentucky [June 1864],Stephen Gano Burbridge,John Hunt Morgan,1092,1000,2092
+va099,Trevilian Station,1864-06-11,1864-06-12,confederate,B,confederate,Grant's Overland Campaign [May-June 1864],Philip Sheridan,Wade Hampton,,,1600
+va063,Petersburg,1864-06-15,1864-06-18,confederate,A,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Ulysses S. Grant;George G. Meade,Robert E. Lee;P.G.T. Beauregard,8150,3236,11386
+va064,Lynchburg,1864-06-17,1864-06-18,confederate,B,confederate,Lynchburg Campaign [May-June 1864],David Hunter,Jubal A. Early,,,900
+va065,Jerusalem Plank Road,1864-06-21,1864-06-24,union,B,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Ulysses S. Grant;George G. Meade,Robert E. Lee,,,4000
+ga014,Kolb's Farm,1864-06-22,1864-06-22,union,C,confederate,Atlanta Campaign [May-September 1864],John M. Schofield;Joseph Hooker,John Bell Hood,350,1000,1350
+va066,Saint Mary's Church,1864-06-24,1864-06-24,inconclusive,D,confederate,Grant's Overland Campaign [May-June 1864],Philip Sheridan,Wade Hampton,,,630
+va113,Staunton River Bridge,1864-06-25,1864-06-25,confederate,C,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],James H. Wilson;August Kautz,"William H.F. ""Rooney"" Lee",,,150
+ga015,Kennesaw Mountain,1864-06-27,1864-06-27,confederate,B,confederate,Atlanta Campaign [May-September 1864],William T. Sherman,Joseph E. Johnston,3000,1000,4000
+va067,Sappony Church,1864-06-28,1864-06-28,confederate,D,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],James H. Wilson;August Kautz,Wade Hampton,,,
+va068,Ream's Station,1864-06-29,1864-06-29,confederate,C,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],James H. Wilson;August Kautz,William Mahone;Fitzhugh Lee,,,600
+md007,Monocacy,1864-07-09,1864-07-09,confederate,B,confederate,Early's Raid and Operations Against the B&O Railroad [June-August 1864],Lew Wallace,Jubal A. Early,,,2359
+dc001,Fort Stevens,1864-07-11,1864-07-12,union,B,confederate,Early's Raid and Operations Against the B&O Railroad [June-August 1864],Horatio G. Wright;Alexander McDowell McCook,Jubal A. Early,,,874
+ms015,Tupelo,1864-07-14,1864-07-15,union,B,confederate,Forrest's Defense of Mississippi [June-August 1864],A.J. Smith,Stephen D. Lee;Nathan Bedford Forrest,648,1300,1948
+va114,Cool Spring,1864-07-17,1864-07-18,confederate,C,confederate,Early's Raid and Operations Against the B&O Railroad [June-August 1864],Horatio Wright,Jubal A. Early,422,397,819
+ga016,Peachtree Creek,1864-07-20,1864-07-20,union,B,confederate,Atlanta Campaign [May-September 1864],George H. Thomas,John Bell Hood,1710,4796,6506
+va115,Rutherford's Farm,1864-07-20,1864-07-20,union,D,confederate,Early's Raid and Operations Against the B&O Railroad [June-August 1864],William W. Averell,S.D. Ramseur,,,1100
+ga017,Atlanta,1864-07-22,1864-07-22,union,B,confederate,Atlanta Campaign [May-September 1864],William T. Sherman,John Bell Hood,3641,8499,12140
+va116,Kernstown Second,1864-07-24,1864-07-24,confederate,B,confederate,Early's Raid and Operations Against the B&O Railroad [June-August 1864],George Crook,Jubal A. Early,1200,600,1800
+va069,Deep Bottom I,1864-07-27,1864-07-29,confederate,C,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Winfield Scott Hancock,Charles Field,,,1000
+ga018,Ezra Church,1864-07-28,1864-07-28,union,B,confederate,Atlanta Campaign [May-September 1864],Oliver O. Howard,John Bell Hood,562,3000,3562
+nd005,Killdeer Mountain,1864-07-28,1864-07-29,union,C,native,Sully's Expedition Against the Sioux in Dakota Territory [July 1864],Alfred Sully,Inkpaduta,,,
+va070,Crater,1864-07-30,1864-07-30,confederate,A,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Ambrose E. Burnside,Robert E. Lee,,,5300
+md008,Folck's Mill,1864-08-01,1864-08-01,inconclusive,D,confederate,Early's Raid and Operations Against the B&O Railroad [June-August 1864],Benjamin F. Kelley,John McCausland,,,38
+al003,Mobile Bay,1864-08-02,1864-08-23,union,A,confederate,Operations in Mobile Bay [August 1864],David G. Farragut;Gordon Granger,Franklin Buchanan;Richard L. Page,322,1500,1822
+ga019,Utoy Creek,1864-08-05,1864-08-07,inconclusive,C,confederate,Atlanta Campaign [May-September 1864],John M. Schofield,John Bell Hood,,,
+wv013,Moorefield,1864-08-07,1864-08-07,union,C,confederate,Early's Raid and Operations Against the B&O Railroad [June-August 1864],William W. Averell,John McCausland,,,531
+va071,Deep Bottom II,1864-08-13,1864-08-20,confederate,B,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Winfield Scott Hancock,Robert E. Lee;Charles Field,,,4600
+ga020,Dalton II,1864-08-14,1864-08-15,union,D,confederate,Atlanta Campaign [May-September 1864],James B. Steedman,Joseph Wheeler,,,
+va117,Guard Hill,1864-08-16,1864-08-16,inconclusive,C,confederate,Sheridan's Valley Campaign [August-October 1864],Wesley Merritt,Richard Anderson,,,550
+va072,Globe Tavern,1864-08-18,1864-08-21,union,B,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],G.K. Warren,Robert E. Lee;A.P. Hill;Henry Heth;William Mahone,4279,1600,5879
+ga021,Lovejoy's Station,1864-08-20,1864-08-20,confederate,D,confederate,Atlanta Campaign [May-September 1864],H. Judson Kilpatrick,William H. Jackson,,,
+tn031,Memphis,1864-08-21,1864-08-21,confederate,C,confederate,Forrest's Defense of Mississippi [June-August 1864],C.C. Washburn,Nathan Bedford Forrest,160,34,194
+wv014,Summit Point,1864-08-21,1864-08-21,inconclusive,D,confederate,Sheridan's Valley Campaign [August-October 1864],Philip Sheridan,Jubal A. Early,,,1000
+va073,Ream's Station,1864-08-25,1864-08-25,confederate,B,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Winfield Scott Hancock,Henry Heth,,,3492
+wv015,Smithfield Crossing,1864-08-25,1864-08-29,inconclusive,D,confederate,Sheridan's Valley Campaign [August-October 1864],Wesley Merritt,Jubal A. Early,,,300
+ga022,Jonesborough,1864-08-31,1864-09-01,union,A,confederate,Atlanta Campaign [May-September 1864],William T. Sherman,William J. Hardee,1149,2000,3149
+va118,Berryville,1864-09-03,1864-09-04,inconclusive,C,confederate,Sheridan's Valley Campaign [August-October 1864],Philip Sheridan,Jubal A. Early,,,500
+va119,Opequon,1864-09-19,1864-09-19,union,A,confederate,Sheridan's Valley Campaign [August-October 1864],Philip Sheridan,Jubal A. Early,5020,3610,8630
+va120,Fisher's Hill,1864-09-21,1864-09-22,union,B,confederate,Sheridan's Valley Campaign [August-October 1864],Philip Sheridan,Jubal A. Early,528,1235,1763
+mo021,Fort Davidson,1864-09-27,1864-09-27,union,B,confederate,Price's Missouri Expedition [September-October 1864],Thomas Ewing Jr.,Sterling Price,184,1500,1684
+va075,Chaffin's Farm/New Market Heights,1864-09-29,1864-09-30,union,B,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Benjamin Butler,Robert E. Lee;Richard S. Ewell,,,4430
+va074,Peebles' Farm,1864-09-30,1864-10-02,union,B,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],George G. Meade;John G. Parke;G.K. Warren,A.P. Hill;Wade Hampton,,,3800
+va076,Saltville,1864-10-02,1864-10-02,confederate,C,confederate,Burbridge's Raid into Southwest Virginia [October 1864],Stephen Burbridge,Alfred E. Jackson,,,458
+ga023,Allatoona,1864-10-05,1864-10-05,union,B,confederate,Franklin-Nashville Campaign [September-December 1864],John M. Corse,Samuel G. French,706,799,1505
+va077,Darbytown & New Market Roads,1864-10-07,1864-10-07,union,C,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],August Kautz;David Birney,Robert E. Lee,,,1750
+va121,Tom's Brook,1864-10-09,1864-10-09,union,C,confederate,Sheridan's Valley Campaign [August-October 1864],Alfred Torbert,Thomas Rosser,57,350,407
+va078,Darbytown Road,1864-10-13,1864-10-13,confederate,D,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Alfred H. Terry,Richard Anderson,,,950
+mo022,Glasgow,1864-10-15,1864-10-15,confederate,C,confederate,Price's Missouri Expedition [September-October 1864],Chester Harding,John B. Clark;Joseph Shelby,400,50,450
+mo023,Lexington,1864-10-19,1864-10-19,confederate,D,confederate,Price's Missouri Expedition [September-October 1864],James G. Blunt,Sterling Price,,,
+va122,Cedar Creek,1864-10-19,1864-10-19,union,A,confederate,Sheridan's Valley Campaign [August-October 1864],Horatio Wright;Philip Sheridan,Jubal A. Early,5665,2910,8575
+mo024,Little Blue River,1864-10-21,1864-10-21,confederate,D,confederate,Price's Missouri Expedition [September-October 1864],Samuel R. Curtis,Sterling Price,,,
+mo025,Independence,1864-10-22,1864-10-22,confederate,C,confederate,Price's Missouri Expedition [September-October 1864],Alfred Pleasonton,James F. Fagan;John S. Marmaduke,,140,
+mo026,Byram's Ford,1864-10-22,1864-10-23,union,B,confederate,Price's Missouri Expedition [September-October 1864],James G. Blunt;Alfred Pleasonton,Joseph Shelby;John S. Marmaduke,,,
+mo027,Westport,1864-10-23,1864-10-23,union,A,confederate,Price's Missouri Expedition [September-October 1864],Samuel R. Curtis,Sterling Price,1500,1500,3000
+ks003,Mine Creek,1864-10-25,1864-10-25,union,C,confederate,Price's Missouri Expedition [September-October 1864],Alfred Pleasonton,John S. Marmaduke;James F. Fagan,100,1200,1300
+ks004,Marais des Cygnes,1864-10-25,1864-10-25,union,C,confederate,Price's Missouri Expedition [September-October 1864],Alfred Pleasonton,John S. Marmaduke;James F. Fagan,,,
+mo028,Marmiton River,1864-10-25,1864-10-25,union,D,confederate,Price's Missouri Expedition [September-October 1864],John McNeil,Sterling Price,,,
+al004,Decatur,1864-10-26,1864-10-29,union,C,confederate,Franklin-Nashville Campaign [September-December 1864],Robert S. Granger,John Bell Hood,155,450,605
+va079,Boydton Plank Road,1864-10-27,1864-10-28,confederate,B,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Winfield Scott Hancock,Henry Heth,1758,1300,3058
+va080,Fair Oaks & Darbytown Road,1864-10-27,1864-10-28,confederate,C,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],Benjamin Butler,James Longstreet,,,1750
+mo029,Newtonia,1864-10-28,1864-10-28,union,B,confederate,Price's Missouri Expedition [September-October 1864],James G. Blunt,Sterling Price,400,250,650
+tn032,Johnsonville,1864-11-04,1864-11-05,confederate,B,confederate,Franklin-Nashville Campaign [September-December 1864],C.R. Thompson;Edward M. King,Nathan Bedford Forrest,,,
+tn033,Bull's Gap,1864-11-11,1864-11-13,confederate,D,confederate,Breckenridge's Advance into East Tennessee [November 1864],Alvan C. Gillem,John C. Breckinridge,241,,
+ga025,Griswoldville,1864-11-22,1864-11-22,union,B,confederate,Savannah Campaign [November-December 1864],Charles C. Walcutt,Pleasant J. Philips;Joseph Wheeler,62,650,712
+tn034,Columbia,1864-11-24,1864-11-29,confederate,C,confederate,Franklin-Nashville Campaign [September-December 1864],John M. Schofield,John Bell Hood,,,
+ga026,Buck Head Creek,1864-11-28,1864-11-28,union,C,confederate,Savannah Campaign [November-December 1864],H. Judson Kilpatrick,Joseph Wheeler,46,600,646
+co001,Sand Creek,1864-11-29,1864-11-30,union,B,native,Sand Creek Campaign [November 1864],John Chivington,Black Kettle,,200,
+tn035,Spring Hill,1864-11-29,1864-11-29,union,B,confederate,Franklin-Nashville Campaign [September-December 1864],John M. Schofield,John Bell Hood,,,
+sc010,Honey Hill,1864-11-30,1864-11-30,confederate,C,confederate,Savannah Campaign [November-December 1864],John Hatch,Charles Colcock,746,50,796
+tn036,Franklin,1864-11-30,1864-11-30,union,A,confederate,Franklin-Nashville Campaign [September-December 1864],John M. Schofield,John Bell Hood,2326,6261,8587
+ga027,Waynesborough,1864-12-04,1864-12-04,union,C,confederate,Savannah Campaign [November-December 1864],H. Judson Kilpatrick,Joseph Wheeler,190,250,440
+tn037,Murfreesboro,1864-12-05,1864-12-07,union,D,confederate,Franklin-Nashville Campaign [September-December 1864],Lovell H. Rousseau;Robert Milroy,Nathan Bedford Forrest,225,197,422
+nc014,Fort Fisher,1864-12-07,1864-12-27,confederate,C,confederate,Expedition Against Fort Fisher [December 1864],David D. Porter;Benjamin Butler,Robert Hoke,,,320
+ga028,Fort McAllister II,1864-12-13,1864-12-13,union,B,confederate,Savannah Campaign [November-December 1864],William B. Hazen,George A. Anderson,134,71,205
+tn038,Nashville,1864-12-15,1864-12-16,union,A,confederate,Franklin-Nashville Campaign [September-December 1864],George H. Thomas,John Bell Hood,2140,4462,6602
+va081,Marion,1864-12-17,1864-12-18,union,D,confederate,Stoneman's Raid into Southwest Virginia [December 1864],George Stoneman,John C. Breckinridge,,,274
+va082,Saltville,1864-12-20,1864-12-21,union,C,confederate,Stoneman's Raid into Southwest Virginia [December 1864],George Stoneman,John C. Breckinridge,,,
+nc015,Fort Fisher,1865-01-13,1865-01-15,union,A,confederate,Operations Against Fort Fisher and Wilmington [January-February 1865],David D. Porter;Alfred Terry,Braxton Bragg;Robert Hoke;Charles Lamb,,,2000
+sc011,Rivers' Bridge,1865-02-03,1865-02-03,union,D,confederate,Carolinas Campaign [February-March 1865],Francis P. Blair,Lafayette McLaws,92,170,262
+va083,Hatcher's Run,1865-02-05,1865-02-07,union,B,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],A.A. Humphreys;G.K. Warren,John B. Gordon,,,2700
+nc016,Wilmington,1865-02-12,1865-02-22,union,D,confederate,Operations Against Fort Fisher and Wilmington [January-February 1865],John M. Schofield,Braxton Bragg,,,1150
+va123,Waynesboro,1865-03-02,1865-03-02,union,B,confederate,Sheridan's Expedition to Petersburg [March 1865],Philip Sheridan,Jubal A. Early,,,1800
+fl006,Natural Bridge,1865-03-06,1865-03-06,confederate,C,confederate,Operations near Saint Mark's [March 1865],John Newton,Sam Jones,148,26,174
+nc017,Wyse Fork,1865-03-07,1865-03-10,union,D,confederate,Carolinas Campaign [February-March 1865],John M. Schofield,Braxton Bragg,1101,1500,2601
+nc018,Monroe's Cross,1865-03-10,1865-03-10,inconclusive,D,confederate,Carolinas Campaign [February-March 1865],H. Judson Kilpatrick,Joseph Wheeler;Wade Hampton,183,86,269
+nc019,Averasborough,1865-03-16,1865-03-16,inconclusive,C,confederate,Carolinas Campaign [February-March 1865],Henry Slocum,William Hardee,,,1419
+nc020,Bentonville,1865-03-19,1865-03-21,union,A,confederate,Carolinas Campaign [February-March 1865],William T. Sherman;Henry Slocum,Joseph E. Johnston,1646,3092,4738
+va084,Fort Stedman,1865-03-25,1865-03-25,union,A,confederate,Richmond-Petersburg Campaign [June 1864-March 1865],John G. Parke,Robert E. Lee;John B. Gordon,950,2900,3850
+al005,Spanish Fort,1865-03-27,1865-04-08,union,B,confederate,Mobile Campaign [March-April 1865],E. R. S. Canby,Randall L. Gibson,657,744,1401
+va085,Lewis's Farm,1865-03-29,1865-03-29,union,C,confederate,Appomattox Campaign [March-April 1865],G.K. Warren,Bushrod R. Johnson,380,370,750
+va086,Dinwiddie Court House,1865-03-31,1865-03-31,confederate,C,confederate,Appomattox Campaign [March-April 1865],Philip Sheridan,George Pickett;Fitzhugh Lee,,,821
+va087,White Oak Road,1865-03-31,1865-03-31,union,B,confederate,Appomattox Campaign [March-April 1865],G.K. Warren,Robert E. Lee;Richard Anderson,1870,800,2670
+va088,Five Forks,1865-04-01,1865-04-01,union,A,confederate,Appomattox Campaign [March-April 1865],Philip Sheridan,George Pickett,830,2950,3780
+al006,Fort Blakely,1865-04-02,1865-04-09,union,A,confederate,Mobile Campaign [March-April 1865],E. R. S. Canby,John R. Liddell,798,3677,4475
+al007,Selma,1865-04-02,1865-04-02,union,B,confederate,Wilson's Raid in Alabama and Georgia [April 1865],James H. Wilson,Nathan Bedford Forrest,319,2700,3019
+va089,Petersburg,1865-04-02,1865-04-02,union,A,confederate,Appomattox Campaign [March-April 1865],Ulysses S. Grant,Robert E. Lee,3500,4250,7750
+va090,Sutherland's Station,1865-04-02,1865-04-02,union,C,confederate,Appomattox Campaign [March-April 1865],Nelson A. Miles,Henry Heth;Cadmus Wilcox,370,600,970
+va124,Namozine Church,1865-04-03,1865-04-03,inconclusive,D,confederate,Appomattox Campaign [March-April 1865],George A. Custer,Fitzhugh Lee,,,75
+va091,Amelia Springs,1865-04-05,1865-04-05,inconclusive,C,confederate,Appomattox Campaign [March-April 1865],George Crook,Thomas Rosser;Fitzhugh Lee,,,250
+va092,Rice's Station,1865-04-06,1865-04-06,union,D,confederate,Appomattox Campaign [March-April 1865],John Gibbon,James Longstreet,,,
+va093,Sailor's Creek,1865-04-06,1865-04-06,union,B,confederate,Appomattox Campaign [March-April 1865],Philip Sheridan,Richard S. Ewell;John B. Gordon,,,9980
+va095,High Bridge,1865-04-06,1865-04-07,inconclusive,C,confederate,Appomattox Campaign [March-April 1865],T. Read;A. A. Humphreys,Thomas Rosser;William Mahone,,,1200
+va094,Cumberland Church,1865-04-07,1865-04-07,confederate,C,confederate,Appomattox Campaign [March-April 1865],A.A. Humphreys,Robert E. Lee,655,255,910
+va096,Appomattox Station,1865-04-08,1865-04-08,union,B,confederate,Appomattox Campaign [March-April 1865],George A. Custer,Lindsay Walker,,,
+va097,Appomattox Court House,1865-04-09,1865-04-09,union,A,confederate,Appomattox Campaign [March-April 1865],Ulysses S. Grant,Robert E. Lee,,,700
+tx005,Palmito Ranch,1865-05-12,1865-05-13,confederate,D,confederate,Expedition from Brazos Santiago [May 1865],Theodore H. Barrett,"John S. ""Rip"" Ford",118,,

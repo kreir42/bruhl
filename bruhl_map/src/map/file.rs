@@ -15,7 +15,7 @@ use std::{
     sync::Arc,
 };
 
-const VERSION: u32 = 4; //bump when the content's shape changes incompatibly; other versions are rejected
+const VERSION: u32 = 5; //bump when the content's shape changes incompatibly; other versions are rejected
 const BINARY_MAGIC: &[u8; 8] = b"BRUHLMAP"; //then the version as a little-endian u32, then postcard
 const TEXT_MAGIC: &[u8; 8] = b"//bruhl "; //then the version in decimal and a newline, then RON. a comment, so the rest stays plain RON
 

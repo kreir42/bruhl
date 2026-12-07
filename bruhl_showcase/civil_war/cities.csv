@@ -1,0 +1,173 @@
+id,name,state,population_1860,why
+new_york_ny,New York,NY,813669,census
+lawrence_ma,Lawrence,MA,17639,census
+philadelphia_pa,Philadelphia,PA,565529,census
+lancaster_pa,Lancaster,PA,17603,census
+brooklyn_ny,Brooklyn,NY,266661,census
+trenton_nj,Trenton,NJ,17228,census
+baltimore_md,Baltimore,MD,212418,census
+nashville_tn,Nashville,TN,16988,census
+boston_ma,Boston,MA,177840,census
+oswego_ny,Oswego,NY,16816,census
+new_orleans_la,New Orleans,LA,168675,census
+covington_ky,Covington,KY,16471,census
+cincinnati_oh,Cincinnati,OH,161044,census
+bangor_me,Bangor,ME,16407,census
+st_louis_mo,St. Louis,MO,160773,census
+taunton_ma,Taunton,MA,15376,census
+chicago_il,Chicago,IL,112172,census
+springfield_ma,Springfield,MA,15199,census
+buffalo_ny,Buffalo,NY,81129,census
+poughkeepsie_ny,Poughkeepsie,NY,14726,census
+newark_nj,Newark,NJ,71941,census
+norfolk_va,Norfolk,VA,14620,census
+louisville_ky,Louisville,KY,68033,census
+camden_nj,Camden,NJ,14358,census
+albany_ny,Albany,NY,62367,census
+wheeling_va,Wheeling,VA,14083,census
+washington_dc,Washington,DC,61122,census
+norwich_ct,Norwich,CT,14048,census
+san_francisco_ca,San Francisco,CA,56802,census
+peoria_il,Peoria,IL,14045,census
+providence_ri,Providence,RI,50666,census
+fall_river_ma,Fall River,MA,14026,census
+pittsburgh_pa,Pittsburgh,PA,49221,census
+sacramento_ca,Sacramento,CA,13785,census
+rochester_ny,Rochester,NY,48204,census
+toledo_oh,Toledo,OH,13768,census
+detroit_mi,Detroit,MI,45619,census
+quincy_il,Quincy,IL,13718,census
+milwaukee_wi,Milwaukee,WI,45246,census
+harrisburg_pa,Harrisburg,PA,13405,census
+cleveland_oh,Cleveland,OH,43417,census
+newburyport_ma,Newburyport,MA,13401,census
+charleston_sc,Charleston,SC,40522,census
+chelsea_ma,Chelsea,MA,13395,census
+new_haven_ct,New Haven,CT,39267,census
+dubuque_ia,Dubuque,IA,13000,census
+troy_ny,Troy,NY,39235,census
+alexandria_va,Alexandria,VA,12652,census
+richmond_va,Richmond,VA,37910,census
+new_albany_in,New Albany,IN,12647,census
+lowell_ma,Lowell,MA,36827,census
+newburgh_ny,Newburgh,NY,12578,census
+mobile_al,Mobile,AL,29258,census
+augusta_ga,Augusta,GA,12493,census
+jersey_city_nj,Jersey City,NJ,29226,census
+bridgeport_ct,Bridgeport,CT,12106,census
+allegheny_pa,Allegheny,PA,28702,census
+north_providence_ri,North Providence,RI,11818,census
+syracuse_ny,Syracuse,NY,28119,census
+elizabeth_nj,Elizabeth,NJ,11567,census
+hartford_ct,Hartford,CT,26917,census
+evansville_in,Evansville,IN,11484,census
+portland_me,Portland,ME,26341,census
+davenport_ia,Davenport,IA,11267,census
+cambridge_ma,Cambridge,MA,26060,census
+new_brunswick_nj,New Brunswick,NJ,11256,census
+roxbury_ma,Roxbury,MA,25137,census
+auburn_ny,Auburn,NY,10986,census
+charlestown_ma,Charlestown,MA,25065,census
+gloucester_ma,Gloucester,MA,10904,census
+worcester_ma,Worcester,MA,24960,census
+concord_nh,Concord,NH,10896,census
+reading_pa,Reading,PA,23162,census
+lockport_ny,Lockport,NY,10871,census
+memphis_tn,Memphis,TN,22623,census
+newport_ri,Newport,RI,10508,census
+utica_ny,Utica,NY,22529,census
+st_paul_mn,St. Paul,MN,10401,census
+new_bedford_ma,New Bedford,MA,22300,census
+new_london_ct,New London,CT,10115,census
+savannah_ga,Savannah,GA,22292,census
+nashua_nh,Nashua,NH,10065,census
+salem_ma,Salem,MA,22252,census
+newport_ky,Newport,KY,10046,census
+wilmington_de,Wilmington,DE,21258,census
+waterbury_ct,Waterbury,CT,10004,census
+manchester_nh,Manchester,NH,20107,census
+haverhill_ma,Haverhill,MA,9995,census
+dayton_oh,Dayton,OH,20081,census
+dorchester_ma,Dorchester,MA,9769,census
+paterson_nj,Paterson,NJ,19586,census
+hoboken_nj,Hoboken,NJ,9662,census
+lynn_ma,Lynn,MA,19083,census
+columbus_ga,Columbus,GA,9621,census
+indianapolis_in,Indianapolis,IN,18611,census
+schenectady_ny,Schenectady,NY,9579,census
+columbus_oh,Columbus,OH,18554,census
+atlanta_ga,Atlanta,GA,9554,census
+petersburg_va,Petersburg,VA,18266,census
+wilmington_nc,Wilmington,NC,9552,census
+montgomery_al,Montgomery,AL,,capital
+little_rock_ar,Little Rock,AR,,capital
+dover_de,Dover,DE,,capital
+tallahassee_fl,Tallahassee,FL,,capital
+milledgeville_ga,Milledgeville,GA,,capital
+springfield_il,Springfield,IL,,capital
+des_moines_ia,Des Moines,IA,,capital
+topeka_ks,Topeka,KS,,capital
+frankfort_ky,Frankfort,KY,,capital
+baton_rouge_la,Baton Rouge,LA,,capital
+augusta_me,Augusta,ME,,capital
+annapolis_md,Annapolis,MD,,capital
+lansing_mi,Lansing,MI,,capital
+jackson_ms,Jackson,MS,,capital
+jefferson_city_mo,Jefferson City,MO,,capital
+raleigh_nc,Raleigh,NC,,capital
+salem_or,Salem,OR,,capital
+columbia_sc,Columbia,SC,,capital
+austin_tx,Austin,TX,,capital
+montpelier_vt,Montpelier,VT,,capital
+madison_wi,Madison,WI,,capital
+omaha_ne,Omaha,NE,,capital
+olympia_wa,Olympia,WA,,capital
+salt_lake_city_ut,Salt Lake City,UT,,capital
+santa_fe_nm,Santa Fe,NM,,capital
+carson_city_nv,Carson City,NV,,capital
+yankton_sd,Yankton,SD,,capital
+tahlequah_ok,Tahlequah,OK,,capital
+denver_co,Denver,CO,,capital
+vicksburg_ms,Vicksburg,MS,,war
+chattanooga_tn,Chattanooga,TN,,war
+fredericksburg_va,Fredericksburg,VA,,war
+gettysburg_pa,Gettysburg,PA,,war
+harpers_ferry_va,Harpers Ferry,VA,,war
+corinth_ms,Corinth,MS,,war
+natchez_ms,Natchez,MS,,war
+galveston_tx,Galveston,TX,,war
+pensacola_fl,Pensacola,FL,,war
+knoxville_tn,Knoxville,TN,,war
+lynchburg_va,Lynchburg,VA,,war
+new_bern_nc,New Bern,NC,,war
+fort_smith_ar,Fort Smith,AR,,war
+springfield_mo,Springfield,MO,,war
+murfreesboro_tn,Murfreesboro,TN,,war
+franklin_tn,Franklin,TN,,war
+manassas_va,Manassas,VA,,war
+sharpsburg_md,Sharpsburg,MD,,war
+appomattox_court_house_va,Appomattox Court House,VA,,war
+winchester_va,Winchester,VA,,war
+hampton_va,Hampton,VA,,war
+cairo_il,Cairo,IL,,war
+paducah_ky,Paducah,KY,,war
+leavenworth_ks,Leavenworth,KS,,war
+lawrence_ks,Lawrence,KS,,war
+kansas_city_mo,Kansas City,MO,,war
+brownsville_tx,Brownsville,TX,,war
+san_antonio_tx,San Antonio,TX,,war
+houston_tx,Houston,TX,,war
+shreveport_la,Shreveport,LA,,war
+selma_al,Selma,AL,,war
+macon_ga,Macon,GA,,war
+charlotte_nc,Charlotte,NC,,war
+salisbury_nc,Salisbury,NC,,war
+andersonville_ga,Andersonville,GA,,war
+danville_va,Danville,VA,,war
+lexington_ky,Lexington,KY,,war
+bowling_green_ky,Bowling Green,KY,,war
+huntsville_al,Huntsville,AL,,war
+meridian_ms,Meridian,MS,,war
+jacksonville_fl,Jacksonville,FL,,war
+key_west_fl,Key West,FL,,war
+city_point_va,City Point,VA,,war

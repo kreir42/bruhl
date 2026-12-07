@@ -1,6 +1,10 @@
 use crate::{
+    map::DEFAULT_EPSILON,
     pick::{Rect, Screen, cursor_map_point, surface_hit},
-    render::{Camera, Camera2D, Projection, View, camera::PITCH_LIMIT},
+    render::{
+        Camera, Camera2D, Projection, View,
+        camera::{PITCH_LIMIT, deepest_span},
+    },
 };
 use glam::{DVec2, Vec2};
 
@@ -8,11 +12,23 @@ const GLOBE_DRAG_NEWTON_STEPS: usize = 4; //at most this many Newton steps fit a
 const GLOBE_DRAG_STEP_RAD: f64 = 1e-6; //the yaw or pitch step a globe drag's derivatives are taken over
 
 //the central viewport's camera state: the 3D orbit camera, the flat-map camera, and which view is active. one camera is live at a time, selected by "view"
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     pub globe: Camera,
     pub flat: Camera2D,
     pub view: View,
+    pub min_span: f64, //the deepest either camera zooms, as the angular span it shows (radians, at least MIN_SPAN): deepest_span(map.epsilon()) for a map's, which the default is for DEFAULT_EPSILON
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            globe: Camera::default(),
+            flat: Camera2D::default(),
+            view: View::default(),
+            min_span: deepest_span(DEFAULT_EPSILON),
+        }
+    }
 }
 
 impl Viewport {
@@ -50,18 +66,26 @@ impl Viewport {
         }
     }
 
-    //center the active camera on (lat, lon) at the given vertical span (radians of latitude)
+    //center the active camera on (lat, lon) at the given vertical span (radians of latitude), no less than min_span
     pub fn set_anchor(&mut self, lat: f64, lon: f64, span: f64) {
+        let span = span.max(self.min_span);
         match self.view {
             View::Globe => self.globe.set_anchor(lat, lon, span),
             View::Flat(proj) => self.flat.set_anchor(proj, lat, lon, span),
         }
     }
 
-    //keep the flat camera's pan center and zoom in range at the window's aspect; a no-op outside the flat view (the projection comes from the active view). the gestures keep the stored camera in range, and drawing and picking use a copy clamped to their own rect (clamped), so an embedder never needs to call it, even after a resize
+    //keep the active camera's zoom in range (no deeper than min_span), and the flat camera's pan center too, at the window's aspect (the projection comes from the active view). the gestures keep the stored camera in range, and drawing and picking use a copy clamped to their own rect (clamped), so an embedder never needs to call it, even after a resize
     pub(crate) fn clamp(&mut self, aspect: f64) {
-        if let View::Flat(proj) = self.view {
-            self.flat.clamp(proj, aspect);
+        let clamp_camera = |viewport: &mut Self| match viewport.view {
+            View::Globe => viewport.globe.clamp(),
+            View::Flat(proj) => viewport.flat.clamp(proj, aspect),
+        };
+        clamp_camera(self);
+        if self.angular_span() < self.min_span * (1.0 - 1e-9) {
+            let (lat, lon) = self.center_lat_lon();
+            self.set_anchor(lat, lon, self.min_span);
+            clamp_camera(self);
         }
     }
 
@@ -103,7 +127,7 @@ impl Viewport {
         best.yaw += (to.x - from.x) * rad_per_px;
         best.pitch = (best.pitch + (to.y - from.y) * rad_per_px).clamp(-PITCH_LIMIT, PITCH_LIMIT);
         if let Some(grabbed) = surface_hit(from, rect, self).map(|hit| hit.point) {
-            let miss = |camera: Camera| Some(Screen::new(to.as_vec2(), rect, &Viewport::globe(camera))?.project(grabbed)? - to);
+            let miss = |globe: Camera| Some(Screen::new(to.as_vec2(), rect, &Viewport { globe, ..*self })?.project(grabbed)? - to); //this viewport's min_span, or its clamp would zoom the trial out
             let mut best_miss = miss(best);
             for _ in 0..GLOBE_DRAG_NEWTON_STEPS {
                 let Some(m) = best_miss else { break };
@@ -202,6 +226,22 @@ mod tests {
         .collect()
     }
 
+    //zooming in stops at the viewport's min_span in every view: a map's deepest_span, or MIN_SPAN for a map finer than that
+    #[test]
+    fn zooming_in_stops_at_the_min_span() {
+        assert_eq!(deepest_span(1e-6), crate::MIN_SPAN);
+        for min_span in [Viewport::default().min_span, deepest_span(1e-4), deepest_span(1e-6)] {
+            for mut viewport in every_view(0.7, -1.3, 0.3) {
+                viewport.min_span = min_span;
+                for _ in 0..40 {
+                    viewport.zoom(0.5, Some(rect().min + rect().size * 0.3), rect());
+                }
+                let span = viewport.angular_span();
+                assert!((span / min_span - 1.0).abs() < 1e-6, "{:?}: {span} for {min_span}", viewport.view);
+            }
+        }
+    }
+
     //where the point p is drawn, in the rect's cursor positions
     fn drawn_at(viewport: &Viewport, p: glam::DVec3) -> Vec2 {
         Screen::new(Vec2::ZERO, rect(), viewport).unwrap().project_on_map(p).unwrap().as_vec2()
@@ -249,6 +289,42 @@ mod tests {
             let tolerance = if viewport.view == View::Globe { 0.05 } else { 1e-3 };
             let at = drawn_at(&viewport, under);
             assert!((at - cursor).length() < tolerance, "{:?}: {at} drifted from {cursor}", viewport.view);
+        }
+    }
+
+    //at the deepest zoom, and just above it, a drag still lands the grabbed point under the cursor and a zoom about the cursor (which may not change the span) keeps the point under it there
+    #[test]
+    fn gestures_hold_the_point_at_the_deepest_zoom() {
+        let cursor = Vec2::new(300.0, 120.0);
+        for min_span in [deepest_span(1e-4), crate::MIN_SPAN] {
+            for above in [1.0, 1.3] {
+                for mut start in every_view(0.71, -1.29, 1.0) {
+                    start.min_span = min_span;
+                    start.set_anchor(0.71, -1.29, min_span * above);
+                    let tolerance = if start.view == View::Globe { 0.05 } else { 1e-3 };
+                    for factor in [0.8, 1.25] {
+                        let mut viewport = start;
+                        let under = cursor_to_surface(cursor, rect(), &viewport).unwrap().point;
+                        viewport.zoom(factor, Some(cursor), rect());
+                        let at = drawn_at(&viewport, under);
+                        assert!(
+                            (at - cursor).length() < tolerance,
+                            "{:?} at {min_span}x{above}, zoom {factor}: {at} drifted from {cursor}",
+                            viewport.view
+                        );
+                    }
+                    let (from, to) = (Vec2::new(200.0, 170.0), Vec2::new(260.0, 140.0));
+                    let mut viewport = start;
+                    let grabbed = cursor_to_surface(from, rect(), &viewport).unwrap().point;
+                    viewport.drag(from, to, rect());
+                    let at = drawn_at(&viewport, grabbed);
+                    assert!(
+                        (at - to).length() < tolerance,
+                        "{:?} at {min_span}x{above}: dragged to {at}, not {to}",
+                        viewport.view
+                    );
+                }
+            }
         }
     }
 

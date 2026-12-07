@@ -2,7 +2,7 @@ use crate::{
     map::{AreaId, EdgeId, Map},
     render::{
         Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
-        flat::azimuthal_stretch, renderer::DEFAULT_EPSILON,
+        flat::azimuthal_stretch,
     },
     sphere::primitives::{exp_map, local_east, nearest_point_on_arc, spherical_distance, unit_to_lat_lon},
 };
@@ -23,7 +23,6 @@ pub struct PickOptions {
     pub areas: bool,
     pub marker_margin_px: f32,  //how far past a marker's drawn radius it is still hit, in logical pixels
     pub line_tolerance_px: f32, //how far from a path's or edge's center line it is hit, in logical pixels. measured from the center line, so at least half the widest line's width makes every drawn pixel of a line hit it
-    pub area_offset: f64,       //Map::area_at's probe nudge off a boundary edge
 }
 
 impl Default for PickOptions {
@@ -35,7 +34,6 @@ impl Default for PickOptions {
             areas: true,
             marker_margin_px: 2.0,
             line_tolerance_px: 4.0,
-            area_offset: DEFAULT_EPSILON * 0.25,
         }
     }
 }
@@ -93,7 +91,7 @@ pub(crate) fn pick(
         }
     }
     if options.areas {
-        return hit(HitTarget::Area(map.area_at(p, options.area_offset)?));
+        return hit(HitTarget::Area(map.area_at(p, map.epsilon() * 0.25)?)); //nudged off a boundary edge by a quarter of the map's feature size, as the face pass is
     }
     None
 }
@@ -970,6 +968,7 @@ mod tests {
                     id: None,
                 },
             ],
+            ..MapBuilder::default()
         }
         .build()
     }
@@ -1374,6 +1373,7 @@ mod tests {
                 tag: 0,
             }],
             areas: vec![],
+            ..MapBuilder::default()
         }
         .build();
         let mode = MapMode::new();
@@ -1393,12 +1393,13 @@ mod tests {
         let rect = rect_400();
         let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
         let mut viewports = vec![Viewport::globe(Camera::default())];
-        for distance in [crate::MIN_DISTANCE, 1.6, crate::MAX_DISTANCE] {
-            viewports.push(Viewport::globe(Camera {
-                distance,
-                pitch: 0.7,
-                ..Camera::default()
-            }));
+        for span in [crate::MIN_SPAN, 0.5, 10.0] {
+            let mut camera = Camera::default();
+            camera.set_anchor(0.7, 0.0, span);
+            viewports.push(Viewport {
+                min_span: crate::MIN_SPAN,
+                ..Viewport::globe(camera)
+            });
         }
         for proj in [Projection::Equirectangular, Projection::Mercator] {
             for height in [0.05, 1.0, 6.0] {
@@ -1436,12 +1437,13 @@ mod tests {
         let rect = rect_400();
         let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
         let mut viewports = vec![Viewport::globe(Camera::default())];
-        for distance in [crate::MIN_DISTANCE, 1.6, crate::MAX_DISTANCE] {
-            viewports.push(Viewport::globe(Camera {
-                distance,
-                pitch: 0.7,
-                ..Camera::default()
-            }));
+        for span in [crate::MIN_SPAN, 0.5, 10.0] {
+            let mut camera = Camera::default();
+            camera.set_anchor(0.7, 0.0, span);
+            viewports.push(Viewport {
+                min_span: crate::MIN_SPAN,
+                ..Viewport::globe(camera)
+            });
         }
         for proj in [Projection::Equirectangular, Projection::Mercator] {
             for height in [0.05, 1.0, 6.0] {

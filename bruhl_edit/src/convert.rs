@@ -68,11 +68,16 @@ pub fn to_builder(graph: &Graph, purpose: Purpose) -> MapBuilder {
             }
         })
         .collect();
-    MapBuilder { vertices, edges, areas }
+    MapBuilder {
+        epsilon: graph.epsilon(),
+        vertices,
+        edges,
+        areas,
+    }
 }
 
-//a graph from a map's inputs in one pass (Graph::from_layout), each area a face labeled with its id, with each area's face. derived vertices come back as plain points
-pub fn from_builder(builder: &MapBuilder, epsilon: f64) -> Result<(Graph, Vec<FaceId>), String> {
+//a graph from a map's inputs in one pass (Graph::from_layout), under the map's minimum feature size, each area a face labeled with its id, with each area's face. derived vertices come back as plain points
+pub fn from_builder(builder: &MapBuilder) -> Result<(Graph, Vec<FaceId>), String> {
     let positions: Vec<_> = builder.vertices.iter().map(|v| v.pos).collect();
     let edges: Vec<_> = builder.edges.iter().map(|e| (e.v0.index(), e.v1.index())).collect();
     let cycles: Vec<Vec<Vec<(usize, bool)>>> = builder
@@ -86,7 +91,7 @@ pub fn from_builder(builder: &MapBuilder, epsilon: f64) -> Result<(Graph, Vec<Fa
         })
         .collect();
     let faces = cycles.iter().zip(&builder.areas).map(|(c, a)| (c.as_slice(), a.id.as_deref()));
-    Graph::from_layout(epsilon, &positions, &edges, faces)
+    Graph::from_layout(builder.epsilon, &positions, &edges, faces)
 }
 
 #[cfg(test)]
@@ -117,7 +122,8 @@ mod tests {
         let built = to_builder(&g, Purpose::File);
         assert_eq!(built.areas.len(), 3);
         assert!(built.areas.iter().enumerate().all(|(i, a)| a.tag == i as u64), "dense tags");
-        let (back, faces) = from_builder(&built, g.epsilon()).unwrap();
+        let (back, faces) = from_builder(&built).unwrap();
+        assert_eq!(back.epsilon(), g.epsilon(), "the map carries the graph's minimum feature size");
         assert_eq!(faces.len(), 3);
         assert!(
             faces

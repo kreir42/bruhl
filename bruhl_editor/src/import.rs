@@ -2,7 +2,7 @@
 //points with equal coordinates become one vertex, and consecutive points one great-circle edge, so the arcs between points are bruhl's edges exactly: globe_tiler's TopoJSON, exported with spherical winding and without densifying, precision limits or quantization, comes back as it was drawn
 //within one feature, a stretch walked once each way is a seam rather than a border: the cuts GeoJSON makes at the antimeridian and the poles, or a border between two faces merged under one label. it is removed and the pieces either side of it become one area
 use anyhow::{Context, Result, bail};
-use bruhl::{Area, Edge, EdgeId, MapBuilder, Vertex, VertexId, geo::lat_lon_to_unit, is_valid_id};
+use bruhl::{Area, DEFAULT_EPSILON, Edge, EdgeId, MapBuilder, Vertex, VertexId, geo::lat_lon_to_unit, is_valid_id};
 use glam::DVec3;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -16,6 +16,7 @@ const NOTE_EXAMPLES: usize = 5; //how many cases a note spells out before summin
 pub struct ImportOptions {
     pub field: String, //the property (or, for "id", also the feature's id member) whose value becomes the id
     pub slugify: bool, //turn a value that isn't a valid id into one ("Île-de-France" -> "ile-de-france") rather than leave its areas without an id
+    pub epsilon: f64,  //radians: the new map's minimum feature size (MapBuilder::epsilon); no two of its features may come closer
 }
 
 impl Default for ImportOptions {
@@ -23,6 +24,7 @@ impl Default for ImportOptions {
         Self {
             field: DEFAULT_FIELD.to_owned(),
             slugify: false,
+            epsilon: DEFAULT_EPSILON,
         }
     }
 }
@@ -82,6 +84,7 @@ pub fn import(data: &[u8], opts: &ImportOptions) -> Result<Imported> {
     let ids = assign_ids(&features, opts, &mut notes);
     let (vertices, edges) = topo.into_used();
     let builder = MapBuilder {
+        epsilon: opts.epsilon,
         vertices,
         edges,
         areas: pieces
@@ -659,6 +662,7 @@ mod tests {
         ImportOptions {
             field: field.to_owned(),
             slugify,
+            ..ImportOptions::default()
         }
     }
 

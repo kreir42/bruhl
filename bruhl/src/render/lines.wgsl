@@ -7,7 +7,9 @@ struct Uniforms {
     mode: u32,           //View::shader_mode(): 0 = globe, 1/2 = the cylindrical flat maps, 3 = the azimuthal one
     px_scale: f32,       //physical pixels per logical pixel; widths and dash lengths arrive in logical pixels
     px_per_rad: f32,     //physical pixels per radian of arc at the view center; converts arc length to dash phase
-    _pad: vec2<f32>,
+    view_cap_cos: f32,   //globe: the cosine of view_cap; -1 = no cut
+    view_cap: f32,       //globe: the radius round eye_dir past which nothing is on screen, in radians
+
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -23,6 +25,33 @@ struct VsOut {
     @location(3) @interpolate(flat) vis: vec2<f32>,     //horizon visibility at a and b
     @location(4) @interpolate(flat) dash: vec2<f32>,    //(on, off) in physical pixels; 0 = solid
 };
+
+//an arc's piece within the view cap: the arc is a cos t + u sin t for t in [0, angle], and the piece is t in [t.x, t.y], empty when t.x > t.y
+struct CapPiece {
+    u: vec3<f32>, //in the arc's plane, a quarter turn from a toward b
+    angle: f32,
+    t: vec2<f32>,
+};
+
+//the arc a -> b's piece within the cap: its great circle passes delta from eye_dir, nearest at phi along it from a, and by the spherical Pythagoras cos(view_cap) = cos(delta) cos(half) it is within the cap half either side of there. written in sines of small angles, as f32 keeps those where it loses cosines near 1. the window can't wrap into [0, angle]: angle <= PI and half < PI / 2
+fn cap_piece(a: vec3<f32>, b: vec3<f32>) -> CapPiece {
+    var piece: CapPiece;
+    let n = cross(a, b);
+    piece.angle = atan2(length(n), dot(a, b));
+    piece.t = vec2<f32>(1.0, 0.0);
+    if (length(n) < 1e-12) {
+        return piece;
+    }
+    piece.u = normalize(cross(n, a));
+    let delta = asin(clamp(abs(dot(normalize(n), u.eye_dir)), 0.0, 1.0));
+    if (delta >= u.view_cap) {
+        return piece;
+    }
+    let phi = atan2(dot(piece.u, u.eye_dir), dot(a, u.eye_dir));
+    let half = 2.0 * asin(sqrt(sin(0.5 * (u.view_cap + delta)) * sin(0.5 * (u.view_cap - delta)) / cos(delta)));
+    piece.t = vec2<f32>(max(0.0, phi - half), min(piece.angle, phi + half));
+    return piece;
+}
 
 //(end, side) of the quad corner: end 0 = a, 1 = b; side -1/+1 across the line
 fn corner(i: u32) -> vec2<f32> {
@@ -45,6 +74,18 @@ fn vs_main(
     var out: VsOut;
     var a = a_s0.xyz;
     var b = b_s1.xyz;
+    var s = vec2<f32>(a_s0.w, b_s1.w);
+    var cut = false;
+    if (u.mode == 0u && min(dot(a, u.eye_dir), dot(b, u.eye_dir)) < u.view_cap_cos) {
+        //zoomed in, the eye is so near the surface that a chord's sag below its arc moves it on screen: draw only the arc's piece on screen, short enough there for its chord to be the arc
+        let piece = cap_piece(a, b);
+        cut = piece.t.x > piece.t.y;
+        s = mix(vec2<f32>(s.x), vec2<f32>(s.y), piece.t / max(piece.angle, 1e-9));
+        let a0 = a;
+        //normalized: WGSL's sin and cos may be off by 2^-11, which keeps the point in the arc's plane but takes it off the sphere, toward or away from an eye this near
+        a = normalize(cos(piece.t.x) * a0 + sin(piece.t.x) * piece.u);
+        b = normalize(cos(piece.t.y) * a0 + sin(piece.t.y) * piece.u);
+    }
     let vis = vec2<f32>(dot(a, u.eye_dir) - u.horizon, dot(b, u.eye_dir) - u.horizon); //a point on a unit sphere is visible iff dot(p, eye_dir) > 1 / |eye|
     if (u.mode == 1u || u.mode == 2u) {
         //shift the whole segment (anchored by a shared longitude) into the period nearest the camera, so a single stored copy serves any pan position
@@ -75,12 +116,12 @@ fn vs_main(
     let p = sa + dir * along + vec2<f32>(-dir.y, dir.x) * across;
     let clip = select(ca, cb, c.x > 0.5);
     out.clip_pos = vec4<f32>(p / half * clip.w, clip.z, clip.w);
-    if (color.a <= 0.0 || max(vis.x, vis.y) < 0.0) {
+    if (color.a <= 0.0 || max(vis.x, vis.y) < 0.0 || cut) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 0.0, 1.0); //invisible or wholly behind the globe: collapse the quad so it rasterizes nothing
     }
     out.local = vec2<f32>(along, across);
     out.color = color;
-    out.seg = vec4<f32>(len, width, a_s0.w, b_s1.w);
+    out.seg = vec4<f32>(len, width, s.x, s.y);
     out.vis = vis;
     out.dash = style.yz * u.px_scale;
     return out;

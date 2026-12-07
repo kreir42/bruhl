@@ -4,7 +4,7 @@ use crate::{
     AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Collision, Dash, DecodedImage, FontId, Label, LabelStyle, Labels,
     LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, Pattern, Projection,
     Rotation, View, Viewport,
-    map::{Area, AreaId, Background, BorderClass, Edge, EdgeId, ImagePlacement, ImageProjection, Map, MapBuilder, Vertex, VertexId},
+    map::{Area, AreaId, Background, BorderClass, DEFAULT_EPSILON, Edge, EdgeId, ImagePlacement, ImageProjection, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
 };
@@ -240,13 +240,19 @@ fn square_on_a_sphere(half_deg: f64) -> Map {
 
 //the same square around (0, lon_deg)
 fn square_around_lon(lon_deg: f64, half_deg: f64) -> Map {
-    let (h, l) = (half_deg, lon_deg);
+    square_around(0.0, lon_deg, half_deg)
+}
+
+//the same square around (lat_deg, lon_deg), at a minimum feature size it keeps to
+fn square_around(lat_deg: f64, lon_deg: f64, half_deg: f64) -> Map {
+    let (h, la, l) = (half_deg, lat_deg, lon_deg);
     MapBuilder {
+        epsilon: DEFAULT_EPSILON.min(h.to_radians() / 2.0),
         vertices: vec![
-            map_vertex(-h, l - h, 0),
-            map_vertex(-h, l + h, 1),
-            map_vertex(h, l + h, 2),
-            map_vertex(h, l - h, 3),
+            map_vertex(la - h, l - h, 0),
+            map_vertex(la - h, l + h, 1),
+            map_vertex(la + h, l + h, 2),
+            map_vertex(la + h, l - h, 3),
         ],
         edges: (0..4).map(|k| map_edge(k, (k + 1) % 4, 100 + k as u64)).collect(),
         areas: vec![
@@ -290,6 +296,7 @@ fn meridian() -> Map {
         vertices: vec![map_vertex(-20.0, 0.0, 0), map_vertex(20.0, 0.0, 1)],
         edges: vec![map_edge(0, 1, 100)],
         areas: vec![],
+        ..MapBuilder::default()
     }
     .build()
 }
@@ -376,7 +383,13 @@ fn quadrants(half_deg: f64) -> Map {
         tag: 5,
         id: None,
     });
-    MapBuilder { vertices, edges, areas }.build()
+    MapBuilder {
+        vertices,
+        edges,
+        areas,
+        ..MapBuilder::default()
+    }
+    .build()
 }
 
 //a pixel center on an edge two areas share falls in exactly one of them, so with the border hidden no seam of the globe shows between the two fills, wherever the pixel grid lands against the edge
@@ -444,7 +457,13 @@ fn lat_lon_grid(step_deg: u32) -> Map {
         .zip(0..)
         .map(|(cycles, tag)| Area { cycles, tag, id: None })
         .collect();
-    MapBuilder { vertices, edges, areas }.build()
+    MapBuilder {
+        vertices,
+        edges,
+        areas,
+        ..MapBuilder::default()
+    }
+    .build()
 }
 
 //on the globe every pixel of the sphere falls in exactly one of a grid's cells, out to the limb: the cells' proxies, the culling of those past the horizon and the bounding-cap test before the membership test leave no gap, and no proxy covers a pixel twice, which a translucent fill would show by blending there twice. 30 and 60 degree cells have bounding caps of a third and two thirds of a radian, so the ones near the horizon reach past it
@@ -702,7 +721,13 @@ fn square_with_midpoints(half_deg: f64, split: bool) -> Map {
             outer,
         ]
     };
-    MapBuilder { vertices, edges, areas }.build()
+    MapBuilder {
+        vertices,
+        edges,
+        areas,
+        ..MapBuilder::default()
+    }
+    .build()
 }
 
 //over the pixels that mix FILL and OTHER_FILL (each such pixel's red is its share of OTHER_FILL), how many there are and the mean share
@@ -1452,6 +1477,7 @@ fn box_area(lat0: f64, lat1: f64, lon0: f64, lon1: f64) -> Map {
             tag: 0,
             id: None,
         }],
+        ..MapBuilder::default()
     }
     .build()
 }
@@ -1739,4 +1765,81 @@ fn labels_and_markers_draw_and_place_by_z() {
     rig.markers[set].set_collision(disk, Collision::Hide);
     let frame = rig.draw("marker_hidden", View::Globe, Overlays::default());
     assert!(frame.count(FILL) == 0 && frame.count(OTHER_FILL) > 50, "the hiding marker gives way");
+}
+
+//zoomed in as far as the globe goes, its eye is so near the surface that a long chord's sag below its arc would move it across the screen: the line shader cuts each arc to the part on screen, which then lies where its arc does
+#[test]
+fn a_long_line_stays_on_its_arc_at_the_deepest_zoom() {
+    let Some(mut rig) = Rig::new("a_long_line_stays_on_its_arc_at_the_deepest_zoom", Map::default()) else {
+        return;
+    };
+    let set = rig.add_markers();
+    let lon = 0.3 * crate::MIN_SPAN; //off the view's middle, where a sag shows the most
+    rig.markers[set].add_path(vec![lat_lon_to_unit(-1.2, lon), lat_lon_to_unit(1.2, lon)], LineStyle::solid(FILL, 3.0));
+    let mut viewport = Viewport {
+        min_span: crate::MIN_SPAN,
+        ..Viewport::globe(crate::Camera::default())
+    };
+    viewport.set_anchor(0.21, 0.0, crate::MIN_SPAN);
+    let frame = rig.draw_at("long_line_deepest", viewport, Overlays::default());
+    let rect = crate::Rect {
+        min: Vec2::ZERO,
+        size: Vec2::splat(SIZE as f32),
+    };
+    let at = crate::pick::Screen::new(Vec2::ZERO, rect, &viewport)
+        .unwrap()
+        .project_on_map(lat_lon_to_unit(0.21, lon))
+        .unwrap();
+    let row = at.y.round() as u32;
+    let drawn: Vec<u32> = (0..SIZE).filter(|&x| frame.is(x, row, FILL)).collect();
+    assert!(!drawn.is_empty(), "the line is drawn");
+    let middle = drawn.iter().sum::<u32>() as f64 / drawn.len() as f64 + 0.5;
+    assert!((middle - at.x).abs() < 1.0, "drawn at x {middle}, its arc at {}", at.x);
+}
+
+//zoomed in as far as any view goes, a fill ends where its edges are: every pixel the CPU puts clearly in or out of the square, its neighbors too, is drawn so. the fill test's edge planes once came from crossing two f32 unit vectors a few hundred meters apart, which tilted them by several pixels here and left specks along the rays through a corner
+#[test]
+fn fills_end_on_their_edges_at_the_deepest_zoom() {
+    let (lat, lon, half) = (40.7, -74.0, 0.005); //edges under a kilometer, as a county's often are
+    let map = square_around(lat, lon, half);
+    let corners: Vec<DVec3> = map.vertices().iter().map(|v| v.pos).collect();
+    let Some(mut rig) = Rig::new("fills_end_on_their_edges_at_the_deepest_zoom", square_around(lat, lon, half)) else {
+        return;
+    };
+    rig.mode.set_area_colors(&[FILL, OTHER_FILL]);
+    style_all_edges(&mut rig.mode, None);
+    let rect = crate::Rect {
+        min: Vec2::ZERO,
+        size: Vec2::splat(SIZE as f32),
+    };
+    for (i, view) in VIEWS.into_iter().enumerate() {
+        let mut viewport = Viewport {
+            view,
+            min_span: crate::MIN_SPAN,
+            ..Viewport::default()
+        };
+        viewport.set_anchor((lat + half).to_radians(), (lon + half).to_radians(), crate::MIN_SPAN); //on a corner, two edges across the frame
+        let frame = rig.draw_at(&format!("deepest_fill_{i}"), viewport, Overlays::default());
+        let inside: Vec<Option<bool>> = (0..SIZE * SIZE)
+            .map(|k| {
+                let at = Vec2::new((k % SIZE) as f32 + 0.5, (k / SIZE) as f32 + 0.5);
+                let hit = crate::cursor_to_surface(at, rect, &viewport.clamped(1.0))?;
+                let left_of_every_edge = (0..4).all(|k| hit.point.dot(corners[k].cross(corners[(k + 1) % 4] - corners[k])) > 0.0);
+                Some(left_of_every_edge)
+            })
+            .collect();
+        let (mut checked, mut wrong) = (0, 0);
+        for y in 1..SIZE - 1 {
+            for x in 1..SIZE - 1 {
+                let here = inside[(y * SIZE + x) as usize];
+                let clear = here.is_some() && (0..9).all(|n| inside[((y + n / 3 - 1) * SIZE + x + n % 3 - 1) as usize] == here);
+                if clear {
+                    checked += 1;
+                    wrong += (frame.is(x, y, FILL) != here.unwrap()) as usize;
+                }
+            }
+        }
+        assert!(checked > (SIZE * SIZE / 2) as usize, "{view:?}: {checked} pixels checked");
+        assert_eq!(wrong, 0, "{view:?}: pixels filled on the wrong side of an edge");
+    }
 }

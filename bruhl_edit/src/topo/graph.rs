@@ -7,10 +7,9 @@ use std::collections::HashSet;
 
 pub const ANTIPODAL_EPS: f64 = 1e-9; //two endpoints closer than this in dot-space are treated as antipodal, and the great-circle arc between them is undefined
 
-//the smallest tolerance the geometry can represent reliably: below sqrt(machine eps) ~1.49e-8, products of O(1) unit-vector quantities in the predicates lose their last reliable bit. epsilon is clamped to this floor
-pub const EPSILON_FLOOR: f64 = 1.4901161193847656e-8; //f64::EPSILON.sqrt(), as a const
-//default minimum feature size for a new map. comfortably above the floor, and below the smallest feature the curated tests draw (~0.045 rad)
-pub const DEFAULT_EPSILON: f64 = 1e-3;
+//a new map's minimum feature size: comfortably above MIN_EPSILON, below which products of O(1) unit-vector quantities in the predicates lose their last reliable bit, and below the smallest feature the curated tests draw (~0.045 rad)
+pub use bruhl::DEFAULT_EPSILON;
+use bruhl::{MAX_EPSILON, MIN_EPSILON};
 
 new_key_type! {
     pub struct VertexId;
@@ -129,7 +128,7 @@ impl Graph {
         Self::with_epsilon(DEFAULT_EPSILON)
     }
 
-    //an empty graph with a chosen minimum feature size, clamped to the numerical-precision floor. epsilon is fixed for the life of the graph
+    //an empty graph with a chosen minimum feature size, clamped to the range a map may have (MIN_EPSILON..=MAX_EPSILON). epsilon is fixed for the life of the graph, and the maps built from it carry it
     pub fn with_epsilon(epsilon: f64) -> Self {
         let mut g = Graph {
             vertices: SlotMap::with_key(),
@@ -139,7 +138,7 @@ impl Graph {
             labels: SlotMap::with_key(),
             pending: TopoChange::default(),
             vertex_index: VertexIndex::new(),
-            epsilon: epsilon.max(EPSILON_FLOOR),
+            epsilon: epsilon.clamp(MIN_EPSILON, MAX_EPSILON),
         };
         g.detect_faces();
         g

@@ -4,8 +4,8 @@ use crate::{
 };
 use anyhow::Context;
 use bruhl::{
-    AreaId, AreaPattern, Background, BackgroundFrame, BorderClass, DecodedImage, Encoding, ImageBytes, LineStyle, MapMode, MarkerStyle, Pattern,
-    area_group, area_groups, area_style_of, geo::unit_to_lat_lon, is_valid_id, layer_over,
+    AreaId, AreaPattern, Background, BackgroundFrame, BorderClass, DecodedImage, Encoding, ImageBytes, LineStyle, MAX_EPSILON, MIN_EPSILON, MapMode,
+    MarkerStyle, Pattern, area_group, area_groups, area_style_of, geo::unit_to_lat_lon, is_valid_id, layer_over,
 };
 use bruhl_edit::{
     canvas::{self, Canvas, CanvasPoint},
@@ -20,6 +20,7 @@ use std::{
 };
 
 pub const TITLE: &str = "bruhl editor";
+const EARTH_KM: f64 = 6371.0; //the Earth's mean radius: the import dialog shows the minimum feature size in km on it
 const SELECT_TOOL: &str = "Select"; //the shared Label tool: here it picks the area whose id, groups and color the panel edits
 const TOOLS: [(Tool, egui::Key); 5] = [canvas::TOOLS[0], canvas::TOOLS[1], canvas::TOOLS[2], canvas::TOOLS[3], canvas::PLACE_TOOL];
 const PLACE_RADIUS_PX: f32 = 4.0;
@@ -1177,6 +1178,18 @@ impl EditorApp {
                 ui.checkbox(&mut self.import_options.slugify, "Slugify").on_hover_text(
                     "Turn values that aren't valid ids into ids (\"Île-de-France\" -> \"ile-de-france\") instead of leaving their areas without one",
                 );
+                ui.add_enabled_ui(!(self.import_replace && self.doc.face_count() > 1), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Minimum feature");
+                        let mut km = self.import_options.epsilon * EARTH_KM;
+                        let range = MIN_EPSILON * EARTH_KM..=MAX_EPSILON * EARTH_KM;
+                        if ui.add(egui::DragValue::new(&mut km).range(range).speed(0.05).suffix(" km")).changed() {
+                            self.import_options.epsilon = km / EARTH_KM;
+                        }
+                    })
+                    .response
+                    .on_hover_text("The new map's minimum feature size, which no two of its features may come closer than: the finer the file's detail, the smaller it must be. An import into this map keeps the map's own");
+                });
                 ui.add_enabled_ui(self.doc.face_count() > 1, |ui| {
                     ui.checkbox(&mut self.import_replace, "Into this map").on_hover_text(
                         "Replace this map's areas and ids with the file's, keeping the groups and colors of every id still there, as one undo step. Off: a new map",

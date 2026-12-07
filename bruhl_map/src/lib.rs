@@ -3,9 +3,9 @@ mod map;
 mod sphere;
 
 pub use map::{
-    Aligned, Area, AreaAnchor, AreaBounds, AreaId, Background, BorderClass, DirectedEdge, Edge, EdgeId, EdgeSides, Encoding, Group, GroupLayer,
-    ImageBytes, ImagePlacement, ImageProjection, MAX_EDGES, Map, MapBuilder, MapData, MapError, MapFile, Place, PlaceKind, Vertex, VertexId,
-    area_group, area_groups, area_style, area_style_of, bruhl_header, image_format, is_valid_id, layer_over,
+    Aligned, Area, AreaAnchor, AreaBounds, AreaId, Background, BorderClass, DEFAULT_EPSILON, DirectedEdge, Edge, EdgeId, EdgeSides, Encoding, Group,
+    GroupLayer, ImageBytes, ImagePlacement, ImageProjection, MAX_EDGES, MAX_EPSILON, MIN_EPSILON, Map, MapBuilder, MapData, MapError, MapFile, Place,
+    PlaceKind, Vertex, VertexId, area_group, area_groups, area_style, area_style_of, bruhl_header, image_format, is_valid_id, layer_over,
 };
 pub use sphere::primitives as geo;
 

@@ -32,7 +32,6 @@ use std::{
 };
 use web_time::Instant; //std's panics on wasm32
 
-pub const DEFAULT_EPSILON: f64 = 1e-3; //default minimum feature size; the embedder overrides it via set_epsilon to match its own topology tolerance; TODO max/min limits
 const DEFAULT_BACKGROUND: [f32; 4] = [0.22, 0.38, 0.62, 1.0]; //the default surface color of the unlit globe/map
 const TRANSPARENT: [f32; 4] = [0.0; 4];
 
@@ -49,7 +48,6 @@ pub struct Bruhl {
     text: TextProgram,
     //retained model
     map: Arc<Map>,
-    epsilon: f64,                                  //minimum feature size, the single tolerance derived values come from
     backgrounds: HashMap<String, BackgroundFrame>, //background image pool keyed by id; a MapMode draws one by id, and several modes/views can share one upload
     max_texture_side: u32,                         //the device's largest 2D texture, which a background image must fit
     icons: IconAtlas,                              //the marker icons, packed into the sprite program's atlas texture
@@ -140,8 +138,20 @@ pub(crate) struct CameraFrame {
     pub viewport: Vec2,     //physical pixels
     pub px_scale: f32,      //physical pixels per logical pixel
     pub px_per_rad: f32,    //physical pixels per radian of arc at the view center, from the shared zoom metric
-    pub light_dir: Vec3,    //unit length
+    pub view_cap: f32, //on the globe, the angular radius round eye_dir that holds all the screen shows, past its corners by VIEW_CAP_MARGIN_PX (radians); 0 where that reaches the horizon, and in the flat views
+    pub light_dir: Vec3, //unit length
     pub view: View,
+}
+
+const VIEW_CAP_MARGIN_PX: f64 = 64.0; //how far past the screen's corners the globe's view cap reaches, in physical pixels: farther than any line's half-width, so a line cut at the cap ends off screen
+
+//the central angle from the globe camera's nadir to where its screen corners' rays meet the sphere, plus margin (radians); 0 when a corner looks past the limb or the cap would reach the horizon. the screen's farthest points from the nadir are its corners, so the cap holds all it shows
+fn globe_view_cap(camera: &super::Camera, aspect: f64, margin: f64) -> f64 {
+    let d: f64 = camera.distance;
+    let corner = ((camera.fov_y_rad * 0.5).tan() * (1.0 + aspect * aspect).sqrt()).atan(); //the corner ray's angle off the view axis
+    let sine = d * corner.sin(); //the sine of the angle the corner ray meets the sphere at, from its normal (law of sines)
+    let radius = sine.asin() - corner + margin;
+    if sine >= 1.0 || radius >= (1.0 / d).acos() { 0.0 } else { radius }
 }
 
 impl CameraFrame {
@@ -149,7 +159,13 @@ impl CameraFrame {
         let (view_proj, eye, eye_dir, horizon, center_lon) = match vp.view {
             View::Globe => {
                 let eye = vp.globe.eye_f32();
-                (vp.globe.view_proj_f32(aspect), eye, eye.normalize(), 1.0 / eye.length().max(1.001), 0.0)
+                (
+                    vp.globe.view_proj_f32(aspect),
+                    eye,
+                    eye.normalize(),
+                    1.0 / eye.length().max(1.0 + 1e-6),
+                    0.0,
+                )
             }
             //the azimuthal map draws the cap of the sphere within its radius of its center, the cap a globe's horizon would bound
             View::Flat(Projection::AzimuthalEquidistant) => {
@@ -175,6 +191,11 @@ impl CameraFrame {
             View::Flat(p) => vp.flat.params.shader_param(p),
         };
         let span = vp.angular_span();
+        let px_per_rad = if span > 0.0 { viewport_px.y as f64 / span } else { 1.0 };
+        let view_cap = match vp.view {
+            View::Globe => globe_view_cap(&vp.globe, aspect, VIEW_CAP_MARGIN_PX / px_per_rad),
+            View::Flat(_) => 0.0,
+        };
         Self {
             view_proj,
             inv_view_proj: view_proj.as_dmat4().inverse().as_mat4(),
@@ -186,7 +207,8 @@ impl CameraFrame {
             proj_rot: vp.flat.params.shader_rotation(),
             viewport: viewport_px,
             px_scale,
-            px_per_rad: if span > 0.0 { (viewport_px.y as f64 / span) as f32 } else { 1.0 },
+            px_per_rad: px_per_rad as f32,
+            view_cap: view_cap as f32,
             light_dir: default_light_dir(&vp.globe),
             view: vp.view,
         }
@@ -205,7 +227,6 @@ impl Bruhl {
             text: TextProgram::new(device, target_format, sprites.camera_layout(), glyphs.side()),
             sprites,
             map: Arc::new(Map::default()),
-            epsilon: DEFAULT_EPSILON,
             backgrounds: HashMap::new(),
             max_texture_side: device.limits().max_texture_dimension_2d,
             icons: IconAtlas::new(device.limits().max_texture_dimension_2d),
@@ -214,7 +235,7 @@ impl Bruhl {
         }
     }
 
-    //the map to draw; each MapView re-tessellates on its own when the map id (or its view/params) changes
+    //the map to draw, whose minimum feature size (Map::epsilon) the face pass and picking derive their tolerances from; each MapView re-tessellates on its own when the map id (or its view/params) changes
     pub fn set_map(&mut self, map: Arc<Map>) {
         self.map = map;
     }
@@ -271,16 +292,11 @@ impl Bruhl {
         self.glyphs.add_font(bytes)
     }
 
-    //the minimum feature size (the embedder's topology tolerance). derived values like the face pass's exterior-reference nudge follow from it, so it must match the CPU picking tolerance
-    pub fn set_epsilon(&mut self, epsilon: f64) {
-        self.epsilon = epsilon;
-    }
-
     //bake the shared, view-independent state for this frame: the face geometry and per-area instances (re-baked only on a map change), the background texture pool (re-uploaded only when an image changes, dropped when removed), the icon atlas (uploading only the icons added since, or the whole atlas after a repack) and the glyph atlas (the same; each view also uploads the glyphs its own labels make). cheap and idempotent if nothing changed
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let map_id = self.map.id();
         if self.faces_built_for != Some(map_id) {
-            let (grid, instances) = bake_faces(&self.map, self.epsilon * 0.25);
+            let (grid, instances) = bake_faces(&self.map, self.map.epsilon() * 0.25);
             self.faces.upload_geometry(device, queue, &grid, &instances);
             self.faces_built_for = Some(map_id);
         }
@@ -289,9 +305,9 @@ impl Bruhl {
         self.text.sync_atlas(device, queue, &mut self.glyphs);
     }
 
-    //exterior-reference nudge off a boundary edge for the face pass, a quarter of the feature size so it can never overshoot the thinnest legal feature
+    //exterior-reference nudge off a boundary edge for the face pass, a quarter of the map's minimum feature size (Map::epsilon) so it can never overshoot the thinnest legal feature; a pick nudges as far
     fn reference_offset(&self) -> f32 {
-        (self.epsilon * 0.25) as f32
+        (self.map.epsilon() * 0.25) as f32
     }
 }
 
@@ -914,5 +930,38 @@ impl MapView {
 fn restyle_edge(lines: &mut [LineInstance], starts: &[u32], e: usize, style: &LineStyle) {
     for line in &mut lines[starts[e] as usize..starts[e + 1] as usize] {
         line.set_style(style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Rect, cursor_to_surface, sphere::primitives::spherical_distance};
+
+    //the view cap holds every point the screen shows, from its corners in, and is off (0) once the corners look past the limb
+    #[test]
+    fn the_view_cap_holds_the_screen() {
+        let rect = Rect {
+            min: Vec2::ZERO,
+            size: Vec2::new(1920.0, 1178.0),
+        };
+        let aspect = (rect.size.x / rect.size.y) as f64;
+        for span in [crate::MIN_SPAN, 0.01, 0.1] {
+            let mut viewport = Viewport::globe(super::super::Camera::default());
+            viewport.set_anchor(0.4, -1.0, span);
+            let cap = globe_view_cap(&viewport.globe, aspect, 0.0);
+            assert!(cap > 0.0, "span {span}");
+            let nadir = viewport.globe.eye().normalize();
+            for corner in [Vec2::ZERO, rect.size, Vec2::new(rect.size.x, 0.0), Vec2::new(0.0, rect.size.y)] {
+                let hit = cursor_to_surface(corner, rect, &viewport).unwrap().point;
+                let from_nadir = spherical_distance(nadir, hit);
+                assert!(
+                    from_nadir <= cap * (1.0 + 1e-6) && from_nadir > 0.9 * cap,
+                    "span {span}: {from_nadir} against {cap}"
+                );
+            }
+        }
+        let whole = Viewport::globe(super::super::Camera::default());
+        assert_eq!(globe_view_cap(&whole.globe, aspect, 0.0), 0.0);
     }
 }

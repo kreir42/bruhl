@@ -5,7 +5,7 @@ use bruhl::{Background, Encoding, Group, GroupLayer, ImagePlacement, MapData, Pl
 use bruhl_edit::{
     convert::{Purpose, from_builder, to_builder},
     editor::{EditData, Editor},
-    topo::graph::{DEFAULT_EPSILON, FaceId, Graph, LabelId},
+    topo::graph::{FaceId, Graph, LabelId},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -131,8 +131,7 @@ impl Default for Document {
 impl Document {
     //a new document from an import: each area a face, labeled with its id
     pub fn from_import(imported: Imported, field: &str) -> Result<Self> {
-        let (graph, faces) =
-            from_builder(&imported.builder, DEFAULT_EPSILON).map_err(|e| anyhow!("the imported map doesn't load into the editor: {e}"))?;
+        let (graph, faces) = from_builder(&imported.builder).map_err(|e| anyhow!("the imported map doesn't load into the editor: {e}"))?;
         let sources = faces.into_iter().zip(imported.sources).filter_map(|(f, v)| Some((f, v?))).collect();
         Ok(Self {
             editor: Editor::with_data(graph, Styling::default()),
@@ -144,10 +143,10 @@ impl Document {
         })
     }
 
-    //swap this map's geometry and ids for an import's, as one undo step, keeping the groups and colors of every id that is still on the map. returns the ids that aren't, which lost their groups and colors
-    pub fn reimport(&mut self, imported: Imported, field: &str) -> Result<Vec<String>> {
-        let (graph, faces) = from_builder(&imported.builder, self.editor.graph.epsilon())
-            .map_err(|e| anyhow!("the imported map doesn't load into the editor: {e}"))?;
+    //swap this map's geometry and ids for an import's, as one undo step, keeping the groups and colors of every id that is still on the map, and its minimum feature size. returns the ids that aren't, which lost their groups and colors
+    pub fn reimport(&mut self, mut imported: Imported, field: &str) -> Result<Vec<String>> {
+        imported.builder.epsilon = self.editor.graph.epsilon();
+        let (graph, faces) = from_builder(&imported.builder).map_err(|e| anyhow!("the imported map doesn't load into the editor: {e}"))?;
         let kept = face_ids(&graph);
         let gone = self
             .editor
@@ -168,7 +167,7 @@ impl Document {
     pub fn open(data: &[u8], path: PathBuf) -> Result<Self> {
         let encoding = bruhl::bruhl_header(data).map_or(Encoding::Binary, |(e, _, _)| e);
         let file = MapData::from_bruhl(data)?;
-        let (graph, _) = from_builder(&file.map, DEFAULT_EPSILON).map_err(|e| anyhow!("the map doesn't load into the editor: {e}"))?;
+        let (graph, _) = from_builder(&file.map).map_err(|e| anyhow!("the map doesn't load into the editor: {e}"))?;
         let editor = Editor::with_data(
             graph,
             Styling {
@@ -764,6 +763,22 @@ mod tests {
             (1, 1),
             "one undo step"
         );
+    }
+
+    //an import's minimum feature size is the new map's, kept through a save and a load, and an import into the map keeps the map's own
+    #[test]
+    fn a_map_keeps_the_minimum_feature_size_it_was_imported_with() {
+        let opts = ImportOptions {
+            epsilon: 2e-4,
+            ..ImportOptions::default()
+        };
+        let mut d = Document::from_import(import(TOPOJSON.as_bytes(), &opts).unwrap(), &opts.field).unwrap();
+        assert_eq!(d.editor.graph.epsilon(), 2e-4);
+        let opened = Document::open(&d.to_bruhl().unwrap(), PathBuf::from("x.bruhl")).unwrap();
+        assert_eq!(opened.editor.graph.epsilon(), 2e-4, "saved and loaded");
+        d.reimport(import(TOPOJSON.as_bytes(), &ImportOptions::default()).unwrap(), "label")
+            .unwrap();
+        assert_eq!(d.editor.graph.epsilon(), 2e-4, "the map's own, not the import's default");
     }
 
     //an area without an id joins a group of an area layer under an id named for the group, counting on past the ids taken, in one undo step; a nested layer still wants the area in a group of the layer it is over
