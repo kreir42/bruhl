@@ -5,6 +5,49 @@ pub const EDGE_STYLE: LineStyle = LineStyle::solid(Color::rgb(0.78, 0.84, 0.92),
 pub const HIDDEN: LineStyle = LineStyle::solid(Color::rgba(0.0, 0.0, 0.0, 0.0), 0.0); //an edge whose class is hidden: zero alpha, so the vertex shader collapses it
 pub const DEFAULT_PATTERN_PERIOD_PX: f32 = 10.0;
 
+//the map scales a marker or label shows at, in radians of surface per logical pixel at it (the larger of the view's two local scales there, by which warped text sizes too): shown while min <= scale < max, so a finer scale (zoomed in) is a smaller one. as a web map's zoom levels, it holds whatever the window's size, a larger window showing the same detail over more of the map. each view applies it in its placement: an item outside it is hidden there as one covered is, a marker so also unpicked, and a label attached to a marker hidden with it
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScaleRange {
+    pub min: f64,
+    pub max: f64,
+}
+
+impl ScaleRange {
+    pub const ALL: Self = Self {
+        min: 0.0,
+        max: f64::INFINITY,
+    };
+
+    pub const fn new(min: f64, max: f64) -> Self {
+        Self { min, max }
+    }
+
+    //shown zoomed in, while the scale is finer than max
+    pub const fn finer_than(max: f64) -> Self {
+        Self { min: 0.0, max }
+    }
+
+    //shown zoomed out, while the scale is min or coarser
+    pub const fn coarser_than(min: f64) -> Self {
+        Self { min, max: f64::INFINITY }
+    }
+
+    pub fn contains(&self, rad_per_px: f64) -> bool {
+        self.min <= rad_per_px && rad_per_px < self.max
+    }
+
+    #[doc(hidden)]
+    pub fn is_all(&self) -> bool {
+        self.min <= 0.0 && self.max == f64::INFINITY
+    }
+}
+
+impl Default for ScaleRange {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 //how a line draws: color, width in logical pixels (see MapView::set_pixels_per_point), and an optional dash pattern. the width stays constant on screen at any zoom; joins and caps are round
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LineStyle {

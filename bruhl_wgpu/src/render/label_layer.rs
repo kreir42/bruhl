@@ -1,4 +1,4 @@
-use crate::Color;
+use crate::{Color, ScaleRange};
 use crate::{
     map::{AreaId, Map},
     pick::Screen,
@@ -1486,17 +1486,23 @@ enum Item {
 //the order the hiding items are placed in: higher priority first; ties to markers, then to the later set, then to the earlier added. a label attached to a hiding marker comes straight after it, by its own set and order
 type PlaceKey = (Reverse<i32>, u8, Reverse<usize>, u64, u8, Reverse<usize>, u64);
 
-//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realizes, in the order they were handed in (see Collision): each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates, a flat fitted point label trying its slides within its own room's box, see Slide, after its own place; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, hidden while that marker, hiding, is, and anchored at the marker's position, wherever it has moved, when the marker's set is one of those handed in. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it, and that no slide clears, is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
+//one view's placement for a frame, over every label layer and marker layer it draws with the set each one realizes, in the order they were handed in (see Collision): an item outside its map scales where it shows (ScaleRange) is hidden, a marker before any placing and a label attached to one with it, then each z is placed on its own, in a grid of its own made only for a z some hiding item takes. the blocking items show first, their rects placed, the ignoring ones show; then the hiding items by PlaceKey, each at the first of its places (see candidates, a flat fitted point label trying its slides within its own room's box, see Slide, after its own place; a marker has one) where it can show (see footprint, Screen::marker_box) and none of its rects would overlap one placed before it, else hidden, a label attached to a marker exempt from that marker's rect and it from the label's, hidden while that marker, hiding, is, and anchored at the marker's position, wherever it has moved, when the marker's set is one of those handed in. a place other than the one an item showed at last frame is taken only once its rects clear the ones before it by REVEAL_MARGIN_PX, so it does not flicker between places, or between shown and hidden, at the edge of an overlap. a curved or path label shown moves its glyphs to their places on its line, a fitted point label to the anchor and size of its place. a hiding label whose own place would show but for an item before it, and that no slide clears, is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that shows nothing (Screen::marker_box) is left shown, as the GPU draws nothing of it. size is the view's size in logical pixels
 pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(&mut SpriteOrder, &Markers)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
     let mut contested: HashSet<i32> = HashSet::new();
     let mut first: Vec<(i32, Item)> = Vec::new();
     let mut order: Vec<(PlaceKey, i32, Item)> = Vec::new();
     let mut hiding_markers: HashMap<MarkerRef, PlaceKey> = HashMap::new();
+    let mut hidden_markers: HashSet<MarkerRef> = HashSet::new(); //the markers hidden this frame, by their scales or, hiding, covered
     for (m, (sprites, set)) in markers.iter_mut().enumerate() {
         for (id, marker, (z, seq), _) in set.marker_slots() {
             let i = sprites.slot[id] as usize;
             let item = Item::Marker(m, i, id);
+            if !in_scales(screen, marker.scales, dvec(marker.pos)) {
+                sprites.set_hidden(i, true);
+                hidden_markers.insert(MarkerRef { set: set.id(), id });
+                continue;
+            }
             match marker.collision {
                 Collision::Hide => {
                     contested.insert(z);
@@ -1534,7 +1540,6 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
     }
     order.sort_unstable_by_key(|c| c.0);
     let mut grids: HashMap<i32, Grid> = HashMap::new();
-    let mut hidden_markers: HashSet<MarkerRef> = HashSet::new();
     let mut shown: Vec<Vec<Option<u8>>> = labels.iter().map(|(layer, _)| vec![None; layer.slots.len()]).collect();
     let ordered = first
         .into_iter()
@@ -1580,7 +1585,7 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                 let mut blocked = false;
                 //the place it shows at, its footprint there and, a point label's, its anchor and fitted clearance
                 let mut placed = None;
-                if !s.label.attached.is_some_and(|a| hidden_markers.contains(&a)) {
+                if !s.label.attached.is_some_and(|a| hidden_markers.contains(&a)) && in_scales(screen, s.label.scales, s.anchor) {
                     let slides = if hides && slot.kind == Kind::Point && !slot.warped && fitting(s.sizing).is_some() {
                         SLIDES
                     } else {
@@ -1659,6 +1664,11 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
             }
         }
     }
+}
+
+//whether an item at p shows at the view's map scale there (see ScaleRange)
+fn in_scales(screen: &Screen, scales: ScaleRange, p: DVec3) -> bool {
+    scales.is_all() || scales.contains(1.0 / screen.local_px_per_rad(p))
 }
 
 //which groups' membership changed since a view last classified its edges, so their labels' anchors are found again
@@ -2151,6 +2161,7 @@ fn upsert(
                 priority: s.priority,
                 collision: s.collision,
                 z: s.z,
+                scales: s.scales,
                 ..Label::new(to_point(anchor), label.text.clone(), style)
             },
             sizing,
@@ -2161,6 +2172,7 @@ fn upsert(
     store.set_anchor(id, to_point(anchor));
     store.set_priority(id, s.priority);
     store.set_collision(id, s.collision);
+    store.set_scales(id, s.scales);
     store.set_z(id, s.z);
     store.set_sizing(id, sizing);
     id
@@ -2564,6 +2576,82 @@ mod tests {
         );
         names.set_attached(name, None);
         assert!(near(drawn_at(&names, Some(&markers)), deg(0.0, 0.0)), "and once detached");
+    }
+
+    //a marker or label shows only within its map scales at where it shows, a label attached to a marker hidden with it whatever the marker's collision, and a hidden marker is not picked; a mode's name carries its style's scales
+    #[test]
+    fn items_show_within_their_map_scales() {
+        let (mut atlas, font) = atlas_with_font();
+        let icons = crate::render::icons::IconAtlas::new(1024);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let s = screen(&viewport);
+        let scale = 1.0 / s.local_px_per_rad(deg(0.0, 0.0)); //radians a logical pixel at the center
+        let disk = crate::render::markers::MarkerStyle::disk(Color::WHITE, 4.0);
+        let mut markers = Markers::new();
+        let town = markers.add(crate::render::markers::Marker::new(to_point(deg(0.0, 0.0)), disk));
+        let mut names = Labels::new();
+        let name = names.add(Label {
+            offset: [0.0, 20.0],
+            attached: Some(MarkerRef::new(&markers, town)),
+            ..label(font, deg(0.0, 0.0), "Town", 0)
+        });
+        let river = names.add(label(font, deg(10.0, 0.0), "River", 0));
+        let (mut glyphs, mut sprites) = (LabelGlyphs::default(), SpriteOrder::default());
+        let mut shown = |names: &Labels, markers: &Markers| {
+            glyphs.sync(names, &mut atlas);
+            sprites.sync(markers, None, &icons);
+            place(&mut [(&mut glyphs, names)], &mut [(&mut sprites, markers)], &s, SIZE);
+            (!sprites.hidden(town), glyphs.visible(name), glyphs.visible(river))
+        };
+        assert_eq!(shown(&names, &markers), (true, true, true));
+        names.set_scales(river, ScaleRange::finer_than(scale * 0.5));
+        assert_eq!(shown(&names, &markers), (true, true, false), "zoomed out past its scales");
+        names.set_scales(river, ScaleRange::coarser_than(scale * 0.5));
+        markers.set_scales(town, ScaleRange::coarser_than(scale * 2.0));
+        assert_eq!(shown(&names, &markers), (false, false, true), "the attached label hides with its marker");
+        markers.set_scales(town, ScaleRange::new(scale * 0.5, scale * 2.0));
+        names.set_scales(name, ScaleRange::finer_than(scale * 0.5));
+        assert_eq!(shown(&names, &markers), (true, false, true), "a label's own scales hide it alone");
+        markers.set_scales(town, ScaleRange::finer_than(scale * 0.5));
+        let map = two_quads();
+        let rect = Rect::new(ScreenPos::new(0.0, 0.0), SIZE.x as f32, SIZE.y as f32);
+        let at = s.project(deg(0.0, 0.0)).unwrap().as_vec2();
+        shown(&names, &markers);
+        let hit = crate::pick::pick(
+            at,
+            rect,
+            &viewport,
+            &map,
+            &MapMode::new(),
+            &[&markers],
+            |_, id| sprites.hidden(id),
+            crate::PickOptions::default(),
+        );
+        assert!(!matches!(hit.map(|h| h.target), Some(crate::HitTarget::Marker { .. })), "nor picked");
+        let map = strip();
+        let wide = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
+        for (curved, coarser) in [(false, false), (false, true), (true, false), (true, true)] {
+            let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0).warped();
+            let style = if curved { style.curved() } else { style };
+            let scales = if coarser {
+                ScaleRange::coarser_than(scale * 0.5)
+            } else {
+                ScaleRange::finer_than(scale * 0.5)
+            };
+            let mut mode = MapMode::new();
+            mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style.with_scales(scales))));
+            let mirror = mirrored(&map, &mode, &[0], &wide);
+            let id = mirror.label_of(Named::Area(0)).expect("placed");
+            assert_eq!(mirror.store.get(id).unwrap().scales, scales);
+            let mut glyphs = LabelGlyphs::default();
+            glyphs.sync(&mirror.store, &mut atlas);
+            place(&mut [(&mut glyphs, &mirror.store)], &mut [], &screen(&wide), SIZE);
+            assert_eq!(
+                glyphs.visible(id),
+                coarser,
+                "a mode's name shows within its style's scales (curved: {curved})"
+            );
+        }
     }
 
     //a set's glyphs run warped first, then by z, each run in order of addition; a new z moves a label to its run

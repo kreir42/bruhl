@@ -3,8 +3,8 @@ use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, n
 use bruhl::{
     AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId, HitTarget, IconId,
     Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle,
-    Markers, NamesShown, OverlayArc, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection, Rect, Rotation, ScreenPos, View, Viewport,
-    pixel_radius_to_rad, surface_to_screen,
+    Markers, NamesShown, OverlayArc, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection, Rect, Rotation, ScaleRange, ScreenPos, View,
+    Viewport, pixel_radius_to_rad, surface_to_screen,
 };
 use bruhl_wgpu::MapView;
 use eframe::egui;
@@ -102,8 +102,10 @@ const NATION_INK: Color = Color::WHITE.with_alpha(0.3);
 const PAINT_SHADOW: Color = Color::BLACK.with_alpha(0.45);
 const STATE_PX: (f32, f32) = (4.0, 90.0); //a state's name shows while its em draws between these
 const COUNTY_PX: (f32, f32) = (8.0, 14.0);
-const NATIONS_SPAN: f64 = 0.95; //radians of latitude on screen: the two nations' names show while the main view spans more than this
-const CITY_NAMES_SPAN: f64 = 0.5; //radians of latitude on screen: zoomed out past this no city is named but the national capitals; at it, those of CITY_NAMES_PEOPLE or more, and as the span narrows the least named city shrinks with its square
+//map scales, radians of surface a logical pixel; the main view starts at about 6.5e-4 (4 km) in a window 1,160 pixels tall
+const NATIONS_SCALE: f64 = 8.2e-4; //the two nations' names show at this scale or coarser
+const CITY_NAMES_SCALE: f64 = 4.3e-4; //coarser than this no city is named but the national capitals; finer, those of CITY_NAMES_PEOPLE or more, and a smaller city from this times the square root of its share of them
+const TOWN_SCALE: f64 = 3e-4; //the towns of the war (no census population, no capital) show their dots finer than this, and their names finer still, by CITY_NAMES_SCALE
 const CITY_NAMES_PEOPLE: f64 = 150_000.0;
 const DATE_AT_DEG: (f64, f64) = (31.5, -66.0); //where the date is painted, on the Atlantic
 const DATE_EM_RAD: f64 = 0.022;
@@ -321,7 +323,7 @@ struct City {
     pos: Point,
     marker: MarkerId,
     size: MarkerSize,
-    label: Option<LabelId>,
+    label: LabelId,
 }
 
 impl City {
@@ -344,15 +346,21 @@ impl City {
         LabelPlace::around(self.radius_px(rad_per_px) + 3.0)
     }
 
-    //its name beside its marker, the larger placed first, the national capitals before all
+    //its name beside its marker, the larger placed first, the national capitals before all and at every scale, the others finer than their rank earns them (CITY_NAMES_SCALE)
     fn label(&self, set: &Markers, font: FontId, rad_per_px: f64) -> Label {
         let [own, fallbacks @ ..] = self.places(rad_per_px);
         let rank = self.rank() / 1e3 + if self.national { 1e5 } else { 0.0 };
+        let scales = if self.national {
+            ScaleRange::ALL
+        } else {
+            ScaleRange::finer_than(CITY_NAMES_SCALE * (self.rank() / CITY_NAMES_PEOPLE).sqrt().min(1.0))
+        };
         Label {
             offset: own.offset,
             align: own.align,
             fallbacks: Arc::from(fallbacks),
             priority: 100 + rank as i32,
+            scales,
             attached: Some(MarkerRef::new(set, self.marker)),
             ..Label::new(self.pos, self.name, label_style(font, if self.national { 14.0 } else { 12.0 }, CITY_NAME))
         }
@@ -689,7 +697,7 @@ impl CivilWar {
             assert_eq!(p.kind, kind, "{id}'s kind");
             p.pos()
         };
-        //the cities; only the national capitals named for good, the rest by name_by_zoom
+        //the cities, each named (see City::label)
         let mut city_set = Markers::new();
         let cities: Vec<City> = rows(CITIES_CSV, 5)
             .enumerate()
@@ -713,9 +721,14 @@ impl CivilWar {
                     } else {
                         MARKER_Z
                     },
+                    scales: if population.is_none() && r[4] != "capital" {
+                        ScaleRange::finer_than(TOWN_SCALE)
+                    } else {
+                        ScaleRange::ALL
+                    },
                     ..Marker::new(pos, style)
                 });
-                let city = City {
+                let mut city = City {
                     name: r[1],
                     state: r[2],
                     population,
@@ -724,11 +737,9 @@ impl CivilWar {
                     pos,
                     marker,
                     size: style.size,
-                    label: None,
+                    label: LabelId::default(),
                 };
-                if national {
-                    names.add(city.label(&city_set, font, 0.0));
-                }
+                city.label = names.add(city.label(&city_set, font, 0.0));
                 city
             })
             .collect();
@@ -1295,42 +1306,25 @@ impl CivilWar {
         }
     }
 
-    //name what the main view's zoom has room for: the two nations over their states while it is zoomed out past NATIONS_SPAN, each a bloc label over the groups of the states on its side that day, and the cities its span reaches (CITY_NAMES_SPAN), each added or removed as the zoom crosses its size
-    pub(super) fn name_by_zoom(&mut self, mode: &mut MapMode, labels: &mut [Labels], sets: &[Markers], main: Rect) {
-        let span = self.main.angular_span();
+    //move the state capitals' names round their stars as these grow with the zoom, and name the two nations over their states, each a bloc label over the groups of the states on its side that day, shown at NATIONS_SCALE or coarser
+    pub(super) fn update_names(&mut self, mode: &mut MapMode, labels: &mut [Labels], main: Rect) {
         let rad_per_px = pixel_radius_to_rad(main.center(), main, &self.main, 1.0).unwrap_or(self.named_at);
-        let regap = (rad_per_px / self.named_at - 1.0).abs() > CITY_NAME_REGAP;
-        if regap {
+        if (rad_per_px / self.named_at - 1.0).abs() > CITY_NAME_REGAP {
             self.named_at = rad_per_px;
-        }
-        let least = if span > CITY_NAMES_SPAN {
-            f64::INFINITY
-        } else {
-            CITY_NAMES_PEOPLE * (span / CITY_NAMES_SPAN).powi(2)
-        };
-        let (names, city_set) = (&mut labels[self.names], &sets[self.first_set + 2]);
-        for city in self.cities.iter_mut().filter(|c| !c.national) {
-            match (city.rank() >= least, city.label) {
-                (true, None) => city.label = Some(names.add(city.label(city_set, self.font, self.named_at))),
-                (true, Some(id)) if regap && matches!(city.size, MarkerSize::Decal { .. }) => {
-                    let [own, fallbacks @ ..] = city.places(self.named_at);
-                    names.set_offset(id, own.offset);
-                    names.set_align(id, own.align);
-                    names.set_fallbacks(id, Arc::from(fallbacks));
-                }
-                (false, Some(id)) => {
-                    names.remove(id);
-                    city.label = None;
-                }
-                _ => {}
+            let names = &mut labels[self.names];
+            for city in self.cities.iter().filter(|c| matches!(c.size, MarkerSize::Decal { .. })) {
+                let [own, fallbacks @ ..] = city.places(self.named_at);
+                names.set_offset(city.label, own.offset);
+                names.set_align(city.label, own.align);
+                names.set_fallbacks(city.label, Arc::from(fallbacks));
             }
         }
-        let shown = span > NATIONS_SPAN;
         let style = AreaLabelStyle::new(self.font, NATION_INK, 0.0, 0.0)
             .with_halo(PAINT_SHADOW, 0.08)
             .curved()
             .warped()
-            .with_priority(1);
+            .with_priority(1)
+            .with_scales(ScaleRange::coarser_than(NATIONS_SCALE));
         for (bloc, side, name) in [(0, Side::Union, "UNITED STATES"), (1, Side::Confederacy, "CONFEDERATE STATES")] {
             let groups: Vec<u32> = self
                 .states
@@ -1338,7 +1332,7 @@ impl CivilWar {
                 .filter(|s| s.allegiance(self.day).holder() == Some(side))
                 .map(|s| s.group)
                 .collect();
-            mode.set_bloc_label(bloc, &groups, shown.then(|| AreaLabel::new(name, style))); //a no-op while neither changes
+            mode.set_bloc_label(bloc, &groups, Some(AreaLabel::new(name, style))); //a no-op while neither changes
         }
     }
 

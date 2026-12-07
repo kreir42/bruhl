@@ -36,7 +36,7 @@ pub use labels::{
 pub use markers::{Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, PathId, Rotation};
 pub use mode::MapMode;
 pub use pick::{Hit, HitTarget, PickOptions, cursor_to_surface, pixel_radius_to_rad, surface_to_screen};
-pub use style::{AreaPattern, Dash, FontId, IconId, LineStyle, OverlayArc, OverlayPoint, Overlays, Pattern};
+pub use style::{AreaPattern, Dash, FontId, IconId, LineStyle, OverlayArc, OverlayPoint, Overlays, Pattern, ScaleRange};
 pub use viewport::Viewport;
 
 //what include_map!'s expansion, bruhl's own editors and its renderer (bruhl_wgpu) reach into, and nothing else should: outside the semver promise, as serde's __private, so bruhl_wgpu pins bruhl to one minor version. bruhl_map's, then the renderer's view of bruhl's internals, module by module

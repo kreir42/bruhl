@@ -3,7 +3,7 @@ use crate::{
     flat::FLAT_RENDER_MAX_DEV,
     labels::{Collision, MARKER_Z, WARPED_MIN_PX},
     sphere::primitives::{arc_is_well_defined, dvec, dvecs, local_east, to_point},
-    style::{IconId, LineStyle},
+    style::{IconId, LineStyle, ScaleRange},
 };
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
@@ -86,7 +86,7 @@ pub enum Rotation {
     Screen(f64),
 }
 
-//one retained marker (a unit, a city): a unit-sphere position, its style, which way up its icon draws, its z (which placement it takes part in and its draw order across every marker and label set: higher on top, ties to the later set handed in, then in the order the markers were added; see Label), how it takes part in its z's placement and at what priority (see Collision: by default it always shows and the labels on its z keep clear of it; a hiding one is hidden, and not picked, where it would overlap one placed before it), whether MapView::pick can hit it (an unpickable one, e.g. a decorative halo, lets the pick fall through to what lies under it) and the embedder's own tag
+//one retained marker (a unit, a city): a unit-sphere position, its style, which way up its icon draws, its z (which placement it takes part in and its draw order across every marker and label set: higher on top, ties to the later set handed in, then in the order the markers were added; see Label), how it takes part in its z's placement and at what priority (see Collision: by default it always shows and the labels on its z keep clear of it; a hiding one is hidden, and not picked, where it would overlap one placed before it), the map scales it shows at (see ScaleRange), whether MapView::pick can hit it (an unpickable one, e.g. a decorative halo, lets the pick fall through to what lies under it) and the embedder's own tag
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Marker {
     pub pos: Point,
@@ -95,12 +95,13 @@ pub struct Marker {
     pub z: i32,
     pub collision: Collision,
     pub priority: i32,
+    pub scales: ScaleRange,
     pub pickable: bool,
     pub tag: u64,
 }
 
 impl Marker {
-    //a pickable, screen-up marker at MARKER_Z that blocks and never hides, at priority 0, with tag 0; set the rest with struct update syntax
+    //a pickable, screen-up marker at MARKER_Z that blocks and never hides, at priority 0, at every scale, with tag 0; set the rest with struct update syntax
     pub fn new(pos: Point, style: MarkerStyle) -> Self {
         Self {
             pos,
@@ -109,6 +110,7 @@ impl Marker {
             z: MARKER_Z,
             collision: Collision::Block,
             priority: 0,
+            scales: ScaleRange::ALL,
             pickable: true,
             tag: 0,
         }
@@ -237,6 +239,12 @@ impl Markers {
     pub fn set_priority(&mut self, id: MarkerId, priority: i32) {
         if let Some(slot) = self.markers.get_mut(id) {
             slot.marker.priority = priority; //as the collision
+        }
+    }
+
+    pub fn set_scales(&mut self, id: MarkerId, scales: ScaleRange) {
+        if let Some(slot) = self.markers.get_mut(id) {
+            slot.marker.scales = scales; //as the collision
         }
     }
 

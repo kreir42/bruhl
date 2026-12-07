@@ -596,7 +596,7 @@ impl eframe::App for ShowcaseApp {
                         self.nuclear.step(dt as f64, markers, &mut self.rng);
                         shown = self.nuclear.shown();
                         shown_labels = self.nuclear.shown_labels();
-                        self.nuclear.name_by_zoom(mode, labels, markers, hud::bruhl_rect(sub_rects[0]));
+                        self.nuclear.update_names(mode, labels, hud::bruhl_rect(sub_rects[0]));
                         self.nuclear.hover(under_cursor, views, mode, markers);
                         self.nuclear.overlays(sub_rects[0], &mut arcs, &mut points);
                         tooltip = self.nuclear.tooltip(); //drawn by its draw_hud, with its readout, clear of the minimap
@@ -606,7 +606,7 @@ impl eframe::App for ShowcaseApp {
                         self.civil_war.step(dt as f64, mode, markers, labels);
                         shown = self.civil_war.shown();
                         shown_labels = self.civil_war.shown_labels();
-                        self.civil_war.name_by_zoom(mode, labels, markers, hud::bruhl_rect(sub_rects[0]));
+                        self.civil_war.update_names(mode, labels, hud::bruhl_rect(sub_rects[0]));
                         self.civil_war
                             .hover(under_cursor, views, mode, markers, self.start.elapsed().as_secs_f64());
                         self.civil_war.overlays(sub_rects[0], &mut arcs, &mut points);

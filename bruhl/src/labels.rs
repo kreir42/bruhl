@@ -3,7 +3,7 @@ use crate::{
     label_trace::{LINE_POINTS, LabelLine, Stretch},
     markers::MarkerRef,
     sphere::primitives::{arc_is_well_defined, dvec, dvecs, nearest_point_on_arc, slerp, spherical_distance, to_point},
-    style::FontId,
+    style::{FontId, ScaleRange},
 };
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
@@ -122,7 +122,7 @@ impl LabelPlace {
     }
 }
 
-//one retained label: one line of text, left to right. a point label (a city's name, a counter) shows at its place round its anchor, offset and align (see LabelPlace; by default centered on it), or where a label placed before it covers that, at the first of its fallbacks that is clear, so a city's name can move round its marker; flat text upright on screen and warped text laid out heading east from its anchor on the surface. a path label (a river's, a route's or a border's name; Label::along) follows its path instead: a polyline of great-circle arcs between its points, as a Markers path draws, its text centered on the path's point nearest anchor, each glyph turned to the path's direction under it, reading left to right on screen whichever way the path runs (warped text: with its top toward north, as a map's lettering, so it is upside down on screen where north is down); offset then moves the text along the path and down from it (up for a negative y), and align and fallbacks are unused. flat text is laid along the path as it runs on screen, at the style's pixel size; warped text along the path on the surface, by distance, so it bends with the path in every view. each view draws the labels it is handed that fit: it hides those whose anchor is behind the globe or off the map (warped text: whose every glyph is) and those off screen, warped text below its least size, a path label also where the path's run (on screen, or for warped text on the surface) around its anchor is shorter than its text, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed on its z (see Collision; a path label's or warped label's text tested glyph by glyph, each warped glyph by the box round its outline as projected). a label attached to a marker (MarkerRef) never keeps clear of that marker, nor it of the label, and hides while a hiding marker is hidden, placed straight after it; a point label attached shows round the marker's position in place of its anchor, following it as it moves, in a view handed the marker's set (elsewhere round its own anchor). z also orders what draws on top, across every marker and label set and the mode's names: a higher z on top; within one z the markers' paths, then warped text (painted on the map), then the markers' sprites, then flat text; then the later set handed in (the mode's names first), then the later label added
+//one retained label: one line of text, left to right. a point label (a city's name, a counter) shows at its place round its anchor, offset and align (see LabelPlace; by default centered on it), or where a label placed before it covers that, at the first of its fallbacks that is clear, so a city's name can move round its marker; flat text upright on screen and warped text laid out heading east from its anchor on the surface. a path label (a river's, a route's or a border's name; Label::along) follows its path instead: a polyline of great-circle arcs between its points, as a Markers path draws, its text centered on the path's point nearest anchor, each glyph turned to the path's direction under it, reading left to right on screen whichever way the path runs (warped text: with its top toward north, as a map's lettering, so it is upside down on screen where north is down); offset then moves the text along the path and down from it (up for a negative y), and align and fallbacks are unused. flat text is laid along the path as it runs on screen, at the style's pixel size; warped text along the path on the surface, by distance, so it bends with the path in every view. each view draws the labels it is handed that fit: it hides those outside their map scales (see ScaleRange) at where they show, those whose anchor is behind the globe or off the map (warped text: whose every glyph is) and those off screen, warped text below its least size, a path label also where the path's run (on screen, or for warped text on the surface) around its anchor is shorter than its text, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed on its z (see Collision; a path label's or warped label's text tested glyph by glyph, each warped glyph by the box round its outline as projected). a label attached to a marker (MarkerRef) never keeps clear of that marker, nor it of the label, and hides while a hiding marker is hidden or any marker is outside its scales, placed straight after it; a point label attached shows round the marker's position in place of its anchor, following it as it moves, in a view handed the marker's set (elsewhere round its own anchor). z also orders what draws on top, across every marker and label set and the mode's names: a higher z on top; within one z the markers' paths, then warped text (painted on the map), then the markers' sprites, then flat text; then the later set handed in (the mode's names first), then the later label added
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub anchor: Point,
@@ -134,12 +134,13 @@ pub struct Label {
     pub priority: i32,
     pub collision: Collision,
     pub z: i32,
+    pub scales: ScaleRange,
     pub attached: Option<MarkerRef>,
     pub path: Option<Arc<[Point]>>,
 }
 
 impl Label {
-    //a point label centered on its anchor, with no fallback places, at priority 0, hiding where it would overlap another, at LABEL_Z, attached to no marker; set the rest with struct update syntax
+    //a point label centered on its anchor, with no fallback places, at priority 0, hiding where it would overlap another, at LABEL_Z, at every scale, attached to no marker; set the rest with struct update syntax
     pub fn new(anchor: Point, text: impl Into<String>, style: LabelStyle) -> Self {
         Self {
             anchor,
@@ -151,6 +152,7 @@ impl Label {
             priority: 0,
             collision: Collision::Hide,
             z: LABEL_Z,
+            scales: ScaleRange::ALL,
             attached: None,
             path: None,
         }
@@ -200,7 +202,7 @@ fn path_is_valid(path: &[Point]) -> bool {
     path.len() >= 2 && dvecs(path).windows(2).all(|w| arc_is_well_defined(w[0], w[1]))
 }
 
-//how an area or group label (MapMode::set_area_label / set_group_label / set_bloc_label) draws. a flat one (the default) is fitted to the room its area has on screen: each view finds where the area (or the group's areas) lies within it, nothing behind the globe or off the map, and writes the name in the largest box of its text's shape (with a little room at either end) that fits there, hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a curved label is written along a line bent to the room's long axis instead, as large as the room around the line holds it (hidden or clamped as above), its letters spaced out along the line's length and each turned to it, the text read left to right; where no line fits, it takes the largest circle that fits, its text's box's diagonal across it. a name has fallback places, taken in turn where a label placed before it covers its own: a straight one first slides within its box, at its own size where the box has room to spare and then a little smaller, and then takes the next largest boxes in its room, each clear of the ones before it; a curved one takes the stretches of its line either side of the middle, smaller. a view finds these again as its camera moves or the areas change, all in that frame or, under a name budget (MapView::set_name_budget), a few each frame, the rest keeping their last place on the map meanwhile. a warped label (AreaLabelStyle::warped) is lettering painted on the map instead: fitted once to the whole area on the surface (the largest box of its text's shape, east and north there, or a curved one's line along the area's long axis, traced on the sphere), the same in every view and cut off at the view's edge as the map is, and projected with the map like warped point labels (TextSize::Warped), a curved one reading with its top toward north whatever the view, its fallback places found once on the surface too and taken only where a label covers its own, so it hides rather than moves where its own place leaves the view; it is never clamped, only hidden while its em draws smaller than min_px or, with hide_above_max, larger than max_px. a label of this priority, collision and z then takes part in the view's placement with the point labels (see Label)
+//how an area or group label (MapMode::set_area_label / set_group_label / set_bloc_label) draws. a flat one (the default) is fitted to the room its area has on screen: each view finds where the area (or the group's areas) lies within it, nothing behind the globe or off the map, and writes the name in the largest box of its text's shape (with a little room at either end) that fits there, hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a curved label is written along a line bent to the room's long axis instead, as large as the room around the line holds it (hidden or clamped as above), its letters spaced out along the line's length and each turned to it, the text read left to right; where no line fits, it takes the largest circle that fits, its text's box's diagonal across it. a name has fallback places, taken in turn where a label placed before it covers its own: a straight one first slides within its box, at its own size where the box has room to spare and then a little smaller, and then takes the next largest boxes in its room, each clear of the ones before it; a curved one takes the stretches of its line either side of the middle, smaller. a view finds these again as its camera moves or the areas change, all in that frame or, under a name budget (MapView::set_name_budget), a few each frame, the rest keeping their last place on the map meanwhile. a warped label (AreaLabelStyle::warped) is lettering painted on the map instead: fitted once to the whole area on the surface (the largest box of its text's shape, east and north there, or a curved one's line along the area's long axis, traced on the sphere), the same in every view and cut off at the view's edge as the map is, and projected with the map like warped point labels (TextSize::Warped), a curved one reading with its top toward north whatever the view, its fallback places found once on the surface too and taken only where a label covers its own, so it hides rather than moves where its own place leaves the view; it is never clamped, only hidden while its em draws smaller than min_px or, with hide_above_max, larger than max_px. a label of this priority, collision, z and map scales (see ScaleRange; tested at where it shows, whatever its size there) then takes part in the view's placement with the point labels (see Label)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaLabelStyle {
     pub font: FontId,
@@ -212,6 +214,7 @@ pub struct AreaLabelStyle {
     pub priority: i32,
     pub collision: Collision,
     pub z: i32,
+    pub scales: ScaleRange,
     pub curved: bool,
     pub warped: bool,
 }
@@ -228,6 +231,7 @@ impl AreaLabelStyle {
             priority: 0,
             collision: Collision::Hide,
             z: AREA_NAME_Z,
+            scales: ScaleRange::ALL,
             curved: false,
             warped: false,
         }
@@ -251,6 +255,11 @@ impl AreaLabelStyle {
 
     pub const fn with_z(self, z: i32) -> Self {
         Self { z, ..self }
+    }
+
+    //the map scales it shows at, besides its pixel bounds: a group's or a bloc's name over its members' as the view zooms out, say
+    pub const fn with_scales(self, scales: ScaleRange) -> Self {
+        Self { scales, ..self }
     }
 
     pub const fn hiding_above_max(self) -> Self {
@@ -453,6 +462,12 @@ impl Labels {
     pub fn set_collision(&mut self, id: LabelId, collision: Collision) {
         if let Some(slot) = self.labels.get_mut(id) {
             slot.label.collision = collision; //as the priority
+        }
+    }
+
+    pub fn set_scales(&mut self, id: LabelId, scales: ScaleRange) {
+        if let Some(slot) = self.labels.get_mut(id) {
+            slot.label.scales = scales; //as the priority
         }
     }
 
