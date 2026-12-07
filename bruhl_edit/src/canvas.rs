@@ -148,12 +148,9 @@ impl Canvas {
             let (sprites, names) = (&mut markers[POINTS], &mut labels[POINT_LABELS]);
             sprites.clear();
             names.clear();
-            let fallbacks: std::sync::Arc<[LabelPlace]> = LabelPlace::around(POINT_LABEL_GAP_PX).into();
+            let [first, rest @ ..] = LabelPlace::around(POINT_LABEL_GAP_PX); //clear of the point's marker as drawn
+            let fallbacks: std::sync::Arc<[LabelPlace]> = rest.into();
             for point in points {
-                let radius = match point.style.size {
-                    bruhl::MarkerSize::Px(r) => r,
-                    _ => 0.0,
-                };
                 let marker = sprites.add(Marker {
                     z: POINT_Z,
                     tag: point.tag,
@@ -165,7 +162,6 @@ impl Canvas {
                         .expect("egui's default font parses")
                 });
                 let style = LabelStyle::new(font, POINT_LABEL_STYLE_PX, Color::WHITE).with_halo(Color::BLACK.with_alpha(0.85), 2.0);
-                let first = LabelPlace::around(POINT_LABEL_GAP_PX + radius)[0];
                 names.add(bruhl::Label {
                     offset: first.offset,
                     align: first.align,

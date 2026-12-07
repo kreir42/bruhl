@@ -560,8 +560,8 @@ struct PointAt {
     fit: Option<(f64, f32, f32, bool)>,
 }
 
-//where a point label shows at one of its places (see candidates), anchor being where it shows (SlotView::anchor): a fitted one (an area's name) at anchor or an alternate, shifted by its offset; any other at its own place round anchor or a fallback (LabelPlace), its align read off its box (em) at its style's size
-fn point_at(label: &Label, anchor: DVec3, sizing: &Sizing, box_em: Vec2, candidate: usize) -> PointAt {
+//where a point label shows at one of its places (see candidates), anchor being where it shows (SlotView::anchor) and edge its marker's half extents there (SlotView::edge): a fitted one (an area's name) at anchor or an alternate, shifted by its offset; any other at its own place round anchor or a fallback (LabelPlace), its align read off its box (em) at its style's size
+fn point_at(label: &Label, anchor: DVec3, sizing: &Sizing, box_em: Vec2, edge: DVec2, candidate: usize) -> PointAt {
     let offset = |offset: [f32; 2]| DVec2::from(offset.map(|v| v as f64));
     match (fitting(sizing), sizing) {
         (Some((clearance, min_px, max_px, hide_above)), Sizing::Fit { alternates, .. }) => {
@@ -580,9 +580,16 @@ fn point_at(label: &Label, anchor: DVec3, sizing: &Sizing, box_em: Vec2, candida
                 TextSize::Px(px) => px as f64,
                 TextSize::Warped { .. } => 1.0,
             };
+            //an attached label's offset runs on from its marker's drawn edge: the reach, along it, of the ellipse inscribed in the marker's box (SlotView::edge)
+            let dir = offset(place.offset).normalize_or_zero();
+            let reach = if dir == DVec2::ZERO || edge.min_element() <= 0.0 {
+                0.0
+            } else {
+                1.0 / (dir / edge).length()
+            };
             PointAt {
                 anchor,
-                shift: offset(place.offset) - offset(place.align) * box_em.as_dvec2() * em * 0.5,
+                shift: offset(place.offset) + dir * reach - offset(place.align) * box_em.as_dvec2() * em * 0.5,
                 fit: None,
             }
         }
@@ -632,7 +639,7 @@ fn base_instance(label: &Label, sizing: &Sizing, box_em: Vec2, visible: bool) ->
         min: [0.0; 2],
         extent: [0.0; 2],
         offset: {
-            let shift = point_at(label, dvec(label.anchor), sizing, box_em, 0).shift;
+            let shift = point_at(label, dvec(label.anchor), sizing, box_em, DVec2::ZERO, 0).shift;
             [shift.x as f32, -shift.y as f32]
         },
         clamp_px,
@@ -699,7 +706,7 @@ fn footprint(
             Kind::Point => warped_point(
                 screen,
                 s.label,
-                point_at(s.label, s.anchor, s.sizing, slot.box_em, candidate),
+                point_at(s.label, s.anchor, s.sizing, slot.box_em, s.edge, candidate),
                 &text,
                 reveal_px,
             ),
@@ -735,7 +742,7 @@ fn footprint(
             screen,
             max_fit_px_per_rad,
             s.label,
-            point_at(s.label, s.anchor, s.sizing, slot.box_em, candidate),
+            point_at(s.label, s.anchor, s.sizing, slot.box_em, s.edge, candidate),
             slot.box_em,
             size,
             reveal,
@@ -821,7 +828,7 @@ impl Slide {
     //None for a label not fitted, off the map, or hidden past its size bounds (hide_above)
     fn new(screen: &Screen, label: &Label, anchor: DVec3, sizing: &Sizing, box_em: Vec2) -> Option<Self> {
         let (clearance, min_px, max_px, hide_above) = fitting(sizing)?;
-        let center = screen.project_on_map(anchor)? + point_at(label, anchor, sizing, box_em, 0).shift;
+        let center = screen.project_on_map(anchor)? + point_at(label, anchor, sizing, box_em, DVec2::ZERO, 0).shift;
         let (north, east) = screen.local_scales(anchor);
         let fit = fit_box(box_em);
         let room = DVec2::new(fit.x / fit.y, 1.0) * clearance * north.min(east);
@@ -1586,6 +1593,7 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
     let mut order: Vec<(PlaceKey, i32, Item)> = Vec::new();
     let mut hiding_markers: HashMap<MarkerRef, PlaceKey> = HashMap::new();
     let mut hidden_markers: HashSet<MarkerRef> = HashSet::new(); //the markers hidden this frame, by their scales or, hiding, covered
+    let mut marker_boxes: HashMap<MarkerRef, Option<[f64; 4]>> = HashMap::new(); //the boxes the markers draw in this frame (Screen::marker_box), found once for the marker and the labels attached to it
     for (m, (sprites, set)) in markers.iter_mut().enumerate() {
         for (id, marker, (z, seq), _) in set.marker_slots() {
             let i = sprites.slot[id] as usize;
@@ -1649,7 +1657,9 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                 let (sprites, set) = &mut markers[m];
                 let Some(marker) = set.get(id) else { continue };
                 let owner = Owner::Marker(MarkerRef { set: set.id(), id });
-                let Some(rect) = screen.marker_box(marker, sprites.instances[i].icon) else {
+                let rect = screen.marker_box(marker, sprites.instances[i].icon);
+                marker_boxes.insert(MarkerRef { set: set.id(), id }, rect);
+                let Some(rect) = rect else {
                     sprites.set_hidden(i, false);
                     continue;
                 };
@@ -1666,11 +1676,26 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                 let (layer, set) = &labels[l];
                 let slot = layer.slots[i];
                 let Some(s) = set.slot(slot.id) else { continue };
-                //a label attached to a marker of a set this view draws shows at that marker, wherever it moves
-                let follows = s.label.attached.and_then(|a| markers.iter().find(|(_, m)| m.id() == a.set)?.1.get(a.id));
-                let s = SlotView {
-                    anchor: follows.map_or(s.anchor, |m| dvec(m.pos)),
-                    ..s
+                //a label attached to a marker of a set this view draws shows at that marker, wherever it moves, its places measured from the marker's drawn edge
+                let follows = s.label.attached.and_then(|a| {
+                    let (sprites, set) = markers.iter().find(|(_, m)| m.id() == a.set)?;
+                    let marker = set.get(a.id)?;
+                    let rect = *marker_boxes
+                        .entry(a)
+                        .or_insert_with(|| screen.marker_box(marker, sprites.instances[*sprites.slot.get(a.id)? as usize].icon));
+                    Some((marker, rect))
+                });
+                let s = match follows {
+                    Some((marker, rect)) => {
+                        let anchor = dvec(marker.pos);
+                        let half = rect.map_or(DVec2::ZERO, |[l, t, r, b]| DVec2::new(r - l, b - t) * 0.5);
+                        let edge = match s.label.style.size {
+                            TextSize::Px(_) => half,
+                            TextSize::Warped { em_rad, .. } => half / (em_rad * screen.local_px_per_rad(anchor)).max(1e-12),
+                        };
+                        SlotView { anchor, edge, ..s }
+                    }
+                    None => s,
                 };
                 let owner = Owner::Label(s.label.attached);
                 let collision = s.label.collision;
@@ -1714,7 +1739,7 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                         let point = match slide {
                             Some(b) => match b.point(
                                 screen,
-                                point_at(s.label, s.anchor, s.sizing, slot.box_em, 0),
+                                point_at(s.label, s.anchor, s.sizing, slot.box_em, s.edge, 0),
                                 k - SLIDE_BASE,
                                 slot.box_em,
                                 reveal,
@@ -1722,7 +1747,7 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                                 Some(point) => Some(point),
                                 None => continue,
                             },
-                            None => (slot.kind == Kind::Point).then(|| point_at(s.label, s.anchor, s.sizing, slot.box_em, k)),
+                            None => (slot.kind == Kind::Point).then(|| point_at(s.label, s.anchor, s.sizing, slot.box_em, s.edge, k)),
                         };
                         //a name slid clear of its cover needs no fallback places
                         blocked &= slide.is_none();
@@ -2497,7 +2522,7 @@ mod tests {
                 &s,
                 s.max_fit_px_per_rad(),
                 &label,
-                point_at(&label, dvec(label.anchor), &sizing, layout.size, 0),
+                point_at(&label, dvec(label.anchor), &sizing, layout.size, DVec2::ZERO, 0),
                 layout.size,
                 SIZE,
                 1.0,
@@ -2532,7 +2557,7 @@ mod tests {
                 &s,
                 s.max_fit_px_per_rad(),
                 &label,
-                point_at(&label, dvec(label.anchor), sizing, layout.size, 0),
+                point_at(&label, dvec(label.anchor), sizing, layout.size, DVec2::ZERO, 0),
                 layout.size,
                 SIZE,
                 1.0,
@@ -2742,6 +2767,64 @@ mod tests {
         assert!(near(drawn_at(&names, Some(&markers)), deg(0.0, 0.0)), "and once detached");
     }
 
+    //an attached label's places run on from its marker's drawn edge: a disk's radius along the place's offset, a decal's as the view draws it, nothing along a zero offset
+    #[test]
+    fn an_attached_label_clears_its_markers_drawn_size() {
+        let (mut atlas, font) = atlas_with_font();
+        let icons = crate::render::icons::IconAtlas::new(1024);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
+        let s = screen(&viewport);
+        let mut markers = Markers::new();
+        let town = markers.add(crate::render::markers::Marker::new(
+            to_point(deg(0.0, 0.0)),
+            crate::render::markers::MarkerStyle::disk(Color::WHITE, 4.0),
+        ));
+        let mut names = Labels::new();
+        let name = names.add(Label {
+            attached: Some(MarkerRef::new(&markers, town)),
+            ..label(font, deg(0.0, 0.0), "Town", 0)
+        });
+        let (mut glyphs, mut sprites) = (LabelGlyphs::default(), SpriteOrder::default());
+        //the drawn offset of the label's glyphs, against the same label detached
+        let mut shift = |names: &mut Labels, markers: &Markers, at_place: LabelPlace| {
+            names.set_offset(name, at_place.offset);
+            names.set_align(name, at_place.align);
+            let mut at = |names: &Labels| {
+                glyphs.sync(names, &mut atlas);
+                sprites.sync(markers, None, &icons);
+                place(&mut [(&mut glyphs, names)], &mut [(&mut sprites, markers)], &s, SIZE);
+                let slot = glyphs.slots[glyphs.index[name] as usize];
+                let o = glyphs.instances[slot.start as usize].offset;
+                DVec2::new(o[0] as f64, -o[1] as f64)
+            };
+            let attached = at(names);
+            names.set_attached(name, None);
+            let own = at(names);
+            names.set_attached(name, Some(MarkerRef::new(markers, town)));
+            attached - own
+        };
+        let near = |a: DVec2, b: DVec2| (a - b).length() < 1e-3;
+        let [corner, _, _, _, right, ..] = LabelPlace::around(3.0);
+        assert!(
+            near(shift(&mut names, &markers, right), DVec2::new(4.0, 0.0)),
+            "a disk's radius to its right"
+        );
+        let d = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(near(shift(&mut names, &markers, corner), DVec2::new(d, -d)), "and along the diagonal");
+        assert!(
+            near(shift(&mut names, &markers, LabelPlace::default()), DVec2::ZERO),
+            "centered on it, unmoved"
+        );
+        let decal = crate::render::markers::MarkerStyle::disk(Color::WHITE, 4.0).with_size(crate::render::markers::MarkerSize::decal(0.1));
+        markers.set_style(town, decal);
+        let [l, _, r, _] = s.marker_box(markers.get(town).unwrap(), [0; 4]).unwrap();
+        let moved = shift(&mut names, &markers, right);
+        assert!(
+            moved.x > 10.0 && near(moved, DVec2::new((r - l) * 0.5, 0.0)),
+            "a decal's drawn radius: {moved}"
+        );
+    }
+
     //a marker or label shows only within its map scales at where it shows, a label attached to a marker hidden with it whatever the marker's collision, and a hidden marker is not picked; a mode's name carries its style's scales
     #[test]
     fn items_show_within_their_map_scales() {
@@ -2925,7 +3008,7 @@ mod tests {
                     &s,
                     s.max_fit_px_per_rad(),
                     &label,
-                    point_at(&label, dvec(label.anchor), &Sizing::Px, box_em, 0),
+                    point_at(&label, dvec(label.anchor), &Sizing::Px, box_em, DVec2::ZERO, 0),
                     box_em,
                     SIZE,
                     1.0,
@@ -2992,6 +3075,7 @@ mod tests {
             dvec(cities.get(city).unwrap().anchor),
             &Sizing::Px,
             slot.box_em,
+            DVec2::ZERO,
             2,
         );
         let inst = glyphs[0].instances[slot.start as usize];
@@ -3009,6 +3093,7 @@ mod tests {
             dvec(cities.get(city).unwrap().anchor),
             &Sizing::Px,
             slot.box_em,
+            DVec2::ZERO,
             0,
         )
         .shift;
@@ -3099,6 +3184,7 @@ mod tests {
                 dvec(towns.get(town).unwrap().anchor),
                 &Sizing::Px,
                 glyphs[1].slots[0].box_em,
+                DVec2::ZERO,
                 0,
             ),
             glyphs[1].slots[0].box_em,
@@ -3152,6 +3238,7 @@ mod tests {
                 dvec(towns.get(town).unwrap().anchor),
                 &Sizing::Px,
                 glyphs[1].slots[0].box_em,
+                DVec2::ZERO,
                 0,
             ),
             glyphs[1].slots[0].box_em,

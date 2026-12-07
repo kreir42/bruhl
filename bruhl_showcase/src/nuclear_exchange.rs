@@ -4,7 +4,7 @@ use super::{ICON_SIDE, Rng, icon_image, in_polygon};
 use bruhl::{
     AreaLabel, AreaLabelStyle, BorderClass, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle,
     MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId, PickOptions,
-    Point, Projection, Rect, ScaleRange, ScreenPos, View, Viewport, pixel_radius_to_rad,
+    Point, Projection, Rect, ScaleRange, ScreenPos, View, Viewport,
 };
 use bruhl_wgpu::{Bruhl, MapView};
 use eframe::egui;
@@ -52,7 +52,6 @@ const COUNTRY_PX: (f32, f32) = (3.5, 110.0); //a country's name shows while its 
 const CITY_NAMES_SCALE: f64 = 1.65e-3; //radians of surface a logical pixel (about 10 km; the main view's start, in a window 1,160 pixels tall): finer than this, the cities of CITY_NAMES_PEOPLE or more are named, and a city of other people at this times the square root of its share of them
 const CITY_NAMES_PEOPLE: f64 = 4e6;
 const CITY_NAME_GAP: f32 = 3.0; //logical pixels between a city's disk and its name
-const CITY_NAME_REGAP: f64 = 0.05; //how far the zoom moves, as a share, before the names' gaps are fitted again to the disks' new size
 const CITY_NAME_PX: f32 = 12.0;
 const LARGE_CITY_NAME_PX: f32 = 14.0;
 const LARGE_CITY: f64 = 5e6; //people
@@ -129,14 +128,6 @@ struct City {
     population: f64,
     marker: MarkerId,
     label: LabelId, //its name, shown at the scales its people earn it (CITY_NAMES_SCALE)
-    fitted: f64,    //the population its name's places round the disk were fitted to
-}
-
-impl City {
-    //its disk's radius on screen at rad_per_px radians of surface a logical pixel, as city_style sizes it
-    fn radius_px(&self, rad_per_px: f64) -> f32 {
-        ((city_radius_rad(self.population) / rad_per_px) as f32).clamp(CITY_MIN_PX, CITY_MAX_PX)
-    }
 }
 
 struct Launcher {
@@ -256,7 +247,6 @@ fn exponential(rng: &mut Rng, rate: f64) -> f64 {
 pub(super) struct NuclearExchange {
     pub(super) first_set: usize, //the cities' index among the showcase's marker sets. the silos and subs follow it, then the polar map's (smaller, the spent ones removed), then the hovered launcher's range
     names: usize,                //the cities' names' index among the showcase's label sets
-    named_at: f64,               //radians of surface a logical pixel at the main view's center when the names' gaps were last fitted
     countries: Vec<[&'static str; 2]>, //each country's name, its group its index + 1
     alliances: Vec<(Vec<u32>, [&'static str; 2])>, //each alliance's member countries' groups and its name, its bloc its index
     country_style: AreaLabelStyle,
@@ -399,18 +389,22 @@ impl NuclearExchange {
                     population,
                     marker,
                     label: LabelId::default(),
-                    fitted: f64::NAN,
                 }
             })
             .collect();
-        //every city's name, shown finer than its scale, the largest placed first; their text and places round the disks are written by update_names
+        //every city's name, shown finer than its scale, the largest placed first, beside its disk (above and to the right where that is clear, else the next clear place round it) CITY_NAME_GAP clear of it as the disk grows with the zoom and shrinks under hits; their text is written by update_names
         let mut city_names = Labels::new();
+        let [own, fallbacks @ ..] = LabelPlace::around(CITY_NAME_GAP);
+        let fallbacks: Arc<[LabelPlace]> = Arc::from(fallbacks);
         for c in &mut cities {
             let size = if c.start >= LARGE_CITY { LARGE_CITY_NAME_PX } else { CITY_NAME_PX };
             c.label = city_names.add(Label {
                 priority: (c.start / 1e3) as i32,
                 scales: ScaleRange::finer_than(CITY_NAMES_SCALE * (c.start / CITY_NAMES_PEOPLE).sqrt()),
                 attached: Some(MarkerRef::new(&city_set, c.marker)),
+                offset: own.offset,
+                align: own.align,
+                fallbacks: fallbacks.clone(),
                 ..Label::new(c.pos, c.names[0], LabelStyle::new(font, size, CITY_NAME).with_halo(CITY_HALO, 2.0))
             });
         }
@@ -473,7 +467,6 @@ impl NuclearExchange {
         Self {
             first_set,
             names: labels.len() - 1,
-            named_at: 0.0,
             countries: country_names,
             alliances,
             country_style,
@@ -672,40 +665,25 @@ impl NuclearExchange {
         [vec![self.names], Vec::new(), Vec::new()]
     }
 
-    //write the names in the current language when it changes: every country's, by a group label, the alliances', each a bloc label shown at ALLIANCE_SCALE or coarser, and the cities'. each city's name goes beside its disk (above and to the right where that is clear, else the next clear place round it), its gaps following the zoom and the disk shrinking under hits; only the names that change are written
-    pub(super) fn update_names(&mut self, mode: &mut MapMode, labels: &mut [Labels], main: Rect) {
+    //write the names in the current language when it changes: every country's, by a group label, the alliances', each a bloc label shown at ALLIANCE_SCALE or coarser, and the cities'
+    pub(super) fn update_names(&mut self, mode: &mut MapMode, labels: &mut [Labels]) {
         let language = self.language;
-        let relabel = self.named_in != Some(language);
+        if self.named_in == Some(language) {
+            return;
+        }
         let painted = |names, style| AreaLabel::new(language.of(names).to_uppercase(), style);
-        if relabel {
-            for (c, &names) in self.countries.iter().enumerate() {
-                mode.set_group_label(c as u32 + 1, Some(painted(names, self.country_style)));
-            }
-            let alliance_style = self.alliance_style.with_scales(ScaleRange::coarser_than(ALLIANCE_SCALE));
-            for (b, &(ref members, names)) in self.alliances.iter().enumerate() {
-                mode.set_bloc_label(b as u32, members, Some(painted(names, alliance_style)));
-            }
-            self.named_in = Some(language);
+        for (c, &names) in self.countries.iter().enumerate() {
+            mode.set_group_label(c as u32 + 1, Some(painted(names, self.country_style)));
+        }
+        let alliance_style = self.alliance_style.with_scales(ScaleRange::coarser_than(ALLIANCE_SCALE));
+        for (b, &(ref members, names)) in self.alliances.iter().enumerate() {
+            mode.set_bloc_label(b as u32, members, Some(painted(names, alliance_style)));
         }
         let names = &mut labels[self.names];
-        let rad_per_px = pixel_radius_to_rad(main.center(), main, &self.main, 1.0).unwrap_or(self.named_at);
-        let regap = (rad_per_px / self.named_at - 1.0).abs() > CITY_NAME_REGAP;
-        if regap {
-            self.named_at = rad_per_px;
+        for c in &self.cities {
+            names.set_text(c.label, language.of(c.names));
         }
-        for c in &mut self.cities {
-            if relabel {
-                names.set_text(c.label, language.of(c.names));
-            }
-            let shrunk = c.population != c.fitted; //a hit shrank its disk
-            if regap || shrunk {
-                c.fitted = c.population;
-                let [own, fallbacks @ ..] = LabelPlace::around(c.radius_px(self.named_at) + CITY_NAME_GAP);
-                names.set_offset(c.label, own.offset);
-                names.set_align(c.label, own.align);
-                names.set_fallbacks(c.label, Arc::from(fallbacks));
-            }
-        }
+        self.named_in = Some(language);
     }
 
     //the city (or its name) or launcher under the cursor in the panel it is over, picked through that panel's view, and a hovered launcher's range drawn as a circle path, its dashes running on round it, tessellated once rather than every frame

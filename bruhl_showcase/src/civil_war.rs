@@ -4,7 +4,7 @@ use bruhl::{
     AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId, HitTarget, IconId,
     Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle,
     Markers, NamesShown, OverlayArc, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection, Rect, Rotation, ScaleRange, ScreenPos, View,
-    Viewport, pixel_radius_to_rad, surface_to_screen,
+    Viewport, surface_to_screen,
 };
 use bruhl_wgpu::MapView;
 use eframe::egui;
@@ -80,7 +80,6 @@ const RIVER: LineStyle = LineStyle::solid(Color::rgba(0.36, 0.6, 0.92, 0.85), 1.
 const RAILROAD: LineStyle = LineStyle::dashed(Color::rgba(0.1, 0.08, 0.07, 0.75), 1.1, Dash { on_px: 4.0, off_px: 2.0 });
 const CAPITAL_DECAL_RAD: f64 = 0.0008; //a state capital's star, painted on the map: a radius of 5 km, hidden zoomed out to the whole country and about 20 pixels across a few counties
 const CAPITAL_Z: i32 = AREA_NAME_Z - 1; //a state capital's star, painted on the map: under the names painted on it and every line
-const CITY_NAME_REGAP: f64 = 0.05; //how far the zoom moves, as a share, before the state capitals' names are moved again to clear their stars' new size
 const LINES_Z: i32 = MARKER_Z - 1; //the rivers', railroads' and armies' roads' draw order: under every marker, and one under a hovered one's (MARKER_Z), which so draws over the rest
 const LIT_WIDEN_PX: f32 = 2.0; //how much wider a hovered river, railroad or road draws, in HOVER_BORDER's color
 const RAILROAD_NAMED_DEG: f64 = 2.5; //a railroad's longest stretch is named from this long
@@ -321,7 +320,6 @@ struct City {
     national: bool,
     pos: Point,
     marker: MarkerId,
-    size: MarkerSize,
     label: LabelId,
 }
 
@@ -331,23 +329,9 @@ impl City {
         self.population.unwrap_or(if self.capital { 25_000.0 } else { 10_000.0 })
     }
 
-    //its marker's radius in logical pixels at rad_per_px radians of surface a pixel: a decal's grows with the zoom
-    fn radius_px(&self, rad_per_px: f64) -> f32 {
-        match self.size {
-            MarkerSize::Px(r) => r,
-            MarkerSize::Decal { radius_rad, .. } if rad_per_px > 0.0 => (radius_rad / rad_per_px) as f32,
-            _ => 0.0,
-        }
-    }
-
-    //where its name goes round its marker, clear of it, at rad_per_px radians of surface a pixel
-    fn places(&self, rad_per_px: f64) -> [LabelPlace; 8] {
-        LabelPlace::around(self.radius_px(rad_per_px) + 3.0)
-    }
-
-    //its name beside its marker, the larger placed first, the national capitals before all and at every scale, the others finer than their rank earns them (CITY_NAMES_SCALE)
-    fn label(&self, set: &Markers, font: FontId, rad_per_px: f64) -> Label {
-        let [own, fallbacks @ ..] = self.places(rad_per_px);
+    //its name beside its marker, 3 pixels clear of it as a capital's star grows with the zoom, the larger placed first, the national capitals before all and at every scale, the others finer than their rank earns them (CITY_NAMES_SCALE)
+    fn label(&self, set: &Markers, font: FontId) -> Label {
+        let [own, fallbacks @ ..] = LabelPlace::around(3.0);
         let rank = self.rank() / 1e3 + if self.national { 1e5 } else { 0.0 };
         let scales = if self.national {
             ScaleRange::ALL
@@ -498,7 +482,6 @@ pub(super) struct CivilWar {
     contested: Vec<u32>,
     raided: Vec<u32>,
     highlight: Option<Highlight>,
-    named_at: f64, //radians of surface a logical pixel at the main view's center when the state capitals' names were last moved round their stars
     lit: Vec<(usize, PathId, LineStyle)>, //the hovered line's paths (the stretches of a river or railroad, or an army's road), as (marker set, path, its own style)
     hovered: Option<Hovered>,
     pinned: Option<(usize, Point)>, //the hovered marker's panel and position, which its tooltip is pinned beside (surface_to_screen) rather than following the cursor
@@ -721,10 +704,9 @@ impl CivilWar {
                     national,
                     pos,
                     marker,
-                    size: style.size,
                     label: LabelId::default(),
                 };
-                city.label = names.add(city.label(&city_set, font, 0.0));
+                city.label = names.add(city.label(&city_set, font));
                 city
             })
             .collect();
@@ -881,7 +863,6 @@ impl CivilWar {
             contested: Vec::new(),
             raided: Vec::new(),
             highlight: None,
-            named_at: 0.0,
             lit: Vec::new(),
             hovered: None,
             pinned: None,
@@ -1141,7 +1122,7 @@ impl CivilWar {
                 battle.marker = Some(marker);
                 if battle.significance <= 1 {
                     battle.label = Some(labels[self.names + 1].add(Label {
-                        offset: [0.0, -10.0],
+                        offset: [0.0, -3.0],
                         align: [0.0, -1.0],
                         priority: 100_000 - battle.significance as i32,
                         attached: Some(MarkerRef::new(battle_set, marker)),
@@ -1259,7 +1240,7 @@ impl CivilWar {
                     None => {
                         let color = mix(army.side.forces(), Color::WHITE, 0.6).with_alpha(1.0);
                         army.label = Some(live.add(Label {
-                            offset: [ARMY_PX + 2.0, 0.0],
+                            offset: [2.0, 0.0],
                             align: [-1.0, 0.0],
                             priority: 200_000,
                             attached: Some(MarkerRef::new(army_set, marker)),
@@ -1288,19 +1269,8 @@ impl CivilWar {
         }
     }
 
-    //move the state capitals' names round their stars as these grow with the zoom, and name the two nations over their states, each a bloc label over the groups of the states on its side that day, shown at NATIONS_SCALE or coarser
-    pub(super) fn update_names(&mut self, mode: &mut MapMode, labels: &mut [Labels], main: Rect) {
-        let rad_per_px = pixel_radius_to_rad(main.center(), main, &self.main, 1.0).unwrap_or(self.named_at);
-        if (rad_per_px / self.named_at - 1.0).abs() > CITY_NAME_REGAP {
-            self.named_at = rad_per_px;
-            let names = &mut labels[self.names];
-            for city in self.cities.iter().filter(|c| matches!(c.size, MarkerSize::Decal { .. })) {
-                let [own, fallbacks @ ..] = city.places(self.named_at);
-                names.set_offset(city.label, own.offset);
-                names.set_align(city.label, own.align);
-                names.set_fallbacks(city.label, Arc::from(fallbacks));
-            }
-        }
+    //name the two nations over their states, each a bloc label over the groups of the states on its side that day, shown at NATIONS_SCALE or coarser
+    pub(super) fn update_names(&mut self, mode: &mut MapMode) {
         let style = AreaLabelStyle::new(self.font, NATION_INK, 0.0, 0.0)
             .with_halo(PAINT_SHADOW, 0.08)
             .curved()
