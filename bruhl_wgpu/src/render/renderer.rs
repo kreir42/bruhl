@@ -7,7 +7,7 @@ use crate::{
         LineProgram, LineStyle, MapMode, Markers, Projection, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport,
         buffer::join_runs,
         default_light_dir,
-        faces::PatternInstance,
+        faces::{GridBuffers, PatternInstance},
         fill_grid::FillGrid,
         flat::FLAT_RENDER_MAX_DEV,
         fonts::{GlyphAtlas, InvalidFont},
@@ -23,10 +23,14 @@ use crate::{
     sphere::primitives::{arc_is_well_defined, dvec},
 };
 use glam::{DVec2, Mat4, Vec2, Vec3};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use web_time::Instant; //std's panics on wasm32
 
-//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the Map being drawn, the background image pool, the icon atlas, the fonts with their glyph atlas, and the baked face geometry (boundary rings plus one instance per area)
+//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the background image pool, the icon atlas, the fonts with their glyph atlas, and the fill grid of each map drawn lately. the maps themselves are the modes'
 pub struct Bruhl {
     //shared GPU programs, one per pass
     globe: GlobeProgram,
@@ -36,15 +40,23 @@ pub struct Bruhl {
     sprites: SpriteProgram,
     text: TextProgram,
     //retained model
-    map: Arc<Map>,
+    grids: HashMap<u64, BakedGrid>, //the faces pass's fill grid per map id, baked when a view first draws the map; color-independent, so a recolor never re-bakes
     backgrounds: HashMap<String, BackgroundFrame>, //background image pool keyed by id; a MapMode draws one by id, and several modes/views can share one upload
     max_texture_side: u32,                         //the device's largest 2D texture, which a background image must fit
     icons: IconAtlas,                              //the marker icons, packed into the sprite program's atlas texture
     glyphs: GlyphAtlas,                            //the fonts and every glyph laid out so far, packed into the text program's atlas texture
-    faces_built_for: Option<u64>, //the map id the faces program's fill grid was baked from; color-independent, so a recolor never re-bakes
 }
 
-//one view of a shared Bruhl under a given MapMode, drawing the Markers and Labels sets it is handed: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line buffers + its area colors), one marker layer per marker set, one label layer per label set plus one for the mode's area and group labels, and the view-dependent edge tessellation. a MapView draws the core's map in its own projection without disturbing any other view's GPU state
+//one map's fill grid as uploaded, kept while the map lives and some view has drawn it within GRID_IDLE
+struct BakedGrid {
+    map: Weak<Map>, //dead once no mode, view or app holds the map, which can't be drawn again then: an editor's every edit makes a new map
+    buffers: GridBuffers,
+    drawn: Instant, //when a view last prepared to draw it
+}
+
+const GRID_IDLE: Duration = Duration::from_secs(10); //how long a map's fill grid outlives its last draw, so switching between maps doesn't bake their grids again each time while a map put away doesn't hold its grid for good
+
+//one view of a shared Bruhl under a given MapMode, drawing the Markers and Labels sets it is handed: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line buffers + its area colors), one marker layer per marker set, one label layer per label set plus one for the mode's area and group labels, and the view-dependent edge tessellation. a MapView draws its mode's map in its own projection without disturbing any other view's GPU state, so two views can draw two maps in the same frame
 pub struct MapView {
     viewport: Viewport,    //this view's active view plus both cameras
     map: Option<Arc<Map>>, //the map the last prepare drew, which pick reads along with edge_shown and the marker layers' sets
@@ -191,22 +203,29 @@ impl Bruhl {
             lines: LineProgram::new(device, target_format),
             text: TextProgram::new(device, target_format, sprites.camera_layout(), glyphs.side()),
             sprites,
-            map: Arc::new(Map::default()),
+            grids: HashMap::new(),
             backgrounds: HashMap::new(),
             max_texture_side: device.limits().max_texture_dimension_2d,
             icons: IconAtlas::new(device.limits().max_texture_dimension_2d),
             glyphs,
-            faces_built_for: None,
         }
     }
 
-    //the map to draw, whose minimum feature size (Map::epsilon) the face pass and picking derive their tolerances from; each MapView re-tessellates on its own when the map id (or its view/params) changes
-    pub fn set_map(&mut self, map: Arc<Map>) {
-        self.map = map;
+    //map's fill grid, baked from its minimum feature size (Map::epsilon) and uploaded the first time a view draws it, and marked drawn at now
+    fn grid(&mut self, map: &Arc<Map>, device: &wgpu::Device, queue: &wgpu::Queue, now: Instant) -> &GridBuffers {
+        let faces = &self.faces;
+        let baked = self.grids.entry(map.id()).or_insert_with(|| BakedGrid {
+            map: Arc::downgrade(map),
+            buffers: faces.upload_grid(device, queue, &FillGrid::build(map, map.epsilon() * 0.25)),
+            drawn: now,
+        });
+        baked.drawn = now;
+        &baked.buffers
     }
 
-    pub fn map(&self) -> &Arc<Map> {
-        &self.map
+    #[cfg(test)]
+    pub(crate) fn baked_grid_count(&self) -> usize {
+        self.grids.len()
     }
 
     //add or replace a background image in the pool under id; a MapMode draws it by selecting that id. the GPU texture is (re)uploaded by prepare when the image's Arc changes, and shared by every mode/view that names the id. the image must fit max_texture_side
@@ -257,14 +276,11 @@ impl Bruhl {
         self.glyphs.add_font(bytes)
     }
 
-    //bake the shared, view-independent state for this frame: the faces pass's fill grid (re-baked only on a map change), the background texture pool (re-uploaded only when an image changes, dropped when removed), the icon atlas (uploading only the icons added since, or the whole atlas after a repack) and the glyph atlas (the same; each view also uploads the glyphs its own labels make). cheap and idempotent if nothing changed
+    //bake the shared, view-independent state for this frame: the background texture pool (re-uploaded only when an image changes, dropped when removed), the icon atlas (uploading only the icons added since, or the whole atlas after a repack) and the glyph atlas (the same; each view also uploads the glyphs its own labels make). it also drops the fill grids of maps that are gone or no view drew within GRID_IDLE; a view bakes its map's grid as it first draws it. cheap and idempotent if nothing changed
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let map_id = self.map.id();
-        if self.faces_built_for != Some(map_id) {
-            let grid = FillGrid::build(&self.map, self.map.epsilon() * 0.25);
-            self.faces.upload_grid(device, queue, &grid);
-            self.faces_built_for = Some(map_id);
-        }
+        let now = Instant::now();
+        self.grids
+            .retain(|_, grid| grid.map.strong_count() > 0 && now.saturating_duration_since(grid.drawn) < GRID_IDLE);
         self.background.sync(device, queue, &self.backgrounds);
         self.sprites.sync_atlas(device, queue, &mut self.icons);
         self.text.sync_atlas(device, queue, &mut self.glyphs);
@@ -344,7 +360,7 @@ impl MapView {
         self.map.as_ref()
     }
 
-    //upload this view's retained state for what it draws this frame: the content's mode, its marker and label sets (in draw order: by z first, then a later set over an earlier one; see Label) and its ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colors, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view. the view keeps the map, which edges the mode draws and the marker sets' order for its picks (see pick)
+    //upload this view's retained state for what it draws this frame: the content's mode and its map, its marker and label sets (in draw order: by z first, then a later set over an earlier one; see Label) and its ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. bakes the fill grid of a map no view has drawn lately (see Bruhl::prepare) and re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colors, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view. the view keeps the map, which edges the mode draws and the marker sets' order for its picks (see pick)
     pub fn prepare(&mut self, core: &mut Bruhl, device: &wgpu::Device, queue: &wgpu::Queue, viewport_px: [u32; 2], content: ViewContent) {
         let ViewContent {
             mode,
@@ -362,7 +378,8 @@ impl MapView {
         let params = self.viewport.flat.params;
         let view = self.viewport.view;
         let cam = CameraFrame::build(&self.viewport.clamped(aspect), aspect, viewport_px, self.pixels_per_point);
-        let map = &core.map;
+        let map = mode.map();
+        let now = Instant::now();
         let key = (map.id(), view, params);
         let tessellate = self.tessellated != Some(key);
         if tessellate {
@@ -405,10 +422,10 @@ impl MapView {
                 self.mode_labels.view_moved();
                 self.names_view = Some((self.viewport, size));
             }
-            let deadline = self.name_budget.map(|b| Instant::now() + b);
+            let deadline = self.name_budget.map(|b| now + b);
             let glyphs = &self.mode_label_layer.glyphs;
             self.mode_labels
-                .place_names(&core.map, &mut core.glyphs, screen, size, deadline, |id| glyphs.blocked(id));
+                .place_names(map, &mut core.glyphs, screen, size, deadline, |id| glyphs.blocked(id));
         }
         self.sync_labels(core, labels, markers, screen.as_ref(), size, device, queue);
         self.globe.prepare(queue, &cam, mode.background_color.to_array());
@@ -421,8 +438,8 @@ impl MapView {
             }
             None => self.background_id = None,
         }
-        self.faces
-            .prepare(queue, &cam, &core.faces, core.map.area_count(), mode.pattern_period_px);
+        let grid = core.grid(map, device, queue, now);
+        self.faces.prepare(queue, &cam, grid, map.area_count(), mode.pattern_period_px);
         let graticule_key = mode.graticule.map(|style| (view, params, style));
         if self.graticule_built != graticule_key {
             let lines = graticule_key.map_or_else(Vec::new, |(view, params, style)| graticule_lines(view, params, &style));
@@ -647,9 +664,9 @@ impl MapView {
         if let Some(id) = &self.background_id {
             self.background.paint(render_pass, &core.background, id);
         }
-        //the colors index the core's instances by AreaId, so they must have been sized for the map the core baked
-        if self.synced.is_some_and(|s| core.faces_built_for == Some(s.map)) {
-            self.faces.paint(render_pass, &core.faces);
+        //the colors were sized for the map the last prepare drew, whose grid it baked
+        if let Some(grid) = self.synced.and_then(|s| core.grids.get(&s.map)) {
+            self.faces.paint(render_pass, &core.faces, &grid.buffers);
         }
         self.lines
             .paint_map(render_pass, &core.lines, view, self.graticule_count, &self.edge_runs);

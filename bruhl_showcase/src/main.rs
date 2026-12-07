@@ -1,8 +1,8 @@
-use bruhl::{IconId, MapMode, OverlayArc, OverlayPoint, Viewport};
+use bruhl::{IconId, Map, MapMode, OverlayArc, OverlayPoint, Viewport};
 use bruhl_egui::{MapScene, Scene, ViewFrame};
 use bruhl_wgpu::{Bruhl, DecodedImage};
 use eframe::{egui, egui_wgpu, wgpu};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 use web_time::{Instant, SystemTime, UNIX_EPOCH}; //std's panic on wasm32
 
 mod civil_war;
@@ -40,6 +40,14 @@ impl Demo {
         match self {
             Demo::NuclearExchange => "Nuclear exchange",
             Demo::CivilWar => "Civil War",
+        }
+    }
+
+    //the map its mode draws
+    fn map(self) -> Arc<Map> {
+        match self {
+            Demo::NuclearExchange => nuclear_exchange::file().map.clone(),
+            Demo::CivilWar => civil_war::file().map.clone(),
         }
     }
 }
@@ -221,7 +229,7 @@ fn in_polygon(corners: &[(f32, f32)], x: f32, y: f32) -> bool {
 }
 
 struct ShowcaseApp {
-    //the renderer for all panels: one shared Bruhl (map, pipelines, baked faces, background pool, icons, font), one MapMode per showcase at its Demo's index (each styled once, then written as its state changes), one MapView per panel at its index, and the showcases' marker and label sets
+    //the renderer for all panels: one shared Bruhl (pipelines, each map's baked fill grid, background pool, icons, font), one MapMode per showcase, holding its map, at its Demo's index (each styled once, then written as its state changes), one MapView per panel at its index, and the showcases' marker and label sets
     scene: MapScene,
     current: Demo,  //active showcase
     start: Instant, //animation clock
@@ -420,7 +428,7 @@ impl ShowcaseApp {
         let scene = MapScene::new(&wgpu);
         let (nuclear, civil_war) = scene.with(|scene| {
             //each showcase's mode carries its static styling from the start; the frame loop only writes what changes
-            scene.modes = Demo::ALL.iter().map(|_| MapMode::new()).collect();
+            scene.modes = Demo::ALL.iter().map(|demo| MapMode::new(demo.map())).collect();
             for _ in 0..PANEL_COUNT {
                 scene.add_view();
             }
@@ -557,10 +565,9 @@ impl eframe::App for ShowcaseApp {
             let mut shown_labels: [Vec<usize>; PANEL_COUNT] = Default::default();
             let mut arcs: [Vec<OverlayArc>; PANEL_COUNT] = Default::default();
             let mut points: [Vec<OverlayPoint>; PANEL_COUNT] = Default::default();
-            //write the retained draw state before queuing the callbacks. the map lives on the shared core; what to show and in what styles lives on the showcase's own mode, written only where its state changed; only the per-view camera differs across panels
+            //write the retained draw state before queuing the callbacks. the map and what to show of it in what styles live on the showcase's own mode, written only where its state changed; only the per-view camera differs across panels
             self.scene.with(|scene| {
                 let Scene {
-                    core,
                     modes,
                     views,
                     markers,
@@ -578,7 +585,6 @@ impl eframe::App for ShowcaseApp {
                 let mode = &mut modes[self.current.index()];
                 match self.current {
                     Demo::NuclearExchange => {
-                        core.set_map(self.nuclear.map.clone());
                         self.nuclear.step(dt as f64, markers, &mut self.rng);
                         shown = self.nuclear.shown();
                         shown_labels = self.nuclear.shown_labels();
@@ -588,7 +594,6 @@ impl eframe::App for ShowcaseApp {
                         tooltip = self.nuclear.tooltip(); //drawn by its draw_hud, with its readout, clear of the minimap
                     }
                     Demo::CivilWar => {
-                        core.set_map(self.civil_war.map.clone());
                         self.civil_war.step(dt as f64, mode, markers, labels);
                         shown = self.civil_war.shown();
                         shown_labels = self.civil_war.shown_labels();

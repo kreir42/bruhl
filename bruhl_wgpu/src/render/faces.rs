@@ -60,14 +60,18 @@ struct Uniforms {
     proj_rot: [f32; 4], //the azimuthal map's rotation (see projection.wgsl)
 }
 
-//shared GPU program for the faces pass: the pipeline and the baked fill grid
+//shared GPU program for the faces pass: the pipeline and its layouts
 pub(crate) struct FacesProgram {
     pipeline: wgpu::RenderPipeline,
-    view_bgl: wgpu::BindGroupLayout,     //group 0: per-view camera uniform, colors and patterns
-    storage_bgl: wgpu::BindGroupLayout,  //group 1: the shared fill grid
-    grid_buffers: [GrowableBuffer; 3],   //the fill grid's edges, cells and cell_edges; edits-only, sized to an exact fit
-    storage_bind_group: wgpu::BindGroup, //group 1, rebuilt when upload_grid may have reallocated a storage buffer
-    grid_side: u32,                      //the fill grid's cells along a cube face's side
+    view_bgl: wgpu::BindGroupLayout,    //group 0: per-view camera uniform, colors and patterns
+    storage_bgl: wgpu::BindGroupLayout, //group 1: a map's fill grid
+}
+
+//one map's fill grid on the GPU, bound as the faces pass's group 1. never written once made: a new map gets its own
+pub(crate) struct GridBuffers {
+    _buffers: [GrowableBuffer; 3], //the grid's edges, cells and cell_edges, sized to an exact fit; held for the bind group
+    bind_group: wgpu::BindGroup,
+    side: u32, //the grid's cells along a cube face's side
 }
 
 //a bind group over these buffers, bound in order from binding 0
@@ -104,8 +108,6 @@ fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLay
 impl FacesProgram {
     pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         //the proxy geometry is generated in the vertex shader; fs_main ray-casts the true sphere per fragment
-        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let grid_buffers = ["faces.grid_edges", "faces.grid_cells", "faces.cell_edges"].map(|label| GrowableBuffer::new(device, storage, 1.0, label));
         let read_only = wgpu::BufferBindingType::Storage { read_only: true };
         let view_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("faces.view_bgl"),
@@ -119,12 +121,6 @@ impl FacesProgram {
             label: Some("faces.storage_bgl"),
             entries: &(0..3).map(|binding| buffer_entry(binding, read_only)).collect::<Vec<_>>(),
         });
-        let storage_bind_group = bind_buffers(
-            device,
-            "faces.storage_bind_group",
-            &storage_bgl,
-            &grid_buffers.each_ref().map(|b| b.buffer()),
-        );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("faces.shader"),
@@ -174,29 +170,32 @@ impl FacesProgram {
             pipeline,
             view_bgl,
             storage_bgl,
-            grid_buffers,
-            storage_bind_group,
-            grid_side: 1,
         }
     }
 
-    //replace the baked fill grid
-    pub(crate) fn upload_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &FillGrid) {
-        let [edges, cells, cell_edges] = &mut self.grid_buffers;
+    //upload a baked fill grid
+    pub(crate) fn upload_grid(&self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &FillGrid) -> GridBuffers {
+        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let mut buffers = ["faces.grid_edges", "faces.grid_cells", "faces.cell_edges"].map(|label| GrowableBuffer::new(device, storage, 1.0, label));
+        let [edges, cells, cell_edges] = &mut buffers;
         edges.upload(device, queue, &grid.edges);
         cells.upload(device, queue, &grid.cells);
         cell_edges.upload(device, queue, &grid.cell_edges);
-        self.storage_bind_group = bind_buffers(
+        let bind_group = bind_buffers(
             device,
-            "faces.storage_bind_group",
+            "faces.grid_bind_group",
             &self.storage_bgl,
-            &self.grid_buffers.each_ref().map(|b| b.buffer()),
+            &buffers.each_ref().map(|b| b.buffer()),
         );
-        self.grid_side = grid.side;
+        GridBuffers {
+            _buffers: buffers,
+            bind_group,
+            side: grid.side,
+        }
     }
 }
 
-//one view's faces-pass state: its camera uniform, one color and one pattern per area under the view's MapMode, and the group-0 bind group over the three. the fill grid lives shared in the FacesProgram
+//one view's faces-pass state: its camera uniform, one color and one pattern per area under the view's MapMode, and the group-0 bind group over the three. the fill grid of its mode's map lives shared in the Bruhl
 pub(crate) struct FacesLayer {
     uniform_buffer: wgpu::Buffer,
     color_buffer: GrowableBuffer, //one RGBA per area, in AreaId order; replaced on a map or mode change, patched per changed range otherwise
@@ -297,8 +296,8 @@ impl FacesLayer {
         }
     }
 
-    //write the per-frame camera uniform. pattern_period_px is the mode's, in logical pixels
-    pub(crate) fn prepare(&mut self, queue: &wgpu::Queue, cam: &CameraFrame, program: &FacesProgram, area_count: usize, pattern_period_px: f32) {
+    //write the per-frame camera uniform. grid is the fill grid of the map drawn, pattern_period_px the mode's, in logical pixels
+    pub(crate) fn prepare(&mut self, queue: &wgpu::Queue, cam: &CameraFrame, grid: &GridBuffers, area_count: usize, pattern_period_px: f32) {
         self.vertex_count = match cam.view {
             View::Globe => LIMB_VERTEX_COUNT,
             View::Flat(_) => 6,
@@ -308,21 +307,21 @@ impl FacesLayer {
             inv_view_proj: cam.inv_view_proj.to_cols_array_2d(),
             eye: cam.eye.into(),
             area_count: area_count.min(self.filled.len()).min(self.patterned.len()) as u32,
-            counts: [cam.view.shader_mode(), cam.center_lon.to_bits(), program.grid_side, 0],
+            counts: [cam.view.shader_mode(), cam.center_lon.to_bits(), grid.side, 0],
             params: [cam.proj_param, pattern_period_px * cam.px_scale, cam.viewport.x, cam.viewport.y],
             proj_rot: cam.proj_rot,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    //one draw over the view's whole footprint. the MapView draws only when its colors were sized for the map the program baked
-    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &FacesProgram) {
+    //one draw over the view's whole footprint, with the fill grid of the map its colors were sized for
+    pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &FacesProgram, grid: &GridBuffers) {
         if self.shown == 0 {
             return;
         }
         render_pass.set_pipeline(&program.pipeline);
         render_pass.set_bind_group(0, &self.bind_group, &[]);
-        render_pass.set_bind_group(1, &program.storage_bind_group, &[]);
+        render_pass.set_bind_group(1, &grid.bind_group, &[]);
         render_pass.draw(0..self.vertex_count, 0..1);
     }
 }

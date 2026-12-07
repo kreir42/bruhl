@@ -1702,7 +1702,7 @@ mod tests {
     //a hovered railroad lights every stretch of its name, raised over the other lines, and gives each its own style back once the cursor moves off
     #[test]
     fn a_hovered_line_lights_up_and_back() {
-        let (mut sets, mut labels, mut mode) = (Vec::new(), Vec::new(), MapMode::new());
+        let (mut sets, mut labels, mut mode) = (Vec::new(), Vec::new(), MapMode::new(super::file().map.clone()));
         let mut war = war(&mut sets, &mut labels, &mut mode);
         let l = war.lines.iter().position(|x| x.railroad).expect("a railroad");
         let name = war.lines[l].name;
@@ -1752,7 +1752,7 @@ mod tests {
         for (kind, count) in [("city", rows(CITIES_CSV, 5).count()), ("battle", rows(BATTLES_CSV, 13).count())] {
             assert_eq!(file.places.iter().filter(|p| p.kind == kind).count(), count, "{kind} rows");
         }
-        let war = war(&mut Vec::new(), &mut Vec::new(), &mut MapMode::new());
+        let war = war(&mut Vec::new(), &mut Vec::new(), &mut MapMode::new(super::file().map.clone()));
         let idle: Vec<&str> = war.armies.iter().filter(|a| a.waypoints.len() < 4).map(|a| a.commands[0].name).collect();
         assert!(idle.is_empty(), "armies with fewer than two battles: {idle:?}");
         assert!(war.counties.iter().filter(|c| c.coastal).count() > 100, "the coast is found");
@@ -1765,7 +1765,7 @@ mod tests {
     //the war runs to its end: Kentucky leaves its neutrality, West Virginia leaves Virginia, battles take ground both ways, and the surrenders leave the Union holding every county
     #[test]
     fn the_war_ends_in_the_unions_hands() {
-        let (mut sets, mut labels, mut mode) = (Vec::new(), Vec::new(), MapMode::new());
+        let (mut sets, mut labels, mut mode) = (Vec::new(), Vec::new(), MapMode::new(super::file().map.clone()));
         let mut war = war(&mut sets, &mut labels, &mut mode);
         let mut occupied_south = 0;
         let mut occupied_north = 0;

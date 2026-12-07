@@ -1,5 +1,5 @@
 use crate::{
-    AreaId, BorderClass, Color, EdgeId, MapFile,
+    AreaId, BorderClass, Color, EdgeId, Map, MapFile,
     labels::AreaLabel,
     style::{AreaPattern, DEFAULT_PATTERN_PERIOD_PX, EDGE_STYLE, HIDDEN, LineStyle},
     tracked::Tracked,
@@ -16,11 +16,12 @@ const DEFAULT_BACKGROUND: Color = Color::rgb(0.22, 0.38, 0.62); //the default su
 
 static NEXT_MODE_ID: AtomicU64 = AtomicU64::new(0); //hands each MapMode a process-unique id
 
-//one map configuration: what to draw and in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the Map's ids (area colors, patterns, groups and labels, per-edge styles), written one element at a time and kept apart from the Map, so a mode can be written before or across maps. every MapView drawing a mode uploads only what changed since it last looked
+//one styling of one map: the map, and what of it to draw in what styles, independent of any camera or projection. game state lands in dense arrays indexed by the map's ids (area colors, patterns, groups and labels, per-edge styles), written one element at a time. a view draws the map its mode holds, so views of different modes can draw different maps in the same frame. every MapView drawing a mode uploads only what changed since it last looked
 //the fields are public only for a renderer (bruhl_wgpu) to read, outside the semver promise
 pub struct MapMode {
     #[doc(hidden)]
     pub id: u64, //process-unique; a MapView re-syncs everything when a different mode is bound
+    map: Arc<Map>,
     #[doc(hidden)]
     pub background: Option<String>, //which background pool id to draw, or None for no image
     #[doc(hidden)]
@@ -45,10 +46,13 @@ pub struct MapMode {
     bloc_labels: BTreeMap<u32, (Arc<[u32]>, AreaLabel, u64)>, //per labeled bloc, its groups (sorted, deduplicated), its label and the stamp of its latest change
 }
 
-impl Default for MapMode {
-    fn default() -> Self {
+//every per-element setter below is a no-op when the value is unchanged, so an embedder can re-push unchanged state every tick; an id past the map's end is kept for a later map that has it (set_map)
+impl MapMode {
+    //a mode drawing map, with nothing filled, every border in bruhl's default edge style and no labels
+    pub fn new(map: Arc<Map>) -> Self {
         Self {
             id: NEXT_MODE_ID.fetch_add(1, Ordering::Relaxed),
+            map,
             background: None,
             background_color: DEFAULT_BACKGROUND,
             graticule: None,
@@ -64,12 +68,15 @@ impl Default for MapMode {
             bloc_labels: BTreeMap::new(),
         }
     }
-}
 
-//every per-element setter below is a no-op when the value is unchanged, so an embedder can re-push unchanged state every tick; an id past the current map's end is kept for a later map that has it
-impl MapMode {
-    pub fn new() -> Self {
-        Self::default()
+    //the map this mode styles, which every view drawing the mode draws and picks on
+    pub fn map(&self) -> &Arc<Map> {
+        &self.map
+    }
+
+    //draw another map under the same styling, as an editor does after each edit. the per-element state stays put by index, so it now styles whichever of the new map's ids those are: rewrite it where the ids moved. every view drawing the mode syncs to the new map whole, and the renderer bakes its fill grid once
+    pub fn set_map(&mut self, map: Arc<Map>) {
+        self.map = map;
     }
 
     //style the mode the way a .bruhl file says, by one of its layers (or none): every area's color and border group in one call
@@ -241,10 +248,10 @@ impl MapMode {
         self.edge_styles.get(e).or(self.border_styles[class as usize]).unwrap_or(HIDDEN)
     }
 
-    //whether an edge of map draws under this mode, as a view resolves it for its pick
+    //whether an edge of the map draws under this mode, as a view resolves it for its pick
     #[cfg(test)]
-    pub(crate) fn edge_shown(&self, map: &crate::Map, e: EdgeId) -> bool {
-        let class = map.edge_sides(e).class(|a| self.area_groups.get(a.index()));
+    pub(crate) fn edge_shown(&self, e: EdgeId) -> bool {
+        let class = self.map.edge_sides(e).class(|a| self.area_groups.get(a.index()));
         self.edge_style(e.index(), class).shows()
     }
 }

@@ -2493,7 +2493,7 @@ mod tests {
         names.set_priority(town, 5);
         place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
         assert!(glyphs.visible(town) && sprites.hidden(tower), "the hiding marker gives way to the label");
-        let map = two_quads();
+        let map = Arc::new(two_quads());
         let at = s.project(deg(0.0, 0.0)).unwrap().as_vec2();
         let rect = Rect::new(ScreenPos::new(0.0, 0.0), SIZE.x as f32, SIZE.y as f32);
         let pick = |hidden: bool| {
@@ -2612,7 +2612,7 @@ mod tests {
         names.set_scales(name, ScaleRange::finer_than(scale * 0.5));
         assert_eq!(shown(&names, &markers), (true, false, true), "a label's own scales hide it alone");
         markers.set_scales(town, ScaleRange::finer_than(scale * 0.5));
-        let map = two_quads();
+        let map = Arc::new(two_quads());
         let rect = Rect::new(ScreenPos::new(0.0, 0.0), SIZE.x as f32, SIZE.y as f32);
         let at = s.project(deg(0.0, 0.0)).unwrap().as_vec2();
         shown(&names, &markers);
@@ -2627,7 +2627,7 @@ mod tests {
             crate::PickOptions::default(),
         );
         assert!(!matches!(hit.map(|h| h.target), Some(crate::HitTarget::Marker { .. })), "nor picked");
-        let map = strip();
+        let map = Arc::new(strip());
         let wide = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
         for (curved, coarser) in [(false, false), (false, true), (true, false), (true, true)] {
             let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0).warped();
@@ -2637,7 +2637,7 @@ mod tests {
             } else {
                 ScaleRange::finer_than(scale * 0.5)
             };
-            let mut mode = MapMode::new();
+            let mut mode = MapMode::new(map.clone());
             mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style.with_scales(scales))));
             let mirror = mirrored(&map, &mode, &[0], &wide);
             let id = mirror.label_of(Named::Area(0)).expect("placed");
@@ -3000,10 +3000,10 @@ mod tests {
     #[test]
     fn a_curved_name_covered_in_its_middle_takes_a_window_of_its_line() {
         let (mut atlas, font) = atlas_with_font();
-        let map = strip();
+        let map = Arc::new(strip());
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
         let s = screen(&viewport);
-        let mut mode = MapMode::new();
+        let mut mode = MapMode::new(map.clone());
         mode.set_area_label(
             AreaId(0),
             Some(AreaLabel::new("Strip", AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0).curved())),
@@ -3048,13 +3048,13 @@ mod tests {
     #[test]
     fn a_name_carries_its_z_collision_and_fallbacks() {
         let (_, font) = atlas_with_font();
-        let map = strip();
+        let map = Arc::new(strip());
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
         let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0)
             .with_z(-2)
             .with_collision(Collision::Block);
         for style in [style, style.curved().warped()] {
-            let mut mode = MapMode::new();
+            let mut mode = MapMode::new(map.clone());
             mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
             let mut mirror = mirrored(&map, &mode, &[0], &viewport);
             if !style.warped {
@@ -3083,10 +3083,10 @@ mod tests {
     #[test]
     fn a_blocked_name_finds_its_fallbacks_on_the_next_frame() {
         let (mut atlas, font) = atlas_with_font();
-        let map = strip();
+        let map = Arc::new(strip());
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
         let s = screen(&viewport);
-        let mut mode = MapMode::new();
+        let mut mode = MapMode::new(map.clone());
         mode.set_area_label(
             AreaId(0),
             Some(AreaLabel::new("Strip", AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0))),
@@ -3154,10 +3154,10 @@ mod tests {
     #[test]
     fn mode_labels_follow_the_mode_and_the_groups() {
         let (_, font) = atlas_with_font();
-        let map = two_quads();
+        let map = Arc::new(two_quads());
         let (a0, a1) = (AreaId(0), AreaId(1));
         let style = AreaLabelStyle::new(font, Color::WHITE, 6.0, 40.0);
-        let mut mode = MapMode::new();
+        let mut mode = MapMode::new(map.clone());
         mode.set_area_label(a0, Some(AreaLabel::new("West", style)));
         mode.set_group_label(7, Some(AreaLabel::new("Realm", style.with_priority(3))));
         let s = screen(&centered(crate::View::Flat(Projection::Equirectangular), 1.4));
@@ -3202,10 +3202,10 @@ mod tests {
     #[test]
     fn bloc_labels_span_their_groups() {
         let (_, font) = atlas_with_font();
-        let map = two_quads();
+        let map = Arc::new(two_quads());
         let (a0, a1) = (AreaId(0), AreaId(1));
         let style = AreaLabelStyle::new(font, Color::WHITE, 6.0, 40.0);
-        let mut mode = MapMode::new();
+        let mut mode = MapMode::new(map.clone());
         mode.set_bloc_label(1, &[1, 4, 1], Some(AreaLabel::new("Pact", style)));
         let stamp = mode.group_labels_stamp();
         mode.set_bloc_label(1, &[4, 1], Some(AreaLabel::new("Pact", style)));
@@ -3249,9 +3249,9 @@ mod tests {
     #[test]
     fn a_view_keeps_only_the_kinds_of_name_it_shows() {
         let (_, font) = atlas_with_font();
-        let map = two_quads();
+        let map = Arc::new(two_quads());
         let style = AreaLabelStyle::new(font, Color::WHITE, 6.0, 40.0);
-        let mut mode = MapMode::new();
+        let mut mode = MapMode::new(map.clone());
         mode.set_area_label(AreaId(0), Some(AreaLabel::new("Shire", style)));
         mode.set_group_label(1, Some(AreaLabel::new("Realm", style)));
         mode.set_bloc_label(1, &[1, 4], Some(AreaLabel::new("Pact", style)));
@@ -3294,9 +3294,9 @@ mod tests {
     #[test]
     fn names_are_placed_a_few_a_frame() {
         let (_, font) = atlas_with_font();
-        let map = two_quads();
+        let map = Arc::new(two_quads());
         let style = AreaLabelStyle::new(font, Color::WHITE, 6.0, 40.0);
-        let mut mode = MapMode::new();
+        let mut mode = MapMode::new(map.clone());
         mode.set_area_label(AreaId(0), Some(AreaLabel::new("West", style)));
         mode.set_area_label(AreaId(1), Some(AreaLabel::new("East", style.with_priority(2))));
         let s = screen(&centered(crate::View::Flat(Projection::Equirectangular), 1.4));
@@ -3591,11 +3591,11 @@ mod tests {
     #[test]
     fn a_warped_area_name_is_fitted_once_on_the_surface() {
         let (mut atlas, font) = atlas_with_font();
-        let map = strip();
+        let map = Arc::new(strip());
         let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0).warped();
         for curved in [false, true] {
             let style = if curved { style.curved() } else { style };
-            let mut mode = MapMode::new();
+            let mut mode = MapMode::new(map.clone());
             mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
             let near = centered(crate::View::Flat(Projection::Equirectangular), 0.3);
             let mut mirror = mirrored(&map, &mode, &[0], &near);
@@ -3680,12 +3680,12 @@ mod tests {
     #[test]
     fn a_curved_area_label_spreads_along_its_area() {
         let (mut atlas, font) = atlas_with_font();
-        let map = strip();
+        let map = Arc::new(strip());
         let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0);
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.4);
         let s = screen(&viewport);
         let shown = |style: AreaLabelStyle, atlas: &mut GlyphAtlas| {
-            let mut mode = MapMode::new();
+            let mut mode = MapMode::new(map.clone());
             mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
             let mirror = mirrored(&map, &mode, &[0], &viewport);
             let mut glyphs = LabelGlyphs::default();
@@ -3720,10 +3720,10 @@ mod tests {
     #[test]
     fn an_area_label_fits_its_room_on_screen() {
         let (mut atlas, font) = atlas_with_font();
-        let map = strip();
+        let map = Arc::new(strip());
         let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0);
         let mut fit = |style: AreaLabelStyle, view_kind: crate::View, lon: f64, span: f64| {
-            let mut mode = MapMode::new();
+            let mut mode = MapMode::new(map.clone());
             mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
             let mut viewport = Viewport {
                 view: view_kind,
@@ -4150,7 +4150,8 @@ mod tests {
     fn probe_placement_jitter() {
         let (_, font) = atlas_with_font();
         let (map, groups) = probe_provinces(7, 10, 10.0, -35.0, -50.0);
-        let mut mode = MapMode::new();
+        let map = Arc::new(map);
+        let mut mode = MapMode::new(map.clone());
         let province = AreaLabelStyle::new(font, Color::WHITE, 9.0, 13.0).with_halo(Color::rgba(0.0, 0.0, 0.0, 0.5), 1.5);
         let country = AreaLabelStyle::new(font, Color::WHITE, 12.0, 44.0)
             .with_halo(Color::rgba(0.0, 0.0, 0.0, 0.7), 2.0)
@@ -4228,8 +4229,8 @@ mod tests {
     #[test]
     fn a_warped_name_falls_back_only_when_covered() {
         let (mut atlas, font) = atlas_with_font();
-        let map = strip();
-        let mut mode = MapMode::new();
+        let map = Arc::new(strip());
+        let mut mode = MapMode::new(map.clone());
         let style = AreaLabelStyle::new(font, Color::WHITE, 4.0, 400.0).curved().warped();
         mode.set_area_label(AreaId(0), Some(AreaLabel::new("Strip", style)));
         let facing = centered(crate::View::Globe, 2.0);

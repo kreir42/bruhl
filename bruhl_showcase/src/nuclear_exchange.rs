@@ -2,7 +2,7 @@
 use super::hud::{Switch, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
 use super::{ICON_SIDE, Rng, icon_image, in_polygon};
 use bruhl::{
-    AreaLabel, AreaLabelStyle, BorderClass, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, Map,
+    AreaLabel, AreaLabelStyle, BorderClass, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle,
     MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId, PickOptions,
     Point, Projection, Rect, ScaleRange, ScreenPos, View, Viewport, pixel_radius_to_rad,
 };
@@ -10,7 +10,7 @@ use bruhl_wgpu::{Bruhl, MapView};
 use eframe::egui;
 use std::{collections::HashMap, f64::consts::PI, sync::Arc};
 
-fn file() -> &'static MapFile {
+pub(super) fn file() -> &'static MapFile {
     bruhl::include_map!("../nuclear_exchange/nuclear_war_exchange.bruhl")
 }
 
@@ -254,7 +254,6 @@ fn exponential(rng: &mut Rng, rate: f64) -> f64 {
 }
 
 pub(super) struct NuclearExchange {
-    pub(super) map: Arc<Map>,
     pub(super) first_set: usize, //the cities' index among the showcase's marker sets. the silos and subs follow it, then the polar map's (smaller, the spent ones removed), then the hovered launcher's range
     names: usize,                //the cities' names' index among the showcase's label sets
     named_at: f64,               //radians of surface a logical pixel at the main view's center when the names' gaps were last fitted
@@ -472,7 +471,6 @@ impl NuclearExchange {
         };
         main.set_anchor(lat, lon, span);
         Self {
-            map,
             first_set,
             names: labels.len() - 1,
             named_at: 0.0,
@@ -897,7 +895,7 @@ mod tests {
         assert!(countries.groups.iter().all(|g| sides.contains(&g.id.as_str())));
         let mut rng = Rng(1);
         let war = NuclearExchange::new(
-            &mut MapMode::new(),
+            &mut MapMode::new(super::file().map.clone()),
             &mut Vec::new(),
             &mut Vec::new(),
             LauncherIcons::default(),
@@ -915,7 +913,7 @@ mod tests {
         let mut rng = Rng(7);
         let mut sets = Vec::new();
         let mut war = NuclearExchange::new(
-            &mut MapMode::new(),
+            &mut MapMode::new(super::file().map.clone()),
             &mut sets,
             &mut Vec::new(),
             LauncherIcons::default(),

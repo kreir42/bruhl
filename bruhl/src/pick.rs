@@ -777,7 +777,7 @@ mod tests {
         pick::{screen_pos, vec2},
         sphere::primitives::{dvec, to_point, to_points},
     };
-    use std::f64::consts::PI;
+    use std::{f64::consts::PI, sync::Arc};
 
     fn rect_100() -> Rect {
         Rect::new(ScreenPos::new(0.0, 0.0), 100.0, 100.0)
@@ -1011,7 +1011,7 @@ mod tests {
     }
 
     fn pick_at(cursor: Vec2, viewport: &Viewport, map: &Map, mode: &MapMode, markers: &[&Markers]) -> Option<HitTarget> {
-        let edge_shown = |e| mode.edge_shown(map, e);
+        let edge_shown = |e| mode.edge_shown(e);
         pick(
             cursor,
             rect_400(),
@@ -1165,7 +1165,8 @@ mod tests {
 
     #[test]
     fn markers_hit_within_their_pixel_radius_and_the_margin() {
-        let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
+        let (mode, view) = (MapMode::new(Arc::new(hemispheres())), Viewport::globe(Camera::default()));
+        let map = mode.map().clone();
         let mut set = Markers::new();
         let pos = deg(10.0, 10.0);
         let id = set.add(Marker::new(to_point(pos), style(6.0)));
@@ -1180,7 +1181,7 @@ mod tests {
             rect_400(),
             &view,
             &map,
-            |e| mode.edge_shown(&map, e),
+            |e| mode.edge_shown(e),
             &[&set],
             |_, _| false,
             PickOptions::default(),
@@ -1195,7 +1196,8 @@ mod tests {
     //overlapping markers resolve by the draw order: a higher z, then a later set over an earlier one, then the order of addition; skipped markers let the pick fall through
     #[test]
     fn the_topmost_drawn_marker_wins() {
-        let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
+        let (mode, view) = (MapMode::new(Arc::new(hemispheres())), Viewport::globe(Camera::default()));
+        let map = mode.map().clone();
         let pos = deg(10.0, 10.0);
         let at = screen_of(pos, &view);
         let mut lower = Markers::new();
@@ -1249,7 +1251,8 @@ mod tests {
     //a surface-sized marker is hit at the radius it draws at in this view, which zooming changes, within its pixel bounds
     #[test]
     fn surface_sized_markers_hit_at_their_drawn_radius() {
-        let (map, mode) = (hemispheres(), MapMode::new());
+        let mode = MapMode::new(Arc::new(hemispheres()));
+        let map = mode.map().clone();
         let mut set = Markers::new();
         let pos = deg(10.0, 10.0);
         let size = MarkerSize::Surface {
@@ -1316,7 +1319,8 @@ mod tests {
     fn decals_are_hit_on_the_surface_as_drawn() {
         use crate::sphere::primitives::{exp_map, local_east};
         use glam::DVec2;
-        let (map, mode) = (hemispheres(), MapMode::new());
+        let mode = MapMode::new(Arc::new(hemispheres()));
+        let map = mode.map().clone();
         let radius = 0.05;
         let mut set = Markers::new();
         let pos = deg(60.0, 10.0);
@@ -1374,7 +1378,8 @@ mod tests {
 
     #[test]
     fn a_marker_behind_the_globe_is_not_hit() {
-        let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
+        let (mode, view) = (MapMode::new(Arc::new(hemispheres())), Viewport::globe(Camera::default()));
+        let map = mode.map().clone();
         let mut set = Markers::new();
         let front = deg(10.0, 10.0);
         set.add(Marker::new(to_point(-front), style(6.0))); //straight behind front, on the line of sight
@@ -1386,8 +1391,8 @@ mod tests {
 
     #[test]
     fn edges_hit_within_the_pixel_tolerance_unless_hidden() {
-        let (map, view) = (hemispheres(), Viewport::globe(Camera::default()));
-        let mut mode = MapMode::new();
+        let (mut mode, view) = (MapMode::new(Arc::new(hemispheres())), Viewport::globe(Camera::default()));
+        let map = mode.map().clone();
         let on_edge = screen_of(deg(0.0, 20.0), &view);
         let tolerance = PickOptions::default().line_tolerance_px;
         let north = |px: f32| on_edge - Vec2::new(0.0, px);
@@ -1401,17 +1406,7 @@ mod tests {
             edges: false,
             ..PickOptions::default()
         };
-        let hit = pick(
-            north(1.0),
-            rect_400(),
-            &view,
-            &map,
-            |e| mode.edge_shown(&map, e),
-            &[],
-            |_, _| false,
-            areas_only,
-        )
-        .map(|hit| hit.target);
+        let hit = pick(north(1.0), rect_400(), &view, &map, |e| mode.edge_shown(e), &[], |_, _| false, areas_only).map(|hit| hit.target);
         assert_eq!(hit, Some(HitTarget::Area(AreaId(0))));
         for class in crate::BorderClass::ALL {
             mode.set_border_style(class, None);
@@ -1431,7 +1426,8 @@ mod tests {
 
     #[test]
     fn a_path_wins_over_an_edge_under_it() {
-        let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
+        let (mode, view) = (MapMode::new(Arc::new(hemispheres())), Viewport::globe(Camera::default()));
+        let map = mode.map().clone();
         let mut set = Markers::new();
         let route = set.add_path(
             to_points(&[deg(0.0, 10.0), deg(0.0, 30.0), deg(5.0, 40.0)]).to_vec(),
@@ -1458,7 +1454,8 @@ mod tests {
     //the flat view draws each marker once per period, so one stored just east of the seam is hit there with the antimeridian mid-window
     #[test]
     fn flat_picks_wrap_across_the_seam() {
-        let (map, mode) = (hemispheres(), MapMode::new());
+        let mode = MapMode::new(Arc::new(hemispheres()));
+        let map = mode.map().clone();
         let view = flat(0.0, PI, 1.0, Projection::Equirectangular);
         let mut set = Markers::new();
         let id = set.add(Marker::new(to_point(lat_lon_to_unit(0.1, -PI + 0.05)), style(4.0)));
@@ -1492,7 +1489,8 @@ mod tests {
             ..MapBuilder::default()
         }
         .build();
-        let mode = MapMode::new();
+        let mode = MapMode::new(Arc::new(map));
+        let map = mode.map().clone();
         let view = flat(80f64.to_radians(), 0.0, 0.2, Projection::Equirectangular);
         let on_edge = screen_of(deg(80.0, 0.0), &view);
         let tolerance = PickOptions::default().line_tolerance_px;

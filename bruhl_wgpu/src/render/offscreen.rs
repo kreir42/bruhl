@@ -73,15 +73,14 @@ impl Rig {
     fn with_format(test: &str, map: Map, format: wgpu::TextureFormat) -> Option<Self> {
         let gpu_lock = super::shader_tests::lock_gpu();
         let (device, queue) = gpu(test)?;
-        let mut core = Bruhl::new(&device, format);
-        core.set_map(Arc::new(map));
+        let core = Bruhl::new(&device, format);
         let views = [MapView::new(&device, &core), MapView::new(&device, &core)];
         Some(Self {
             device,
             queue,
             format,
             core,
-            mode: MapMode::new(),
+            mode: MapMode::new(Arc::new(map)),
             views,
             markers: Vec::new(),
             shown: [Vec::new(), Vec::new()],
@@ -117,7 +116,13 @@ impl Rig {
         i
     }
 
-    fn render(&mut self, which: usize, name: &str, mut viewport: Viewport, overlays: Overlays) -> Frame {
+    fn render(&mut self, which: usize, name: &str, viewport: Viewport, overlays: Overlays) -> Frame {
+        self.prepare(which, viewport, overlays, None);
+        self.paint(which, name)
+    }
+
+    //prepare the first or second MapView, under mode, or the rig's own one if None
+    fn prepare(&mut self, which: usize, mut viewport: Viewport, overlays: Overlays, mode: Option<&MapMode>) {
         viewport.clamp(1.0);
         let view = &mut self.views[which];
         view.set_viewport(viewport);
@@ -129,9 +134,14 @@ impl Rig {
             labels: &labels,
             arcs: overlays.arcs,
             points: overlays.points,
-            ..ViewContent::new(&self.mode)
+            ..ViewContent::new(mode.unwrap_or(&self.mode))
         };
         view.prepare(&mut self.core, &self.device, &self.queue, [SIZE; 2], content);
+    }
+
+    //paint what the first or second MapView last prepared, and read it back
+    fn paint(&self, which: usize, name: &str) -> Frame {
+        let view = &self.views[which];
         let extent = wgpu::Extent3d {
             width: SIZE,
             height: SIZE,
@@ -526,6 +536,38 @@ fn a_filled_partition_covers_the_whole_globe() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+//two views draw two modes of two maps in the same frame, both prepared before either paints: each draws its own map's fill grid. the grid of a map no longer drawn is dropped once the map is
+#[test]
+fn two_maps_draw_in_one_frame() {
+    let Some(mut rig) = Rig::new("two_maps_draw_in_one_frame", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    let mut large = MapMode::new(Arc::new(square_on_a_sphere(16.0)));
+    for mode in [&mut rig.mode, &mut large] {
+        style_all_edges(mode, None);
+        mode.set_area_color(AreaId(0), FILL);
+    }
+    let mut viewport = Viewport::default();
+    viewport.set_anchor(0.0, 0.0, SPAN);
+    for view in VIEWS {
+        viewport.view = view;
+        rig.prepare(0, viewport, Overlays::default(), None);
+        rig.prepare(1, viewport, Overlays::default(), Some(&large));
+        let small_px = rig.paint(0, "two_maps_small").count(FILL);
+        let large_px = rig.paint(1, "two_maps_large").count(FILL);
+        assert!(
+            small_px > 400 && large_px > small_px * 2,
+            "{view:?}: {small_px} and {large_px} filled pixels"
+        );
+        assert_eq!(rig.core.baked_grid_count(), 2, "{view:?}: one grid per map");
+    }
+    drop(large);
+    rig.draw_on(1, "two_maps_one_left", View::Globe, Overlays::default());
+    assert_eq!(rig.core.baked_grid_count(), 2, "the view held the large map until it drew another");
+    rig.draw_on(1, "two_maps_one_left", View::Globe, Overlays::default());
+    assert_eq!(rig.core.baked_grid_count(), 1, "the large map's grid went with the map");
+}
+
 //a new Map has a new id, so everything baked from the old one is replaced with no further prompting
 #[test]
 fn set_map_rebakes_fills_and_edges() {
@@ -535,16 +577,16 @@ fn set_map_rebakes_fills_and_edges() {
     rig.mode.set_area_color(AreaId(0), FILL);
     for view in VIEWS {
         let small = rig.draw("rebake_small", view, Overlays::default()).count(FILL);
-        rig.core.set_map(Arc::new(square_on_a_sphere(16.0)));
+        rig.mode.set_map(Arc::new(square_on_a_sphere(16.0)));
         let large = rig.draw("rebake_large", view, Overlays::default()).count(FILL);
         assert!(large > small * 2, "{view:?}: {small} -> {large} filled pixels");
-        rig.core.set_map(Arc::new(Map::default()));
+        rig.mode.set_map(Arc::new(Map::default()));
         assert_eq!(
             rig.draw("rebake_empty", view, Overlays::default()).count(FILL),
             0,
             "{view:?}: an empty map fills nothing"
         );
-        rig.core.set_map(Arc::new(square_on_a_sphere(8.0)));
+        rig.mode.set_map(Arc::new(square_on_a_sphere(8.0)));
     }
 }
 
@@ -682,7 +724,7 @@ fn swapping_modes_redraws_each_in_full() {
     let Some(mut rig) = Rig::new("swapping_modes_redraws_each_in_full", square_on_a_sphere(8.0)) else {
         return;
     };
-    let mut second = MapMode::new();
+    let mut second = MapMode::new(rig.mode.map().clone());
     for mode in [&mut rig.mode, &mut second] {
         style_all_edges(mode, None);
     }
@@ -835,11 +877,11 @@ fn patterns_run_on_across_borders() {
     style_all_edges(&mut rig.mode, None);
     let striped = Some(AreaPattern::new(Pattern::Crosshatch, OTHER_FILL));
     for (i, view) in VIEWS.into_iter().enumerate() {
-        rig.core.set_map(Arc::new(square_with_midpoints(20.0, false)));
+        rig.mode.set_map(Arc::new(square_with_midpoints(20.0, false)));
         rig.mode.set_area_colors(&[FILL]);
         rig.mode.set_area_patterns(&[striped]);
         let whole = rig.draw(&format!("pattern_whole_{i}"), view, Overlays::default());
-        rig.core.set_map(Arc::new(square_with_midpoints(20.0, true)));
+        rig.mode.set_map(Arc::new(square_with_midpoints(20.0, true)));
         rig.mode.set_area_colors(&[FILL, Color::TRANSPARENT, FILL]);
         rig.mode.set_area_patterns(&[striped, None, striped]);
         let halves = rig.draw(&format!("pattern_halves_{i}"), view, Overlays::default());
@@ -1052,12 +1094,12 @@ fn a_view_picks_what_it_last_drew() {
     assert_eq!(target(&rig), Some(crate::HitTarget::Edge(EdgeId(1))), "the mode's edges as last drawn");
     rig.draw("pick_hidden_edges", View::Globe, Overlays::default());
     assert_eq!(target(&rig), Some(crate::HitTarget::Area(AreaId(0))), "a hidden edge isn't picked");
-    let old = rig.core.map().id();
-    rig.core.set_map(Arc::new(square_on_a_sphere(4.0)));
+    let old = rig.mode.map().id();
+    rig.mode.set_map(Arc::new(square_on_a_sphere(4.0)));
     assert_eq!(rig.views[0].map().map(|m| m.id()), Some(old), "the map as last drawn");
     assert_eq!(target(&rig), Some(crate::HitTarget::Area(AreaId(0))));
     rig.draw("pick_new_map", View::Globe, Overlays::default());
-    assert_eq!(rig.views[0].map().map(|m| m.id()), Some(rig.core.map().id()));
+    assert_eq!(rig.views[0].map().map(|m| m.id()), Some(rig.mode.map().id()));
     assert_eq!(target(&rig), Some(crate::HitTarget::Area(AreaId(1))), "outside the smaller square");
 }
 

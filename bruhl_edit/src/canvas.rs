@@ -6,13 +6,13 @@ use crate::{
 };
 use bruhl::{
     __private::geo::unit_to_lat_lon, AreaId, BorderClass, Color, FontId, Hit, HitTarget, ImagePlacement, ImageProjection, LabelPlace, LabelStyle,
-    Labels, MARKER_Z, MapMode, Marker, MarkerId, MarkerRef, MarkerStyle, Markers, PickOptions, Projection, ProjectionParams, View, Viewport,
+    Labels, MARKER_Z, Map, MapMode, Marker, MarkerId, MarkerRef, MarkerStyle, Markers, PickOptions, Projection, ProjectionParams, View, Viewport,
     cursor_to_surface, pixel_radius_to_rad,
 };
 use bruhl_egui::{MapScene, Scene, ViewFrame};
 use bruhl_wgpu::Bruhl;
 use glam::DVec3;
-use std::ops::RangeInclusive;
+use std::{ops::RangeInclusive, sync::Arc};
 
 const ZOOM_SENSITIVITY: f64 = 0.0015;
 const ARROW_PAN: f32 = 0.6; //how far a held arrow key moves the map, in canvas heights per second, so alike on screen at any zoom
@@ -40,12 +40,12 @@ const VERTICES: usize = 0;
 const POINTS: usize = 1;
 const POINT_LABELS: usize = 0;
 
-//an edit (or a load) bakes a map with a new id, renumbering its dense ids: hand it to the core and refill the vertex sprites from it. the area colors go back to transparent, for the app's style to fill again. returns whether the map was new
+//an edit (or a load) bakes a map with a new id, renumbering its dense ids: hand it to the mode and refill the vertex sprites from it. the area colors go back to transparent, for the app's style to fill again. returns whether the map was new
 fn sync_map<D: EditData>(scene: &mut Scene, editor: &Editor<D>) -> bool {
-    if scene.core.map().id() == editor.map().id() {
+    if scene.modes[MODE].map().id() == editor.map().id() {
         return false;
     }
-    scene.core.set_map(editor.map());
+    scene.modes[MODE].set_map(editor.map());
     let vertices = &mut scene.markers[VERTICES];
     vertices.clear();
     for &marker in editor.vertex_markers() {
@@ -109,7 +109,7 @@ impl Canvas {
     pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
         let scene = MapScene::new(render_state);
         scene.with(|scene| {
-            let mut mode = MapMode::new();
+            let mut mode = MapMode::new(Arc::new(Map::default())); //the editor's map comes with the first frame (sync_map)
             for class in BorderClass::ALL {
                 mode.set_border_style(class, Some(EDGE_STYLE)); //every edge alike, whatever it separates, until the app styles them
             }
@@ -437,7 +437,7 @@ impl Canvas {
         let tinted = &mut self.tinted;
         let new_map = self.scene.with(|scene| {
             let new_map = sync_map(scene, editor);
-            let map = scene.core.map().id();
+            let map = scene.modes[MODE].map().id();
             let Scene { core, modes, views, .. } = scene;
             let mode = &mut modes[MODE];
             //the selection's tint: clear the previous one (unless a new map cleared it), then tint the current one. both writes are no-ops when nothing changed
