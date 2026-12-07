@@ -32,7 +32,14 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 fn verts(positions: &[DVec3]) -> Vec<Vertex> {
-    positions.iter().enumerate().map(|(i, &pos)| Vertex { pos, tag: 50 + i as u64 }).collect()
+    positions
+        .iter()
+        .enumerate()
+        .map(|(i, &pos)| Vertex {
+            pos: Point(pos),
+            tag: 50 + i as u64,
+        })
+        .collect()
 }
 
 fn edge(v0: u32, v1: u32, tag: u64) -> Edge {
@@ -68,7 +75,7 @@ fn deg(lat: f64, lon: f64) -> DVec3 {
 
 //the tag of the area containing p
 fn tag_at(m: &Map, p: DVec3) -> Option<u64> {
-    m.area_at(p, OFFSET).map(|a| m.area_tag(a))
+    m.area_at(Point(p), OFFSET).map(|a| m.area_tag(a))
 }
 
 //the sorted edge tags of the border between the two areas tagged a and b
@@ -203,9 +210,10 @@ fn lat_lon_grid_parts(step_deg: f64) -> (Vec<DVec3>, Vec<Edge>, Vec<Area>) {
 
 //the O(areas) scan area_at must agree with
 fn area_at_by_scan(m: &Map, p: DVec3, offset: f64) -> Option<AreaId> {
-    (0..m.area_count() as u32)
-        .map(AreaId)
-        .find(|&a| m.area_rings(a).all(|ring| point_in_spherical_polygon_eps(p, ring, offset)))
+    (0..m.area_count() as u32).map(AreaId).find(|&a| {
+        m.area_rings(a)
+            .all(|ring| point_in_spherical_polygon_eps(p, bytemuck::cast_slice(ring), offset))
+    })
 }
 
 //deterministic points spread over the whole sphere
@@ -409,7 +417,7 @@ fn build_strips_whole_filament_cycles_but_keeps_embedded_spurs() {
 fn area_rings_walk_the_start_vertex_of_each_oriented_edge() {
     let (m, a, c) = two_triangles();
     let b = lat_lon_to_unit(0.1, 0.1);
-    let rings: Vec<&[DVec3]> = m.area_rings(AreaId(0)).collect();
+    let rings: Vec<&[DVec3]> = m.area_rings(AreaId(0)).map(bytemuck::cast_slice).collect();
     assert_eq!(rings, vec![&[a, c, b][..]]);
 }
 
@@ -418,7 +426,7 @@ fn bounds_cap_and_box_enclose_a_small_area() {
     let (m, ..) = two_triangles();
     let b = m.area_bounds(AreaId(0));
     assert!(!b.outer);
-    assert!(b.cap_center.dot(DVec3::X) > 0.9, "the cap center points toward the area");
+    assert!(b.cap_center.0.dot(DVec3::X) > 0.9, "the cap center points toward the area");
     assert!(b.cap_radius > 0.05 && b.cap_radius < 0.2);
     assert!(b.lon_min < 0.0 && b.lon_max > 0.0 && b.lat_min < 0.0 && b.lat_max > 0.0);
 }
@@ -488,7 +496,7 @@ fn area_at_picks_the_containing_triangle() {
 fn area_at_on_an_edgeless_map_is_the_whole_sphere_area() {
     let m = build(&[], vec![], vec![area(vec![], 7)]);
     assert_eq!(tag_at(&m, DVec3::X), Some(7));
-    assert_eq!(Map::default().area_at(DVec3::X, OFFSET), None, "no areas at all");
+    assert_eq!(Map::default().area_at(Point(DVec3::X), OFFSET), None, "no areas at all");
 }
 
 #[test]
@@ -499,7 +507,7 @@ fn area_at_on_a_filament_only_map_is_the_whole_sphere_area() {
     assert_eq!(m.area_cycles(AreaId(0)).len(), 0);
     for p in scattered_points(200) {
         assert_eq!(tag_at(&m, p), Some(7), "at {p:?}");
-        assert_eq!(m.area_at(p, OFFSET), area_at_by_scan(&m, p, OFFSET), "at {p:?}");
+        assert_eq!(m.area_at(Point(p), OFFSET), area_at_by_scan(&m, p, OFFSET), "at {p:?}");
     }
     assert_eq!(
         tag_at(&m, chain[1]),
@@ -687,16 +695,16 @@ fn border_spanning_several_edges_sums_them() {
 fn area_at_matches_a_full_scan_on_a_grid_with_polar_caps() {
     let m = lat_lon_grid(10.0);
     for p in scattered_points(1500) {
-        assert_eq!(m.area_at(p, OFFSET), area_at_by_scan(&m, p, OFFSET), "at {p:?}");
-        assert!(m.area_at(p, OFFSET).is_some(), "the grid covers the sphere, {p:?} is in no area");
+        assert_eq!(m.area_at(Point(p), OFFSET), area_at_by_scan(&m, p, OFFSET), "at {p:?}");
+        assert!(m.area_at(Point(p), OFFSET).is_some(), "the grid covers the sphere, {p:?} is in no area");
     }
     assert_eq!(
-        m.area_at(DVec3::Y, OFFSET),
+        m.area_at(Point(DVec3::Y), OFFSET),
         Some(AreaId(m.area_count() as u32 - 1)),
         "the north pole is in the north cap"
     );
     assert_eq!(
-        m.area_at(-DVec3::Y, OFFSET),
+        m.area_at(Point(-DVec3::Y), OFFSET),
         Some(AreaId(m.area_count() as u32 - 2)),
         "the south pole is in the south cap"
     );
@@ -722,7 +730,7 @@ fn area_at_matches_a_full_scan_on_nested_and_outer_areas() {
     let archipelago = build(&vertices, edges, islands);
     for m in [&nested, &archipelago] {
         for p in scattered_points(1500) {
-            assert_eq!(m.area_at(p, OFFSET), area_at_by_scan(m, p, OFFSET), "at {p:?}");
+            assert_eq!(m.area_at(Point(p), OFFSET), area_at_by_scan(m, p, OFFSET), "at {p:?}");
         }
     }
 }
@@ -732,7 +740,7 @@ fn area_at_matches_a_full_scan_on_nested_and_outer_areas() {
 fn area_at_candidates_stay_local_on_a_uniform_map() {
     let m = lat_lon_grid(5.0);
     assert!(m.area_count() > 2000);
-    m.area_at(DVec3::X, OFFSET); //builds the index
+    m.area_at(Point(DVec3::X), OFFSET); //builds the index
     let index = m.area_index.get().unwrap();
     for p in scattered_points(2000) {
         let (near, unbounded) = index.candidates(p);
@@ -747,9 +755,9 @@ fn area_at_candidates_stay_local_on_a_uniform_map() {
 fn area_at_does_not_allocate() {
     let m = lat_lon_grid(10.0);
     let points: Vec<DVec3> = scattered_points(200).collect();
-    m.area_at(DVec3::X, OFFSET); //the index is built on first use
+    m.area_at(Point(DVec3::X), OFFSET); //the index is built on first use
     let before = ALLOCATIONS.with(Cell::get);
-    let found = points.iter().filter(|&&p| m.area_at(p, OFFSET).is_some()).count();
+    let found = points.iter().filter(|&&p| m.area_at(Point(p), OFFSET).is_some()).count();
     assert_eq!(ALLOCATIONS.with(Cell::get), before, "area_at allocated");
     assert_eq!(found, points.len());
 }
@@ -758,20 +766,20 @@ fn area_at_does_not_allocate() {
 fn indexes_are_built_lazily() {
     let (m, ..) = two_triangles();
     assert!(m.spatial.get().is_none() && m.area_index.get().is_none(), "a fresh map has built neither");
-    m.area_at(DVec3::X, OFFSET);
+    m.area_at(Point(DVec3::X), OFFSET);
     assert!(
         m.area_index.get().is_some() && m.spatial.get().is_none(),
         "area_at builds only its own index"
     );
-    m.nearest_vertex(DVec3::X, 0.1);
+    m.nearest_vertex(Point(DVec3::X), 0.1);
     assert!(m.spatial.get().is_some());
 }
 
 #[test]
 fn nearest_queries_on_an_empty_map_find_nothing() {
     let m = Map::default();
-    assert!(m.nearest_vertex(DVec3::X, PI).is_none());
-    assert!(m.nearest_edge(DVec3::X, PI).is_none());
+    assert!(m.nearest_vertex(Point(DVec3::X), PI).is_none());
+    assert!(m.nearest_edge(Point(DVec3::X), PI).is_none());
 }
 
 #[test]
@@ -779,12 +787,12 @@ fn nearest_vertex_takes_the_closest_and_respects_the_radius() {
     let pts = [deg(0.0, 0.0), deg(0.0, 1.0), deg(1.0, 0.0)];
     let m = build(&pts, vec![], vec![]);
     let q = deg(0.1, 0.7); //closest to lon 1°
-    let (id, d) = m.nearest_vertex(q, 0.1).expect("within radius");
+    let (id, d) = m.nearest_vertex(Point(q), 0.1).expect("within radius");
     assert_eq!(id, VertexId(1));
     assert!((d - spherical_distance(q, pts[1])).abs() < 1e-15, "returns the exact angular distance");
     //radius is inclusive of the nearest distance, exclusive just below it
-    assert!(m.nearest_vertex(q, d).is_some());
-    assert!(m.nearest_vertex(q, d * 0.999).is_none());
+    assert!(m.nearest_vertex(Point(q), d).is_some());
+    assert!(m.nearest_vertex(Point(q), d * 0.999).is_none());
 }
 
 #[test]
@@ -796,15 +804,15 @@ fn nearest_edge_takes_the_closest_and_clamps_to_endpoints() {
     ];
     let m = build(&vertices, edges, vec![]);
     let r = 1.0_f64.to_radians();
-    let (id, _) = m.nearest_edge(deg(0.3, 1.0), r).expect("within radius");
+    let (id, _) = m.nearest_edge(Point(deg(0.3, 1.0)), r).expect("within radius");
     assert_eq!(id, EdgeId(0), "0.3° from the equator edge, 0.7° from the other");
-    let (id, _) = m.nearest_edge(deg(0.7, 1.0), r).expect("within radius");
+    let (id, _) = m.nearest_edge(Point(deg(0.7, 1.0)), r).expect("within radius");
     assert_eq!(id, EdgeId(1));
     //past the east end of the equator edge: the nearest point is the endpoint itself
-    let (id, np) = m.nearest_edge(deg(0.0, 2.3), r).expect("within radius of the endpoint");
+    let (id, np) = m.nearest_edge(Point(deg(0.0, 2.3)), r).expect("within radius of the endpoint");
     assert_eq!(id, EdgeId(0));
-    assert!(spherical_distance(np, vertices[1]) < 1e-12, "clamped to the arc's endpoint");
-    assert!(m.nearest_edge(deg(0.0, 3.5), r).is_none(), "too far past the endpoint");
+    assert!(spherical_distance(np.0, vertices[1]) < 1e-12, "clamped to the arc's endpoint");
+    assert!(m.nearest_edge(Point(deg(0.0, 3.5)), r).is_none(), "too far past the endpoint");
 }
 
 #[test]
@@ -812,16 +820,16 @@ fn edges_within_lists_every_edge_in_the_radius_once() {
     let vertices = [deg(0.0, 0.0), deg(0.0, 2.0), deg(1.0, 0.0), deg(1.0, 2.0), deg(5.0, 0.0), deg(5.0, 2.0)];
     let m = build(&vertices, vec![edge(0, 1, 100), edge(2, 3, 101), edge(4, 5, 102)], vec![]);
     let q = deg(0.5, 1.0);
-    let mut near: Vec<EdgeId> = m.edges_within(q, 0.6_f64.to_radians()).into_iter().map(|(id, _)| id).collect();
+    let mut near: Vec<EdgeId> = m.edges_within(Point(q), 0.6_f64.to_radians()).into_iter().map(|(id, _)| id).collect();
     near.sort_unstable();
     assert_eq!(near, vec![EdgeId(0), EdgeId(1)], "the far edge stays out");
-    for (id, on_arc) in m.edges_within(q, 0.6_f64.to_radians()) {
+    for (id, on_arc) in m.edges_within(Point(q), 0.6_f64.to_radians()) {
         let e = &m.edges()[id.index()];
-        let (a, b) = (m.vertices()[e.v0.index()].pos, m.vertices()[e.v1.index()].pos);
-        assert!(spherical_distance(on_arc, nearest_point_on_arc(q, a, b)) < 1e-12);
+        let (a, b) = (m.vertices()[e.v0.index()].pos.0, m.vertices()[e.v1.index()].pos.0);
+        assert!(spherical_distance(on_arc.0, nearest_point_on_arc(q, a, b)) < 1e-12);
     }
-    assert!(m.edges_within(q, 0.4_f64.to_radians()).is_empty());
-    assert!(Map::default().edges_within(q, PI).is_empty());
+    assert!(m.edges_within(Point(q), 0.4_f64.to_radians()).is_empty());
+    assert!(Map::default().edges_within(Point(q), PI).is_empty());
 }
 
 //long arcs are sampled densely, so a query near the end of a long arc, far from its midpoint, still finds it
@@ -830,9 +838,9 @@ fn nearest_edge_finds_a_long_edge_away_from_its_midpoint() {
     let (a, b) = (deg(0.0, 0.0), deg(0.0, 57.0)); //~1 rad
     let m = build(&[a, b], vec![edge(0, 1, 7)], vec![]);
     let q = deg(0.5, 5.0); //~0.4 rad from the midpoint
-    let (id, np) = m.nearest_edge(q, 0.02).expect("long edge found near its end");
+    let (id, np) = m.nearest_edge(Point(q), 0.02).expect("long edge found near its end");
     assert_eq!(id, EdgeId(0));
-    assert!(spherical_distance(np, nearest_point_on_arc(q, a, b)) < 1e-12);
+    assert!(spherical_distance(np.0, nearest_point_on_arc(q, a, b)) < 1e-12);
 }
 
 //a query just off a 120° arc, near its ends, must find it however far it is from the arc's midpoint
@@ -842,7 +850,7 @@ fn nearest_edge_finds_a_very_long_edge_near_its_ends() {
     let m = build(&[a, b], vec![edge(0, 1, 9)], vec![]);
     let snap = 0.5_f64.to_radians();
     for q in [deg(0.2, 54.0), deg(-0.2, -54.0)] {
-        let (id, _) = m.nearest_edge(q, snap).expect("found 6° from an end");
+        let (id, _) = m.nearest_edge(Point(q), snap).expect("found 6° from an end");
         assert_eq!(id, EdgeId(0));
     }
     //sweep the whole arc, including past both ends, just within the snap radius on either side
@@ -851,7 +859,7 @@ fn nearest_edge_finds_a_very_long_edge_near_its_ends() {
         for lat in [-0.49, 0.49] {
             let q = deg(lat, lon);
             let want = spherical_distance(q, nearest_point_on_arc(q, a, b)) <= snap;
-            assert_eq!(m.nearest_edge(q, snap).is_some(), want, "query at ({lat}°, {lon}°)");
+            assert_eq!(m.nearest_edge(Point(q), snap).is_some(), want, "query at ({lat}°, {lon}°)");
         }
     }
 }
@@ -860,24 +868,27 @@ fn nearest_edge_finds_a_very_long_edge_near_its_ends() {
 fn nearest_queries_pick_vertices_and_edges_by_id() {
     let (m, a, c) = two_triangles();
     //nearest vertex to a point just off a, within radius
-    let (id, dist) = m.nearest_vertex(lat_lon_to_unit(0.105, -0.1), 0.05).expect("vertex within radius");
+    let (id, dist) = m.nearest_vertex(Point(lat_lon_to_unit(0.105, -0.1)), 0.05).expect("vertex within radius");
     assert_eq!(id, VertexId(0));
     assert!(dist < 0.05);
-    assert!(m.nearest_vertex(lat_lon_to_unit(0.5, 0.5), 0.05).is_none(), "nothing within radius");
+    assert!(
+        m.nearest_vertex(Point(lat_lon_to_unit(0.5, 0.5)), 0.05).is_none(),
+        "nothing within radius"
+    );
     //nearest edge near the midpoint of the shared a-c diagonal (through the origin), snapped onto the arc
     let q = lat_lon_to_unit(0.0, 0.0);
-    let (id, np) = m.nearest_edge(q, 0.05).expect("edge within radius");
+    let (id, np) = m.nearest_edge(Point(q), 0.05).expect("edge within radius");
     assert_eq!(id, EdgeId(0));
-    assert!(spherical_distance(np, nearest_point_on_arc(q, a, c)) < 1e-9);
+    assert!(spherical_distance(np.0, nearest_point_on_arc(q, a, c)) < 1e-9);
 }
 
 //a game map's vertices commonly line up: a lat/lon grid has whole rows at one y and the equator at exactly y = 0
 #[test]
 fn nearest_queries_work_on_a_lat_lon_grid() {
     let m = lat_lon_grid(5.0);
-    let (id, _) = m.nearest_vertex(deg(0.4, 0.4), 0.1).expect("vertex within radius");
-    assert!(spherical_distance(m.vertices()[id.index()].pos, deg(0.0, 0.0)) < 1e-9);
-    assert!(m.nearest_edge(deg(0.4, 2.5), 0.1).is_some());
+    let (id, _) = m.nearest_vertex(Point(deg(0.4, 0.4)), 0.1).expect("vertex within radius");
+    assert!(spherical_distance(m.vertices()[id.index()].pos.0, deg(0.0, 0.0)) < 1e-9);
+    assert!(m.nearest_edge(Point(deg(0.4, 2.5)), 0.1).is_some());
 }
 
 #[cfg(debug_assertions)]
@@ -917,7 +928,7 @@ fn build_asserts_unique_tags() {
 #[should_panic(expected = "not a unit vector")]
 fn area_at_asserts_a_unit_query() {
     let (m, ..) = two_triangles();
-    m.area_at(DVec3::new(1.0, 0.1, 0.0), OFFSET);
+    m.area_at(Point(DVec3::new(1.0, 0.1, 0.0)), OFFSET);
 }
 
 //a square's anchor is its center, as far from each side as the square is half wide
@@ -927,9 +938,9 @@ fn an_anchor_is_the_middle_of_a_square() {
     let island = m.area_by_tag(13).unwrap();
     let anchor = m.area_anchor(island);
     assert!(
-        spherical_distance(anchor.pos, deg(0.0, 0.0)) < 0.1f64.to_radians(),
+        spherical_distance(anchor.pos.0, deg(0.0, 0.0)) < 0.1f64.to_radians(),
         "{:?}",
-        unit_to_lat_lon(anchor.pos)
+        unit_to_lat_lon(anchor.pos.0)
     );
     assert!(
         (anchor.clearance - 4f64.to_radians()).abs() < 0.1f64.to_radians(),
@@ -952,7 +963,7 @@ fn anchors_avoid_holes_and_reach_around_the_sphere() {
         "{}",
         anchor.clearance.to_degrees()
     );
-    let (lat, lon) = unit_to_lat_lon(anchor.pos);
+    let (lat, lon) = unit_to_lat_lon(anchor.pos.0);
     assert!((lat.abs() - x.to_radians()).abs() < 0.3f64.to_radians() && (lon.abs() - x.to_radians()).abs() < 0.3f64.to_radians());
     let outer = m.area_by_tag(10).unwrap();
     let anchor = m.area_anchor(outer);
@@ -966,7 +977,7 @@ fn anchors_avoid_holes_and_reach_around_the_sphere() {
 #[test]
 fn a_region_anchors_deep_in_its_areas() {
     let m = lat_lon_grid(10.0);
-    let cell = |lat: f64, lon: f64| m.area_at(deg(lat, lon), 1e-9).unwrap();
+    let cell = |lat: f64, lon: f64| m.area_at(Point(deg(lat, lon)), 1e-9).unwrap();
     let block: Vec<AreaId> = (0..3)
         .flat_map(|i| (0..3).map(move |j| (i, j)))
         .map(|(i, j)| cell(5.0 + 10.0 * i as f64, 5.0 + 10.0 * j as f64))
@@ -1048,7 +1059,7 @@ fn edge_chains_run_between_ends_and_junctions_and_close_rings() {
     let ids: Vec<EdgeId> = [1, 0, 2, 3, 4, 5, 6, 1].map(EdgeId).to_vec();
     let chains = m.edge_chains(&ids);
     assert_eq!(chains.len(), 4, "three spokes and the ring");
-    let p = |i: usize| positions[i];
+    let p = |i: usize| Point(positions[i]);
     assert!(
         chains.contains(&vec![p(0), p(1), p(2)]) || chains.contains(&vec![p(2), p(1), p(0)]),
         "the long spoke passes through 1"
@@ -1128,7 +1139,7 @@ fn validate_names_what_a_builder_breaks() {
     }
     assert!(broken(&|b| b.areas[3].cycles[0].pop().map_or((), drop)).contains("closed chain"));
     assert!(broken(&|b| b.edges[0].v1 = VertexId(999)).contains("names a vertex"));
-    assert!(broken(&|b| b.vertices[0].pos *= 2.0).contains("unit vector"));
+    assert!(broken(&|b| b.vertices[0].pos.0 *= 2.0).contains("unit vector"));
     assert!(broken(&|b| b.areas[2].cycles.clear()).contains("no enclosing cycle"));
 }
 
@@ -1422,8 +1433,8 @@ fn assert_same_map(built: &Map, baked: &Map) {
         assert_eq!(baked.area_anchor(a), built.area_anchor(a));
     }
     for p in scattered_points(500) {
-        assert_eq!(baked.area_at(p, 1e-9), built.area_at(p, 1e-9));
-        assert_eq!(baked.nearest_edge(p, 0.2), built.nearest_edge(p, 0.2));
+        assert_eq!(baked.area_at(Point(p), 1e-9), built.area_at(Point(p), 1e-9));
+        assert_eq!(baked.nearest_edge(Point(p), 0.2), built.nearest_edge(Point(p), 0.2));
     }
     assert_ne!(baked.id(), built.id(), "a baked map is a map of its own");
 }

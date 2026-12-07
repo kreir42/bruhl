@@ -5,8 +5,8 @@ use crate::{
     topo::graph::{ANTIPODAL_EPS, DEFAULT_EPSILON, EdgeId, FaceId, Graph, TopoError, VertexId},
 };
 use bruhl::{
+    __private::geo::{antipodal, nearest_point_on_arc},
     AreaId, Color, Hit, HitTarget, Map, Marker, Markers,
-    geo::{antipodal, nearest_point_on_arc},
 };
 use glam::DVec3;
 use slotmap::{Key, KeyData};
@@ -290,10 +290,10 @@ impl<D: EditData> Editor<D> {
         if let Some(v) = self.snap_vertex(point, snap_radius) {
             return SnapTarget::Vertex(v);
         }
-        if let Some((edge, on_arc)) = self.map.nearest_edge(point, snap_radius) {
+        if let Some((edge, on_arc)) = self.map.nearest_edge(point.into(), snap_radius) {
             return SnapTarget::Edge {
                 id: EdgeId::from(KeyData::from_ffi(self.map.edge_tag(edge))),
-                point: on_arc,
+                point: on_arc.into(),
             };
         }
         SnapTarget::Empty(point)
@@ -301,7 +301,7 @@ impl<D: EditData> Editor<D> {
 
     //nearest vertex within snap_radius of point, via the baked map
     fn snap_vertex(&self, point: DVec3, snap_radius: f64) -> Option<VertexId> {
-        let (vertex, _) = self.map.nearest_vertex(point, snap_radius)?;
+        let (vertex, _) = self.map.nearest_vertex(point.into(), snap_radius)?;
         Some(VertexId::from(KeyData::from_ffi(self.map.vertex_tag(vertex))))
     }
 
@@ -337,10 +337,13 @@ impl<D: EditData> Editor<D> {
             HitTarget::Marker { id, .. } => Some(SnapTarget::Vertex(VertexId::from(KeyData::from_ffi(vertices.get(id)?.tag)))),
             HitTarget::Edge(e) => {
                 let edge = &self.map.edges()[e.index()];
-                let (a, b) = (self.map.vertices()[edge.v0.index()].pos, self.map.vertices()[edge.v1.index()].pos);
+                let (a, b) = (
+                    self.map.vertices()[edge.v0.index()].pos.into(),
+                    self.map.vertices()[edge.v1.index()].pos.into(),
+                );
                 Some(SnapTarget::Edge {
                     id: EdgeId::from(KeyData::from_ffi(self.map.edge_tag(e))),
-                    point: nearest_point_on_arc(hit.point?, a, b),
+                    point: nearest_point_on_arc(hit.point?.into(), a, b),
                 })
             }
             HitTarget::Path { .. } | HitTarget::Area(_) => None,
@@ -739,7 +742,7 @@ impl<D: EditData> Editor<D> {
 mod tests {
     use super::*;
     use crate::topo::graph::VertexKind;
-    use bruhl::geo::lat_lon_to_unit;
+    use bruhl::__private::geo::lat_lon_to_unit;
 
     //helper: resolve a click at a sphere point through the editor's baked map (kept current by every edit)
     fn snap_at(ed: &Editor, p: DVec3) -> SnapTarget {
@@ -1815,12 +1818,12 @@ mod tests {
         ed.on_click(snap_at(&ed, a)); //close the triangle, yielding an interior face
         ed.set_tool(Tool::Label);
         let inside = lat_lon_to_unit(0.1, 0.05);
-        ed.select_area(ed.map().area_at(inside, ed.graph.probe_offset())); //pick the interior face
+        ed.select_area(ed.map().area_at(inside.into(), ed.graph.probe_offset())); //pick the interior face
         assert!(ed.selected_face.is_some());
         let (tinted, _) = ed.tinted_area().expect("the pick is tinted");
         assert_eq!(
             Some(tinted),
-            ed.map().area_at(inside, ed.graph.probe_offset()),
+            ed.map().area_at(inside.into(), ed.graph.probe_offset()),
             "the tint lands on the picked area's AreaId"
         );
         assert_eq!(ed.selected_face_label(), None, "a fresh face is unlabeled");
@@ -1844,13 +1847,13 @@ mod tests {
         let ids: Vec<_> = ed.vertex_markers().iter().map(|&m| vertices.add(m)).collect();
         let at = |target| Hit {
             target,
-            point: Some(lat_lon_to_unit(0.001, 0.1)),
+            point: Some(lat_lon_to_unit(0.001, 0.1).into()),
         };
         for (i, &id) in ids.iter().enumerate() {
             let Some(SnapTarget::Vertex(v)) = ed.snap_from_hit(at(HitTarget::Marker { set: 0, id }), &vertices) else {
                 panic!("a vertex sprite picks its vertex");
             };
-            assert_eq!(ed.graph.vertex_position(v), ed.vertex_markers()[i].pos);
+            assert_eq!(ed.graph.vertex_position(v), ed.vertex_markers()[i].pos.into());
         }
         let Some(SnapTarget::Edge { id, point }) = ed.snap_from_hit(at(HitTarget::Edge(bruhl::EdgeId(0))), &vertices) else {
             panic!("an edge pick snaps to the edge");
@@ -1868,7 +1871,7 @@ mod tests {
         ed.on_click(snap_at(&ed, lat_lon_to_unit(0.2, 0.0)));
         assert_eq!(ed.graph.edges.len(), 1);
         ed.set_tool(Tool::Label);
-        ed.select_area(ed.map().area_at(lat_lon_to_unit(-0.5, 1.0), ed.graph.probe_offset()));
+        ed.select_area(ed.map().area_at(lat_lon_to_unit(-0.5, 1.0).into(), ed.graph.probe_offset()));
         assert_eq!(ed.selected_face, ed.graph.faces.keys().next(), "the sphere's only face is picked");
         assert!(ed.selected_face.is_some());
     }

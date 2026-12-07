@@ -2,7 +2,7 @@
 //points with equal coordinates become one vertex, and consecutive points one great-circle edge, so the arcs between points are bruhl's edges exactly: globe_tiler's TopoJSON, exported with spherical winding and without densifying, precision limits or quantization, comes back as it was drawn
 //within one feature, a stretch walked once each way is a seam rather than a border: the cuts GeoJSON makes at the antimeridian and the poles, or a border between two faces merged under one label. it is removed and the pieces either side of it become one area
 use anyhow::{Context, Result, bail};
-use bruhl::{Area, DEFAULT_EPSILON, Edge, EdgeId, MapBuilder, Vertex, VertexId, geo::lat_lon_to_unit, is_valid_id};
+use bruhl::{__private::geo::lat_lon_to_unit, Area, DEFAULT_EPSILON, Edge, EdgeId, MapBuilder, Vertex, VertexId, is_valid_id};
 use glam::DVec3;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -283,7 +283,7 @@ impl Topology {
             if *i == u32::MAX {
                 *i = vertices.len() as u32;
                 vertices.push(Vertex {
-                    pos: self.positions[v.index()],
+                    pos: self.positions[v.index()].into(),
                     tag: *i as u64,
                 });
             }
@@ -673,7 +673,7 @@ mod tests {
 
     //the id of the area at (lat, lon) degrees, or "-" for one without, or None off every area
     fn id_at(m: &Map, lat: f64, lon: f64) -> Option<String> {
-        let a = m.area_at(lat_lon_to_unit(lat.to_radians(), lon.to_radians()), 1e-6)?;
+        let a = m.area_at(bruhl::Point::from_lat_lon(lat.to_radians(), lon.to_radians()), 1e-6)?;
         Some(m.area_id(a).unwrap_or("-").to_owned())
     }
 

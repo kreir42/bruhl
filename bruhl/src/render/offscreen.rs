@@ -1,3 +1,8 @@
+use crate::{
+    map::{Point, Rect, ScreenPos},
+    pick::screen_pos,
+    sphere::primitives::{dvec, to_point, to_points},
+};
 //end-to-end checks of the render path: real Bruhl + MapMode + MapView drawn into an offscreen texture and read back. runs only where a GPU adapter is available, skips with a notice otherwise. set BRUHL_OFFSCREEN_DIR to also write each frame there as a PNG, to look at
 
 use crate::{
@@ -111,16 +116,7 @@ impl Rig {
         self.core.prepare(&self.device, &self.queue);
         let sets: Vec<&Markers> = self.shown[which].iter().map(|&i| &self.markers[i]).collect();
         let labels: Vec<&Labels> = self.labels.iter().collect();
-        view.prepare(
-            &mut self.core,
-            &self.mode,
-            &sets,
-            &labels,
-            &self.device,
-            &self.queue,
-            Vec2::splat(SIZE as f32),
-            overlays,
-        );
+        view.prepare(&mut self.core, &self.mode, &sets, &labels, &self.device, &self.queue, [SIZE; 2], overlays);
         let extent = wgpu::Extent3d {
             width: SIZE,
             height: SIZE,
@@ -225,7 +221,7 @@ fn is(pixel: &[u8], color: Color) -> bool {
 
 fn map_vertex(lat_deg: f64, lon_deg: f64, tag: u64) -> Vertex {
     Vertex {
-        pos: lat_lon_to_unit(lat_deg.to_radians(), lon_deg.to_radians()),
+        pos: to_point(lat_lon_to_unit(lat_deg.to_radians(), lon_deg.to_radians())),
         tag,
     }
 }
@@ -310,7 +306,7 @@ fn meridian() -> Map {
 fn an_area_fill_lands_where_area_at_says_in_every_view() {
     let map = square_on_a_sphere(8.0);
     assert_eq!(
-        map.area_at(DVec3::X, 1e-4).map(|a| map.area_tag(a)),
+        map.area_at(Point::from_lat_lon(0.0, 0.0), 1e-4).map(|a| map.area_tag(a)),
         Some(1),
         "the viewport's center is in the square"
     );
@@ -906,7 +902,7 @@ fn the_pattern_period_sets_the_spacing_on_screen() {
 fn disk(pos: DVec3, color: Color, z: i32) -> Marker {
     Marker {
         z,
-        ..Marker::new(pos, MarkerStyle::disk(color, 6.0))
+        ..Marker::new(to_point(pos), MarkerStyle::disk(color, 6.0))
     }
 }
 
@@ -920,13 +916,13 @@ fn markers_draw_where_they_are_and_follow_their_moves() {
     let set = rig.add_markers();
     let id = rig.markers[set].add(disk(DVec3::X, FILL, 0));
     for (i, view) in VIEWS.into_iter().enumerate() {
-        rig.markers[set].set_pos(id, DVec3::X);
+        rig.markers[set].set_pos(id, to_point(DVec3::X));
         assert_eq!(
             rig.draw(&format!("marker_{i}"), view, Overlays::default()).center(),
             FILL.to_rgba8(),
             "{view:?}"
         );
-        rig.markers[set].set_pos(id, lat_lon_to_unit(0.25, 0.25));
+        rig.markers[set].set_pos(id, to_point(lat_lon_to_unit(0.25, 0.25)));
         let moved = rig.draw(&format!("marker_moved_{i}"), view, Overlays::default());
         assert_ne!(moved.center(), FILL.to_rgba8(), "{view:?}: it left the center");
         assert!(moved.count(FILL) > 20, "{view:?}: and draws up and to the right");
@@ -983,7 +979,7 @@ fn each_view_draws_only_its_own_marker_sets() {
         assert!(frame.count(FILL) > 20, "view {which}: the shared set");
         assert_eq!(frame.count(OTHER_FILL) > 20, which == 1, "view {which}: its own set");
     }
-    rig.markers[shared].set_pos(a, DVec3::X);
+    rig.markers[shared].set_pos(a, to_point(DVec3::X));
     for which in 0..2 {
         let frame = rig.draw_on(which, &format!("sets_moved_{which}"), View::Globe, Overlays::default());
         assert_eq!(frame.center(), FILL.to_rgba8(), "view {which} saw the move");
@@ -1047,7 +1043,7 @@ fn icon_markers_draw_their_tinted_image() {
     };
     let icon = rig.core.add_icon(half_icon(), None).unwrap();
     let set = rig.add_markers();
-    rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, FILL, 24.0)));
+    rig.markers[set].add(Marker::new(to_point(DVec3::X), MarkerStyle::icon(icon, FILL, 24.0)));
     let c = SIZE / 2;
     let check = |frame: &Frame, what: &str| {
         assert!(frame.is(c - 12, c, FILL), "{what}: the opaque half, tinted");
@@ -1096,15 +1092,15 @@ fn a_color_reads_the_same_on_srgb_and_plain_targets() {
         let left_mask = icon_of(16, 16, |x, _| if x < 8 { [255; 4] } else { [0; 4] });
         let icon = rig.core.add_icon(white, Some(left_mask)).unwrap();
         let set = rig.add_markers();
-        rig.markers[set].add(Marker::new(deg(5.0, 0.0), MarkerStyle::disk(TOWN, 12.0)));
+        rig.markers[set].add(Marker::new(to_point(deg(5.0, 0.0)), MarkerStyle::disk(TOWN, 12.0)));
         rig.markers[set].add(Marker::new(
-            deg(5.0, -10.0),
+            to_point(deg(5.0, -10.0)),
             MarkerStyle::icon(icon, Color::WHITE, 12.0).with_secondary(FLAG),
         ));
         let font = test_font(&mut rig);
         let mut names = Labels::new();
         names.add(Label::new(
-            deg(-8.0, 0.0),
+            to_point(deg(-8.0, 0.0)),
             "HH",
             LabelStyle::new(font, 32.0, NAME).with_halo(OUTLINE, 3.0),
         ));
@@ -1166,7 +1162,7 @@ fn icons_turn_by_bearing_and_by_screen_angle() {
     let [top, bottom] = [FILL, OTHER_FILL].map(Color::to_rgba8);
     let icon = rig.core.add_icon(icon_of(4, 16, |_, y| if y < 8 { top } else { bottom }), None).unwrap();
     let set = rig.add_markers();
-    let id = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, Color::WHITE, 24.0)));
+    let id = rig.markers[set].add(Marker::new(to_point(DVec3::X), MarkerStyle::icon(icon, Color::WHITE, 24.0)));
     let c = SIZE / 2;
     //where the icon's top and bottom halves show, 12 px out from the center: up, right, down, left
     let arms = |frame: &Frame| [(c, c - 12), (c + 12, c), (c, c + 12), (c - 12, c)].map(|(x, y)| (frame.is(x, y, FILL), frame.is(x, y, OTHER_FILL)));
@@ -1174,9 +1170,9 @@ fn icons_turn_by_bearing_and_by_screen_angle() {
     for (i, view) in VIEWS.into_iter().enumerate() {
         for (rotation, expected) in [
             (Rotation::ScreenUp, [t, none, b, none]),
-            (Rotation::Bearing(std::f32::consts::FRAC_PI_2), [none, t, none, b]),
-            (Rotation::Bearing(std::f32::consts::PI), [b, none, t, none]),
-            (Rotation::Screen(-std::f32::consts::FRAC_PI_2), [none, b, none, t]),
+            (Rotation::Bearing(std::f64::consts::FRAC_PI_2), [none, t, none, b]),
+            (Rotation::Bearing(std::f64::consts::PI), [b, none, t, none]),
+            (Rotation::Screen(-std::f64::consts::FRAC_PI_2), [none, b, none, t]),
         ] {
             rig.markers[set].set_rotation(id, rotation);
             let frame = rig.draw(&format!("turned_{i}_{rotation:?}"), view, Overlays::default());
@@ -1197,7 +1193,7 @@ fn a_mask_recolors_only_its_part() {
     let plain = rig.core.add_icon(white(), None).unwrap();
     let set = rig.add_markers();
     let style = MarkerStyle::icon(masked, Color::WHITE, 24.0).with_secondary(OTHER_FILL);
-    let id = rig.markers[set].add(Marker::new(DVec3::X, style));
+    let id = rig.markers[set].add(Marker::new(to_point(DVec3::X), style));
     let c = SIZE / 2;
     let frame = rig.draw("masked", View::Globe, Overlays::default());
     assert!(frame.is(c - 12, c, OTHER_FILL), "the masked half takes the secondary color");
@@ -1225,7 +1221,7 @@ fn surface_sized_markers_follow_the_zoom() {
         min_px: 0.0,
         max_px,
     };
-    let id = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::disk(FILL, 0.0).with_size(size(100.0))));
+    let id = rig.markers[set].add(Marker::new(to_point(DVec3::X), MarkerStyle::disk(FILL, 0.0).with_size(size(100.0))));
     let drawn = |rig: &mut Rig, name: &str, view: View, span: f64| {
         let mut viewport = Viewport { view, ..Viewport::default() };
         viewport.set_anchor(0.0, 0.0, span);
@@ -1264,14 +1260,14 @@ fn icon_edges_have_no_dark_fringe() {
     });
     let icon = rig.core.add_icon(icon, None).unwrap();
     let set = rig.add_markers();
-    rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(icon, Color::WHITE, 40.0)));
+    rig.markers[set].add(Marker::new(to_point(DVec3::X), MarkerStyle::icon(icon, Color::WHITE, 40.0)));
     let frame = rig.draw("fringe", View::Flat(Projection::Equirectangular), Overlays::default());
     let darkest = (SIZE / 2 - 48..SIZE / 2 + 48).map(|x| frame.at(x, SIZE / 2)[0]).min().unwrap();
     assert!(darkest >= 250, "the row across the icon stays white: {darkest}");
     rig.mode.set_background_color(Color::BLACK);
     let half = rig.core.add_icon(icon_of(4, 4, |_, _| [255, 255, 255, 128]), None).unwrap();
     rig.markers[set].clear();
-    rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::icon(half, Color::WHITE, 40.0)));
+    rig.markers[set].add(Marker::new(to_point(DVec3::X), MarkerStyle::icon(half, Color::WHITE, 40.0)));
     let frame = rig.draw("half_alpha", View::Flat(Projection::Equirectangular), Overlays::default());
     assert!(
         frame.center()[0].abs_diff(128) <= 2,
@@ -1288,7 +1284,7 @@ fn paths_draw_and_restyle() {
     };
     let set = rig.add_markers();
     let points = vec![lat_lon_to_unit(-0.4, 0.0), lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.4, 0.0)];
-    let path = rig.markers[set].add_path(points, LineStyle::solid(FILL, 4.0));
+    let path = rig.markers[set].add_path(to_points(&points).to_vec(), LineStyle::solid(FILL, 4.0));
     let down = |frame: &Frame, color| (0..SIZE).filter(|&y| frame.is(SIZE / 2, y, color)).count();
     for (i, view) in VIEWS.into_iter().enumerate() {
         rig.markers[set].set_path_style(path, LineStyle::solid(FILL, 4.0));
@@ -1308,12 +1304,12 @@ fn overlays_draw_without_touching_the_map() {
         return;
     };
     let arcs = [OverlayArc {
-        a: lat_lon_to_unit(-0.2, 0.0),
-        b: lat_lon_to_unit(0.2, 0.0),
+        a: Point::from_lat_lon(-0.2, 0.0),
+        b: Point::from_lat_lon(0.2, 0.0),
         style: LineStyle::solid(FILL, 3.0),
     }];
     let points = [OverlayPoint {
-        pos: lat_lon_to_unit(0.0, 0.3),
+        pos: Point::from_lat_lon(0.0, 0.3),
         color: OTHER_FILL,
         radius_px: 5.0,
     }];
@@ -1418,8 +1414,8 @@ fn a_seam_crossing_line_does_not_streak() {
         return;
     };
     let arcs = [OverlayArc {
-        a: lat_lon_to_unit(0.0, PI - 0.2),
-        b: lat_lon_to_unit(0.0, -(PI - 0.2)),
+        a: Point::from_lat_lon(0.0, PI - 0.2),
+        b: Point::from_lat_lon(0.0, -(PI - 0.2)),
         style: LineStyle::solid(FILL, 4.0),
     }];
     for proj in [Projection::Equirectangular, Projection::Mercator] {
@@ -1470,7 +1466,11 @@ fn a_label_draws_its_text_over_its_halo_at_its_anchor() {
     };
     let font = test_font(&mut rig);
     let mut set = Labels::new();
-    set.add(Label::new(DVec3::X, "HH", LabelStyle::new(font, 48.0, TEXT).with_halo(HALO, 3.0)));
+    set.add(Label::new(
+        to_point(DVec3::X),
+        "HH",
+        LabelStyle::new(font, 48.0, TEXT).with_halo(HALO, 3.0),
+    ));
     rig.labels.push(set);
     for (i, view) in VIEWS.into_iter().enumerate() {
         let frame = rig.draw(&format!("label_{i}"), view, Overlays::default());
@@ -1501,11 +1501,11 @@ fn overlapping_labels_draw_only_the_higher_priority() {
     let mut set = Labels::new();
     let low = set.add(Label {
         priority: 1,
-        ..Label::new(DVec3::X, "II", LabelStyle::new(font, 40.0, FILL))
+        ..Label::new(to_point(DVec3::X), "II", LabelStyle::new(font, 40.0, FILL))
     });
     set.add(Label {
         priority: 2,
-        ..Label::new(DVec3::X, "HH", LabelStyle::new(font, 40.0, OTHER_FILL))
+        ..Label::new(to_point(DVec3::X), "HH", LabelStyle::new(font, 40.0, OTHER_FILL))
     });
     rig.labels.push(set);
     let frame = rig.draw("priority_0", View::Globe, Overlays::default());
@@ -1517,7 +1517,7 @@ fn overlapping_labels_draw_only_the_higher_priority() {
     rig.labels[0].set_text(low, "IIII");
     let frame = rig.draw("priority_2", View::Globe, Overlays::default());
     assert!(frame.count(FILL) > narrow * 3 / 2, "the longer text draws more");
-    rig.labels[0].set_anchor(low, -DVec3::X);
+    rig.labels[0].set_anchor(low, to_point(-DVec3::X));
     let frame = rig.draw("priority_3", View::Globe, Overlays::default());
     assert!(
         frame.count(FILL) == 0 && frame.count(OTHER_FILL) > 50,
@@ -1640,7 +1640,7 @@ fn a_path_label_draws_along_its_path_either_way() {
     let mut extents = Vec::new();
     for (i, path) in [path.clone(), path.into_iter().rev().collect::<Vec<_>>()].into_iter().enumerate() {
         rig.labels = vec![Labels::new()];
-        rig.labels[0].add(Label::along(path, "Diagonal", style));
+        rig.labels[0].add(Label::along(to_points(&path).to_vec(), "Diagonal", style));
         let frame = rig.draw(&format!("path_label_{i}"), View::Flat(Projection::Equirectangular), Overlays::default());
         let (x0, y0, x1, y1) = extent(&frame, TEXT).expect("the path label draws");
         assert!(x1 - x0 > 30 && y1 - y0 > 30, "turned to the diagonal: {:?}", (x0, y0, x1, y1));
@@ -1668,7 +1668,7 @@ fn warped_text_draws_painted_on_the_map() {
     let em_rad = 40.0 * SPAN / SIZE as f64; //40 px at the view's middle
     let style = LabelStyle::warped(font, em_rad, TEXT).with_halo(HALO, 0.1);
     let mut set = Labels::new();
-    let id = set.add(Label::new(DVec3::X, "HH", style));
+    let id = set.add(Label::new(to_point(DVec3::X), "HH", style));
     rig.labels.push(set);
     let mut widths = Vec::new();
     for (i, view) in VIEWS.into_iter().enumerate() {
@@ -1695,13 +1695,13 @@ fn warped_text_draws_painted_on_the_map() {
             "{view:?}: twice as wide zoomed in twice"
         );
     }
-    rig.labels[0].set_anchor(id, lat_lon_to_unit(0.0, PI - 0.01));
+    rig.labels[0].set_anchor(id, to_point(lat_lon_to_unit(0.0, PI - 0.01)));
     let mut seam = Viewport::flat(Camera2D::default(), Projection::Equirectangular);
     seam.set_anchor(0.0, PI, SPAN);
     let frame = rig.draw_at("warped_seam", seam, Overlays::default());
     let (x0, _, x1, _) = extent(&frame, TEXT).expect("draws across the seam");
     assert!((x1 - x0).abs_diff(widths[1]) <= 3, "whole across the seam: {:?}", (x0, x1));
-    rig.labels[0].set_anchor(id, DVec3::X);
+    rig.labels[0].set_anchor(id, to_point(DVec3::X));
     let mut limb = Viewport::globe(crate::Camera::default());
     limb.set_anchor(0.0, 0.0, 3.0); //the whole disk in the frame
     let whole = rig.draw_at("warped_front", limb, Overlays::default());
@@ -1709,7 +1709,7 @@ fn warped_text_draws_painted_on_the_map() {
     assert!(whole.count(TEXT) > 0);
     //the globe squashes the surface toward its rim to nothing, so a label large enough to show there: its near glyph in front, its far one behind
     rig.labels[0].set_style(id, LabelStyle::warped(font, 0.5, TEXT));
-    rig.labels[0].set_anchor(id, lat_lon_to_unit(0.0, horizon - 0.1));
+    rig.labels[0].set_anchor(id, to_point(lat_lon_to_unit(0.0, horizon - 0.1)));
     let frame = rig.draw_at("warped_limb", limb, Overlays::default());
     let (x0, _, x1, _) = extent(&frame, TEXT).expect("its near side draws");
     assert!(x1 > SIZE / 2 && x1 - x0 < SIZE / 3, "up to the rim: {:?}", (x0, x1));
@@ -1724,7 +1724,7 @@ fn decals_draw_painted_on_the_map() {
     let set = rig.add_markers();
     let radius = 0.1;
     let decal = MarkerStyle::disk(FILL, 0.0).with_size(MarkerSize::decal(radius));
-    let id = rig.markers[set].add(Marker::new(DVec3::X, decal));
+    let id = rig.markers[set].add(Marker::new(to_point(DVec3::X), decal));
     let r = radius * SIZE as f64 / SPAN;
     for view in VIEWS {
         let drawn = rig.draw(&format!("decal_{view:?}"), view, Overlays::default()).count(FILL) as f64;
@@ -1744,7 +1744,7 @@ fn decals_draw_painted_on_the_map() {
         },
         Projection::Mercator,
     );
-    rig.markers[set].set_pos(id, lat_lon_to_unit(lat, 0.0));
+    rig.markers[set].set_pos(id, to_point(lat_lon_to_unit(lat, 0.0)));
     let up = rig.draw_at("decal_mercator_north", north, Overlays::default()).count(FILL) as f64;
     let stretch = 1.0 / lat.cos();
     let core = PI * (0.72 * r * stretch).powi(2);
@@ -1755,18 +1755,18 @@ fn decals_draw_painted_on_the_map() {
     //the globe squashes the surface toward its rim to nothing, so decals large enough to show there
     let large = MarkerStyle::disk(FILL, 0.0).with_size(MarkerSize::decal(0.5));
     rig.markers[set].set_style(id, large);
-    rig.markers[set].set_pos(id, DVec3::X);
+    rig.markers[set].set_pos(id, to_point(DVec3::X));
     let facing = rig.draw_at("decal_facing", limb, Overlays::default()).count(FILL);
-    rig.markers[set].set_pos(id, lat_lon_to_unit(0.0, horizon - 0.2));
+    rig.markers[set].set_pos(id, to_point(lat_lon_to_unit(0.0, horizon - 0.2)));
     let straddling = rig.draw_at("decal_straddling", limb, Overlays::default()).count(FILL);
-    rig.markers[set].set_pos(id, lat_lon_to_unit(0.0, horizon + 0.12));
+    rig.markers[set].set_pos(id, to_point(lat_lon_to_unit(0.0, horizon + 0.12)));
     let behind = rig.draw_at("decal_limb", limb, Overlays::default()).count(FILL);
     assert!(straddling > 0 && straddling < facing / 2, "its near part draws: {straddling} of {facing}");
     assert!(
         behind > 0 && behind < straddling / 2,
         "its center behind, the sliver in front draws, its far side cut rather than folded over the disk: {behind}"
     );
-    rig.markers[set].set_pos(id, lat_lon_to_unit(0.0, horizon + 0.6));
+    rig.markers[set].set_pos(id, to_point(lat_lon_to_unit(0.0, horizon + 0.6)));
     assert_eq!(
         rig.draw_at("decal_behind", limb, Overlays::default()).count(FILL),
         0,
@@ -1855,9 +1855,9 @@ fn labels_and_markers_draw_and_place_by_z() {
     };
     let font = test_font(&mut rig);
     let set = rig.add_markers();
-    let disk = rig.markers[set].add(Marker::new(DVec3::X, MarkerStyle::disk(FILL, 40.0)));
+    let disk = rig.markers[set].add(Marker::new(to_point(DVec3::X), MarkerStyle::disk(FILL, 40.0)));
     let mut labels = Labels::new();
-    let text = labels.add(Label::new(DVec3::X, "HH", LabelStyle::new(font, 40.0, OTHER_FILL)));
+    let text = labels.add(Label::new(to_point(DVec3::X), "HH", LabelStyle::new(font, 40.0, OTHER_FILL)));
     rig.labels.push(labels);
     let over = rig.draw("label_over", View::Globe, Overlays::default()).count(OTHER_FILL);
     assert!(over > 50, "a label at LABEL_Z over a marker at MARKER_Z");
@@ -1879,17 +1879,17 @@ fn a_long_line_stays_on_its_arc_at_the_deepest_zoom() {
     };
     let set = rig.add_markers();
     let lon = 0.3 * crate::MIN_SPAN; //off the view's middle, where a sag shows the most
-    rig.markers[set].add_path(vec![lat_lon_to_unit(-1.2, lon), lat_lon_to_unit(1.2, lon)], LineStyle::solid(FILL, 3.0));
+    rig.markers[set].add_path(
+        vec![Point::from_lat_lon(-1.2, lon), Point::from_lat_lon(1.2, lon)],
+        LineStyle::solid(FILL, 3.0),
+    );
     let mut viewport = Viewport {
         min_span: crate::MIN_SPAN,
         ..Viewport::globe(crate::Camera::default())
     };
     viewport.set_anchor(0.21, 0.0, crate::MIN_SPAN);
     let frame = rig.draw_at("long_line_deepest", viewport, Overlays::default());
-    let rect = crate::Rect {
-        min: Vec2::ZERO,
-        size: Vec2::splat(SIZE as f32),
-    };
+    let rect = Rect::new(ScreenPos::new(0.0, 0.0), SIZE as f32, SIZE as f32);
     let at = crate::pick::Screen::new(Vec2::ZERO, rect, &viewport)
         .unwrap()
         .project_on_map(lat_lon_to_unit(0.21, lon))
@@ -1906,16 +1906,13 @@ fn a_long_line_stays_on_its_arc_at_the_deepest_zoom() {
 fn fills_end_on_their_edges_at_the_deepest_zoom() {
     let (lat, lon, half) = (40.7, -74.0, 0.005); //edges under a kilometer, as a county's often are
     let map = square_around(lat, lon, half);
-    let corners: Vec<DVec3> = map.vertices().iter().map(|v| v.pos).collect();
+    let corners: Vec<DVec3> = map.vertices().iter().map(|v| dvec(v.pos)).collect();
     let Some(mut rig) = Rig::new("fills_end_on_their_edges_at_the_deepest_zoom", square_around(lat, lon, half)) else {
         return;
     };
     rig.mode.set_area_colors(&[FILL, OTHER_FILL]);
     style_all_edges(&mut rig.mode, None);
-    let rect = crate::Rect {
-        min: Vec2::ZERO,
-        size: Vec2::splat(SIZE as f32),
-    };
+    let rect = Rect::new(ScreenPos::new(0.0, 0.0), SIZE as f32, SIZE as f32);
     for (i, view) in VIEWS.into_iter().enumerate() {
         let mut viewport = Viewport {
             view,
@@ -1927,8 +1924,8 @@ fn fills_end_on_their_edges_at_the_deepest_zoom() {
         let inside: Vec<Option<bool>> = (0..SIZE * SIZE)
             .map(|k| {
                 let at = Vec2::new((k % SIZE) as f32 + 0.5, (k / SIZE) as f32 + 0.5);
-                let hit = crate::cursor_to_surface(at, rect, &viewport.clamped(1.0))?;
-                let left_of_every_edge = (0..4).all(|k| hit.point.dot(corners[k].cross(corners[(k + 1) % 4] - corners[k])) > 0.0);
+                let hit = crate::cursor_to_surface(screen_pos(at), rect, &viewport.clamped(1.0))?;
+                let left_of_every_edge = (0..4).all(|k| dvec(hit).dot(corners[k].cross(corners[(k + 1) % 4] - corners[k])) > 0.0);
                 Some(left_of_every_edge)
             })
             .collect();

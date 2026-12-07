@@ -1,14 +1,12 @@
 //Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
-use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
+use super::hud::{Switch, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
 use bruhl::{
     AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId, HitTarget, IconId,
     Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize,
-    MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId, Pattern, PickOptions, Projection, Rect, Rotation, View, Viewport,
-    geo::{lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon},
-    pixel_radius_to_rad,
+    MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection, Rect, Rotation, ScreenPos, View,
+    Viewport, pixel_radius_to_rad,
 };
 use eframe::egui;
-use glam::{DVec3, Vec2};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
@@ -42,13 +40,6 @@ fn county_highlight(map: &Map, area: AreaId) -> (Vec<(AreaId, Color)>, Vec<EdgeI
         edges.extend_from_slice(map.border_edges(area, neighbor));
     }
     (areas, edges)
-}
-
-//the bearing at p (0 = north, clockwise toward east) of the great circle toward q
-fn bearing_toward(p: DVec3, q: DVec3) -> f64 {
-    let east = local_east(p);
-    let t = q - p * p.dot(q);
-    t.dot(east).atan2(t.dot(p.cross(east)))
 }
 
 const END: &str = "1865-05-26"; //the Trans-Mississippi's surrender
@@ -255,7 +246,7 @@ struct County {
     lake: bool,
     areas: Vec<AreaId>,
     largest: AreaId,
-    center: DVec3,
+    center: Point,
     coastal: bool, //on the sea, which the blockade closes where its state seceded
     linked: bool,  //a river or railroad runs through it
     neighbors: Vec<u32>,
@@ -274,7 +265,7 @@ struct Battle {
     commanders: [Vec<&'static str>; 2],
     casualties: Option<f64>,
     campaign: &'static str,
-    pos: DVec3,
+    pos: Point,
     county: Option<u32>,
     marker: Option<MarkerId>,
     label: Option<LabelId>,
@@ -291,7 +282,7 @@ struct Command {
 struct Army {
     side: Side,
     commands: Vec<Command>,
-    waypoints: Vec<(f64, DVec3)>, //where its commanders fought, by day
+    waypoints: Vec<(f64, Point)>, //where its commanders fought, by day
     marker: Option<MarkerId>,
     label: Option<LabelId>,
     road: Option<PathId>,
@@ -305,7 +296,7 @@ impl Army {
     }
 
     //where it is on a day: between the battles before and after it, by time
-    fn pos_on(&self, day: f64) -> (DVec3, Option<DVec3>) {
+    fn pos_on(&self, day: f64) -> (Point, Option<Point>) {
         let w = &self.waypoints;
         let next = w.iter().position(|&(d, _)| d > day);
         match next {
@@ -314,7 +305,7 @@ impl Army {
             Some(i) => {
                 let ((d0, a), (d1, b)) = (w[i - 1], w[i]);
                 let t = ((day - d0) / (d1 - d0)).clamp(0.0, 1.0);
-                (if (a - b).length() < 1e-9 { a } else { slerp(a, b, t) }, Some(b))
+                (if a.distance(b) < 1e-9 { a } else { a.slerp(b, t) }, Some(b))
             }
         }
     }
@@ -326,7 +317,7 @@ struct City {
     population: Option<f64>,
     capital: bool,
     national: bool,
-    pos: DVec3,
+    pos: Point,
     marker: MarkerId,
     size: MarkerSize,
     label: Option<LabelId>,
@@ -429,37 +420,37 @@ fn date_text(day: f64) -> String {
     format!("{} {d}, {y}", MONTHS[m as usize - 1])
 }
 
-fn deg_points(field: &str) -> Vec<DVec3> {
+fn deg_points(field: &str) -> Vec<Point> {
     let numbers: Vec<f64> = field.split(' ').map(|n| n.parse().expect("a coordinate")).collect();
-    let mut points: Vec<DVec3> = numbers
+    let mut points: Vec<Point> = numbers
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|&[lat, lon]| lat_lon_to_unit(lat.to_radians(), lon.to_radians()))
+        .map(|&[lat, lon]| Point::from_lat_lon(lat.to_radians(), lon.to_radians()))
         .collect();
-    points.dedup_by(|a, b| (*a - *b).length() < 1e-9);
+    points.dedup_by(|a, b| a.distance(*b) < 1e-9);
     points
 }
 
 //the points of a line at least LABEL_STEP_DEG apart, its ends kept
-fn decimated(points: &[DVec3]) -> Vec<DVec3> {
+fn decimated(points: &[Point]) -> Vec<Point> {
     let step = LABEL_STEP_DEG.to_radians();
     let mut kept = vec![points[0]];
     for &p in &points[1..points.len() - 1] {
-        if spherical_distance(*kept.last().unwrap(), p) >= step {
+        if kept.last().unwrap().distance(p) >= step {
             kept.push(p);
         }
     }
     let last = points[points.len() - 1];
-    if spherical_distance(*kept.last().unwrap(), last) < step && kept.len() > 1 {
+    if kept.last().unwrap().distance(last) < step && kept.len() > 1 {
         kept.pop();
     }
     kept.push(last);
     kept
 }
 
-fn length(points: &[DVec3]) -> f64 {
-    points.windows(2).map(|w| spherical_distance(w[0], w[1])).sum()
+fn length(points: &[Point]) -> f64 {
+    points.windows(2).map(|w| w[0].distance(w[1])).sum()
 }
 
 fn city_style(population: Option<f64>, [star, decal]: [IconId; 2], why: &str, national: bool) -> MarkerStyle {
@@ -577,7 +568,7 @@ impl CivilWar {
                     lake: r[3] == "lake",
                     areas: Vec::new(),
                     largest: AreaId(0),
-                    center: DVec3::Y,
+                    center: Point::NORTH,
                     coastal: false,
                     linked: false,
                     neighbors: Vec::new(),
@@ -624,8 +615,8 @@ impl CivilWar {
                 continue;
             };
             coast[e] = true;
-            let mid = (map.vertices()[edge.v0.index()].pos + map.vertices()[edge.v1.index()].pos).normalize();
-            if unit_to_lat_lon(mid).1 > south_sea {
+            let mid = map.vertices()[edge.v0.index()].pos.slerp(map.vertices()[edge.v1.index()].pos, 0.5);
+            if mid.lat_lon().1 > south_sea {
                 counties[c as usize].coastal = true;
             }
         }
@@ -638,7 +629,7 @@ impl CivilWar {
         let mut line_of = HashMap::new();
         let offset = map.epsilon() * 0.25;
         for (csv, railroad) in [(RIVERS_CSV, false), (RAILROADS_CSV, true)] {
-            let mut longest: HashMap<&str, Vec<DVec3>> = HashMap::new();
+            let mut longest: HashMap<&str, Vec<Point>> = HashMap::new();
             for r in rows(csv, 3) {
                 let points = deg_points(r[2]);
                 if points.len() < 2 {
@@ -750,7 +741,8 @@ impl CivilWar {
                     .or_else(|| {
                         //a battle off the coast or on a river's far bank takes the nearest county's ground
                         (0..counties.len() as u32).filter(|&c| !counties[c as usize].lake).min_by(|&a, &b| {
-                            spherical_distance(pos, counties[a as usize].center).total_cmp(&spherical_distance(pos, counties[b as usize].center))
+                            pos.distance(counties[a as usize].center)
+                                .total_cmp(&pos.distance(counties[b as usize].center))
                         })
                     });
                 let commanders = |field: &'static str| field.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -952,7 +944,7 @@ impl CivilWar {
             collision: Collision::Ignore,
             priority: i32::MAX,
             ..Label::new(
-                lat_lon_to_unit(lat.to_radians(), lon.to_radians()),
+                Point::from_lat_lon(lat.to_radians(), lon.to_radians()),
                 date_text(0.0),
                 LabelStyle::warped(self.font, DATE_EM_RAD, DATE_INK).with_halo(PAINT_SHADOW, 1.5),
             )
@@ -1075,7 +1067,7 @@ impl CivilWar {
         while let Some(c) = queue.pop_front() {
             let county = &self.counties[c as usize];
             let within = reach * if county.linked { LINKED_REACH } else { 1.0 };
-            if county.lake || (c != start && spherical_distance(pos, county.center) > within) {
+            if county.lake || (c != start && pos.distance(county.center) > within) {
                 continue;
             }
             for &n in &county.neighbors {
@@ -1259,9 +1251,9 @@ impl CivilWar {
             });
             army_set.set_pos(marker, pos);
             if let Some(next) = next
-                && (next - pos).length() > 1e-9
+                && next.distance(pos) > 1e-9
             {
-                army_set.set_rotation(marker, Rotation::Bearing(bearing_toward(pos, next) as f32));
+                army_set.set_rotation(marker, Rotation::Bearing(pos.bearing_to(next)));
             }
             if army.command != k {
                 army.command = k;
@@ -1283,8 +1275,8 @@ impl CivilWar {
             let passed = army.waypoints.iter().take_while(|&&(d, _)| d <= self.day).count();
             if passed != army.passed {
                 army.passed = passed;
-                let mut road: Vec<DVec3> = army.waypoints[..passed].iter().map(|&(_, p)| p).collect();
-                road.dedup_by(|a, b| (*a - *b).length() < 1e-9);
+                let mut road: Vec<Point> = army.waypoints[..passed].iter().map(|&(_, p)| p).collect();
+                road.dedup_by(|a, b| a.distance(*b) < 1e-9);
                 if road.len() >= 2 {
                     let style = LineStyle::dashed(army.side.forces().with_alpha(0.55), 2.0, ROAD_DASH);
                     match army.road {
@@ -1303,7 +1295,7 @@ impl CivilWar {
     //name what the main view's zoom has room for: the two nations over their states while it is zoomed out past NATIONS_SPAN, each a bloc label over the groups of the states on its side that day, and the cities its span reaches (CITY_NAMES_SPAN), each added or removed as the zoom crosses its size
     pub(super) fn name_by_zoom(&mut self, mode: &mut MapMode, labels: &mut [Labels], sets: &[Markers], main: Rect) {
         let span = self.main.angular_span();
-        let rad_per_px = pixel_radius_to_rad(main.min + main.size * 0.5, main, &self.main, 1.0).unwrap_or(self.named_at);
+        let rad_per_px = pixel_radius_to_rad(main.center(), main, &self.main, 1.0).unwrap_or(self.named_at);
         let regap = (rad_per_px / self.named_at - 1.0).abs() > CITY_NAME_REGAP;
         if regap {
             self.named_at = rad_per_px;
@@ -1432,7 +1424,7 @@ impl CivilWar {
     //what the cursor rests on in the panel it is over, picked through that panel's view: a marker, a river or railroad, or a county, whose piece is highlighted with its neighbors and the borders between them, those borders swelling and shrinking each second
     pub(super) fn hover(
         &mut self,
-        under_cursor: Option<(usize, Vec2, Rect)>,
+        under_cursor: Option<(usize, ScreenPos, Rect)>,
         views: &[MapView],
         mode: &mut MapMode,
         sets: &mut [Markers],
@@ -1552,7 +1544,7 @@ impl CivilWar {
             }
         }
         polyline(
-            &view_frame(&self.main, bruhl_rect(main)),
+            &view_frame(&self.main, main),
             LineStyle::solid(Color::WHITE.with_alpha(0.85), 1.5),
             &mut arcs[1],
         );
@@ -1726,15 +1718,6 @@ mod tests {
             assert_eq!(lines.path_style(p), Some(RAILROAD));
             assert_eq!(lines.path_z(p), Some(LINES_Z));
         }
-    }
-
-    //bearing_toward reads north as 0 and east as a quarter turn clockwise from it
-    #[test]
-    fn bearings_turn_clockwise_from_north() {
-        let p = lat_lon_to_unit(0.6, -1.0);
-        assert!(bearing_toward(p, lat_lon_to_unit(0.7, -1.0)).abs() < 1e-9);
-        assert!((bearing_toward(p, lat_lon_to_unit(0.6, -1.0 + 1e-6)) - std::f64::consts::FRAC_PI_2).abs() < 1e-5);
-        assert!((bearing_toward(p, lat_lon_to_unit(0.5, -1.0)).abs() - std::f64::consts::PI).abs() < 1e-9);
     }
 
     #[test]

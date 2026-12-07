@@ -10,6 +10,7 @@ mod spatial;
 #[cfg(test)]
 mod tests;
 
+use crate::Point;
 use crate::sphere::primitives::{arc_is_well_defined, is_unit, point_in_ring, spherical_distance};
 pub use anchor::AreaAnchor;
 use area_index::AreaIndex;
@@ -62,7 +63,7 @@ dense_id!(AreaId);
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Pod, Zeroable)]
 pub struct Vertex {
-    pub pos: DVec3,
+    pub pos: Point,
     pub tag: u64,
 }
 
@@ -262,7 +263,7 @@ impl Rings {
                 }
                 for &(e, reversed) in cycle {
                     let edge = &edges[e.index()];
-                    points.push(vertices[(if reversed { edge.v1 } else { edge.v0 }).index()].pos);
+                    points.push(vertices[(if reversed { edge.v1 } else { edge.v0 }).index()].pos.0);
                     filament.push(marks.is_filament((e, reversed)));
                     directed.push(DirectedEdge::new(e, reversed));
                 }
@@ -398,7 +399,7 @@ impl MapBuilder {
                 self.epsilon
             ));
         }
-        if let Some(i) = self.vertices.iter().position(|v| !is_unit(v.pos)) {
+        if let Some(i) = self.vertices.iter().position(|v| !is_unit(v.pos.0)) {
             return invalid(format!("vertex {i} is not a unit vector"));
         }
         if self.edges.len() > MAX_EDGES {
@@ -409,7 +410,7 @@ impl MapBuilder {
             if e.v0.index() >= vertex_count || e.v1.index() >= vertex_count {
                 return invalid(format!("edge {i} names a vertex past the {vertex_count} there are"));
             }
-            if !arc_is_well_defined(self.vertices[e.v0.index()].pos, self.vertices[e.v1.index()].pos) {
+            if !arc_is_well_defined(self.vertices[e.v0.index()].pos.0, self.vertices[e.v1.index()].pos.0) {
                 return invalid(format!("edge {i} has coincident or antipodal endpoints"));
             }
         }
@@ -511,7 +512,7 @@ fn borders(vertices: &[Vertex], edges: &[Edge], sides: &[[u32; 2]]) -> Borders {
             lengths.push(0.0);
         }
         let edge = &edges[e.index()];
-        *lengths.last_mut().unwrap() += spherical_distance(vertices[edge.v0.index()].pos, vertices[edge.v1.index()].pos);
+        *lengths.last_mut().unwrap() += spherical_distance(vertices[edge.v0.index()].pos.0, vertices[edge.v1.index()].pos.0);
     }
     if !by_pair.is_empty() {
         offsets.push(by_pair.len());
@@ -813,13 +814,15 @@ impl Map {
     }
 
     //an area's boundary rings: the start vertex of each oriented edge of each cycle, in order
-    pub fn area_rings(&self, a: AreaId) -> impl Iterator<Item = &[DVec3]> {
-        self.rings.of_area(a.index()).map(|ring| self.rings.ring_points(ring))
+    pub fn area_rings(&self, a: AreaId) -> impl Iterator<Item = &[Point]> {
+        self.rings
+            .of_area(a.index())
+            .map(|ring| bytemuck::cast_slice(self.rings.ring_points(ring)))
     }
 
     //the area containing p, or None if p lies on a boundary or in no area. a point is inside iff inside every stored cycle, so an area with no stored cycles (an edgeless map, or only dangling chains) contains every point, including those on the chains. offset is the embedder's probe nudge off a boundary edge. allocates nothing once the index is built
-    pub fn area_at(&self, p: DVec3, offset: f64) -> Option<AreaId> {
-        debug_assert!(is_unit(p), "Map::area_at: {p:?} is not a unit vector");
+    pub fn area_at(&self, p: Point, offset: f64) -> Option<AreaId> {
+        let p = p.0;
         let index = self.area_index.get_or_init(|| AreaIndex::build(&self.bounds));
         let (near, unbounded) = index.candidates(p);
         //the lowest id wins, should a malformed map overlap two areas
@@ -838,26 +841,23 @@ impl Map {
     }
 
     //the nearest vertex within radius of p, as (id, angular distance)
-    pub fn nearest_vertex(&self, p: DVec3, radius: f64) -> Option<(VertexId, f64)> {
-        debug_assert!(is_unit(p), "Map::nearest_vertex: {p:?} is not a unit vector");
-        self.spatial().nearest_vertex(&self.vertices, p, radius)
+    pub fn nearest_vertex(&self, p: Point, radius: f64) -> Option<(VertexId, f64)> {
+        self.spatial().nearest_vertex(&self.vertices, p.0, radius)
     }
 
     //the nearest edge within radius of p, as (id, exact nearest point on its arc)
-    pub fn nearest_edge(&self, p: DVec3, radius: f64) -> Option<(EdgeId, DVec3)> {
-        debug_assert!(is_unit(p), "Map::nearest_edge: {p:?} is not a unit vector");
-        self.spatial().nearest_edge(p, radius)
+    pub fn nearest_edge(&self, p: Point, radius: f64) -> Option<(EdgeId, Point)> {
+        self.spatial().nearest_edge(p.0, radius).map(|(id, on_arc)| (id, Point(on_arc)))
     }
 
     //every edge within radius of p, once each, as (id, exact nearest point on its arc), in no order
-    pub fn edges_within(&self, p: DVec3, radius: f64) -> Vec<(EdgeId, DVec3)> {
-        debug_assert!(is_unit(p), "Map::edges_within: {p:?} is not a unit vector");
-        let edges = self.spatial().edges_within(p, radius);
-        edges.into_iter().map(|(id, on_arc, _)| (id, on_arc)).collect()
+    pub fn edges_within(&self, p: Point, radius: f64) -> Vec<(EdgeId, Point)> {
+        let edges = self.spatial().edges_within(p.0, radius);
+        edges.into_iter().map(|(id, on_arc, _)| (id, Point(on_arc))).collect()
     }
 
     //the given edges as polylines through their vertices: each maximal chain of edges meeting two at a vertex, from end to end (or, closed, back to where it started, its first point repeated last), so a run of edges (a river, a border) can carry a label along it. chains start at the given edges' ends and junctions in the order the edges are given, and a repeated edge counts once
-    pub fn edge_chains(&self, edges: &[EdgeId]) -> Vec<Vec<DVec3>> {
+    pub fn edge_chains(&self, edges: &[EdgeId]) -> Vec<Vec<Point>> {
         let mut seen = HashSet::new();
         let order: Vec<EdgeId> = edges.iter().copied().filter(|&e| seen.insert(e)).collect();
         let mut incident: HashMap<VertexId, Vec<usize>> = HashMap::new();

@@ -64,14 +64,18 @@ pub mod arcs {
         {
             let (v0, v1) = graph.edge_vertices(e);
             out.push(OverlayArc {
-                a: graph.vertex_position(v0),
-                b: graph.vertex_position(v1),
+                a: graph.vertex_position(v0).into(),
+                b: graph.vertex_position(v1).into(),
                 style: EDGE_HOVER_STYLE,
             });
         }
         for &(a, b, valid) in ghost_arcs {
             let style = if valid { GHOST_ARC_STYLE } else { GHOST_ARC_INVALID_STYLE };
-            out.push(OverlayArc { a, b, style });
+            out.push(OverlayArc {
+                a: a.into(),
+                b: b.into(),
+                style,
+            });
         }
         out
     }
@@ -79,7 +83,7 @@ pub mod arcs {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use bruhl::geo::lat_lon_to_unit;
+        use bruhl::__private::geo::lat_lon_to_unit;
 
         #[test]
         fn overlay_carries_hover_and_ghost_colors() {
@@ -112,7 +116,7 @@ pub mod vertices {
             && graph.vertices.contains_key(v)
         {
             out.push(OverlayPoint {
-                pos: graph.vertex_position(v),
+                pos: graph.vertex_position(v).into(),
                 color: VERTEX_HOVER_COLOR,
                 radius_px: VERTEX_HIGHLIGHT_RADIUS,
             });
@@ -120,7 +124,7 @@ pub mod vertices {
         if let Some((p, valid)) = ghost_vertex {
             let color = if valid { GHOST_VERTEX_COLOR } else { GHOST_VERTEX_INVALID_COLOR };
             out.push(OverlayPoint {
-                pos: p,
+                pos: p.into(),
                 color,
                 radius_px: VERTEX_RADIUS,
             });
@@ -131,7 +135,7 @@ pub mod vertices {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use bruhl::geo::lat_lon_to_unit;
+        use bruhl::__private::geo::lat_lon_to_unit;
 
         #[test]
         fn overlay_styles_hover_and_ghost_distinctly() {
@@ -152,7 +156,7 @@ pub mod vertices {
 #[cfg(test)]
 mod project_tests {
     use super::*;
-    use bruhl::{MarkerSize, geo::lat_lon_to_unit};
+    use bruhl::{__private::geo::lat_lon_to_unit, MarkerSize};
     use slotmap::Key;
 
     #[test]
@@ -175,8 +179,8 @@ mod project_tests {
         let edge = map.edges()[0];
         assert_eq!(edge.tag, e.data().as_ffi());
         assert_eq!(map.edge_by_tag(edge.tag), Some(bruhl::EdgeId(0)));
-        let v0 = &map.vertices()[edge.v0.index()];
-        assert!((v0.pos - g.vertex_position(a)).length() < 1e-9 || (v0.pos - g.vertex_position(b)).length() < 1e-9);
+        let v0 = DVec3::from(map.vertices()[edge.v0.index()].pos);
+        assert!((v0 - g.vertex_position(a)).length() < 1e-9 || (v0 - g.vertex_position(b)).length() < 1e-9);
         //marker i is the sprite of VertexId(i)
         for (marker, vertex) in projected.vertex_markers.iter().zip(map.vertices()) {
             assert_eq!((marker.pos, marker.tag), (vertex.pos, vertex.tag));
@@ -228,7 +232,7 @@ mod project_tests {
         //the baked Area the editor would pick agrees with the DCEL face_at
         let inside = lat_lon_to_unit(0.0, 0.0);
         let tag = g.face_at(inside).data().as_ffi();
-        let picked = map.area_at(inside, g.probe_offset()).expect("the point is inside a face");
+        let picked = map.area_at(inside.into(), g.probe_offset()).expect("the point is inside a face");
         assert_eq!(map.area_tag(picked), tag, "bruhl picks the same face the DCEL does");
     }
 }

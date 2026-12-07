@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.102"
-bruhl = { path = "../bruhl" }
+bruhl = { path = "../bruhl", features = ["glam"] } #glam: its own geometry is glam vectors, converted to and from bruhl's Point and ScreenPos
 bruhl_edit = { path = "../bruhl_edit" }
 base64 = "0.22.1"
 egui = "0.34.2"

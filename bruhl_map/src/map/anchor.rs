@@ -1,4 +1,5 @@
 use super::{AreaBounds, AreaId, Map, Rings, bounds::OUTER_PROBE_OFFSET, spatial::ArcIndex};
+use crate::Point;
 use crate::sphere::primitives::{exp_map, local_east, spherical_distance};
 use glam::{DVec2, DVec3};
 use std::{
@@ -13,7 +14,7 @@ const MAX_CELLS: usize = 2048; //and in any case after evaluating this many cell
 //where a label sits in an area or a group of areas: the point farthest from the boundary (its pole of inaccessibility) and that distance, radians, the radius of the largest circle around it that stays inside
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaAnchor {
-    pub pos: DVec3,
+    pub pos: Point,
     pub clearance: f64,
 }
 
@@ -61,7 +62,7 @@ pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
             clearance: PI,
         };
     }
-    let center = if bounds.outer { -bounds.cap_center } else { bounds.cap_center };
+    let center = if bounds.outer { -bounds.cap_center.0 } else { bounds.cap_center.0 };
     let reach = if bounds.outer { PI } else { bounds.cap_radius };
     let east = local_east(center);
     let at = |x: f64, y: f64| exp_map(center, east, DVec2::new(x, y));
@@ -114,7 +115,7 @@ pub(super) fn pole(rings: &Rings, a: usize, bounds: &AreaBounds) -> AreaAnchor {
         evaluated += 4;
     }
     AreaAnchor {
-        pos: at(best.x, best.y),
+        pos: Point(at(best.x, best.y)),
         clearance: best.d.max(0.0),
     }
 }
@@ -214,7 +215,7 @@ impl Map {
                 .iter()
                 .map(|&e| {
                     let edge = &self.edges[e.index()];
-                    (self.vertices[edge.v0.index()].pos, self.vertices[edge.v1.index()].pos)
+                    (self.vertices[edge.v0.index()].pos.0, self.vertices[edge.v1.index()].pos.0)
                 })
                 .collect(),
         );
@@ -224,7 +225,7 @@ impl Map {
         for i in order {
             let p = self.area_anchor(areas[i]).pos;
             let floor = best.map_or(0.0, |b| b.clearance);
-            let d = boundary.nearest_distance(p, floor);
+            let d = boundary.nearest_distance(p.0, floor);
             if d > floor || best.is_none() {
                 best = Some(AreaAnchor { pos: p, clearance: d });
             }
@@ -235,7 +236,8 @@ impl Map {
     //whether p lies in one of these areas (sorted)
     #[doc(hidden)] //for bruhl's renderer
     pub fn region_contains(&self, members: &[AreaId], p: DVec3) -> bool {
-        self.area_at(p, OUTER_PROBE_OFFSET).is_some_and(|a| members.binary_search(&a).is_ok())
+        self.area_at(Point(p), OUTER_PROBE_OFFSET)
+            .is_some_and(|a| members.binary_search(&a).is_ok())
     }
 
     //the boundary of a group of areas (sorted, without repeats): each edge of a member's cycle without a member on its other side, as an arc in the cycle's direction, the member on its left
@@ -250,7 +252,7 @@ impl Map {
                     continue;
                 }
                 let edge = &self.edges[e.index()];
-                let (v0, v1) = (self.vertices[edge.v0.index()].pos, self.vertices[edge.v1.index()].pos);
+                let (v0, v1) = (self.vertices[edge.v0.index()].pos.0, self.vertices[edge.v1.index()].pos.0);
                 arcs.push(if reversed { (v1, v0) } else { (v0, v1) });
             }
         }

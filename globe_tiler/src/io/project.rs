@@ -114,7 +114,7 @@ mod base64_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bruhl::geo::lat_lon_to_unit;
+    use bruhl::__private::geo::lat_lon_to_unit;
     use bruhl_edit::{editor::Editor, input::SnapTarget};
 
     //draw two crossing great-circle edges so the graph contains a derived vertex, label one resulting face, then assert a save/load round-trip preserves the topology

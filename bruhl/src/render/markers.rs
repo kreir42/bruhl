@@ -1,4 +1,4 @@
-use crate::Color;
+use crate::{Color, Point};
 use crate::{
     render::{
         flat::FLAT_RENDER_MAX_DEV,
@@ -6,7 +6,7 @@ use crate::{
         labels::{Collision, MARKER_Z, WARPED_MIN_PX},
         lines::LineStyle,
     },
-    sphere::primitives::{arc_is_well_defined, is_unit, local_east},
+    sphere::primitives::{arc_is_well_defined, dvec, dvecs, local_east, to_point},
 };
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
@@ -84,15 +84,15 @@ pub enum Rotation {
     #[default]
     ScreenUp,
     //the icon's top along this bearing on the surface, in radians clockwise from local north, so a unit faces along its route in every view and projection. at a pole, where a bearing names no direction, it draws screen up
-    Bearing(f32),
+    Bearing(f64),
     //the icon's top this many radians clockwise from the top of the screen, for markers that read as screen furniture
-    Screen(f32),
+    Screen(f64),
 }
 
 //one retained marker (a unit, a city): a unit-sphere position, its style, which way up its icon draws, its z (which placement it takes part in and its draw order across every marker and label set: higher on top, ties to the later set handed in, then in the order the markers were added; see Label), how it takes part in its z's placement and at what priority (see Collision: by default it always shows and the labels on its z keep clear of it; a hiding one is hidden, and not picked, where it would overlap one placed before it), whether MapView::pick can hit it (an unpickable one, e.g. a decorative halo, lets the pick fall through to what lies under it) and the embedder's own tag
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Marker {
-    pub pos: DVec3,
+    pub pos: Point,
     pub style: MarkerStyle,
     pub rotation: Rotation,
     pub z: i32,
@@ -104,7 +104,7 @@ pub struct Marker {
 
 impl Marker {
     //a pickable, screen-up marker at MARKER_Z that blocks and never hides, at priority 0, with tag 0; set the rest with struct update syntax
-    pub fn new(pos: DVec3, style: MarkerStyle) -> Self {
+    pub fn new(pos: Point, style: MarkerStyle) -> Self {
         Self {
             pos,
             style,
@@ -138,7 +138,7 @@ struct MarkerSlot {
 }
 
 struct PathSlot {
-    points: Vec<DVec3>,
+    points: Vec<Point>,
     style: LineStyle,
     z: i32,
     stamp: u64, //the set's stamp at this path's latest restyle
@@ -182,7 +182,6 @@ impl Markers {
     }
 
     pub fn add(&mut self, marker: Marker) -> MarkerId {
-        debug_assert!(is_unit(marker.pos), "Markers::add: the position is not a unit vector");
         let stamp = self.bump();
         self.marker_layout = stamp;
         let seq = self.next_seq;
@@ -200,8 +199,7 @@ impl Markers {
         self.markers.get(id).map(|slot| &slot.marker)
     }
 
-    pub fn set_pos(&mut self, id: MarkerId, pos: DVec3) {
-        debug_assert!(is_unit(pos), "Markers::set_pos: the position is not a unit vector");
+    pub fn set_pos(&mut self, id: MarkerId, pos: Point) {
         self.update(id, |m| m.pos = pos);
     }
 
@@ -269,7 +267,7 @@ impl Markers {
     }
 
     //a polyline of great-circle arcs through points (a route, a front line), drawn by the line pass in style at MARKER_Z (see set_path_z), under the sprites of its z. its dash pattern runs on unbroken across the points. fewer than two points draw nothing. a path takes no part in placement
-    pub fn add_path(&mut self, points: Vec<DVec3>, style: LineStyle) -> PathId {
+    pub fn add_path(&mut self, points: Vec<Point>, style: LineStyle) -> PathId {
         debug_assert_path(&points);
         let stamp = self.bump();
         self.path_layout = stamp;
@@ -283,8 +281,8 @@ impl Markers {
     }
 
     //a small circle of radius radians (in (0, PI)) round center, a missile's range or a blast's reach, as a closed path drawn and picked like any other: path_points reads its points back and set_path_points reshapes it. it takes as many points as keep its great-circle chords within a flat map's line tolerance of the true circle, so on every view it reads as a circle down to the deepest zoom: about 1000 for one a quarter of the globe across, a few hundred for one of 600 km
-    pub fn add_circle(&mut self, center: DVec3, radius: f64, style: LineStyle) -> PathId {
-        self.add_path(small_circle(center, radius, FLAT_RENDER_MAX_DEV), style)
+    pub fn add_circle(&mut self, center: Point, radius: f64, style: LineStyle) -> PathId {
+        self.add_path(small_circle(dvec(center), radius, FLAT_RENDER_MAX_DEV), style)
     }
 
     //a path's draw order among every marker and label set's (see Marker); each view re-concatenates the set's paths
@@ -304,7 +302,7 @@ impl Markers {
     }
 
     //replace a path's points; each view re-tessellates the path and re-uploads the set's paths
-    pub fn set_path_points(&mut self, id: PathId, points: Vec<DVec3>) {
+    pub fn set_path_points(&mut self, id: PathId, points: Vec<Point>) {
         debug_assert_path(&points);
         if self.paths.get(id).is_some_and(|slot| slot.points != points) {
             let stamp = self.bump();
@@ -325,7 +323,7 @@ impl Markers {
         }
     }
 
-    pub fn path_points(&self, id: PathId) -> Option<&[DVec3]> {
+    pub fn path_points(&self, id: PathId) -> Option<&[Point]> {
         self.paths.get(id).map(|slot| slot.points.as_slice())
     }
 
@@ -364,7 +362,7 @@ impl Markers {
 
     //every path with its points, style, and the stamps of its latest restyle and of its points
     pub(crate) fn path_slots(&self) -> impl Iterator<Item = (PathId, &[DVec3], &LineStyle, u64, u64)> {
-        self.paths.iter().map(|(id, s)| (id, s.points.as_slice(), &s.style, s.stamp, s.shape))
+        self.paths.iter().map(|(id, s)| (id, dvecs(&s.points), &s.style, s.stamp, s.shape))
     }
 
     //every path's z
@@ -393,8 +391,7 @@ impl Markers {
 //MIN_CIRCLE_POINTS to MAX_CIRCLE_POINTS points round the small circle, closed (its last point its first), as many as keep each great-circle chord within max_dev radians of the circle: a chord across a step of t radians bulges from it by about sin(radius) t² / 8
 const MIN_CIRCLE_POINTS: usize = 16;
 const MAX_CIRCLE_POINTS: usize = 4096;
-fn small_circle(center: DVec3, radius: f64, max_dev: f64) -> Vec<DVec3> {
-    debug_assert!(is_unit(center), "Markers: a circle's center is not a unit vector");
+fn small_circle(center: DVec3, radius: f64, max_dev: f64) -> Vec<Point> {
     debug_assert!(
         radius > 0.0 && radius < std::f64::consts::PI,
         "Markers: a circle's radius {radius} is not in (0, PI)"
@@ -406,15 +403,14 @@ fn small_circle(center: DVec3, radius: f64, max_dev: f64) -> Vec<DVec3> {
     (0..=n)
         .map(|k| {
             let a = (k % n) as f64 / n as f64 * std::f64::consts::TAU;
-            (center * radius.cos() + (east * a.cos() + north * a.sin()) * radius.sin()).normalize()
+            to_point((center * radius.cos() + (east * a.cos() + north * a.sin()) * radius.sin()).normalize())
         })
         .collect()
 }
 
-fn debug_assert_path(points: &[DVec3]) {
-    debug_assert!(points.iter().all(|&p| is_unit(p)), "Markers: a path point is not a unit vector");
+fn debug_assert_path(points: &[Point]) {
     debug_assert!(
-        points.windows(2).all(|w| arc_is_well_defined(w[0], w[1])),
+        dvecs(points).windows(2).all(|w| arc_is_well_defined(w[0], w[1])),
         "Markers: two consecutive path points are coincident or antipodal"
     );
 }
@@ -422,14 +418,14 @@ fn debug_assert_path(points: &[DVec3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sphere::primitives::{lat_lon_to_unit, spherical_distance};
+    use crate::map::Point;
 
     const STYLE: MarkerStyle = MarkerStyle::disk(Color::WHITE, 4.0);
 
     fn marker(lon: f64) -> Marker {
         Marker {
             tag: 7,
-            ..Marker::new(lat_lon_to_unit(0.0, lon), STYLE)
+            ..Marker::new(Point::from_lat_lon(0.0, lon), STYLE)
         }
     }
 
@@ -438,7 +434,7 @@ mod tests {
         let mut set = Markers::new();
         let id = set.add(marker(0.1));
         let stamp = set.stamp();
-        set.set_pos(id, lat_lon_to_unit(0.0, 0.1));
+        set.set_pos(id, Point::from_lat_lon(0.0, 0.1));
         set.set_style(id, STYLE);
         set.set_rotation(id, Rotation::ScreenUp);
         set.set_z(id, MARKER_Z);
@@ -450,7 +446,7 @@ mod tests {
         assert!(!set.get(id).unwrap().pickable);
         set.remove(id);
         let stamp = set.stamp();
-        set.set_pos(id, lat_lon_to_unit(0.0, 0.2));
+        set.set_pos(id, Point::from_lat_lon(0.0, 0.2));
         assert_eq!(set.stamp(), stamp, "a removed marker's id is stale");
         assert!(set.get(id).is_none());
     }
@@ -462,7 +458,7 @@ mod tests {
         let a = set.add(marker(0.1));
         let b = set.add(marker(0.2));
         let layout = set.marker_layout();
-        set.set_pos(b, lat_lon_to_unit(0.1, 0.2));
+        set.set_pos(b, Point::from_lat_lon(0.1, 0.2));
         set.set_rotation(b, Rotation::Bearing(1.0));
         assert_eq!(set.marker_layout(), layout, "a move or a turn keeps the draw order");
         let stamps: Vec<_> = set.marker_slots().map(|(id, _, _, stamp)| (id, stamp)).collect();
@@ -476,7 +472,7 @@ mod tests {
     //a circle's points lie on it and close it, each chord's middle strays from it no more than the tolerance, and a larger circle takes more points
     #[test]
     fn a_circle_keeps_to_its_radius() {
-        let center = lat_lon_to_unit(0.9, -1.2);
+        let center = Point::from_lat_lon(0.9, -1.2);
         let mut counts = Vec::new();
         for radius in [1e-4, 0.01, 0.1, 1.0, 1.7, 3.0] {
             let mut set = Markers::new();
@@ -484,9 +480,8 @@ mod tests {
             let points = set.path_points(id).unwrap();
             assert_eq!(points.first(), points.last());
             for w in points.windows(2) {
-                assert!((spherical_distance(center, w[0]) - radius).abs() < 1e-12);
-                let mid = (w[0] + w[1]).normalize();
-                let dev = (spherical_distance(center, mid) - radius).abs();
+                assert!((center.distance(w[0]) - radius).abs() < 1e-12);
+                let dev = (center.distance(w[0].slerp(w[1], 0.5)) - radius).abs();
                 assert!(dev <= FLAT_RENDER_MAX_DEV * 1.01, "radius {radius}: a chord strays {dev}");
             }
             counts.push(points.len());
@@ -499,7 +494,7 @@ mod tests {
     #[test]
     fn path_geometry_stamps_the_path_layout_and_a_restyle_the_path() {
         let mut set = Markers::new();
-        let points = vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.3)];
+        let points = vec![Point::from_lat_lon(0.0, 0.0), Point::from_lat_lon(0.0, 0.3)];
         let path = set.add_path(points.clone(), LineStyle::solid(Color::WHITE, 2.0));
         let layout = set.path_layout();
         set.set_path_points(path, points);
@@ -507,7 +502,7 @@ mod tests {
         assert_eq!(set.stamp(), layout, "unchanged writes stamp nothing");
         set.set_path_style(path, LineStyle::solid(Color::WHITE, 3.0));
         assert_eq!(set.path_layout(), layout, "a restyle re-tessellates nothing");
-        set.set_path_points(path, vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.2, 0.3)]);
+        set.set_path_points(path, vec![Point::from_lat_lon(0.0, 0.0), Point::from_lat_lon(0.2, 0.3)]);
         assert_eq!(set.path_layout(), set.stamp());
         assert!(set.remove_path(path) && !set.remove_path(path));
         assert_eq!(set.path_count(), 0);

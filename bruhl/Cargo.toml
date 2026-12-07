@@ -7,12 +7,14 @@ edition = "2024"
 default = ["render"]
 render = ["dep:wgpu", "dep:bytemuck", "dep:slotmap", "dep:ab_glyph", "dep:ttf-parser", "dep:web-time", "dep:image"]
 
+glam = ["bruhl_map/glam"] #From conversions between Point and ScreenPos and glam's DVec3 and Vec2, following the glam bruhl uses inside
+
 [dependencies]
 ab_glyph = { version = "0.2.32", default-features = false, features = ["std"], optional = true }
 bruhl_macros = { path = "../bruhl_macros" } #include_map!
 bruhl_map = { path = "../bruhl_map" } #the GPU-free model, re-exported
 bytemuck = { version = "1.25.0", features = ["derive"], optional = true }
-glam = { version = "0.33.0", features = ["serde"] }
+glam = { version = "0.33.0", features = ["serde"] } #the renderer's vector math; kept out of the public API, as its 0.x releases break it
 image = { version = "0.25.5", default-features = false, features = ["png", "jpeg"], optional = true } #decodes a .bruhl file's background images (Bruhl::load_background); the version and formats the editors and showcase already decode with
 serde = { version = "1.0.228", features = ["derive"] }
 slotmap = { version = "1.1.1", optional = true }

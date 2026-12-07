@@ -18,7 +18,7 @@ use crate::{
         renderer::MapMode,
         text::{GlyphInstance, HIDDEN, SIZE_FIT, TURNED, WARPED},
     },
-    sphere::primitives::{exp_map, local_east, slerp, spherical_distance},
+    sphere::primitives::{dvec, dvecs, exp_map, local_east, slerp, spherical_distance, to_point},
 };
 use bytemuck::Zeroable;
 use glam::{DVec2, DVec3, Vec2};
@@ -287,11 +287,11 @@ impl LabelGlyphs {
 
     //a path label's path cut up for the walk on screen, its point nearest the anchor among the pieces
     fn sync_path(&mut self, s: &SlotView) {
-        let Some(path) = s.label.path.as_deref() else {
+        let Some(path) = s.label.path.as_deref().map(dvecs) else {
             self.paths.remove(s.id);
             return;
         };
-        let (nearest, foot) = nearest_on_path(path, s.label.anchor);
+        let (nearest, foot) = nearest_on_path(path, dvec(s.label.anchor));
         let mut points = vec![path[0]];
         let mut anchor = 0;
         let cut = |points: &mut Vec<DVec3>, a: DVec3, b: DVec3| {
@@ -533,17 +533,17 @@ fn base_instance(label: &Label, sizing: &Sizing, box_em: Vec2, visible: bool) ->
         width: 0.0,
     });
     let tangent = if flags == WARPED {
-        local_east(label.anchor).as_vec3().into()
+        local_east(dvec(label.anchor)).as_vec3().into()
     } else {
         [0.0; 3]
     };
     GlyphInstance {
-        anchor: label.anchor.as_vec3().into(),
+        anchor: dvec(label.anchor).as_vec3().into(),
         size,
         min: [0.0; 2],
         extent: [0.0; 2],
         offset: {
-            let shift = point_at(label, label.anchor, sizing, box_em, 0).shift;
+            let shift = point_at(label, dvec(label.anchor), sizing, box_em, 0).shift;
             [shift.x as f32, -shift.y as f32]
         },
         clamp_px,
@@ -1572,7 +1572,7 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                 //a label attached to a marker of a set this view draws shows at that marker, wherever it moves
                 let follows = s.label.attached.and_then(|a| markers.iter().find(|(_, m)| m.id() == a.set)?.1.get(a.id));
                 let s = SlotView {
-                    anchor: follows.map_or(s.anchor, |m| m.pos),
+                    anchor: follows.map_or(s.anchor, |m| dvec(m.pos)),
                     ..s
                 };
                 let owner = Owner::Label(s.label.attached);
@@ -1950,7 +1950,7 @@ impl ModeLabels {
                     &[a] => Some(map.area_anchor(a)),
                     _ => map.region_anchor(members),
                 };
-                let placement = anchor.map(|a| place_on_sphere((a.pos, a.clearance), &name.boundary, name.contains(map), style.curved, box_em));
+                let placement = anchor.map(|a| place_on_sphere((dvec(a.pos), a.clearance), &name.boundary, name.contains(map), style.curved, box_em));
                 //a curved name's text is fitted to its line here, once, as the line is; one whose line has no room for it leaves the store
                 let placement = placement.and_then(|(placement, alternates)| match &placement {
                     Placement::Line(line) => {
@@ -1975,7 +1975,7 @@ impl ModeLabels {
             }
             let previous = name.id.and_then(|id| store.slot(id)).and_then(|s| match s.sizing {
                 Sizing::Fit { clearance, .. } if !style.curved => Some(Placement::Point {
-                    anchor: s.label.anchor,
+                    anchor: dvec(s.label.anchor),
                     clearance: *clearance,
                 }),
                 Sizing::Curve { line, .. } if style.curved => Some(Placement::Line(Box::new(LabelLine::clone(line)))),
@@ -2040,7 +2040,7 @@ fn cap_of(map: &Map, members: &[AreaId]) -> (DVec3, f64) {
     let caps: Vec<(DVec3, f64)> = members
         .iter()
         .map(|&a| map.area_bounds(a))
-        .map(|b| (b.cap_center, b.cap_radius))
+        .map(|b| (dvec(b.cap_center), b.cap_radius))
         .collect();
     let center = caps.iter().map(|c| c.0).sum::<DVec3>().try_normalize().unwrap_or(caps[0].0);
     let radius = caps.iter().map(|&(c, r)| spherical_distance(center, c) + r).fold(0.0, f64::max);
@@ -2151,14 +2151,14 @@ fn upsert(
                 priority: s.priority,
                 collision: s.collision,
                 z: s.z,
-                ..Label::new(anchor, label.text.clone(), style)
+                ..Label::new(to_point(anchor), label.text.clone(), style)
             },
             sizing,
         );
     };
     store.set_text(id, &label.text);
     store.set_style(id, style);
-    store.set_anchor(id, anchor);
+    store.set_anchor(id, to_point(anchor));
     store.set_priority(id, s.priority);
     store.set_collision(id, s.collision);
     store.set_z(id, s.z);
@@ -2172,7 +2172,6 @@ mod tests {
     use crate::{
         Projection, Viewport,
         map::{Area, Edge, EdgeId, MapBuilder, Vertex, VertexId},
-        pick::Rect,
         render::{
             fonts::{
                 FontId,
@@ -2183,16 +2182,18 @@ mod tests {
         sphere::primitives::lat_lon_to_unit,
         sphere::primitives::nearest_point_on_arc,
     };
+    use crate::{
+        map::{Rect, ScreenPos},
+        pick::rect_size,
+        sphere::primitives::{dvec, to_point, to_points},
+    };
     use glam::DVec3;
 
     const SIZE: DVec2 = DVec2::new(400.0, 300.0);
 
     fn screen(viewport: &Viewport) -> Screen {
-        let rect = Rect {
-            min: glam::Vec2::ZERO,
-            size: SIZE.as_vec2(),
-        };
-        Screen::new(rect.size * 0.5, rect, viewport).unwrap()
+        let rect = Rect::new(ScreenPos::new(0.0, 0.0), SIZE.x as f32, SIZE.y as f32);
+        Screen::new(rect_size(rect) * 0.5, rect, viewport).unwrap()
     }
 
     fn centered(view: crate::View, span: f64) -> Viewport {
@@ -2209,7 +2210,7 @@ mod tests {
     fn label(font: FontId, at: DVec3, text: &str, priority: i32) -> Label {
         Label {
             priority,
-            ..Label::new(at, text, LabelStyle::new(font, 14.0, Color::WHITE))
+            ..Label::new(to_point(at), text, LabelStyle::new(font, 14.0, Color::WHITE))
         }
     }
 
@@ -2326,7 +2327,7 @@ mod tests {
         glyphs.sync(&set, &mut atlas);
         assert_eq!(glyphs.take_upload(), Upload::Whole);
         assert_eq!(glyphs.slots[3].capacity, 8);
-        set.set_anchor(counter, deg(1.0, 0.0));
+        set.set_anchor(counter, to_point(deg(1.0, 0.0)));
         glyphs.sync(&set, &mut atlas);
         assert_eq!(glyphs.take_upload(), Upload::Runs(vec![Range { start: 21, end: 29 }]));
         assert!(
@@ -2353,13 +2354,13 @@ mod tests {
         let s = screen(&viewport);
         let (north, east) = s.local_scales(deg(0.0, 0.0));
         let em = fit_em_rad(0.1, layout.size) * north.min(east);
-        let label = Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, 0.0, Color::WHITE));
+        let label = Label::new(to_point(deg(0.0, 0.0)), "Atlantis", LabelStyle::new(font, 0.0, Color::WHITE));
         let width = |sizing: Sizing| {
             label_rect(
                 &s,
                 s.max_fit_px_per_rad(),
                 &label,
-                point_at(&label, label.anchor, &sizing, layout.size, 0),
+                point_at(&label, dvec(label.anchor), &sizing, layout.size, 0),
                 layout.size,
                 SIZE,
                 1.0,
@@ -2380,7 +2381,7 @@ mod tests {
         let s = screen(&centered(crate::View::Flat(Projection::Equirectangular), 1.0));
         let edge = s.screen_to_surface(DVec2::new(0.0, SIZE.y * 0.5));
         let at = |x: f64| s.surface_to_sphere(edge + DVec2::new(x, 0.0)).unwrap();
-        let label = |x: f64| Label::new(at(x), "Atlantis", LabelStyle::new(font, 20.0, Color::WHITE));
+        let label = |x: f64| Label::new(to_point(at(x)), "Atlantis", LabelStyle::new(font, 20.0, Color::WHITE));
         let fit = Sizing::Fit {
             clearance: 0.2,
             min_px: 1.0,
@@ -2394,7 +2395,7 @@ mod tests {
                 &s,
                 s.max_fit_px_per_rad(),
                 &label,
-                point_at(&label, label.anchor, sizing, layout.size, 0),
+                point_at(&label, dvec(label.anchor), sizing, layout.size, 0),
                 layout.size,
                 SIZE,
                 1.0,
@@ -2457,7 +2458,7 @@ mod tests {
         let s = screen(&viewport);
         let disk = crate::render::markers::MarkerStyle::disk(Color::WHITE, 10.0);
         let mut markers = Markers::new();
-        let tower = markers.add(crate::render::markers::Marker::new(deg(0.0, 0.0), disk));
+        let tower = markers.add(crate::render::markers::Marker::new(to_point(deg(0.0, 0.0)), disk));
         let mut names = Labels::new();
         let town = names.add(label(font, deg(0.0, 0.0), "Town", 0));
         let place_both = |names: &Labels, markers: &Markers, atlas: &mut GlyphAtlas, glyphs: &mut LabelGlyphs, sprites: &mut SpriteOrder| {
@@ -2474,7 +2475,7 @@ mod tests {
         names.set_attached(town, Some(MarkerRef::new(&markers, tower)));
         place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
         assert!(glyphs.visible(town), "attached, so exempt from its own marker");
-        let other = markers.add(crate::render::markers::Marker::new(deg(0.0, 1.0), disk));
+        let other = markers.add(crate::render::markers::Marker::new(to_point(deg(0.0, 1.0)), disk));
         place_both(&names, &markers, &mut atlas, &mut glyphs, &mut sprites);
         assert!(!glyphs.visible(town) && !sprites.hidden(other), "but not from another");
         markers.remove(other);
@@ -2486,10 +2487,7 @@ mod tests {
         let map = two_quads();
         let mode = MapMode::new();
         let at = s.project(deg(0.0, 0.0)).unwrap().as_vec2();
-        let rect = Rect {
-            min: glam::Vec2::ZERO,
-            size: SIZE.as_vec2(),
-        };
+        let rect = Rect::new(ScreenPos::new(0.0, 0.0), SIZE.x as f32, SIZE.y as f32);
         let pick = |hidden: bool| {
             crate::pick::pick(
                 at,
@@ -2534,7 +2532,7 @@ mod tests {
         let s = screen(&viewport);
         let disk = crate::render::markers::MarkerStyle::disk(Color::WHITE, 4.0);
         let mut markers = Markers::new();
-        let army = markers.add(crate::render::markers::Marker::new(deg(0.0, 0.0), disk));
+        let army = markers.add(crate::render::markers::Marker::new(to_point(deg(0.0, 0.0)), disk));
         let mut names = Labels::new();
         let name = names.add(Label {
             attached: Some(MarkerRef::new(&markers, army)),
@@ -2560,9 +2558,9 @@ mod tests {
         };
         let near = |a: DVec3, b: DVec3| (a - b).length() < 1e-6;
         assert!(near(drawn_at(&names, Some(&markers)), deg(0.0, 0.0)));
-        markers.set_pos(army, deg(3.0, 4.0));
+        markers.set_pos(army, to_point(deg(3.0, 4.0)));
         assert!(near(drawn_at(&names, Some(&markers)), deg(3.0, 4.0)), "it follows the marker");
-        assert_eq!(names.get(name).unwrap().anchor, deg(0.0, 0.0), "its own anchor is left as it was");
+        assert_eq!(dvec(names.get(name).unwrap().anchor), deg(0.0, 0.0), "its own anchor is left as it was");
         assert!(
             near(drawn_at(&names, None), deg(0.0, 0.0)),
             "at its own anchor where the marker's set is not drawn"
@@ -2580,16 +2578,16 @@ mod tests {
         let flat = LabelStyle::new(font, 14.0, Color::WHITE);
         let top = set.add(Label {
             z: 1,
-            ..Label::new(at, "ab", flat)
+            ..Label::new(to_point(at), "ab", flat)
         });
         let bottom = set.add(Label {
             z: -1,
-            ..Label::new(at, "c", flat)
+            ..Label::new(to_point(at), "c", flat)
         });
-        set.add(Label::new(at, "d", flat));
+        set.add(Label::new(to_point(at), "d", flat));
         set.add(Label {
             z: 5,
-            ..Label::new(at, "ef", LabelStyle::warped(font, 0.01, Color::WHITE))
+            ..Label::new(to_point(at), "ef", LabelStyle::warped(font, 0.01, Color::WHITE))
         });
         let mut glyphs = LabelGlyphs::default();
         glyphs.sync(&set, &mut atlas);
@@ -2620,7 +2618,7 @@ mod tests {
         let (own, covered, clear) = (deg(0.0, 0.0), deg(0.0, 20.0), deg(0.0, -20.0));
         let mut names = Labels::new();
         let name = names.add_sized(
-            Label::new(own, "Atlantis", LabelStyle::new(font, 30.0, Color::WHITE)),
+            Label::new(to_point(own), "Atlantis", LabelStyle::new(font, 30.0, Color::WHITE)),
             Sizing::Fit {
                 clearance: 0.06,
                 min_px: 4.0,
@@ -2634,7 +2632,7 @@ mod tests {
         let blockers = [own, covered].map(|at| {
             towns.add(Label {
                 priority: 9,
-                ..Label::new(at, "Town", big)
+                ..Label::new(to_point(at), "Town", big)
             })
         });
         let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
@@ -2671,13 +2669,13 @@ mod tests {
                 let label = Label {
                     offset: place.offset,
                     align: place.align,
-                    ..Label::new(deg(0.0, 0.0), text, LabelStyle::new(font, 14.0, Color::WHITE))
+                    ..Label::new(to_point(deg(0.0, 0.0)), text, LabelStyle::new(font, 14.0, Color::WHITE))
                 };
                 label_rect(
                     &s,
                     s.max_fit_px_per_rad(),
                     &label,
-                    point_at(&label, label.anchor, &Sizing::Px, box_em, 0),
+                    point_at(&label, dvec(label.anchor), &Sizing::Px, box_em, 0),
                     box_em,
                     SIZE,
                     1.0,
@@ -2723,13 +2721,13 @@ mod tests {
             offset: right.offset,
             align: right.align,
             fallbacks: Arc::new([below, left]),
-            ..Label::new(deg(0.0, 0.0), "Ur", style)
+            ..Label::new(to_point(deg(0.0, 0.0)), "Ur", style)
         });
         //a town over the city's right and below it, but not its left
         let mut towns = Labels::new();
         let cover = |at| Label {
             priority: 9,
-            ..Label::new(at, "Town", style)
+            ..Label::new(to_point(at), "Town", style)
         };
         let c = s.project(deg(0.0, 0.0)).unwrap();
         let at = |d: DVec2| s.surface_to_sphere(s.screen_to_surface(c + d)).unwrap();
@@ -2739,7 +2737,13 @@ mod tests {
         assert!(blockers.iter().all(|&b| glyphs[1].visible(b)) && glyphs[0].visible(city));
         let slot = glyphs[0].slots[0];
         assert_eq!(slot.candidate, 2, "at its left, the first clear fallback");
-        let at = point_at(cities.get(city).unwrap(), cities.get(city).unwrap().anchor, &Sizing::Px, slot.box_em, 2);
+        let at = point_at(
+            cities.get(city).unwrap(),
+            dvec(cities.get(city).unwrap().anchor),
+            &Sizing::Px,
+            slot.box_em,
+            2,
+        );
         let inst = glyphs[0].instances[slot.start as usize];
         assert_eq!(inst.offset, [at.shift.x as f32, -at.shift.y as f32], "drawn there");
         let rect = label_rect(&s, s.max_fit_px_per_rad(), cities.get(city).unwrap(), at, slot.box_em, SIZE, 1.0).unwrap();
@@ -2750,7 +2754,14 @@ mod tests {
         place_all(&[&cities, &towns], &mut glyphs, &mut atlas, &viewport);
         let slot = glyphs[0].slots[0];
         assert_eq!(slot.candidate, 0, "back at its own place");
-        let own = point_at(cities.get(city).unwrap(), cities.get(city).unwrap().anchor, &Sizing::Px, slot.box_em, 0).shift;
+        let own = point_at(
+            cities.get(city).unwrap(),
+            dvec(cities.get(city).unwrap().anchor),
+            &Sizing::Px,
+            slot.box_em,
+            0,
+        )
+        .shift;
         assert_eq!(glyphs[0].instances[slot.start as usize].offset, [own.x as f32, -own.y as f32]);
     }
 
@@ -2758,7 +2769,7 @@ mod tests {
     fn atlantis(font: FontId, clearance: f64, max_px: f32) -> (Labels, LabelId) {
         let mut names = Labels::new();
         let name = names.add_sized(
-            Label::new(deg(0.0, 0.0), "Atlantis", LabelStyle::new(font, max_px, Color::WHITE)),
+            Label::new(to_point(deg(0.0, 0.0)), "Atlantis", LabelStyle::new(font, max_px, Color::WHITE)),
             Sizing::Fit {
                 clearance,
                 min_px: 4.0,
@@ -2812,7 +2823,7 @@ mod tests {
         let mut towns = Labels::new();
         let town = towns.add(Label {
             priority: 9,
-            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 10.0, Color::WHITE))
+            ..Label::new(to_point(deg(0.0, 0.0)), "T", LabelStyle::new(font, 10.0, Color::WHITE))
         });
         let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
         place_all(&[&names, &towns], &mut glyphs, &mut atlas, &viewport);
@@ -2835,7 +2846,7 @@ mod tests {
             towns.get(town).unwrap(),
             point_at(
                 towns.get(town).unwrap(),
-                towns.get(town).unwrap().anchor,
+                dvec(towns.get(town).unwrap().anchor),
                 &Sizing::Px,
                 glyphs[1].slots[0].box_em,
                 0,
@@ -2871,7 +2882,7 @@ mod tests {
             .unwrap();
         let town = towns.add(Label {
             priority: 9,
-            ..Label::new(at, "T", style)
+            ..Label::new(to_point(at), "T", style)
         });
         place_all(&[&names, &towns], &mut glyphs, &mut atlas, &viewport);
         assert!(glyphs[1].visible(town) && glyphs[0].visible(name));
@@ -2888,7 +2899,7 @@ mod tests {
             towns.get(town).unwrap(),
             point_at(
                 towns.get(town).unwrap(),
-                towns.get(town).unwrap().anchor,
+                dvec(towns.get(town).unwrap().anchor),
                 &Sizing::Px,
                 glyphs[1].slots[0].box_em,
                 0,
@@ -2918,7 +2929,7 @@ mod tests {
         let town = towns.add(Label {
             priority: 9,
             z: AREA_NAME_Z,
-            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 40.0, Color::WHITE))
+            ..Label::new(to_point(deg(0.0, 0.0)), "T", LabelStyle::new(font, 40.0, Color::WHITE))
         });
         let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
         let whole = {
@@ -3026,7 +3037,7 @@ mod tests {
             let base = b.vertices.len() as u32;
             for (lat, dlon) in [(-half, -half), (-half, half), (half, half), (half, -half)] {
                 b.vertices.push(Vertex {
-                    pos: deg(lat, lon + dlon),
+                    pos: to_point(deg(lat, lon + dlon)),
                     tag: b.vertices.len() as u64,
                 });
             }
@@ -3233,7 +3244,7 @@ mod tests {
         let mut b = MapBuilder::default();
         for (lat, lon) in [(-3.0, -25.0), (-3.0, 25.0), (3.0, 25.0), (3.0, -25.0)] {
             b.vertices.push(Vertex {
-                pos: deg(lat, lon),
+                pos: to_point(deg(lat, lon)),
                 tag: b.vertices.len() as u64,
             });
         }
@@ -3303,7 +3314,7 @@ mod tests {
         let (mut atlas, font) = atlas_with_font();
         let em_rad = 0.04;
         let mut set = Labels::new();
-        let warped = |at| Label::new(at, "HHHH", LabelStyle::warped(font, em_rad, Color::WHITE));
+        let warped = |at| Label::new(to_point(at), "HHHH", LabelStyle::warped(font, em_rad, Color::WHITE));
         let flat_first = set.add(label(font, deg(30.0, 30.0), "Flat", 0));
         let middle = set.add(warped(deg(0.0, 0.0)));
         let globe = centered(crate::View::Globe, 2.0);
@@ -3332,7 +3343,11 @@ mod tests {
         assert!(glyphs.instances[..20].iter().all(|g| g.flags & (WARPED | TURNED | SIZE_FIT) == WARPED));
         assert_eq!(glyphs.slots.last().unwrap().id, flat_first, "the flat label after them");
         let em_px = em_rad * screen(&globe).local_px_per_rad(deg(0.0, 0.0));
-        let flat = set.add(Label::new(deg(0.0, 0.0), "HHHH", LabelStyle::new(font, em_px as f32, Color::WHITE)));
+        let flat = set.add(Label::new(
+            to_point(deg(0.0, 0.0)),
+            "HHHH",
+            LabelStyle::new(font, em_px as f32, Color::WHITE),
+        ));
         let flat = footprint_of(&set, &mut glyphs, &mut atlas, flat, &globe).unwrap();
         let (_, size) = bounds(&f);
         let (_, flat_size) = bounds(&flat);
@@ -3398,8 +3413,8 @@ mod tests {
         let reversed: Vec<DVec3> = path.iter().rev().copied().collect();
         let style = LabelStyle::warped(font, 0.03, Color::WHITE);
         let mut set = Labels::new();
-        let ahead = set.add(Label::along(path, "Northward", style));
-        let back = set.add(Label::along(reversed, "Northward", style));
+        let ahead = set.add(Label::along(to_points(&path).to_vec(), "Northward", style));
+        let back = set.add(Label::along(to_points(&reversed).to_vec(), "Northward", style));
         let mut glyphs = LabelGlyphs::default();
         let mut facing = Viewport {
             view: crate::View::Globe,
@@ -3434,7 +3449,7 @@ mod tests {
         let meridian: Vec<DVec3> = (0..=8).map(|k| deg(40.0 + 4.0 * k as f64, 170.0 + 0.5 * k as f64)).collect();
         let reversed: Vec<DVec3> = meridian.iter().rev().copied().collect();
         for path in [meridian, reversed] {
-            let id = set.add(Label::along(path, "Northward", style));
+            let id = set.add(Label::along(to_points(&path).to_vec(), "Northward", style));
             for viewport in [facing, polar] {
                 let g = footprint_of(&set, &mut glyphs, &mut atlas, id, &viewport).expect("shows").glyphs;
                 assert!(g.windows(2).all(|w| w[1].anchor.y > w[0].anchor.y), "reads northward along a meridian");
@@ -3451,11 +3466,11 @@ mod tests {
         let reversed: Vec<DVec3> = path.iter().rev().copied().collect();
         let style = LabelStyle::warped(font, em_rad, Color::WHITE);
         let mut set = Labels::new();
-        let ahead = set.add(Label::along(path.clone(), "Riverrun", style));
-        let back = set.add(Label::along(reversed, "Riverrun", style));
+        let ahead = set.add(Label::along(to_points(&path).to_vec(), "Riverrun", style));
+        let back = set.add(Label::along(to_points(&reversed).to_vec(), "Riverrun", style));
         let down = set.add(Label {
             offset: [0.0, 1.0],
-            ..Label::along(path.clone(), "Riverrun", style)
+            ..Label::along(to_points(&path).to_vec(), "Riverrun", style)
         });
         let mut glyphs = LabelGlyphs::default();
         for viewport in [centered(crate::View::Globe, 1.5), centered(crate::View::Flat(Projection::Mercator), 1.5)] {
@@ -3481,7 +3496,7 @@ mod tests {
             let g = laid(down, &mut glyphs, &mut atlas);
             assert_eq!(g[0].offset, [0.0, -1.0], "an em down off the path");
         }
-        let short = set.add(Label::along(vec![deg(0.0, 0.0), deg(0.0, 1.0)], "Riverrun", style));
+        let short = set.add(Label::along(to_points(&[deg(0.0, 0.0), deg(0.0, 1.0)]).to_vec(), "Riverrun", style));
         assert!(
             footprint_of(&set, &mut glyphs, &mut atlas, short, &centered(crate::View::Globe, 1.5)).is_none(),
             "a path shorter than its text"
@@ -3690,7 +3705,11 @@ mod tests {
         let s = screen(&viewport);
         for path in [eastward, westward] {
             let mut set = Labels::new();
-            let id = set.add(Label::along(path.clone(), "Riverrun", LabelStyle::new(font, 14.0, Color::WHITE)));
+            let id = set.add(Label::along(
+                to_points(&path).to_vec(),
+                "Riverrun",
+                LabelStyle::new(font, 14.0, Color::WHITE),
+            ));
             let mut glyphs = [LabelGlyphs::default()];
             place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
             assert!(glyphs[0].visible(id));
@@ -3711,7 +3730,7 @@ mod tests {
             let xs: Vec<f64> = at.iter().map(|(c, _)| c.x).collect();
             assert!(xs.windows(2).all(|w| w[1] > w[0]), "reads left to right: {xs:?}");
             let mid = (xs[0] + xs[xs.len() - 1]) * 0.5;
-            let anchor = s.project(set.get(id).unwrap().anchor).unwrap().x;
+            let anchor = s.project(dvec(set.get(id).unwrap().anchor)).unwrap().x;
             assert!((mid - anchor).abs() < 15.0, "centered on the anchor: {mid} vs {anchor}");
             let view = set.slot(id).unwrap();
             let f = footprint(&s, s.max_fit_px_per_rad(), &view, &glyphs[0], &slot, SIZE, 0).unwrap();
@@ -3722,7 +3741,7 @@ mod tests {
         }
         let mut set = Labels::new();
         let short = set.add(Label::along(
-            vec![deg(0.0, 0.0), deg(0.0, 0.5)],
+            to_points(&[deg(0.0, 0.0), deg(0.0, 0.5)]).to_vec(),
             "Much too long a name",
             LabelStyle::new(font, 14.0, Color::WHITE),
         ));
@@ -3749,15 +3768,15 @@ mod tests {
         };
         let style = LabelStyle::new(font, 14.0, Color::WHITE);
         let at_start = center_x(Label {
-            anchor: deg(0.0, 0.0),
-            ..Label::along(path.clone(), "Shore", style)
+            anchor: to_point(deg(0.0, 0.0)),
+            ..Label::along(to_points(&path).to_vec(), "Shore", style)
         });
         let start = s.project(deg(0.0, 0.0)).unwrap().x;
         assert!(at_start > start + 10.0, "shifted onto the path: {at_start} vs {start}");
-        let plain = center_x(Label::along(path.clone(), "Shore", style));
+        let plain = center_x(Label::along(to_points(&path).to_vec(), "Shore", style));
         let moved = center_x(Label {
             offset: [30.0, 0.0],
-            ..Label::along(path, "Shore", style)
+            ..Label::along(to_points(&path).to_vec(), "Shore", style)
         });
         assert!((moved - plain - 30.0).abs() < 2.0, "{moved} vs {plain}");
     }
@@ -3775,9 +3794,9 @@ mod tests {
         for down in [0.0, 6.0] {
             let mut set = Labels::new();
             let id = set.add(Label {
-                anchor: deg(0.0, 0.0),
+                anchor: to_point(deg(0.0, 0.0)),
                 offset: [0.0, down],
-                ..Label::along(path.clone(), "Riverrun", style)
+                ..Label::along(to_points(&path).to_vec(), "Riverrun", style)
             });
             let mut glyphs = [LabelGlyphs::default()];
             place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
@@ -3821,8 +3840,8 @@ mod tests {
         let path = arc((width + 1.0) / length(&arc(1.0)));
         let mut set = Labels::new();
         let id = set.add(Label {
-            anchor: path[path.len() - 1],
-            ..Label::along(path.clone(), "Riverrun", style)
+            anchor: to_point(path[path.len() - 1]),
+            ..Label::along(to_points(&path).to_vec(), "Riverrun", style)
         });
         let mut glyphs = [LabelGlyphs::default()];
         place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
@@ -3845,10 +3864,10 @@ mod tests {
         let zigzag: Vec<DVec3> = (0..=40).map(|k| deg(if k % 2 == 0 { 0.0 } else { 1.5 }, -20.0 + k as f64)).collect();
         let mut set = Labels::new();
         let bent = set.add(Label {
-            anchor: deg(0.0, 0.0),
-            ..Label::along(corner, "Riverrun", style)
+            anchor: to_point(deg(0.0, 0.0)),
+            ..Label::along(to_points(&corner).to_vec(), "Riverrun", style)
         });
-        let jagged = set.add(Label::along(zigzag, "Riverrun", style));
+        let jagged = set.add(Label::along(to_points(&zigzag).to_vec(), "Riverrun", style));
         let mut glyphs = [LabelGlyphs::default()];
         place_all(&[&set], &mut glyphs, &mut atlas, &viewport);
         assert!(glyphs[0].visible(bent));
@@ -3892,7 +3911,7 @@ mod tests {
                 let i = (r * (cols + 1) + c) as u64;
                 let j = |k: u64| if inner { (probe_hash(i * 2 + k) - 0.5) * step * 0.6 } else { 0.0 };
                 b.vertices.push(Vertex {
-                    pos: deg(lat0 + r as f64 * step + j(0), lon0 + c as f64 * step + j(1)),
+                    pos: to_point(deg(lat0 + r as f64 * step + j(0), lon0 + c as f64 * step + j(1))),
                     tag: i,
                 });
             }
@@ -3973,13 +3992,10 @@ mod tests {
         let mut stats = ProbeStats::default();
         let mut previous: HashMap<Named, ProbeSeen> = HashMap::new();
         let mut history: HashMap<Named, Vec<bool>> = HashMap::new();
-        let rect = Rect {
-            min: glam::Vec2::ZERO,
-            size: size.as_vec2(),
-        };
+        let rect = Rect::new(ScreenPos::new(0.0, 0.0), size.x as f32, size.y as f32);
         let mut last_scale: Option<f64> = None;
         for viewport in frames {
-            let s = Screen::new(rect.size * 0.5, rect, viewport).unwrap();
+            let s = Screen::new(rect_size(rect) * 0.5, rect, viewport).unwrap();
             let started = Instant::now();
             mirror.view_moved();
             mirror.place_names(map, &mut atlas_with_font().0, &s, size, None, |id| glyphs.blocked(id));
@@ -4138,7 +4154,7 @@ mod tests {
         let town = towns.add(Label {
             priority: 9,
             z: AREA_NAME_Z,
-            ..Label::new(deg(0.0, 0.0), "T", LabelStyle::new(font, 20.0, Color::WHITE))
+            ..Label::new(to_point(deg(0.0, 0.0)), "T", LabelStyle::new(font, 20.0, Color::WHITE))
         });
         let mut glyphs = [LabelGlyphs::default(), LabelGlyphs::default()];
         place_all(&[&mirror.store, &towns], &mut glyphs, &mut atlas, &facing);

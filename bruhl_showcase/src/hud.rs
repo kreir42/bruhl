@@ -1,7 +1,6 @@
 //what the organic showcases (Demo::NuclearExchange, Demo::CivilWar) share: their csv tables, an interactive main view with an inset that recenters it, the switches at the top of the main view, the readout and the tooltip
-use bruhl::{Color, OverlayArc, Rect, Viewport, cursor_to_surface, geo::unit_to_lat_lon};
+use bruhl::{Color, OverlayArc, Point, Rect, ScreenPos, Viewport, cursor_to_surface};
 use eframe::egui;
-use glam::{DVec3, Vec2};
 use std::sync::Arc;
 
 pub(super) const ZOOM_PER_SCROLL: f32 = 0.003; //the main view's zoom per logical pixel of scroll, as a power of e
@@ -41,42 +40,37 @@ pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
 }
 
 pub(super) fn bruhl_rect(r: egui::Rect) -> Rect {
-    Rect {
-        min: Vec2::new(r.min.x, r.min.y),
-        size: Vec2::new(r.width(), r.height()),
-    }
+    Rect::new(screen_pos(r.min), r.width(), r.height())
+}
+
+//egui's positions are bruhl's logical pixels too
+pub(super) fn screen_pos(p: egui::Pos2) -> ScreenPos {
+    ScreenPos::new(p.x, p.y)
 }
 
 //arcs joining consecutive points, skipping any two too close (or opposite) for an arc
-pub(super) fn polyline(points: &[DVec3], style: bruhl::LineStyle, out: &mut Vec<OverlayArc>) {
+pub(super) fn polyline(points: &[Point], style: bruhl::LineStyle, out: &mut Vec<OverlayArc>) {
     out.extend(
         points
             .windows(2)
-            .filter(|w| (w[0] - w[1]).length() > 1e-9 && (w[0] + w[1]).length() > 1e-9)
+            .filter(|w| (1e-9..std::f64::consts::PI - 1e-9).contains(&w[0].distance(w[1])))
             .map(|w| OverlayArc { a: w[0], b: w[1], style }),
     );
 }
 
 //the outline of what a view shows, as sphere points: along each ray from the rect's middle to a point on its border, the farthest point that lands on the map, so a globe whose limb fits inside the rect gives its limb
-pub(super) fn view_frame(viewport: &Viewport, rect: Rect) -> Vec<DVec3> {
-    let center = rect.min + rect.size * 0.5;
-    let land = |p: Vec2| cursor_to_surface(p, rect, viewport).map(|h| h.point);
+pub(super) fn view_frame(viewport: &Viewport, rect: egui::Rect) -> Vec<Point> {
+    let center = rect.center();
+    let land = |p: egui::Pos2| cursor_to_surface(screen_pos(p), bruhl_rect(rect), viewport);
     if land(center).is_none() {
         return Vec::new();
     }
-    let corners = [
-        rect.min,
-        rect.min + Vec2::new(rect.size.x, 0.0),
-        rect.min + rect.size,
-        rect.min + Vec2::new(0.0, rect.size.y),
-    ];
-    let inset = Vec2::splat(0.5); //the border's own pixels are the rect's last
+    let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+    let inner = rect.shrink(0.5); //the border's own pixels are the rect's last
     (0..4 * FRAME_SAMPLES + 1)
         .filter_map(|k| {
             let (side, t) = ((k / FRAME_SAMPLES) % 4, (k % FRAME_SAMPLES) as f32 / FRAME_SAMPLES as f32);
-            let border = corners[side]
-                .lerp(corners[(side + 1) % 4], t)
-                .clamp(rect.min + inset, rect.min + rect.size - inset);
+            let border = inner.clamp(corners[side].lerp(corners[(side + 1) % 4], t));
             if let Some(p) = land(border) {
                 return Some(p);
             }
@@ -110,25 +104,22 @@ pub(super) fn navigate(
         && (response.dragged() || response.clicked())
     {
         if inset_rect.contains(origin) {
-            let cursor = Vec2::new(pos.x, pos.y).clamp(
-                Vec2::new(inset_rect.min.x, inset_rect.min.y),
-                Vec2::new(inset_rect.max.x - 0.01, inset_rect.max.y - 0.01),
-            );
-            if let Some(hit) = cursor_to_surface(cursor, bruhl_rect(inset_rect), inset_view) {
-                let (lat, lon) = unit_to_lat_lon(hit.point);
+            let cursor = pos.clamp(inset_rect.min, inset_rect.max - egui::vec2(0.01, 0.01));
+            if let Some(hit) = cursor_to_surface(screen_pos(cursor), bruhl_rect(inset_rect), inset_view) {
+                let (lat, lon) = hit.lat_lon();
                 let span = main.angular_span();
                 main.set_anchor(lat, lon, span);
             }
         } else if in_main(origin) && response.dragged() {
             let delta = response.drag_delta();
-            main.drag(Vec2::new(pos.x - delta.x, pos.y - delta.y), Vec2::new(pos.x, pos.y), rect);
+            main.drag(screen_pos(pos - delta), screen_pos(pos), rect);
         }
     }
     if scroll != 0.0
         && let Some(hover) = response.hover_pos()
         && in_main(hover)
     {
-        main.zoom((-scroll * ZOOM_PER_SCROLL).exp() as f64, Some(Vec2::new(hover.x, hover.y)), rect);
+        main.zoom((-scroll * ZOOM_PER_SCROLL).exp() as f64, Some(screen_pos(hover)), rect);
     }
 }
 

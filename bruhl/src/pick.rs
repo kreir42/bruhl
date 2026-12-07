@@ -1,10 +1,10 @@
 use crate::{
-    map::{AreaId, EdgeId, Map},
+    map::{AreaId, EdgeId, Map, Point, Rect, ScreenPos},
     render::{
         Camera, Camera2D, MapMode, Marker, MarkerId, MarkerSize, Markers, PathId, Projection, ProjectionParams, Rotation, View, Viewport,
         flat::azimuthal_stretch,
     },
-    sphere::primitives::{exp_map, local_east, nearest_point_on_arc, spherical_distance, unit_to_lat_lon},
+    sphere::primitives::{dvec, exp_map, local_east, nearest_point_on_arc, spherical_distance, to_point, unit_to_lat_lon},
 };
 use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, Vec2};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -50,7 +50,7 @@ pub enum HitTarget {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
     pub target: HitTarget,
-    pub point: Option<DVec3>, //the surface point under the cursor; None only for a marker hit where its disk overhangs the globe's limb or the map's top or bottom edge
+    pub point: Option<Point>, //the surface point under the cursor; None only for a marker hit where its disk overhangs the globe's limb or the map's top or bottom edge
 }
 
 //what lies under the cursor in this viewport, in priority order: the topmost marker whose disk (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie; else the nearest edge the mode draws within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths and the edges the mode hides. paths and edges are hit only with the cursor on the surface
@@ -66,8 +66,13 @@ pub(crate) fn pick(
     options: PickOptions,
 ) -> Option<Hit> {
     let screen = Screen::new(cursor, rect, viewport)?;
-    let point = cursor_to_surface(cursor, rect, viewport).map(|hit| hit.point);
-    let hit = |target| Some(Hit { target, point });
+    let point = surface_hit(cursor.as_dvec2(), rect, viewport);
+    let hit = |target| {
+        Some(Hit {
+            target,
+            point: point.map(to_point),
+        })
+    };
     if options.markers
         && let Some(target) = pick_marker(&screen, point, markers, &hidden, options.marker_margin_px as f64)
     {
@@ -77,7 +82,7 @@ pub(crate) fn pick(
     let tolerance = options.line_tolerance_px as f64;
     if (options.paths || options.edges)
         && tolerance > 0.0
-        && let Some(reach) = pixel_radius_to_rad(cursor, rect, viewport, tolerance).map(|r| r * CANDIDATE_SLACK)
+        && let Some(reach) = pixel_radius_to_rad(screen_pos(cursor), rect, viewport, tolerance).map(|r| r * CANDIDATE_SLACK)
     {
         if options.paths
             && let Some(target) = pick_path(&screen, p, reach, tolerance, markers)
@@ -91,7 +96,7 @@ pub(crate) fn pick(
         }
     }
     if options.areas {
-        return hit(HitTarget::Area(map.area_at(p, map.epsilon() * 0.25)?)); //nudged off a boundary edge by a quarter of the map's feature size, as the face pass is
+        return hit(HitTarget::Area(map.area_at(to_point(p), map.epsilon() * 0.25)?)); //nudged off a boundary edge by a quarter of the map's feature size, as the face pass is
     }
     None
 }
@@ -112,13 +117,15 @@ fn pick_marker(
                 continue;
             }
             let hit = match marker.style.size {
-                MarkerSize::Decal { radius_rad, min_px } => point.is_some_and(|p| screen.decal_covers(marker.pos, radius_rad, min_px, p, margin)),
+                MarkerSize::Decal { radius_rad, min_px } => {
+                    point.is_some_and(|p| screen.decal_covers(dvec(marker.pos), radius_rad, min_px, p, margin))
+                }
                 _ => {
                     let radius = screen.marker_radius(marker);
                     let reach = radius + margin;
                     radius > 0.0
                         && screen
-                            .project(marker.pos)
+                            .project(dvec(marker.pos))
                             .is_some_and(|at| at.distance_squared(screen.cursor) <= reach * reach)
                 }
             };
@@ -157,13 +164,13 @@ fn pick_path(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, markers: &[&
 
 fn pick_edge(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, map: &Map, mode: &MapMode) -> Option<HitTarget> {
     let mut best: Option<(f64, EdgeId)> = None;
-    for (e, q) in map.edges_within(p, reach) {
+    for (e, q) in map.edges_within(to_point(p), reach) {
         if !mode.edge_shown(map, e) {
             continue;
         }
         let edge = &map.edges()[e.index()];
-        let (a, b) = (map.vertices()[edge.v0.index()].pos, map.vertices()[edge.v1.index()].pos);
-        if let Some(d) = screen.arc_distance(q, a, b)
+        let (a, b) = (dvec(map.vertices()[edge.v0.index()].pos), dvec(map.vertices()[edge.v1.index()].pos));
+        if let Some(d) = screen.arc_distance(dvec(q), a, b)
             && d <= tolerance
             && best.is_none_or(|(b, best_e)| d < b || (d == b && e < best_e))
         {
@@ -208,27 +215,27 @@ enum ScreenProjection {
 
 impl Screen {
     pub(crate) fn new(cursor: Vec2, rect: Rect, viewport: &Viewport) -> Option<Self> {
-        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
             return None;
         }
-        let viewport = &viewport.clamped((rect.width() / rect.height()) as f64);
+        let viewport = &viewport.clamped((rect.width / rect.height) as f64);
         let proj = match viewport.view {
             View::Globe => {
                 let camera = &viewport.globe;
                 let eye = camera.eye();
                 ScreenProjection::Globe {
-                    view_proj: camera.projection((rect.width() / rect.height()) as f64) * camera.view(),
+                    view_proj: camera.projection((rect.width / rect.height) as f64) * camera.view(),
                     eye_dir: eye.normalize(),
                     horizon: 1.0 / eye.length().max(1.001),
-                    min: rect.min.as_dvec2(),
-                    size: rect.size.as_dvec2(),
+                    min: vec2(rect.min).as_dvec2(),
+                    size: rect_size(rect).as_dvec2(),
                 }
             }
             View::Flat(proj) => ScreenProjection::Flat {
                 proj,
                 params: viewport.flat.params,
                 cursor_map: cursor_map_point(cursor.as_dvec2(), rect, &viewport.flat)?,
-                px_per_unit: rect.height() as f64 / viewport.flat.height,
+                px_per_unit: rect.height as f64 / viewport.flat.height,
             },
         };
         let mut screen = Self {
@@ -289,8 +296,8 @@ impl Screen {
             return f64::INFINITY;
         }
         let (a, b) = (
-            self.screen_to_surface(self.rect.min.as_dvec2()),
-            self.screen_to_surface((self.rect.min + self.rect.size).as_dvec2()),
+            self.screen_to_surface(vec2(self.rect.min).as_dvec2()),
+            self.screen_to_surface(vec2(self.rect.max()).as_dvec2()),
         );
         let (min, max) = (a.min(b), a.max(b));
         let (lo, hi, period) = (lon_lo * px_per_unit, lon_hi * px_per_unit, TAU * px_per_unit);
@@ -326,8 +333,8 @@ impl Screen {
                 proj, params, px_per_unit, ..
             } => {
                 let slack = 1.0 / px_per_unit; //a logical pixel
-                let top_left = self.screen_to_surface(self.rect.min.as_dvec2()) / px_per_unit;
-                let bottom_right = self.screen_to_surface((self.rect.min + self.rect.size).as_dvec2()) / px_per_unit;
+                let top_left = self.screen_to_surface(vec2(self.rect.min).as_dvec2()) / px_per_unit;
+                let bottom_right = self.screen_to_surface(vec2(self.rect.max()).as_dvec2()) / px_per_unit;
                 if proj == Projection::AzimuthalEquidistant {
                     if spherical_distance(center, params.azimuthal_center()) - radius > params.azimuthal_max_dist {
                         return false;
@@ -370,7 +377,7 @@ impl Screen {
 
     //the unit point drawn at the surface_point position q, or None where q is off the drawn map
     pub(crate) fn surface_to_sphere(&self, q: DVec2) -> Option<DVec3> {
-        surface_hit(self.surface_to_screen(q), self.rect, &self.viewport).map(|hit| hit.point)
+        surface_hit(self.surface_to_screen(q), self.rect, &self.viewport)
     }
 
     //where the unit point p draws, as project, or None where it is off the drawn map: behind the globe's horizon, past the cylindrical flat map's top or bottom edge, or past the azimuthal disk's rim
@@ -428,9 +435,9 @@ impl Screen {
     fn marker_radius(&self, marker: &Marker) -> f64 {
         match marker.style.size {
             MarkerSize::Px(r) => r as f64,
-            MarkerSize::Surface { radius_rad, min_px, max_px } => {
-                (radius_rad * self.local_px_per_rad(marker.pos)).max(min_px as f64).min(max_px as f64)
-            }
+            MarkerSize::Surface { radius_rad, min_px, max_px } => (radius_rad * self.local_px_per_rad(dvec(marker.pos)))
+                .max(min_px as f64)
+                .min(max_px as f64),
             MarkerSize::Decal { .. } => 0.0,
         }
     }
@@ -441,18 +448,18 @@ impl Screen {
             return None;
         }
         if let MarkerSize::Decal { radius_rad, min_px } = marker.style.size {
-            if radius_rad <= 0.0 || radius_rad * self.local_px_per_rad(marker.pos) < min_px as f64 {
+            if radius_rad <= 0.0 || radius_rad * self.local_px_per_rad(dvec(marker.pos)) < min_px as f64 {
                 return None;
             }
-            let east = local_east(marker.pos);
-            let start = self.surface_near(marker.pos, None);
+            let east = local_east(dvec(marker.pos));
+            let start = self.surface_near(dvec(marker.pos), None);
             let (mut lo, mut hi) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
             for k in 0..=DECAL_BOX_SAMPLES {
                 let p = if k == DECAL_BOX_SAMPLES {
-                    marker.pos
+                    dvec(marker.pos)
                 } else {
                     exp_map(
-                        marker.pos,
+                        dvec(marker.pos),
                         east,
                         DVec2::from_angle(TAU * k as f64 / DECAL_BOX_SAMPLES as f64) * radius_rad,
                     )
@@ -466,7 +473,7 @@ impl Screen {
             return (lo.x <= hi.x).then_some([lo.x, lo.y, hi.x, hi.y]);
         }
         let radius = self.marker_radius(marker);
-        let c = self.project(marker.pos).filter(|_| radius > 0.0)?;
+        let c = self.project(dvec(marker.pos)).filter(|_| radius > 0.0)?;
         let upright = matches!(marker.rotation, Rotation::ScreenUp);
         let extent = if icon[2] > 0 && upright {
             let size = DVec2::new(icon[2] as f64, icon[3] as f64);
@@ -654,38 +661,30 @@ impl Screen {
     }
 }
 
-//a viewport rectangle in logical points
-#[derive(Clone, Copy, Debug)]
-pub struct Rect {
-    pub min: Vec2,
-    pub size: Vec2,
+//the screen types as glam's vectors, which the math here works in
+pub(crate) fn vec2(p: ScreenPos) -> Vec2 {
+    Vec2::new(p.x, p.y)
 }
 
-impl Rect {
-    pub fn width(&self) -> f32 {
-        self.size.x
-    }
-    pub fn height(&self) -> f32 {
-        self.size.y
-    }
+pub(crate) fn screen_pos(v: Vec2) -> ScreenPos {
+    ScreenPos::new(v.x, v.y)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SphereHit {
-    pub point: DVec3,
+pub(crate) fn rect_size(rect: Rect) -> Vec2 {
+    Vec2::new(rect.width, rect.height)
 }
 
-//map the cursor to a point on the unit sphere through the active view's projection
-pub fn cursor_to_surface(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport) -> Option<SphereHit> {
-    surface_hit(cursor_in_rect.as_dvec2(), rect, viewport)
+//the point on the unit sphere drawn under the cursor in this viewport, drawn in rect; None off the globe or the map
+pub fn cursor_to_surface(cursor: ScreenPos, rect: Rect, viewport: &Viewport) -> Option<Point> {
+    surface_hit(vec2(cursor).as_dvec2(), rect, viewport).map(to_point)
 }
 
 //cursor_to_surface on an f64 cursor, so a point that is already f64 keeps its precision. like drawing, it sees the viewport kept in range at the rect's aspect
-pub(crate) fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport) -> Option<SphereHit> {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+pub(crate) fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport) -> Option<DVec3> {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
         return None;
     }
-    let viewport = &viewport.clamped((rect.width() / rect.height()) as f64);
+    let viewport = &viewport.clamped((rect.width / rect.height) as f64);
     match viewport.view {
         View::Globe => cursor_to_sphere(cursor_in_rect, rect, &viewport.globe),
         View::Flat(proj) => cursor_to_map(cursor_in_rect, rect, &viewport.flat, proj),
@@ -694,9 +693,9 @@ pub(crate) fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport
 
 //invert the orthographic map window: cursor -> map-plane point -> unit vector
 //None off the map: above/below the cylindrical maps (longitude wraps, so any horizontal position is on them), or past the azimuthal disk's rim
-fn cursor_to_map(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D, proj: Projection) -> Option<SphereHit> {
+fn cursor_to_map(cursor_in_rect: DVec2, rect: Rect, camera: &Camera2D, proj: Projection) -> Option<DVec3> {
     let m = cursor_map_point(cursor_in_rect, rect, camera)?;
-    proj.map_to_unit(m, camera.params).map(|point| SphereHit { point })
+    proj.map_to_unit(m, camera.params)
 }
 
 //the map-plane point (lon, y on the cylindrical maps) under the cursor, on or off the map; None for an empty rect
@@ -710,8 +709,8 @@ pub(crate) fn cursor_map_point(cursor_in_rect: DVec2, rect: Rect, camera: &Camer
 
 //the cursor in normalized device coordinates (x right, y up, both in [-1, 1] over the rect) and the rect's aspect ratio; None for an empty rect
 fn cursor_ndc(cursor_in_rect: DVec2, rect: Rect) -> Option<(DVec2, f64)> {
-    let width = rect.width() as f64;
-    let height = rect.height() as f64;
+    let width = rect.width as f64;
+    let height = rect.height as f64;
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
@@ -722,7 +721,7 @@ fn cursor_ndc(cursor_in_rect: DVec2, rect: Rect) -> Option<(DVec2, f64)> {
 }
 
 //construct a ray from the cursor and intersect it with the sphere
-fn cursor_to_sphere(cursor_in_rect: DVec2, rect: Rect, camera: &Camera) -> Option<SphereHit> {
+fn cursor_to_sphere(cursor_in_rect: DVec2, rect: Rect, camera: &Camera) -> Option<DVec3> {
     let (ndc, aspect) = cursor_ndc(cursor_in_rect, rect)?;
     let h = (camera.fov_y_rad / 2.0).tan(); //view frustum half-height
     let dir_cam = DVec3::new(ndc.x * h * aspect, ndc.y * h, -1.0); //ray direction relative to the camera
@@ -749,19 +748,18 @@ fn cursor_to_sphere(cursor_in_rect: DVec2, rect: Rect, camera: &Camera) -> Optio
     if t <= 0.0 {
         return None;
     }
-    let point = (origin + dir * t).normalize(); //coordinates of intersection point
-    Some(SphereHit { point })
+    Some((origin + dir * t).normalize()) //coordinates of intersection point
 }
 
 //angular radius (radians on the sphere) subtended by a screen-space circle of "pixels" points around the cursor
 //returns None when the cursor isn't over the sphere. samples the four axis-aligned offsets and takes the largest angular displacement
-pub fn pixel_radius_to_rad(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport, pixels: f64) -> Option<f64> {
-    let center = cursor_to_surface(cursor_in_rect, rect, viewport)?.point;
+pub fn pixel_radius_to_rad(cursor: ScreenPos, rect: Rect, viewport: &Viewport, pixels: f64) -> Option<f64> {
+    let at = |dx: f64, dy: f64| surface_hit(DVec2::new((cursor.x + dx as f32) as f64, (cursor.y + dy as f32) as f64), rect, viewport);
+    let center = at(0.0, 0.0)?;
     let mut max_ang = 0.0_f64;
     for (dx, dy) in [(pixels, 0.0), (-pixels, 0.0), (0.0, pixels), (0.0, -pixels)] {
-        let offset = Vec2::new(cursor_in_rect.x + dx as f32, cursor_in_rect.y + dy as f32);
-        if let Some(hit) = cursor_to_surface(offset, rect, viewport) {
-            max_ang = max_ang.max(spherical_distance(center, hit.point));
+        if let Some(hit) = at(dx, dy) {
+            max_ang = max_ang.max(spherical_distance(center, hit));
         }
     }
     (max_ang > 0.0).then_some(max_ang)
@@ -771,29 +769,31 @@ pub fn pixel_radius_to_rad(cursor_in_rect: Vec2, rect: Rect, viewport: &Viewport
 mod tests {
     use super::*;
     use crate::{Area, Color, Edge, MARKER_Z, MapBuilder, Marker, MarkerStyle, Vertex, VertexId, sphere::primitives::lat_lon_to_unit};
+    use crate::{
+        map::{Rect, ScreenPos},
+        pick::{screen_pos, vec2},
+        sphere::primitives::{dvec, to_point, to_points},
+    };
     use std::f64::consts::PI;
 
     fn rect_100() -> Rect {
-        Rect {
-            min: Vec2::ZERO,
-            size: Vec2::new(100.0, 100.0),
-        }
+        Rect::new(ScreenPos::new(0.0, 0.0), 100.0, 100.0)
     }
 
     #[test]
     fn center_hits_front_pole() {
         let camera = Camera::default();
-        let hit = cursor_to_surface(Vec2::new(50.0, 50.0), rect_100(), &Viewport::globe(camera)).expect("center should hit");
+        let hit = cursor_to_surface(screen_pos(Vec2::new(50.0, 50.0)), rect_100(), &Viewport::globe(camera)).expect("center should hit");
         let expected = camera.eye().normalize();
-        assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
+        assert!((dvec(hit) - expected).length() < 1e-9, "expected {expected:?}, got {:?}", dvec(hit));
     }
 
     #[test]
     fn pixel_radius_grows_when_zoomed_out() {
         let mut camera = Camera::default();
-        let near = pixel_radius_to_rad(Vec2::new(50.0, 50.0), rect_100(), &Viewport::globe(camera), 8.0).expect("center hits the sphere");
+        let near = pixel_radius_to_rad(screen_pos(Vec2::new(50.0, 50.0)), rect_100(), &Viewport::globe(camera), 8.0).expect("center hits the sphere");
         camera.distance *= 1.6; //zoom out -> a pixel spans more of the sphere
-        let far = pixel_radius_to_rad(Vec2::new(50.0, 50.0), rect_100(), &Viewport::globe(camera), 8.0).expect("center hits the sphere");
+        let far = pixel_radius_to_rad(screen_pos(Vec2::new(50.0, 50.0)), rect_100(), &Viewport::globe(camera), 8.0).expect("center hits the sphere");
         assert!(far > near, "zooming out should widen the pixel snap radius ({near} -> {far})");
         assert!(near > 0.0);
     }
@@ -801,14 +801,14 @@ mod tests {
     #[test]
     fn pixel_radius_off_globe_is_none() {
         let camera = Camera::default();
-        assert!(pixel_radius_to_rad(Vec2::new(0.0, 0.0), rect_100(), &Viewport::globe(camera), 8.0).is_none());
+        assert!(pixel_radius_to_rad(screen_pos(Vec2::new(0.0, 0.0)), rect_100(), &Viewport::globe(camera), 8.0).is_none());
     }
 
     #[test]
     fn far_corner_misses() {
         let camera = Camera::default();
-        assert!(cursor_to_surface(Vec2::new(0.0, 0.0), rect_100(), &Viewport::globe(camera)).is_none());
-        assert!(cursor_to_surface(Vec2::new(99.0, 99.0), rect_100(), &Viewport::globe(camera)).is_none());
+        assert!(cursor_to_surface(screen_pos(Vec2::new(0.0, 0.0)), rect_100(), &Viewport::globe(camera)).is_none());
+        assert!(cursor_to_surface(screen_pos(Vec2::new(99.0, 99.0)), rect_100(), &Viewport::globe(camera)).is_none());
     }
 
     #[test]
@@ -819,10 +819,14 @@ mod tests {
             height: 1.0,
             ..Camera2D::default()
         };
-        let hit =
-            cursor_to_surface(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(camera, Projection::Equirectangular)).expect("center is on the map");
+        let hit = cursor_to_surface(
+            screen_pos(Vec2::new(50.0, 50.0)),
+            rect_100(),
+            &Viewport::flat(camera, Projection::Equirectangular),
+        )
+        .expect("center is on the map");
         let expected = lat_lon_to_unit(-0.2, 0.4);
-        assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
+        assert!((dvec(hit) - expected).length() < 1e-9, "expected {expected:?}, got {:?}", dvec(hit));
     }
 
     #[test]
@@ -835,16 +839,21 @@ mod tests {
             height: 0.2,
             params: ProjectionParams::default(),
         };
-        let hit = cursor_to_surface(Vec2::new(50.0, 50.0), rect_100(), &Viewport::flat(camera, Projection::Mercator)).expect("center is on the map");
+        let hit = cursor_to_surface(
+            screen_pos(Vec2::new(50.0, 50.0)),
+            rect_100(),
+            &Viewport::flat(camera, Projection::Mercator),
+        )
+        .expect("center is on the map");
         let expected = lat_lon_to_unit(0.5, 0.4);
-        assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
+        assert!((dvec(hit) - expected).length() < 1e-9, "expected {expected:?}, got {:?}", dvec(hit));
         //above the Mercator map edge there is no surface
         let edge = Camera2D {
             center_y: Projection::Mercator.y_limit(ProjectionParams::default()),
             height: 0.01,
             ..camera
         };
-        assert!(cursor_to_surface(Vec2::new(50.0, 10.0), rect_100(), &Viewport::flat(edge, Projection::Mercator)).is_none());
+        assert!(cursor_to_surface(screen_pos(Vec2::new(50.0, 10.0)), rect_100(), &Viewport::flat(edge, Projection::Mercator)).is_none());
     }
 
     #[test]
@@ -855,13 +864,27 @@ mod tests {
             ..Camera2D::default()
         };
         //top edge maps to lat = PI/2: still on the map
-        assert!(cursor_to_surface(Vec2::new(50.0, 0.0), rect_100(), &Viewport::flat(camera, Projection::Equirectangular)).is_some());
+        assert!(
+            cursor_to_surface(
+                screen_pos(Vec2::new(50.0, 0.0)),
+                rect_100(),
+                &Viewport::flat(camera, Projection::Equirectangular)
+            )
+            .is_some()
+        );
         //zoomed out past the map, the window's top-left corner lies outside it
         let zoomed_out = Camera2D {
             height: 4.0,
             ..Camera2D::default()
         };
-        assert!(cursor_to_surface(Vec2::new(1.0, 1.0), rect_100(), &Viewport::flat(zoomed_out, Projection::Equirectangular)).is_none());
+        assert!(
+            cursor_to_surface(
+                screen_pos(Vec2::new(1.0, 1.0)),
+                rect_100(),
+                &Viewport::flat(zoomed_out, Projection::Equirectangular)
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -872,10 +895,14 @@ mod tests {
             ..Camera2D::default()
         };
         //three quarters across: ndc_x = 0.5 -> lon = PI + 0.25, i.e. wrapped to -PI + 0.25
-        let hit = cursor_to_surface(Vec2::new(75.0, 50.0), rect_100(), &Viewport::flat(camera, Projection::Equirectangular))
-            .expect("east of the seam is on the map");
+        let hit = cursor_to_surface(
+            screen_pos(Vec2::new(75.0, 50.0)),
+            rect_100(),
+            &Viewport::flat(camera, Projection::Equirectangular),
+        )
+        .expect("east of the seam is on the map");
         let expected = lat_lon_to_unit(0.0, -PI + 0.25);
-        assert!((hit.point - expected).length() < 1e-9, "expected {expected:?}, got {:?}", hit.point);
+        assert!((dvec(hit) - expected).length() < 1e-9, "expected {expected:?}, got {:?}", dvec(hit));
     }
 
     #[test]
@@ -889,14 +916,14 @@ mod tests {
             ..Camera2D::default()
         };
         let near = pixel_radius_to_rad(
-            Vec2::new(50.0, 50.0),
+            screen_pos(Vec2::new(50.0, 50.0)),
             rect_100(),
             &Viewport::flat(near_cam, Projection::Equirectangular),
             8.0,
         )
         .expect("center is on the map");
         let far = pixel_radius_to_rad(
-            Vec2::new(50.0, 50.0),
+            screen_pos(Vec2::new(50.0, 50.0)),
             rect_100(),
             &Viewport::flat(far_cam, Projection::Equirectangular),
             8.0,
@@ -915,7 +942,7 @@ mod tests {
             ..Camera2D::default()
         };
         let view = Viewport::flat(camera, Projection::Equirectangular);
-        let r = pixel_radius_to_rad(Vec2::new(50.0, 50.0), rect_100(), &view, 8.0).expect("center is on the map");
+        let r = pixel_radius_to_rad(screen_pos(Vec2::new(50.0, 50.0)), rect_100(), &view, 8.0).expect("center is on the map");
         //vertical displacement: 8 px of a 100 px viewport spanning 0.2 rad
         let vertical = 8.0 / 100.0 * 0.2;
         assert!(
@@ -927,10 +954,7 @@ mod tests {
     const SIDE: f32 = 400.0;
 
     fn rect_400() -> Rect {
-        Rect {
-            min: Vec2::new(10.0, 20.0), //off the origin, so a rect-relative slip shows
-            size: Vec2::new(SIDE, SIDE),
-        }
+        Rect::new(ScreenPos::new(10.0, 20.0), SIDE, SIDE) //off the origin, so a rect-relative slip shows
     }
 
     fn deg(lat: f64, lon: f64) -> DVec3 {
@@ -944,7 +968,10 @@ mod tests {
     //the sphere cut in two along the equator: north is AreaId(0), south AreaId(1), and EdgeId(0) runs east from lon 0 to lon 120
     fn hemispheres() -> Map {
         let vertices = [(0.0, 0), (120.0, 1), (-120.0, 2)]
-            .map(|(lon, tag)| Vertex { pos: deg(0.0, lon), tag })
+            .map(|(lon, tag)| Vertex {
+                pos: to_point(deg(0.0, lon)),
+                tag,
+            })
             .to_vec();
         let edge = |v0, v1| Edge {
             v0: VertexId(v0),
@@ -976,7 +1003,7 @@ mod tests {
     //where p draws in the viewport
     fn screen_of(p: DVec3, viewport: &Viewport) -> Vec2 {
         let rect = rect_400();
-        let screen = Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
+        let screen = Screen::new(vec2(rect.center()), rect, viewport).unwrap();
         screen.project(p).expect("in front of the globe").as_vec2()
     }
 
@@ -1019,7 +1046,7 @@ mod tests {
     fn the_azimuthal_cursor_measures_distance_from_its_center() {
         let view = azimuthal(48.0, 2.0, 30.0, 2.0, 4.0);
         let center = view.flat.params.azimuthal_center();
-        let at = |x: f32, y: f32| cursor_to_surface(Vec2::new(x, y), rect_100(), &view).map(|hit| hit.point);
+        let at = |x: f32, y: f32| cursor_to_surface(screen_pos(Vec2::new(x, y)), rect_100(), &view).map(dvec);
         assert!(spherical_distance(at(50.0, 50.0).unwrap(), center) < 1e-12);
         let units_per_px = 4.0 / 100.0;
         for (x, y) in [(70.0, 50.0), (50.0, 15.0), (30.0, 80.0)] {
@@ -1048,7 +1075,7 @@ mod tests {
             for (dlat, dlon) in [(0.0, 0.0), (0.2, 0.3), (-0.25, -0.4), (0.1, 0.5)] {
                 let p = lat_lon_to_unit(lat + dlat, lon + dlon);
                 let at = screen_of(p, viewport);
-                let back = cursor_to_surface(at, rect_400(), viewport).expect("on the surface").point;
+                let back = cursor_to_surface(screen_pos(at), rect_400(), viewport).map(dvec).expect("on the surface");
                 assert!(spherical_distance(back, p) < 1e-5, "{:?}: {p:?} came back as {back:?}", viewport.view);
             }
         }
@@ -1059,8 +1086,8 @@ mod tests {
     fn azimuthal_caps_off_the_rect_draw_nothing_in_it() {
         let rect = rect_400();
         for view in [azimuthal(30.0, -20.0, 15.0, 2.0, 1.5), azimuthal(-60.0, 100.0, 0.0, PI, 6.5)] {
-            let s = Screen::new(rect.min + rect.size * 0.5, rect, &view).unwrap();
-            let (lo, hi) = (rect.min.as_dvec2(), (rect.min + rect.size).as_dvec2());
+            let s = Screen::new(vec2(rect.center()), rect, &view).unwrap();
+            let (lo, hi) = (vec2(rect.min).as_dvec2(), vec2(rect.max()).as_dvec2());
             let mut reported = 0;
             for clat in (-80..=80).step_by(20) {
                 for clon in (-180..180).step_by(20) {
@@ -1093,7 +1120,7 @@ mod tests {
         let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
         let mut set = Markers::new();
         let pos = deg(10.0, 10.0);
-        let id = set.add(Marker::new(pos, style(6.0)));
+        let id = set.add(Marker::new(to_point(pos), style(6.0)));
         let at = screen_of(pos, &view);
         let reach = 6.0 + PickOptions::default().marker_margin_px;
         let hit = pick_at(at + Vec2::new(reach - 0.5, 0.0), &view, &map, &mode, &[&set]);
@@ -1101,7 +1128,10 @@ mod tests {
         let miss = pick_at(at + Vec2::new(reach + 0.5, 0.0), &view, &map, &mode, &[&set]);
         assert_eq!(miss, Some(HitTarget::Area(AreaId(0))), "past the disk the pick falls through to the area");
         let full = pick(at, rect_400(), &view, &map, &mode, &[&set], |_, _| false, PickOptions::default()).unwrap();
-        assert!(spherical_distance(full.point.unwrap(), pos) < 1e-6, "the hit carries the surface point");
+        assert!(
+            spherical_distance(dvec(full.point.unwrap()), pos) < 1e-6,
+            "the hit carries the surface point"
+        );
     }
 
     //overlapping markers resolve by the draw order: a higher z, then a later set over an earlier one, then the order of addition; skipped markers let the pick fall through
@@ -1113,14 +1143,14 @@ mod tests {
         let mut lower = Markers::new();
         let raised = lower.add(Marker {
             z: MARKER_Z + 1,
-            ..Marker::new(pos, style(6.0))
+            ..Marker::new(to_point(pos), style(6.0))
         });
-        let first = lower.add(Marker::new(pos, style(6.0)));
-        let later = lower.add(Marker::new(pos, style(6.0)));
+        let first = lower.add(Marker::new(to_point(pos), style(6.0)));
+        let later = lower.add(Marker::new(to_point(pos), style(6.0)));
         let mut upper = Markers::new();
         let sunk = upper.add(Marker {
             z: MARKER_Z - 5,
-            ..Marker::new(pos, style(6.0))
+            ..Marker::new(to_point(pos), style(6.0))
         });
         assert_eq!(pick_at(at, &view, &map, &mode, &[&lower]), Some(HitTarget::Marker { set: 0, id: raised }));
         assert_eq!(
@@ -1163,11 +1193,11 @@ mod tests {
             min_px: 4.0,
             max_px: 30.0,
         };
-        let id = set.add(Marker::new(pos, style(0.0).with_size(size)));
+        let id = set.add(Marker::new(to_point(pos), style(0.0).with_size(size)));
         for span in [1.2, 0.6] {
             let view = flat(0.0, 0.0, span, Projection::Mercator);
             let rect = rect_400();
-            let screen = Screen::new(rect.min + rect.size * 0.5, rect, &view).unwrap();
+            let screen = Screen::new(vec2(rect.center()), rect, &view).unwrap();
             let radius = screen.marker_radius(set.get(id).unwrap());
             let expected = 0.02 * SIDE as f64 / span / 10f64.to_radians().cos(); //Mercator stretches by sec(lat)
             assert!((radius - expected).abs() < 1e-3 * expected, "span {span}: {radius} vs {expected}");
@@ -1201,15 +1231,15 @@ mod tests {
             (60.0, Projection::Equirectangular),
         ] {
             let view = flat(0.0, 0.0, 0.5, proj);
-            let screen = Screen::new(rect.min, rect, &view).unwrap();
+            let screen = Screen::new(vec2(rect.min), rect, &view).unwrap();
             let scale = screen.local_px_per_rad(deg(lat, 30.0));
             let expected = px_per_unit / lat.to_radians().cos();
             assert!((scale - expected).abs() < 1e-3 * expected, "{proj:?} at {lat}°: {scale} vs {expected}");
         }
         let globe = Viewport::globe(Camera::default());
         let screen = Screen::new(Vec2::ZERO, rect, &globe).unwrap();
-        let center = cursor_to_surface(rect.min + rect.size * 0.5, rect, &globe).unwrap().point;
-        let one_px = pixel_radius_to_rad(rect.min + rect.size * 0.5, rect, &globe, 1.0).unwrap();
+        let center = cursor_to_surface(screen_pos(vec2(rect.center())), rect, &globe).map(dvec).unwrap();
+        let one_px = pixel_radius_to_rad(screen_pos(vec2(rect.center())), rect, &globe, 1.0).unwrap();
         let scale = screen.local_px_per_rad(center);
         assert!(
             (scale * one_px - 1.0).abs() < 1e-2,
@@ -1226,11 +1256,11 @@ mod tests {
         let radius = 0.05;
         let mut set = Markers::new();
         let pos = deg(60.0, 10.0);
-        let id = set.add(Marker::new(pos, style(0.0).with_size(MarkerSize::decal(radius))));
+        let id = set.add(Marker::new(to_point(pos), style(0.0).with_size(MarkerSize::decal(radius))));
         let hit = Some(HitTarget::Marker { set: 0, id });
         let mercator = flat(55.0, 10.0, 0.6, Projection::Mercator);
         let rect = rect_400();
-        let screen = Screen::new(rect.min + rect.size * 0.5, rect, &mercator).unwrap();
+        let screen = Screen::new(vec2(rect.center()), rect, &mercator).unwrap();
         let margin = PickOptions::default().marker_margin_px as f64 / screen.local_px_per_rad(pos);
         let at = |pos: DVec3, d: DVec2| exp_map(pos, local_east(pos), d);
         let mut reach_px = Vec::new();
@@ -1243,14 +1273,14 @@ mod tests {
         }
         assert!(reach_px[0] > reach_px[1] * 1.05, "stretched toward the pole: {reach_px:?}");
         let globe = Viewport::globe(Camera::default());
-        let screen = Screen::new(rect.min + rect.size * 0.5, rect, &globe).unwrap();
+        let screen = Screen::new(vec2(rect.center()), rect, &globe).unwrap();
         let horizon = (0..=9000)
             .map(|k| k as f64 * 0.01)
             .take_while(|&lon| screen.project(deg(0.0, lon)).is_some())
             .last()
             .unwrap();
         let behind = set.add(Marker::new(
-            deg(0.0, horizon + 2.0),
+            to_point(deg(0.0, horizon + 2.0)),
             style(0.0).with_size(MarkerSize::decal(4f64.to_radians())),
         ));
         let hit = Some(HitTarget::Marker { set: 0, id: behind });
@@ -1283,7 +1313,7 @@ mod tests {
         let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
         let mut set = Markers::new();
         let front = deg(10.0, 10.0);
-        set.add(Marker::new(-front, style(6.0))); //straight behind front, on the line of sight
+        set.add(Marker::new(to_point(-front), style(6.0))); //straight behind front, on the line of sight
         assert_eq!(
             pick_at(screen_of(front, &view), &view, &map, &mode, &[&set]),
             Some(HitTarget::Area(AreaId(0)))
@@ -1330,7 +1360,7 @@ mod tests {
         let (map, mode, view) = (hemispheres(), MapMode::new(), Viewport::globe(Camera::default()));
         let mut set = Markers::new();
         let route = set.add_path(
-            vec![deg(0.0, 10.0), deg(0.0, 30.0), deg(5.0, 40.0)],
+            to_points(&[deg(0.0, 10.0), deg(0.0, 30.0), deg(5.0, 40.0)]).to_vec(),
             crate::LineStyle::solid(Color::WHITE, 2.0),
         );
         let at = screen_of(deg(0.0, 20.0), &view);
@@ -1354,9 +1384,9 @@ mod tests {
         let (map, mode) = (hemispheres(), MapMode::new());
         let view = flat(0.0, PI, 1.0, Projection::Equirectangular);
         let mut set = Markers::new();
-        let id = set.add(Marker::new(lat_lon_to_unit(0.1, -PI + 0.05), style(4.0)));
+        let id = set.add(Marker::new(to_point(lat_lon_to_unit(0.1, -PI + 0.05)), style(4.0)));
         let px_per_rad = SIDE / 1.0;
-        let center = rect_400().min + rect_400().size * 0.5;
+        let center = vec2(rect_400().center());
         let at = center + Vec2::new(0.05 * px_per_rad, -0.1 * px_per_rad);
         assert_eq!(pick_at(at, &view, &map, &mode, &[&set]), Some(HitTarget::Marker { set: 0, id }));
     }
@@ -1364,7 +1394,16 @@ mod tests {
     //the tolerance holds on screen whatever the projection's distortion: at 80° north on an equirectangular map a pixel east spans a sixth of the arc a pixel north does
     #[test]
     fn the_line_tolerance_is_in_screen_pixels_under_distortion() {
-        let vertices = vec![Vertex { pos: deg(70.0, 0.0), tag: 0 }, Vertex { pos: deg(85.0, 0.0), tag: 1 }];
+        let vertices = vec![
+            Vertex {
+                pos: to_point(deg(70.0, 0.0)),
+                tag: 0,
+            },
+            Vertex {
+                pos: to_point(deg(85.0, 0.0)),
+                tag: 1,
+            },
+        ];
         let map = MapBuilder {
             vertices,
             edges: vec![Edge {
@@ -1391,7 +1430,7 @@ mod tests {
     #[test]
     fn local_scales_stay_under_the_screen_bound() {
         let rect = rect_400();
-        let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
+        let screen = |viewport: &Viewport| Screen::new(vec2(rect.center()), rect, viewport).unwrap();
         let mut viewports = vec![Viewport::globe(Camera::default())];
         for span in [crate::MIN_SPAN, 0.5, 10.0] {
             let mut camera = Camera::default();
@@ -1435,7 +1474,7 @@ mod tests {
     #[test]
     fn local_scales_stay_under_the_cap_bound() {
         let rect = rect_400();
-        let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
+        let screen = |viewport: &Viewport| Screen::new(vec2(rect.center()), rect, viewport).unwrap();
         let mut viewports = vec![Viewport::globe(Camera::default())];
         for span in [crate::MIN_SPAN, 0.5, 10.0] {
             let mut camera = Camera::default();
@@ -1485,7 +1524,7 @@ mod tests {
     #[test]
     fn tangent_toward_inverts_step_dir() {
         let rect = rect_400();
-        let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
+        let screen = |viewport: &Viewport| Screen::new(vec2(rect.center()), rect, viewport).unwrap();
         let viewports = [
             Viewport::globe(Camera {
                 pitch: 0.5,
@@ -1514,7 +1553,7 @@ mod tests {
     #[test]
     fn on_map_follows_the_horizon_and_the_map_edges() {
         let rect = rect_400();
-        let screen = |viewport: &Viewport| Screen::new(rect.min + rect.size * 0.5, rect, viewport).unwrap();
+        let screen = |viewport: &Viewport| Screen::new(vec2(rect.center()), rect, viewport).unwrap();
         let globe = screen(&Viewport::globe(Camera::default()));
         let front = Camera::default().eye().normalize();
         assert!(globe.project_on_map(front).is_some() && globe.project_on_map(-front).is_none());

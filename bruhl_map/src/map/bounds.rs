@@ -1,4 +1,5 @@
 use super::Rings;
+use crate::Point;
 use crate::sphere::primitives::{arc_lat_extremes, spherical_distance};
 use glam::DVec3;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -9,8 +10,8 @@ pub(super) const OUTER_PROBE_OFFSET: f64 = 1e-7; //reference nudge for the outer
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::NoUninit, bytemuck::CheckedBitPattern)]
 pub struct AreaBounds {
-    pub cap_center: DVec3, //unit vector
-    pub cap_radius: f64,   //angular radius, radians; PI where the boundary has no usable center
+    pub cap_center: Point,
+    pub cap_radius: f64, //angular radius, radians; PI where the boundary has no usable center
     pub lon_min: f64,
     pub lon_max: f64, //past PI when the box wraps through the antimeridian
     pub lat_min: f64,
@@ -25,7 +26,7 @@ pub(super) fn area_bounds(rings: &Rings, area: usize) -> AreaBounds {
     let verts: Vec<DVec3> = area_rings.clone().flat_map(|ring| rings.ring_points(ring).iter().copied()).collect();
     if verts.is_empty() {
         return AreaBounds {
-            cap_center: DVec3::Z,
+            cap_center: Point(DVec3::Z),
             cap_radius: PI,
             lon_min: 0.0,
             lon_max: 0.0,
@@ -83,7 +84,7 @@ pub(super) fn area_bounds(rings: &Rings, area: usize) -> AreaBounds {
     let antipode = -cap_center;
     let outer = area_rings.clone().all(|ring| rings.ring_contains(ring, antipode, OUTER_PROBE_OFFSET));
     AreaBounds {
-        cap_center,
+        cap_center: Point(cap_center),
         cap_radius,
         lon_min,
         lon_max,

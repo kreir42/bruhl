@@ -1,5 +1,5 @@
 use crate::topo::graph::{Face, FaceId, Graph, HalfEdgeId, VertexId};
-use bruhl::geo::{azimuth_at_vertex, point_in_ring, point_in_spherical_polygon_eps, spherical_distance};
+use bruhl::__private::geo::{azimuth_at_vertex, point_in_ring, point_in_spherical_polygon_eps, spherical_distance};
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 
@@ -219,7 +219,7 @@ impl ProbeRing {
 mod tests {
     use super::*;
     use crate::topo::graph::FaceId;
-    use bruhl::geo::lat_lon_to_unit;
+    use bruhl::__private::geo::lat_lon_to_unit;
 
     //a small triangle around the +X cap
     fn triangle() -> Graph {

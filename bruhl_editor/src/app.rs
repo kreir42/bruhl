@@ -4,11 +4,10 @@ use crate::{
 };
 use anyhow::Context;
 use bruhl::{
+    __private::geo::unit_to_lat_lon,
     __private::{area_group, area_groups, area_style_of, layer_over},
     AreaId, AreaPattern, Background, BackgroundFrame, BorderClass, Color, DecodedImage, Encoding, ImageBytes, LineStyle, MAX_EPSILON, MIN_EPSILON,
-    MapMode, MarkerStyle, Pattern,
-    geo::unit_to_lat_lon,
-    is_valid_id,
+    MapMode, MarkerStyle, Pattern, is_valid_id,
 };
 use bruhl_edit::{
     canvas::{self, Canvas, CanvasPoint},
@@ -311,7 +310,7 @@ impl EditorApp {
     fn select(&mut self, face: Option<FaceId>, center: bool) {
         self.doc.editor.selected_face = face;
         if center && let Some(area) = face.and_then(|f| self.doc.editor.face_area(f)) {
-            let (lat, lon) = unit_to_lat_lon(self.doc.editor.map().area_anchor(area).pos);
+            let (lat, lon) = self.doc.editor.map().area_anchor(area).pos.lat_lon();
             self.canvas.center_on(lat, lon);
         }
     }
@@ -1028,7 +1027,7 @@ impl EditorApp {
                 false => MarkerStyle::disk(color.get(place.kind.as_str()).copied().unwrap_or(Color::WHITE), PLACE_RADIUS_PX),
             };
             CanvasPoint {
-                pos: place.pos(),
+                pos: place.pos().into(),
                 style,
                 label: (self.show_place_ids || selected == Some(p)).then(|| place.id.clone()),
                 tag: p as u64,

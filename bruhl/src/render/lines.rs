@@ -1,4 +1,5 @@
 use crate::Color;
+use crate::Point;
 use crate::{
     map::Map,
     render::{
@@ -6,7 +7,7 @@ use crate::{
         flat::{FLAT_RENDER_MAX_DEV, FlatChord, ProjectionParams, View},
         renderer::CameraFrame,
     },
-    sphere::primitives::{arc_densify, spherical_distance},
+    sphere::primitives::{arc_densify, dvec, spherical_distance},
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec2, DVec3};
@@ -59,8 +60,8 @@ pub struct Dash {
 //one great-circle arc overlay in world space; bruhl tessellates and projects it for the active view each frame
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayArc {
-    pub a: DVec3,
-    pub b: DVec3,
+    pub a: Point,
+    pub b: Point,
     pub style: LineStyle,
 }
 
@@ -397,8 +398,8 @@ pub(crate) fn tessellate_arcs(map: &Map, view: View, params: ProjectionParams) -
         starts.push(out.len() as u32);
         push_arc(
             &mut out,
-            vertices[e.v0.index()].pos,
-            vertices[e.v1.index()].pos,
+            dvec(vertices[e.v0.index()].pos),
+            dvec(vertices[e.v1.index()].pos),
             0.0,
             &HIDDEN,
             view,
@@ -412,6 +413,7 @@ pub(crate) fn tessellate_arcs(map: &Map, view: View, params: ProjectionParams) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sphere::primitives::to_point;
     use crate::{
         Projection,
         map::{Edge, MapBuilder, Vertex, VertexId},
@@ -424,7 +426,7 @@ mod tests {
     //an edge crossing the antimeridian and one that doesn't
     fn two_edges() -> Map {
         let vertex = |lat: f64, lon: f64, tag| Vertex {
-            pos: lat_lon_to_unit(lat, lon),
+            pos: to_point(lat_lon_to_unit(lat, lon)),
             tag,
         };
         MapBuilder {

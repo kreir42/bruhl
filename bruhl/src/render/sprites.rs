@@ -1,4 +1,5 @@
 use crate::Color;
+use crate::Point;
 use crate::render::{
     buffer::{DYNAMIC_BUFFER_GROWTH_FACTOR, GrowableBuffer},
     flat::View,
@@ -6,6 +7,7 @@ use crate::render::{
     markers::{Marker, MarkerSize, Rotation},
     renderer::CameraFrame,
 };
+use crate::sphere::primitives::dvec;
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 use std::ops::Range;
@@ -53,8 +55,8 @@ impl SpriteInstance {
             .map_or([0; 4], |r| [r.x, r.y, r.w, r.h].map(|v| v as u16));
         let (angle, rotation) = match marker.rotation {
             Rotation::ScreenUp => (0.0, 0),
-            Rotation::Bearing(b) => (b, ROTATION_BEARING),
-            Rotation::Screen(a) => (a, ROTATION_SCREEN),
+            Rotation::Bearing(b) => (b as f32, ROTATION_BEARING),
+            Rotation::Screen(a) => (a as f32, ROTATION_SCREEN),
         };
         let (radius, size, clamp_px) = match style.size {
             MarkerSize::Px(r) => (r, 0, [0.0; 2]),
@@ -69,7 +71,7 @@ impl SpriteInstance {
             angle,
             flags: rotation | size,
             clamp_px,
-            ..Self::disk(marker.pos, style.color, 0.0)
+            ..Self::disk(dvec(marker.pos), style.color, 0.0)
         }
     }
 
@@ -119,7 +121,7 @@ pub(crate) fn sprite_runs(instances: &[SpriteInstance], zs: &[i32]) -> Vec<Sprit
 //one sprite overlay in world space, drawn for one frame
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayPoint {
-    pub pos: DVec3,
+    pub pos: Point,
     pub color: Color,
     pub radius_px: f32,
 }
@@ -369,6 +371,7 @@ impl SpriteLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sphere::primitives::to_point;
     use crate::{
         render::{background::DecodedImage, markers::MarkerStyle},
         sphere::primitives::lat_lon_to_unit,
@@ -378,7 +381,7 @@ mod tests {
     fn an_instance_keeps_the_unit_position_and_the_style() {
         let p = lat_lon_to_unit(0.3, -1.2);
         let style = MarkerStyle::disk(Color::rgba(0.1, 0.2, 0.3, 0.4), 5.0);
-        let inst = SpriteInstance::new(&Marker::new(p, style), &IconAtlas::new(1024));
+        let inst = SpriteInstance::new(&Marker::new(to_point(p), style), &IconAtlas::new(1024));
         assert_eq!((inst.color, inst.radius, inst.icon, inst.flags), (style.color.to_array(), 5.0, [0; 4], 0));
         assert_eq!(inst.secondary, [1.0; 4], "white by default");
         let c = inst.pos;
@@ -398,7 +401,7 @@ mod tests {
             .with_secondary(Color::rgba(0.5, 0.5, 0.5, 0.5));
         let marker = |rotation| Marker {
             rotation,
-            ..Marker::new(DVec3::X, style)
+            ..Marker::new(to_point(DVec3::X), style)
         };
         let atlas = IconAtlas::new(1024);
         let inst = SpriteInstance::new(&marker(Rotation::Bearing(1.5)), &atlas);
@@ -423,7 +426,7 @@ mod tests {
             SpriteInstance::new(
                 &Marker {
                     rotation,
-                    ..Marker::new(DVec3::X, style)
+                    ..Marker::new(to_point(DVec3::X), style)
                 },
                 &atlas,
             )
@@ -472,7 +475,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let marker = Marker::new(DVec3::X, MarkerStyle::icon(id, Color::WHITE, 8.0));
+        let marker = Marker::new(to_point(DVec3::X), MarkerStyle::icon(id, Color::WHITE, 8.0));
         let r = atlas.rect(id).unwrap();
         assert_eq!(SpriteInstance::new(&marker, &atlas).icon, [r.x as u16, r.y as u16, 6, 3]);
         atlas.remove(id);

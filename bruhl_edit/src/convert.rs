@@ -1,6 +1,7 @@
 //the graph as a bruhl MapBuilder, and back: one Area per face, its boundary cycles oriented straight from the half-edges, and a face's label as its area's id
 use crate::topo::graph::{EdgeId, FaceId, Graph, VertexId};
 use bruhl::{Area, Edge, MapBuilder, Vertex, is_valid_id};
+use glam::DVec3;
 use slotmap::Key;
 use std::collections::HashMap;
 
@@ -21,7 +22,7 @@ pub fn to_builder(graph: &Graph, purpose: Purpose) -> MapBuilder {
         .keys()
         .enumerate()
         .map(|(i, v)| Vertex {
-            pos: graph.vertex_position(v),
+            pos: graph.vertex_position(v).into(),
             tag: tag(i, v.data().as_ffi()),
         })
         .collect();
@@ -78,7 +79,7 @@ pub fn to_builder(graph: &Graph, purpose: Purpose) -> MapBuilder {
 
 //a graph from a map's inputs in one pass (Graph::from_layout), under the map's minimum feature size, each area a face labeled with its id, with each area's face. derived vertices come back as plain points
 pub fn from_builder(builder: &MapBuilder) -> Result<(Graph, Vec<FaceId>), String> {
-    let positions: Vec<_> = builder.vertices.iter().map(|v| v.pos).collect();
+    let positions: Vec<DVec3> = builder.vertices.iter().map(|v| v.pos.into()).collect();
     let edges: Vec<_> = builder.edges.iter().map(|e| (e.v0.index(), e.v1.index())).collect();
     let cycles: Vec<Vec<Vec<(usize, bool)>>> = builder
         .areas
@@ -97,7 +98,7 @@ pub fn from_builder(builder: &MapBuilder) -> Result<(Graph, Vec<FaceId>), String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bruhl::geo::lat_lon_to_unit;
+    use bruhl::__private::geo::lat_lon_to_unit;
 
     //a square island with a lake, labeled "land", "lake" and "sea", through a file builder and back
     #[test]

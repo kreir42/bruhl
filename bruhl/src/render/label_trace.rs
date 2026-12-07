@@ -1631,8 +1631,12 @@ mod tests {
     use crate::{
         Projection, View, Viewport,
         map::{Area, AreaId, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
-        pick::Rect,
         sphere::primitives::{lat_lon_to_unit, slerp},
+    };
+    use crate::{
+        map::{Rect, ScreenPos},
+        pick::rect_size,
+        sphere::primitives::{dvec, to_point},
     };
 
     const SIZE: DVec2 = DVec2::new(400.0, 300.0);
@@ -1648,7 +1652,7 @@ mod tests {
             let base = b.vertices.len() as u32;
             for &(lat, lon) in ring {
                 b.vertices.push(Vertex {
-                    pos: deg(lat, lon),
+                    pos: to_point(deg(lat, lon)),
                     tag: b.vertices.len() as u64,
                 });
             }
@@ -1707,11 +1711,8 @@ mod tests {
         let mut viewport = Viewport { view, ..Viewport::default() };
         viewport.set_anchor(lat.to_radians(), lon.to_radians(), span);
         viewport.clamp(SIZE.x / SIZE.y);
-        let rect = Rect {
-            min: glam::Vec2::ZERO,
-            size: SIZE.as_vec2(),
-        };
-        Screen::new(rect.size * 0.5, rect, &viewport).unwrap()
+        let rect = Rect::new(ScreenPos::new(0.0, 0.0), SIZE.x as f32, SIZE.y as f32);
+        Screen::new(rect_size(rect) * 0.5, rect, &viewport).unwrap()
     }
 
     fn contains<'a>(map: &'a Map, members: &'a [AreaId]) -> impl Fn(DVec3) -> bool + 'a {
@@ -2076,7 +2077,7 @@ mod tests {
         assert!(!alternates.is_empty() && alternates.len() <= ALTERNATES, "{alternates:?}");
         let mut before = vec![(anchor, clearance)];
         for &(p, c) in &alternates {
-            assert_eq!(map.area_at(p, 1e-7), Some(AreaId(0)), "inside");
+            assert_eq!(map.area_at(to_point(p), 1e-7), Some(AreaId(0)), "inside");
             assert!(c < clearance && c >= MIN_ALTERNATE * clearance * 0.99, "{c} of {clearance}");
             for &(q, d) in &before {
                 assert!(spherical_distance(p, q) >= HOLE * d * 0.99, "clear of the place before");
@@ -2101,7 +2102,7 @@ mod tests {
         let map = map_of(&[boxed(-10.0, 10.0, -20.0, 20.0)]);
         let a = map.area_anchor(AreaId(0));
         let (point, alternates) = super::place_on_sphere(
-            (a.pos, a.clearance),
+            (dvec(a.pos), a.clearance),
             &map.region_boundary(&[AreaId(0)]),
             contains(&map, &[AreaId(0)]),
             false,
@@ -2110,18 +2111,18 @@ mod tests {
         let Placement::Point { anchor, clearance } = point else {
             panic!("a point")
         };
-        assert_eq!(map.area_at(anchor, 1e-7), Some(AreaId(0)));
+        assert_eq!(map.area_at(to_point(anchor), 1e-7), Some(AreaId(0)));
         assert!(
             clearance > Fit::Circle.half_height(a.clearance, TEXT),
             "a box fits a wide area better than a circle"
         );
         assert!(!alternates.is_empty());
         for &(p, c) in &alternates {
-            assert_eq!(map.area_at(p, 1e-7), Some(AreaId(0)));
-            assert!(spherical_distance(p, a.pos) >= HOLE * a.clearance);
+            assert_eq!(map.area_at(to_point(p), 1e-7), Some(AreaId(0)));
+            assert!(spherical_distance(p, dvec(a.pos)) >= HOLE * a.clearance);
             assert!(c < a.clearance && c > 0.0);
             assert!(
-                map.area_at(exp_map(p, local_east(p), DVec2::new(0.9 * c, 0.0)), 1e-7) == Some(AreaId(0)),
+                map.area_at(to_point(exp_map(p, local_east(p), DVec2::new(0.9 * c, 0.0))), 1e-7) == Some(AreaId(0)),
                 "its clearance holds"
             );
         }
@@ -2158,7 +2159,11 @@ mod tests {
         let inside = (0..CURVE_SAMPLES).filter(|&i| line.clearance[i] > 0.0).count();
         assert!(inside > CURVE_SAMPLES * 3 / 4, "{inside}");
         for i in (0..CURVE_SAMPLES).filter(|&i| line.clearance[i] > 1e-3) {
-            assert_eq!(map.area_at(line.points[2 * i], 1e-7), Some(AreaId(0)), "sample {i} is inside the arch");
+            assert_eq!(
+                map.area_at(to_point(line.points[2 * i]), 1e-7),
+                Some(AreaId(0)),
+                "sample {i} is inside the arch"
+            );
         }
     }
 
@@ -2168,14 +2173,18 @@ mod tests {
         let map = map_of(&[arch()]);
         let a = map.area_anchor(AreaId(0));
         let boundary = map.region_boundary(&[AreaId(0)]);
-        let Placement::Line(line) = place_on_sphere((a.pos, a.clearance), &boundary, contains(&map, &[AreaId(0)]), true) else {
+        let Placement::Line(line) = place_on_sphere((dvec(a.pos), a.clearance), &boundary, contains(&map, &[AreaId(0)]), true) else {
             panic!("no line")
         };
         let lat = |p: DVec3| p.y.asin().to_degrees();
         let (first, middle, last) = (lat(line.points[0]), lat(line.middle()), lat(line.points[LINE_POINTS - 1]));
         assert!(middle > first.max(last) + 10.0, "bends over: {first} {middle} {last}");
         for i in (0..CURVE_SAMPLES).filter(|&i| line.clearance[i] > 1e-4) {
-            assert_eq!(map.area_at(line.points[2 * i], 1e-7), Some(AreaId(0)), "sample {i} is inside the arch");
+            assert_eq!(
+                map.area_at(to_point(line.points[2 * i]), 1e-7),
+                Some(AreaId(0)),
+                "sample {i} is inside the arch"
+            );
         }
         let half_width = 3f64.to_radians();
         let room = line.clearance[CURVE_SAMPLES / 2];
@@ -2185,7 +2194,8 @@ mod tests {
         );
         let length: f64 = line.points.windows(2).map(|w| spherical_distance(w[0], w[1])).sum();
         assert!(length > 40f64.to_radians(), "along the arch: {length}");
-        let Placement::Point { anchor, clearance } = place_on_sphere((a.pos, a.clearance), &boundary, contains(&map, &[AreaId(0)]), false) else {
+        let Placement::Point { anchor, clearance } = place_on_sphere((dvec(a.pos), a.clearance), &boundary, contains(&map, &[AreaId(0)]), false)
+        else {
             panic!("a point")
         };
         let fit = fit_box(TEXT);
@@ -2193,7 +2203,7 @@ mod tests {
         for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
             let corner = exp_map(anchor, local_east(anchor), DVec2::new(x * fit.x / fit.y, y) * clearance * 0.95);
             assert_eq!(
-                map.area_at(corner, 1e-7),
+                map.area_at(to_point(corner), 1e-7),
                 Some(AreaId(0)),
                 "the box's corner ({x}, {y}) is inside the arch"
             );
@@ -2388,7 +2398,7 @@ mod tests {
             clearance: 2f64.to_radians(),
         };
         let searched = anchor(&place(Some(small.clone()), true));
-        assert_eq!(map.area_at(searched, 1e-7), Some(AreaId(1)), "into the roomier box");
+        assert_eq!(map.area_at(to_point(searched), 1e-7), Some(AreaId(1)), "into the roomier box");
         let unsearched = anchor(&place(Some(small), false));
         assert!(spherical_distance(unsearched, deg(0.0, -18.0)) < 0.2f64.to_radians(), "kept where it was");
     }

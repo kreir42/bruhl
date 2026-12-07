@@ -1,11 +1,11 @@
-use crate::Color;
+use crate::{Color, Point};
 use crate::{
     render::{
         fonts::FontId,
         label_trace::{LINE_POINTS, LabelLine, Stretch},
         markers::MarkerRef,
     },
-    sphere::primitives::{arc_is_well_defined, is_unit, nearest_point_on_arc, slerp, spherical_distance},
+    sphere::primitives::{arc_is_well_defined, dvec, dvecs, nearest_point_on_arc, slerp, spherical_distance, to_point},
 };
 use glam::DVec3;
 use slotmap::{SlotMap, new_key_type};
@@ -126,7 +126,7 @@ impl LabelPlace {
 //one retained label: one line of text, left to right. a point label (a city's name, a counter) shows at its place round its anchor, offset and align (see LabelPlace; by default centered on it), or where a label placed before it covers that, at the first of its fallbacks that is clear, so a city's name can move round its marker; flat text upright on screen and warped text laid out heading east from its anchor on the surface. a path label (a river's, a route's or a border's name; Label::along) follows its path instead: a polyline of great-circle arcs between its points, as a Markers path draws, its text centered on the path's point nearest anchor, each glyph turned to the path's direction under it, reading left to right on screen whichever way the path runs (warped text: with its top toward north, as a map's lettering, so it is upside down on screen where north is down); offset then moves the text along the path and down from it (up for a negative y), and align and fallbacks are unused. flat text is laid along the path as it runs on screen, at the style's pixel size; warped text along the path on the surface, by distance, so it bends with the path in every view. each view draws the labels it is handed that fit: it hides those whose anchor is behind the globe or off the map (warped text: whose every glyph is) and those off screen, warped text below its least size, a path label also where the path's run (on screen, or for warped text on the surface) around its anchor is shorter than its text, then places the rest greedily by priority (higher first; ties to the later set handed in, then to the earlier label added), hiding any that would overlap one already placed on its z (see Collision; a path label's or warped label's text tested glyph by glyph, each warped glyph by the box round its outline as projected). a label attached to a marker (MarkerRef) never keeps clear of that marker, nor it of the label, and hides while a hiding marker is hidden, placed straight after it; a point label attached shows round the marker's position in place of its anchor, following it as it moves, in a view handed the marker's set (elsewhere round its own anchor). z also orders what draws on top, across every marker and label set and the mode's names: a higher z on top; within one z the markers' paths, then warped text (painted on the map), then the markers' sprites, then flat text; then the later set handed in (the mode's names first), then the later label added
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label {
-    pub anchor: DVec3,
+    pub anchor: Point,
     pub text: String,
     pub style: LabelStyle,
     pub offset: [f32; 2],
@@ -136,12 +136,12 @@ pub struct Label {
     pub collision: Collision,
     pub z: i32,
     pub attached: Option<MarkerRef>,
-    pub path: Option<Arc<[DVec3]>>,
+    pub path: Option<Arc<[Point]>>,
 }
 
 impl Label {
     //a point label centered on its anchor, with no fallback places, at priority 0, hiding where it would overlap another, at LABEL_Z, attached to no marker; set the rest with struct update syntax
-    pub fn new(anchor: DVec3, text: impl Into<String>, style: LabelStyle) -> Self {
+    pub fn new(anchor: Point, text: impl Into<String>, style: LabelStyle) -> Self {
         Self {
             anchor,
             text: text.into(),
@@ -158,15 +158,15 @@ impl Label {
     }
 
     //a path label along at least two points, its anchor halfway along it, as Label::new
-    pub fn along(path: impl Into<Arc<[DVec3]>>, text: impl Into<String>, style: LabelStyle) -> Self {
+    pub fn along(path: impl Into<Arc<[Point]>>, text: impl Into<String>, style: LabelStyle) -> Self {
         let path = path.into();
         debug_assert!(
             path_is_valid(&path),
-            "Label::along: the path needs two or more unit points joined by well-defined arcs"
+            "Label::along: the path needs two or more points joined by well-defined arcs"
         );
         Self {
             path: Some(path.clone()),
-            ..Self::new(path_midpoint(&path), text, style)
+            ..Self::new(to_point(path_midpoint(dvecs(&path))), text, style)
         }
     }
 }
@@ -197,8 +197,8 @@ pub(crate) fn nearest_on_path(path: &[DVec3], p: DVec3) -> (usize, DVec3) {
         .map_or((0, path.first().copied().unwrap_or(p)), |(i, foot, _)| (i, foot))
 }
 
-fn path_is_valid(path: &[DVec3]) -> bool {
-    path.len() >= 2 && path.iter().all(|&p| is_unit(p)) && path.windows(2).all(|w| arc_is_well_defined(w[0], w[1]))
+fn path_is_valid(path: &[Point]) -> bool {
+    path.len() >= 2 && dvecs(path).windows(2).all(|w| arc_is_well_defined(w[0], w[1]))
 }
 
 //how an area or group label (MapMode::set_area_label / set_group_label / set_bloc_label) draws. a flat one (the default) is fitted to the room its area has on screen: each view finds where the area (or the group's areas) lies within it, nothing behind the globe or off the map, and writes the name in the largest box of its text's shape (with a little room at either end) that fits there, hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a curved label is written along a line bent to the room's long axis instead, as large as the room around the line holds it (hidden or clamped as above), its letters spaced out along the line's length and each turned to it, the text read left to right; where no line fits, it takes the largest circle that fits, its text's box's diagonal across it. a name has fallback places, taken in turn where a label placed before it covers its own: a straight one first slides within its box, at its own size where the box has room to spare and then a little smaller, and then takes the next largest boxes in its room, each clear of the ones before it; a curved one takes the stretches of its line either side of the middle, smaller. a view finds these again as its camera moves or the areas change, all in that frame or, under a name budget (MapView::set_name_budget), a few each frame, the rest keeping their last place on the map meanwhile. a warped label (AreaLabelStyle::warped) is lettering painted on the map instead: fitted once to the whole area on the surface (the largest box of its text's shape, east and north there, or a curved one's line along the area's long axis, traced on the sphere), the same in every view and cut off at the view's edge as the map is, and projected with the map like warped point labels (TextSize::Warped), a curved one reading with its top toward north whatever the view, its fallback places found once on the surface too and taken only where a label covers its own, so it hides rather than moves where its own place leaves the view; it is never clamped, only hidden while its em draws smaller than min_px or, with hide_above_max, larger than max_px. a label of this priority, collision and z then takes part in the view's placement with the point labels (see Label)
@@ -403,8 +403,7 @@ impl Labels {
         self.labels.get(id).map(|slot| &slot.label)
     }
 
-    pub fn set_anchor(&mut self, id: LabelId, anchor: DVec3) {
-        debug_assert!(is_unit(anchor), "Labels::set_anchor: the anchor is not a unit vector");
+    pub fn set_anchor(&mut self, id: LabelId, anchor: Point) {
         self.update(id, |l| &mut l.anchor, anchor);
     }
 
@@ -438,10 +437,10 @@ impl Labels {
     }
 
     //a label's path, making it a path label, or None to make it a point label at its anchor. a new path keeps the anchor, so the text sits at the new path's point nearest it
-    pub fn set_path(&mut self, id: LabelId, path: Option<Arc<[DVec3]>>) {
+    pub fn set_path(&mut self, id: LabelId, path: Option<Arc<[Point]>>) {
         debug_assert!(
             path.as_deref().is_none_or(path_is_valid),
-            "Labels::set_path: the path needs two or more unit points joined by well-defined arcs"
+            "Labels::set_path: the path needs two or more points joined by well-defined arcs"
         );
         self.update(id, |l| &mut l.path, path);
     }
@@ -490,10 +489,9 @@ impl Labels {
     }
 
     pub(crate) fn add_sized(&mut self, label: Label, sizing: Sizing) -> LabelId {
-        debug_assert!(is_unit(label.anchor), "Labels::add: the anchor is not a unit vector");
         debug_assert!(
             label.path.as_deref().is_none_or(path_is_valid),
-            "Labels::add: the path needs two or more unit points joined by well-defined arcs"
+            "Labels::add: the path needs two or more points joined by well-defined arcs"
         );
         let stamp = self.bump();
         self.layout = stamp;
@@ -561,7 +559,7 @@ fn view(id: LabelId, s: &LabelSlot) -> SlotView<'_> {
     SlotView {
         id,
         label: &s.label,
-        anchor: s.label.anchor,
+        anchor: dvec(s.label.anchor),
         sizing: &s.sizing,
         seq: s.seq,
         stamp: s.stamp,
@@ -572,10 +570,8 @@ fn view(id: LabelId, s: &LabelSlot) -> SlotView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        render::label_trace::{CURVE_SAMPLES, LINE_POINTS},
-        sphere::primitives::lat_lon_to_unit,
-    };
+    use crate::map::Point;
+    use crate::render::label_trace::{CURVE_SAMPLES, LINE_POINTS};
 
     fn style() -> LabelStyle {
         LabelStyle::new(FontId::default(), 12.0, Color::WHITE)
@@ -585,17 +581,17 @@ mod tests {
     #[test]
     fn changes_stamp_the_label_and_text_its_shape() {
         let mut set = Labels::new();
-        let id = set.add(Label::new(lat_lon_to_unit(0.0, 0.1), "Paris", style()));
-        let other = set.add(Label::new(lat_lon_to_unit(0.0, 0.2), "Lyon", style()));
+        let id = set.add(Label::new(Point::from_lat_lon(0.0, 0.1), "Paris", style()));
+        let other = set.add(Label::new(Point::from_lat_lon(0.0, 0.2), "Lyon", style()));
         let layout = set.layout();
         let stamp = set.stamp();
         set.set_text(id, "Paris");
         set.set_style(id, style());
-        set.set_anchor(id, lat_lon_to_unit(0.0, 0.1));
+        set.set_anchor(id, Point::from_lat_lon(0.0, 0.1));
         set.set_priority(id, 5);
         assert_eq!(set.stamp(), stamp, "unchanged writes and priorities stamp nothing");
         assert_eq!(set.get(id).unwrap().priority, 5);
-        set.set_anchor(id, lat_lon_to_unit(0.1, 0.1));
+        set.set_anchor(id, Point::from_lat_lon(0.1, 0.1));
         let slot = set.slot(id).unwrap();
         assert_eq!((slot.stamp, slot.shape < slot.stamp), (set.stamp(), true), "a move lays nothing out");
         set.set_text(id, "Paris 2");
@@ -631,7 +627,7 @@ mod tests {
             max_px: 20.0,
             hide_above: false,
         };
-        let id = set.add_sized(Label::new(DVec3::X, "Lowland", style()), fit(0.1));
+        let id = set.add_sized(Label::new(Point::from_lat_lon(0.0, 0.0), "Lowland", style()), fit(0.1));
         let stamp = set.stamp();
         set.set_sizing(id, fit(0.2));
         assert!(set.stamp() > stamp && set.slot(id).unwrap().stamp == set.stamp(), "a new fit");
@@ -649,14 +645,14 @@ mod tests {
     #[test]
     fn removals_and_clears_stale_ids_and_move_the_layout() {
         let mut set = Labels::new();
-        let id = set.add(Label::new(DVec3::X, "a", style()));
+        let id = set.add(Label::new(Point::from_lat_lon(0.0, 0.0), "a", style()));
         assert_eq!(set.layout(), set.stamp());
         assert!(set.remove(id).is_some() && set.remove(id).is_none());
         assert_eq!(set.layout(), set.stamp());
         let stamp = set.stamp();
         set.set_text(id, "b");
         assert_eq!(set.stamp(), stamp, "a stale id changes nothing");
-        set.add(Label::new(DVec3::X, "c", style()));
+        set.add(Label::new(Point::from_lat_lon(0.0, 0.0), "c", style()));
         set.clear();
         assert!(set.is_empty());
         assert_eq!(set.layout(), set.stamp());
@@ -673,7 +669,7 @@ mod tests {
             hide_above: false,
             alternates: Arc::new([]),
         };
-        let id = set.add_sized(Label::new(DVec3::X, "a", style()), fit.clone());
+        let id = set.add_sized(Label::new(Point::from_lat_lon(0.0, 0.0), "a", style()), fit.clone());
         let stamp = set.stamp();
         set.set_sizing(id, fit);
         assert_eq!(set.stamp(), stamp);

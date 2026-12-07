@@ -109,7 +109,7 @@ impl CallbackTrait for ShowcaseShim {
                     &label_sets,
                     device,
                     queue,
-                    glam::Vec2::new(px.width_px as f32, px.height_px as f32),
+                    [px.width_px as u32, px.height_px as u32],
                     overlays,
                 );
             }
@@ -645,7 +645,7 @@ impl eframe::App for ShowcaseApp {
                 } else {
                     CivilWar::panel_at(&sub_rects, cursor)?
                 };
-                Some((panel, glam::Vec2::new(cursor.x, cursor.y), hud::bruhl_rect(sub_rects[panel])))
+                Some((panel, hud::screen_pos(cursor), hud::bruhl_rect(sub_rects[panel])))
             });
             let mut tooltip = None;
             //push the retained draw state before queuing the callbacks. the map lives on the shared core; what to show and in what styles lives on the showcase's own mode, written only where its state changed; only the per-view camera differs across panels

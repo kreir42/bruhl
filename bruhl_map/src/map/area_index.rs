@@ -50,7 +50,7 @@ impl AreaIndex {
                 .filter(|&(_, b)| !is_bounded(b))
                 .map(|(a, _)| AreaId(a as u32))
                 .collect(),
-            caps: bounds.iter().map(|b| (b.cap_center, (b.cap_radius + CAP_PAD_RAD).cos())).collect(),
+            caps: bounds.iter().map(|b| (b.cap_center.0, (b.cap_radius + CAP_PAD_RAD).cos())).collect(),
         }
     }
 
@@ -81,7 +81,7 @@ fn col_of(lon: f64, cols: usize) -> isize {
 //visit every cell a cap touches, once
 fn for_each_cell(b: &AreaBounds, rows: usize, cols: usize, mut visit: impl FnMut(usize)) {
     let radius = b.cap_radius + CAP_PAD_RAD;
-    let (lat, lon) = unit_to_lat_lon(b.cap_center);
+    let (lat, lon) = unit_to_lat_lon(b.cap_center.0);
     let (first_col, col_count) = if lat.abs() + radius >= FRAC_PI_2 {
         (0, cols) //the cap reaches a pole, so it spans every longitude
     } else {

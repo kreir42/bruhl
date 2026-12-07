@@ -5,9 +5,9 @@ use crate::{
     scene::{EDGE_STYLE, GRATICULE_STYLE, VERTEX_RADIUS, arcs, vertices},
 };
 use bruhl::{
-    AreaId, BorderClass, Bruhl, Color, FontId, Hit, HitTarget, ImagePlacement, ImageProjection, LabelPlace, LabelStyle, Labels, MARKER_Z, MapMode,
-    MapView, Marker, MarkerId, MarkerRef, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays, PickOptions, Projection, ProjectionParams,
-    SphereHit, View, Viewport, cursor_to_surface, geo::unit_to_lat_lon, pixel_radius_to_rad,
+    __private::geo::unit_to_lat_lon, AreaId, BorderClass, Bruhl, Color, FontId, Hit, HitTarget, ImagePlacement, ImageProjection, LabelPlace,
+    LabelStyle, Labels, MARKER_Z, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerStyle, Markers, OverlayArc, OverlayPoint, Overlays,
+    PickOptions, Projection, ProjectionParams, View, Viewport, cursor_to_surface, pixel_radius_to_rad,
 };
 use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
 use glam::DVec3;
@@ -116,7 +116,7 @@ impl CallbackTrait for BruhlShim {
                 &[point_labels],
                 device,
                 queue,
-                glam::Vec2::new(px.width_px as f32, px.height_px as f32),
+                [px.width_px as u32, px.height_px as u32],
                 overlays,
             );
         }
@@ -161,7 +161,7 @@ pub struct Canvas {
     pub viewport: Viewport, //both cameras plus the active view
     pub show_graticule: bool,
     pub tint_selection: bool, //tint the selected face; off when the app's style draws the selection itself
-    last_hit: Option<SphereHit>,
+    last_hit: Option<DVec3>,
     drag: DragKind,
     render_state: egui_wgpu::RenderState, //shared handle to egui's renderer; reaches the resident Bruhl to push its retained state each frame
 }
@@ -196,7 +196,7 @@ impl Canvas {
     }
 
     //where the cursor is on the sphere this frame, None off it
-    pub fn last_hit(&self) -> Option<SphereHit> {
+    pub fn last_hit(&self) -> Option<DVec3> {
         self.last_hit
     }
 
@@ -224,7 +224,7 @@ impl Canvas {
             let marker = r.points.add(Marker {
                 z: POINT_Z,
                 tag: point.tag,
-                ..Marker::new(point.pos, point.style)
+                ..Marker::new(point.pos.into(), point.style)
             });
             let Some(text) = point.label else { continue };
             let font = *r.font.get_or_insert_with(|| {
@@ -239,7 +239,7 @@ impl Canvas {
                 align: first.align,
                 fallbacks: fallbacks.clone(),
                 attached: Some(MarkerRef::new(&r.points, marker)),
-                ..bruhl::Label::new(point.pos, text, style)
+                ..bruhl::Label::new(point.pos.into(), text, style)
             });
         }
     }
@@ -258,9 +258,7 @@ impl Canvas {
             marker_margin_px: POINT_PICK_MARGIN_PX,
             ..PickOptions::default()
         };
-        let hit = r
-            .view
-            .pick(glam::Vec2::new(cursor.x, cursor.y), rect, &editor.map(), &r.mode, &[&r.points], options)?;
+        let hit = r.view.pick(screen_pos(cursor), rect, &editor.map(), &r.mode, &[&r.points], options)?;
         match hit.target {
             HitTarget::Marker { id, .. } => Some((id, r.points.get(id)?.tag)),
             _ => None,
@@ -270,7 +268,7 @@ impl Canvas {
     //where a point's sprite is now
     fn point_pos(&self, marker: MarkerId) -> Option<DVec3> {
         let renderer = self.render_state.renderer.read();
-        Some(renderer.callback_resources.get::<MapRenderer>()?.points.get(marker)?.pos)
+        Some(renderer.callback_resources.get::<MapRenderer>()?.points.get(marker)?.pos.into())
     }
 
     //put a point's sprite and label at pos, mid-drag or back where it was
@@ -279,14 +277,14 @@ impl Canvas {
         let Some(r) = renderer.callback_resources.get_mut::<MapRenderer>() else {
             return;
         };
-        r.points.set_pos(marker, pos);
+        r.points.set_pos(marker, pos.into());
         let label = r
             .point_labels
             .iter()
             .find(|(_, l)| l.attached.is_some_and(|a| a.id == marker))
             .map(|(id, _)| id);
         if let Some(label) = label {
-            r.point_labels.set_anchor(label, pos);
+            r.point_labels.set_anchor(label, pos.into());
         }
     }
 
@@ -307,12 +305,12 @@ impl Canvas {
     ) -> Option<SnapTarget> {
         let picked = |options| cursor.and_then(|c| self.pick(editor, c, rect, options, |hit, vertices| editor.snap_from_hit(hit, vertices)));
         match (editor.tool, self.drag) {
-            (Tool::Move, DragKind::MoveVertex) => Some(editor.move_destination_snap(self.last_hit?.point, ctrl, snap_radius)), //dragging a vertex: snap the destination (vertex > edge), excluding the vertex's own geometry; Ctrl disables
+            (Tool::Move, DragKind::MoveVertex) => Some(editor.move_destination_snap(self.last_hit?, ctrl, snap_radius)), //dragging a vertex: snap the destination (vertex > edge), excluding the vertex's own geometry; Ctrl disables
             (Tool::Move, _) => picked(hover_pick(false)), //hovering in Move mode: only vertices are draggable, so highlight the vertex under the cursor (if any)
-            (Tool::Remove, _) => picked(hover_pick(true)).or(Some(SnapTarget::Empty(self.last_hit?.point))),
+            (Tool::Remove, _) => picked(hover_pick(true)).or(Some(SnapTarget::Empty(self.last_hit?))),
             (Tool::Label | Tool::Place, _) => None,
-            (Tool::Add, _) if ctrl => Some(SnapTarget::Empty(self.last_hit?.point)), //Add suppresses snapping while Ctrl is held
-            (Tool::Add, _) => Some(editor.resolve_snap(self.last_hit?.point, snap_radius)),
+            (Tool::Add, _) if ctrl => Some(SnapTarget::Empty(self.last_hit?)), //Add suppresses snapping while Ctrl is held
+            (Tool::Add, _) => Some(editor.resolve_snap(self.last_hit?, snap_radius)),
         }
     }
 
@@ -330,9 +328,7 @@ impl Canvas {
         r.sync_map(editor);
         r.view.set_viewport(self.viewport);
         let map = editor.map();
-        let hit = r
-            .view
-            .pick(glam::Vec2::new(cursor.x, cursor.y), rect, &map, &r.mode, &[&r.vertices], options)?;
+        let hit = r.view.pick(screen_pos(cursor), rect, &map, &r.mode, &[&r.vertices], options)?;
         read(hit, &r.vertices)
     }
 
@@ -364,15 +360,13 @@ impl Canvas {
         let rect = response.rect;
         painter.rect_filled(rect, 0.0, BACKDROP);
         let cursor = response.hover_pos();
-        //bruhl's screen->surface inversion works in plain glam coordinates; convert egui's rect/cursor at the boundary
-        let brect = bruhl::Rect {
-            min: glam::Vec2::new(rect.min.x, rect.min.y),
-            size: glam::Vec2::new(rect.width(), rect.height()),
-        };
-        self.last_hit = cursor.and_then(|p| cursor_to_surface(glam::Vec2::new(p.x, p.y), brect, &self.viewport));
+        let brect = bruhl::Rect::new(screen_pos(rect.min), rect.width(), rect.height());
+        self.last_hit = cursor
+            .and_then(|p| cursor_to_surface(screen_pos(p), brect, &self.viewport))
+            .map(DVec3::from);
         //effective snap radius: the larger of the fixed radian tolerance and the pixel radius converted to radians at the cursor
         let snap_radius = cursor
-            .and_then(|p| pixel_radius_to_rad(glam::Vec2::new(p.x, p.y), brect, &self.viewport, DEFAULT_SNAP_RADIUS_PX))
+            .and_then(|p| pixel_radius_to_rad(screen_pos(p), brect, &self.viewport, DEFAULT_SNAP_RADIUS_PX))
             .map_or(DEFAULT_SNAP_RADIUS_RAD, |px_rad| px_rad.max(DEFAULT_SNAP_RADIUS_RAD));
         let tool = editor.tool;
         let ctrl = ui.input(|i| i.modifiers.ctrl);
@@ -412,7 +406,7 @@ impl Canvas {
                 self.place_point(marker, from);
                 self.drag = DragKind::Canceled;
             } else if let Some(hit) = self.last_hit {
-                self.place_point(marker, hit.point);
+                self.place_point(marker, hit);
             }
         }
         //left-drag moves the map under the cursor: orbits the globe, pans a cylindrical map, rolls the azimuthal one
@@ -420,14 +414,13 @@ impl Canvas {
             && response.dragged_by(egui::PointerButton::Primary)
             && let Some(to) = response.interact_pointer_pos()
         {
-            let (to, delta) = (glam::Vec2::new(to.x, to.y), response.drag_delta());
-            self.viewport.drag(to - glam::Vec2::new(delta.x, delta.y), to, brect);
+            self.viewport.drag(screen_pos(to - response.drag_delta()), screen_pos(to), brect);
         }
         //held arrow keys move the map as a drag from its middle would, the view heading the arrow's way, unless a widget has the keyboard (a text field, or one Tab reached, which arrows move the focus from)
         let arrows = (!ui.ctx().egui_wants_keyboard_input()).then(|| {
             ui.input(|i| {
                 let axis = |back, ahead| i.key_down(ahead) as i32 as f32 - i.key_down(back) as i32 as f32;
-                let heading = glam::Vec2::new(
+                let heading = egui::vec2(
                     axis(egui::Key::ArrowLeft, egui::Key::ArrowRight),
                     axis(egui::Key::ArrowUp, egui::Key::ArrowDown),
                 );
@@ -435,10 +428,10 @@ impl Canvas {
             })
         });
         if let Some(step) = arrows
-            && step != glam::Vec2::ZERO
+            && step != egui::Vec2::ZERO
         {
-            let middle = glam::Vec2::new(rect.center().x, rect.center().y);
-            self.viewport.drag(middle, middle - step, brect);
+            let middle = rect.center();
+            self.viewport.drag(screen_pos(middle), screen_pos(middle - step), brect);
             ui.ctx().request_repaint(); //the apps repaint on input only, and a held key sends none between its repeats
         }
         //scroll zooms about the view's middle, including mid-drag so the user can zoom while moving a vertex
@@ -472,7 +465,7 @@ impl Canvas {
             out.hovered_point = hovered.map(|(_, tag)| tag);
             if response.clicked() {
                 out.clicked_point = out.hovered_point;
-                out.clicked_empty = self.last_hit.filter(|_| hovered.is_none()).map(|h| h.point);
+                out.clicked_empty = self.last_hit.filter(|_| hovered.is_none());
             }
         }
         //on release, a move drag commits at the destination snap (or cancels if released off the globe)
@@ -485,7 +478,7 @@ impl Canvas {
             }
             if let DragKind::MovePoint { marker, tag, from } = self.drag {
                 match self.last_hit {
-                    Some(hit) => out.moved_point = Some((tag, hit.point)),
+                    Some(hit) => out.moved_point = Some((tag, hit)),
                     None => self.place_point(marker, from), //released off the globe
                 }
             }
@@ -550,10 +543,10 @@ impl Canvas {
 }
 
 //the cursor's place for a status bar: "Cursor: lat°, lon°" or off the globe
-pub fn cursor_readout(hit: Option<SphereHit>) -> String {
+pub fn cursor_readout(hit: Option<DVec3>) -> String {
     match hit {
         Some(hit) => {
-            let (lat, lon) = unit_to_lat_lon(hit.point);
+            let (lat, lon) = unit_to_lat_lon(hit);
             format!("Cursor: {:>7.3}°, {:>8.3}°", lat.to_degrees(), lon.to_degrees())
         }
         None => "Cursor: off globe".to_owned(),
@@ -757,4 +750,9 @@ pub fn placement_panel(ui: &mut egui::Ui, placement: &mut ImagePlacement) -> boo
         "Longitude offset °",
     );
     changed
+}
+
+//egui's positions are bruhl's logical pixels too
+fn screen_pos(p: egui::Pos2) -> bruhl::ScreenPos {
+    bruhl::ScreenPos::new(p.x, p.y)
 }

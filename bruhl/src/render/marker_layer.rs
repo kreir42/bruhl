@@ -261,6 +261,7 @@ impl MarkerLayer {
 mod tests {
     use super::*;
     use crate::Color;
+    use crate::{Point, sphere::primitives::to_point};
     use crate::{
         render::{
             lines::LineStyle,
@@ -273,7 +274,7 @@ mod tests {
     fn marker(lon: f64, z: i32) -> Marker {
         Marker {
             z,
-            ..Marker::new(lat_lon_to_unit(0.0, lon), MarkerStyle::disk(Color::WHITE, 4.0))
+            ..Marker::new(to_point(lat_lon_to_unit(0.0, lon)), MarkerStyle::disk(Color::WHITE, 4.0))
         }
     }
 
@@ -320,7 +321,7 @@ mod tests {
         let seen = set.stamp();
         assert_eq!(order.sync_bare(&set, Some(seen)), Upload::Nothing);
         for &i in &[3, 5, 60] {
-            set.set_pos(ids[i], lat_lon_to_unit(0.1, i as f64 * 0.01));
+            set.set_pos(ids[i], to_point(lat_lon_to_unit(0.1, i as f64 * 0.01)));
         }
         assert_eq!(order.sync_bare(&set, Some(seen)), Upload::Runs(vec![3..6, 60..61]));
         for &i in &[3, 5, 60] {
@@ -328,7 +329,7 @@ mod tests {
         }
         let seen = set.stamp();
         for &id in &ids[..60] {
-            set.set_pos(id, lat_lon_to_unit(0.2, 0.0));
+            set.set_pos(id, to_point(lat_lon_to_unit(0.2, 0.0)));
         }
         assert_eq!(order.sync_bare(&set, Some(seen)), Upload::Whole, "most of the set moved: one upload");
         instance_of(&order, &set, ids[10]);
@@ -349,7 +350,7 @@ mod tests {
             )
             .unwrap();
         let mut set = Markers::new();
-        let id = set.add(Marker::new(DVec3::X, MarkerStyle::icon(icon, Color::WHITE, 8.0)));
+        let id = set.add(Marker::new(to_point(DVec3::X), MarkerStyle::icon(icon, Color::WHITE, 8.0)));
         let mut order = SpriteOrder::default();
         assert_eq!(order.sync(&set, None, &atlas), Upload::Whole);
         assert_ne!(order.instances[0].icon, [0; 4]);
@@ -382,11 +383,15 @@ mod tests {
         let mut set = Markers::new();
         let style = LineStyle::solid(Color::WHITE, 2.0);
         let route = set.add_path(
-            vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.2), lat_lon_to_unit(0.2, 0.2)],
+            vec![
+                Point::from_lat_lon(0.0, 0.0),
+                Point::from_lat_lon(0.0, 0.2),
+                Point::from_lat_lon(0.2, 0.2),
+            ],
             style,
         );
-        let other = set.add_path(vec![lat_lon_to_unit(-0.3, 0.0), lat_lon_to_unit(-0.3, 0.2)], style);
-        let empty = set.add_path(vec![lat_lon_to_unit(0.5, 0.5)], style);
+        let other = set.add_path(vec![Point::from_lat_lon(-0.3, 0.0), Point::from_lat_lon(-0.3, 0.2)], style);
+        let empty = set.add_path(vec![Point::from_lat_lon(0.5, 0.5)], style);
         let mut paths = PathLines::default();
         let params = ProjectionParams::default();
         assert_eq!(paths.sync(&set, None, View::Globe, params), Upload::Whole);
@@ -416,14 +421,14 @@ mod tests {
     fn a_reshape_retessellates_only_that_path() {
         let mut set = Markers::new();
         let style = LineStyle::solid(Color::WHITE, 2.0);
-        let a = set.add_path(vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.2)], style);
-        let b = set.add_path(vec![lat_lon_to_unit(0.3, 0.0), lat_lon_to_unit(0.3, 0.2)], style);
+        let a = set.add_path(vec![Point::from_lat_lon(0.0, 0.0), Point::from_lat_lon(0.0, 0.2)], style);
+        let b = set.add_path(vec![Point::from_lat_lon(0.3, 0.0), Point::from_lat_lon(0.3, 0.2)], style);
         let mut paths = PathLines::default();
         let params = ProjectionParams::default();
         paths.sync(&set, None, View::Globe, params);
         let seen = set.stamp();
         paths.shapes[b][0].s1 = -1.0; //a marker on b's cached shape, which a re-tessellation would overwrite
-        set.set_path_points(a, vec![lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.5)]);
+        set.set_path_points(a, vec![Point::from_lat_lon(0.0, 0.0), Point::from_lat_lon(0.0, 0.5)]);
         assert_eq!(paths.sync(&set, Some(seen), View::Globe, params), Upload::Whole);
         assert_eq!(paths.shapes[b][0].s1, -1.0, "b kept its tessellation");
         let ra = paths.ranges[a].clone();

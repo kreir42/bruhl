@@ -3,7 +3,7 @@
 //accepted degeneracies: a vertex exactly on the antimeridian or at a pole, an edge lying along the antimeridian, a pole exactly on a border
 
 use anyhow::Context;
-use bruhl::geo::{arc_densify, point_in_spherical_polygon_eps, unit_to_lat_lon};
+use bruhl::__private::geo::{arc_densify, point_in_spherical_polygon_eps, unit_to_lat_lon};
 use bruhl_edit::topo::graph::{FaceId, Graph, HalfEdgeId, LabelId};
 use geojson::{Feature, FeatureCollection, GeoJson, Geometry, GeometryValue, JsonObject, JsonValue, Position};
 use glam::DVec3;
@@ -451,7 +451,7 @@ fn closed_coords(ring: &Ring2, precision: Option<u8>) -> Vec<Position> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bruhl::geo::lat_lon_to_unit;
+    use bruhl::__private::geo::lat_lon_to_unit;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
     //helper: add a small triangle of angular half-extent size centered on (clat, clon)

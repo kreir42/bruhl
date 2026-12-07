@@ -1,7 +1,7 @@
 use crate::Color;
 use crate::{
-    map::{AreaId, Background, BorderClass, EdgeId, Map, MapFile},
-    pick::{Hit, PickOptions, Rect, Screen, pick},
+    map::{AreaId, Background, BorderClass, EdgeId, Map, MapFile, Rect, ScreenPos},
+    pick::{Hit, PickOptions, Screen, pick, vec2},
     render::{
         BackgroundFrame, BackgroundLayer, BackgroundProgram, DecodedImage, FacesLayer, FacesProgram, GlobeLayer, GlobeProgram, ImageError, LineLayer,
         LineProgram, LineStyle, Markers, OverlayArc, OverlayPoint, Projection, ProjectionParams, SpriteLayer, SpriteProgram, View, Viewport,
@@ -21,7 +21,7 @@ use crate::{
         text::TextProgram,
         tracked::Tracked,
     },
-    sphere::primitives::{arc_is_well_defined, is_unit},
+    sphere::primitives::{arc_is_well_defined, dvec},
 };
 use glam::{DVec2, Mat4, Vec2, Vec3};
 use std::{
@@ -555,7 +555,7 @@ impl MapView {
     }
 
     //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, so it matches what the view draws: the topmost marker this view's placement shows, else the nearest path, else the nearest edge, else the area (see pick::pick). map, mode and markers should be what this view draws: the mode decides which edges are hidden and so unpickable, and a Hit::Marker or Hit::Path names its set by its index in markers
-    pub fn pick(&self, cursor: Vec2, rect: Rect, map: &Map, mode: &MapMode, markers: &[&Markers], options: PickOptions) -> Option<Hit> {
+    pub fn pick(&self, cursor: ScreenPos, rect: Rect, map: &Map, mode: &MapMode, markers: &[&Markers], options: PickOptions) -> Option<Hit> {
         //a marker this view's placement hides is not picked, the layer found by its set's id
         let hidden = |set: usize, id| {
             self.marker_layers
@@ -563,7 +563,7 @@ impl MapView {
                 .find(|l| l.id == markers[set].id())
                 .is_some_and(|l| l.sprites().hidden(id))
         };
-        pick(cursor, rect, &self.viewport, map, mode, markers, hidden, options)
+        pick(vec2(cursor), rect, &self.viewport, map, mode, markers, hidden, options)
     }
 
     //upload this view's retained state under the given mode, the marker and label sets it draws this frame (in draw order: by z first, then a later set over an earlier one; see Label) and this frame's ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colors, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view
@@ -576,9 +576,10 @@ impl MapView {
         labels: &[&Labels],
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        viewport_px: Vec2,
+        viewport_px: [u32; 2],
         overlays: Overlays,
     ) {
+        let viewport_px = Vec2::new(viewport_px[0] as f32, viewport_px[1] as f32);
         let aspect = if viewport_px.y > 0.0 {
             (viewport_px.x / viewport_px.y) as f64
         } else {
@@ -619,10 +620,7 @@ impl MapView {
         let size = (viewport_px / self.pixels_per_point.max(1e-6)).as_dvec2();
         let screen = Screen::new(
             size.as_vec2() * 0.5,
-            Rect {
-                min: Vec2::ZERO,
-                size: size.as_vec2(),
-            },
+            Rect::new(ScreenPos::new(0.0, 0.0), size.x as f32, size.y as f32),
             &self.viewport,
         );
         if let Some(screen) = &screen {
@@ -658,17 +656,14 @@ impl MapView {
         let px_height = self.viewport.clamped(aspect).flat.height / viewport_px.y.max(1.0) as f64; //map-plane units per physical pixel, on a flat view
         let overlay_dev = (OVERLAY_MAX_DEV_PX * px_height).max(FLAT_RENDER_MAX_DEV);
         for o in overlays.arcs {
-            debug_assert!(is_unit(o.a) && is_unit(o.b), "overlay arc endpoint is not a unit vector");
-            debug_assert!(arc_is_well_defined(o.a, o.b), "overlay arc has coincident or antipodal endpoints");
-            push_arc_within(&mut arc_lines, o.a, o.b, 0.0, &o.style, view, params, Some(overlay_dev));
+            let (a, b) = (dvec(o.a), dvec(o.b));
+            debug_assert!(arc_is_well_defined(a, b), "overlay arc has coincident or antipodal endpoints");
+            push_arc_within(&mut arc_lines, a, b, 0.0, &o.style, view, params, Some(overlay_dev));
         }
         let sprites: Vec<SpriteInstance> = overlays
             .points
             .iter()
-            .map(|o| {
-                debug_assert!(is_unit(o.pos), "overlay point is not a unit vector");
-                SpriteInstance::disk(o.pos, o.color, o.radius_px)
-            })
+            .map(|o| SpriteInstance::disk(dvec(o.pos), o.color, o.radius_px))
             .collect();
         self.overlay_line_count = self.lines.prepare(device, queue, &cam, &arc_lines);
         self.overlay_sprite_count = self.sprites.prepare(device, queue, &cam, &sprites);
@@ -933,24 +928,26 @@ fn restyle_edge(lines: &mut [LineInstance], starts: &[u32], e: usize, style: &Li
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Rect, cursor_to_surface, sphere::primitives::spherical_distance};
+    use crate::{cursor_to_surface, sphere::primitives::spherical_distance};
+    use crate::{
+        map::{Rect, ScreenPos},
+        pick::{rect_size, screen_pos},
+        sphere::primitives::dvec,
+    };
 
     //the view cap holds every point the screen shows, from its corners in, and is off (0) once the corners look past the limb
     #[test]
     fn the_view_cap_holds_the_screen() {
-        let rect = Rect {
-            min: Vec2::ZERO,
-            size: Vec2::new(1920.0, 1178.0),
-        };
-        let aspect = (rect.size.x / rect.size.y) as f64;
+        let rect = Rect::new(ScreenPos::new(0.0, 0.0), 1920.0, 1178.0);
+        let aspect = (rect.width / rect.height) as f64;
         for span in [crate::MIN_SPAN, 0.01, 0.1] {
             let mut viewport = Viewport::globe(super::super::Camera::default());
             viewport.set_anchor(0.4, -1.0, span);
             let cap = globe_view_cap(&viewport.globe, aspect, 0.0);
             assert!(cap > 0.0, "span {span}");
             let nadir = viewport.globe.eye().normalize();
-            for corner in [Vec2::ZERO, rect.size, Vec2::new(rect.size.x, 0.0), Vec2::new(0.0, rect.size.y)] {
-                let hit = cursor_to_surface(corner, rect, &viewport).unwrap().point;
+            for corner in [Vec2::ZERO, rect_size(rect), Vec2::new(rect.width, 0.0), Vec2::new(0.0, rect.height)] {
+                let hit = cursor_to_surface(screen_pos(corner), rect, &viewport).map(dvec).unwrap();
                 let from_nadir = spherical_distance(nadir, hit);
                 assert!(
                     from_nadir <= cap * (1.0 + 1e-6) && from_nadir > 0.9 * cap,

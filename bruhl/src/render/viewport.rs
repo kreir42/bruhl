@@ -1,6 +1,6 @@
 use crate::{
-    map::DEFAULT_EPSILON,
-    pick::{Rect, Screen, cursor_map_point, surface_hit},
+    map::{DEFAULT_EPSILON, Rect, ScreenPos},
+    pick::{Screen, cursor_map_point, surface_hit, vec2},
     render::{
         Camera, Camera2D, Projection, View,
         camera::{PITCH_LIMIT, deepest_span},
@@ -97,7 +97,11 @@ impl Viewport {
     }
 
     //move the map under the cursor: the sphere point drawn under the cursor position from is drawn under to afterwards (cursor positions as cursor_to_surface takes them, in rect). the cylindrical maps pan, wrapping in longitude, and the azimuthal map rolls like a trackball, so it turns too, both exactly; the globe orbits its north-up camera, the point following the cursor as closely as the orbit allows (it can't turn the globe about the view direction, nor tip past a pole); a drag starting off the map moves it as one starting at its middle would
-    pub fn drag(&mut self, from: Vec2, to: Vec2, rect: Rect) {
+    pub fn drag(&mut self, from: ScreenPos, to: ScreenPos, rect: Rect) {
+        self.drag_px(vec2(from), vec2(to), rect);
+    }
+
+    fn drag_px(&mut self, from: Vec2, to: Vec2, rect: Rect) {
         let aspect = rect_aspect(rect);
         self.clamp(aspect);
         match self.view {
@@ -122,11 +126,11 @@ impl Viewport {
 
     //drag on the globe: a first step turning the camera by the drag's length at the surface's scale at the view's middle, then Newton steps on (yaw, pitch) bringing the grabbed point's projection to the cursor while they bring it closer
     fn drag_globe(&mut self, from: DVec2, to: DVec2, rect: Rect) {
-        let rad_per_px = self.globe.angular_span() / rect.height() as f64;
+        let rad_per_px = self.globe.angular_span() / rect.height as f64;
         let mut best = self.globe;
         best.yaw += (to.x - from.x) * rad_per_px;
         best.pitch = (best.pitch + (to.y - from.y) * rad_per_px).clamp(-PITCH_LIMIT, PITCH_LIMIT);
-        if let Some(grabbed) = surface_hit(from, rect, self).map(|hit| hit.point) {
+        if let Some(grabbed) = surface_hit(from, rect, self) {
             let miss = |globe: Camera| Some(Screen::new(to.as_vec2(), rect, &Viewport { globe, ..*self })?.project(grabbed)? - to); //this viewport's min_span, or its clamp would zoom the trial out
             let mut best_miss = miss(best);
             for _ in 0..GLOBE_DRAG_NEWTON_STEPS {
@@ -161,17 +165,19 @@ impl Viewport {
     }
 
     //zoom the view by factor, scaling its angular span (the shared zoom metric; above 1 zooms out), within its range. about the cursor position about the point drawn under it stays put, as a drag would hold it; without one, about the view's middle
-    pub fn zoom(&mut self, factor: f64, about: Option<Vec2>, rect: Rect) {
+    pub fn zoom(&mut self, factor: f64, about: Option<ScreenPos>, rect: Rect) {
         let aspect = rect_aspect(rect);
         self.clamp(aspect);
-        let grabbed = about.and_then(|cursor| Some((cursor, surface_hit(cursor.as_dvec2(), rect, self)?.point)));
+        let grabbed = about
+            .map(vec2)
+            .and_then(|cursor| Some((cursor, surface_hit(cursor.as_dvec2(), rect, self)?)));
         let (lat, lon) = self.center_lat_lon();
         self.set_anchor(lat, lon, self.angular_span() * factor);
         self.clamp(aspect);
         if let Some((cursor, point)) = grabbed
             && let Some(at) = Screen::new(cursor, rect, self).and_then(|screen| screen.project_on_map(point))
         {
-            self.drag(at.as_vec2(), cursor, rect);
+            self.drag_px(at.as_vec2(), cursor, rect);
         }
     }
 
@@ -189,23 +195,21 @@ impl Viewport {
 
 //a rect's width over its height; 1 for an empty one
 fn rect_aspect(rect: Rect) -> f64 {
-    if rect.height() > 0.0 {
-        (rect.width() / rect.height()) as f64
-    } else {
-        1.0
-    }
+    if rect.height > 0.0 { (rect.width / rect.height) as f64 } else { 1.0 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{pick::cursor_to_surface, sphere::primitives::spherical_distance};
+    use crate::pick::cursor_to_surface;
+    use crate::{
+        map::{Rect, ScreenPos},
+        pick::{rect_size, screen_pos, vec2},
+        sphere::primitives::dvec,
+    };
 
     fn rect() -> Rect {
-        Rect {
-            min: Vec2::new(10.0, 20.0),
-            size: Vec2::new(400.0, 300.0),
-        }
+        Rect::new(ScreenPos::new(10.0, 20.0), 400.0, 300.0)
     }
 
     //a viewport of each view framing (lat, lon) at the span
@@ -234,7 +238,7 @@ mod tests {
             for mut viewport in every_view(0.7, -1.3, 0.3) {
                 viewport.min_span = min_span;
                 for _ in 0..40 {
-                    viewport.zoom(0.5, Some(rect().min + rect().size * 0.3), rect());
+                    viewport.zoom(0.5, Some(screen_pos(vec2(rect().min) + rect_size(rect()) * 0.3)), rect());
                 }
                 let span = viewport.angular_span();
                 assert!((span / min_span - 1.0).abs() < 1e-6, "{:?}: {span} for {min_span}", viewport.view);
@@ -257,8 +261,8 @@ mod tests {
         for start in every_view(0.4, 3.0, 1.0) {
             for (from, to) in drags {
                 let mut viewport = start;
-                let grabbed = cursor_to_surface(from, rect(), &viewport).unwrap().point;
-                viewport.drag(from, to, rect());
+                let grabbed = cursor_to_surface(screen_pos(from), rect(), &viewport).map(dvec).unwrap();
+                viewport.drag(screen_pos(from), screen_pos(to), rect());
                 let tolerance = if viewport.view == View::Globe { 0.05 } else { 1e-3 };
                 let at = drawn_at(&viewport, grabbed);
                 assert!(
@@ -284,8 +288,8 @@ mod tests {
                 viewport.angular_span()
             );
             let mut viewport = start;
-            let under = cursor_to_surface(cursor, rect(), &viewport).unwrap().point;
-            viewport.zoom(0.7, Some(cursor), rect());
+            let under = cursor_to_surface(screen_pos(cursor), rect(), &viewport).map(dvec).unwrap();
+            viewport.zoom(0.7, Some(screen_pos(cursor)), rect());
             let tolerance = if viewport.view == View::Globe { 0.05 } else { 1e-3 };
             let at = drawn_at(&viewport, under);
             assert!((at - cursor).length() < tolerance, "{:?}: {at} drifted from {cursor}", viewport.view);
@@ -304,8 +308,8 @@ mod tests {
                     let tolerance = if start.view == View::Globe { 0.05 } else { 1e-3 };
                     for factor in [0.8, 1.25] {
                         let mut viewport = start;
-                        let under = cursor_to_surface(cursor, rect(), &viewport).unwrap().point;
-                        viewport.zoom(factor, Some(cursor), rect());
+                        let under = cursor_to_surface(screen_pos(cursor), rect(), &viewport).map(dvec).unwrap();
+                        viewport.zoom(factor, Some(screen_pos(cursor)), rect());
                         let at = drawn_at(&viewport, under);
                         assert!(
                             (at - cursor).length() < tolerance,
@@ -315,8 +319,8 @@ mod tests {
                     }
                     let (from, to) = (Vec2::new(200.0, 170.0), Vec2::new(260.0, 140.0));
                     let mut viewport = start;
-                    let grabbed = cursor_to_surface(from, rect(), &viewport).unwrap().point;
-                    viewport.drag(from, to, rect());
+                    let grabbed = cursor_to_surface(screen_pos(from), rect(), &viewport).map(dvec).unwrap();
+                    viewport.drag(screen_pos(from), screen_pos(to), rect());
                     let at = drawn_at(&viewport, grabbed);
                     assert!(
                         (at - to).length() < tolerance,
@@ -347,10 +351,13 @@ mod tests {
         wide.flat.center_y = 3.0;
         let clamped = wide.clamped(rect_aspect(rect()));
         for cursor in [Vec2::new(30.0, 40.0), Vec2::new(210.0, 170.0), Vec2::new(400.0, 300.0)] {
-            let (a, b) = (cursor_to_surface(cursor, rect(), &wide), cursor_to_surface(cursor, rect(), &clamped));
+            let (a, b) = (
+                cursor_to_surface(screen_pos(cursor), rect(), &wide),
+                cursor_to_surface(screen_pos(cursor), rect(), &clamped),
+            );
             assert_eq!(a.is_some(), b.is_some());
             if let (Some(a), Some(b)) = (a, b) {
-                assert!(spherical_distance(a.point, b.point) < 1e-12);
+                assert!(a.distance(b) < 1e-12);
             }
         }
     }

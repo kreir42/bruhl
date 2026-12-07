@@ -506,15 +506,13 @@ fn gpu_inverse_projection_matches_cpu() {
 fn gpu_sprite_screen_math_matches_pick() {
     use crate::{
         Camera, Camera2D, Viewport,
-        pick::{Rect, Screen},
+        map::{Rect, ScreenPos},
+        pick::{Screen, rect_size},
         render::renderer::CameraFrame,
     };
     use glam::Vec2;
     let _gpu_lock = super::shader_tests::lock_gpu();
-    let rect = Rect {
-        min: Vec2::ZERO,
-        size: Vec2::new(400.0, 300.0),
-    };
+    let rect = Rect::new(ScreenPos::new(0.0, 0.0), 400.0, 300.0);
     let flat = |proj| {
         let mut viewport = Viewport::flat(Camera2D::default(), proj);
         viewport.set_anchor(0.4, 0.3, 0.8);
@@ -531,10 +529,10 @@ fn gpu_sprite_screen_math_matches_pick() {
         flat(Projection::Mercator),
         flat(Projection::AzimuthalEquidistant),
     ] {
-        let frame = CameraFrame::build(&viewport, 400.0 / 300.0, rect.size, 1.0);
+        let frame = CameraFrame::build(&viewport, 400.0 / 300.0, rect_size(rect), 1.0);
         let screen = Screen::new(Vec2::ZERO, rect, &viewport).unwrap();
         let mut inputs: Vec<[f32; 4]> = frame.view_proj.to_cols_array_2d().to_vec();
-        inputs.push([rect.size.x, rect.size.y, frame.view.shader_mode() as f32, frame.proj_param]);
+        inputs.push([rect.width, rect.height, frame.view.shader_mode() as f32, frame.proj_param]);
         inputs.push(frame.proj_rot);
         let (lat, lon) = viewport.center_lat_lon();
         let mut points = vec![(lat_lon_to_unit(lat, lon), 0.0), (lat_lon_to_unit(lat, lon), FRAC_PI_2 as f32)];
@@ -577,15 +575,13 @@ fn gpu_sprite_screen_math_matches_pick() {
 fn gpu_turned_glyphs_match_placement() {
     use crate::{
         Camera, Camera2D, Viewport,
-        pick::{Rect, Screen},
+        map::{Rect, ScreenPos},
+        pick::{Screen, rect_size},
         render::renderer::CameraFrame,
     };
     use glam::{DVec3, Vec2};
     let _gpu_lock = super::shader_tests::lock_gpu();
-    let rect = Rect {
-        min: Vec2::ZERO,
-        size: Vec2::new(400.0, 300.0),
-    };
+    let rect = Rect::new(ScreenPos::new(0.0, 0.0), 400.0, 300.0);
     let flat = |proj| {
         let mut viewport = Viewport::flat(Camera2D::default(), proj);
         viewport.set_anchor(0.4, 0.3, 0.8);
@@ -602,10 +598,10 @@ fn gpu_turned_glyphs_match_placement() {
         flat(Projection::Mercator),
         flat(Projection::AzimuthalEquidistant),
     ] {
-        let frame = CameraFrame::build(&viewport, 400.0 / 300.0, rect.size, 1.0);
+        let frame = CameraFrame::build(&viewport, 400.0 / 300.0, rect_size(rect), 1.0);
         let screen = Screen::new(Vec2::ZERO, rect, &viewport).unwrap();
         let mut inputs: Vec<[f32; 4]> = frame.view_proj.to_cols_array_2d().to_vec();
-        inputs.push([rect.size.x, rect.size.y, frame.view.shader_mode() as f32, frame.proj_param]);
+        inputs.push([rect.width, rect.height, frame.view.shader_mode() as f32, frame.proj_param]);
         inputs.push(frame.proj_rot);
         let (lat, lon) = viewport.center_lat_lon();
         let mut glyphs = Vec::new();
@@ -643,17 +639,15 @@ fn gpu_turned_glyphs_match_placement() {
 fn gpu_warp_matches_placement() {
     use crate::{
         Camera, Camera2D, Viewport,
-        pick::{Rect, Screen},
+        map::{Rect, ScreenPos},
+        pick::{Screen, rect_size},
         render::renderer::CameraFrame,
         sphere::primitives::{exp_map, local_east},
     };
-    use glam::Vec2;
+
     const AZIMUTHAL_RIM: f64 = 0.6; //the azimuthal view's radius, cutting the samples round an anchor near its rim
     let _gpu_lock = super::shader_tests::lock_gpu();
-    let rect = Rect {
-        min: Vec2::ZERO,
-        size: Vec2::new(400.0, 300.0),
-    };
+    let rect = Rect::new(ScreenPos::new(0.0, 0.0), 400.0, 300.0);
     let flat = |proj, lon| {
         let mut viewport = Viewport::flat(Camera2D::default(), proj);
         viewport.set_anchor(0.3, lon, 0.8);
@@ -675,10 +669,10 @@ fn gpu_warp_matches_placement() {
         azimuthal,
     ];
     for viewport in viewports {
-        let frame = CameraFrame::build(&viewport, 400.0 / 300.0, rect.size, 1.0);
-        let screen = Screen::new(rect.size * 0.5, rect, &viewport).unwrap();
+        let frame = CameraFrame::build(&viewport, 400.0 / 300.0, rect_size(rect), 1.0);
+        let screen = Screen::new(rect_size(rect) * 0.5, rect, &viewport).unwrap();
         let mut inputs: Vec<[f32; 4]> = frame.view_proj.to_cols_array_2d().to_vec();
-        inputs.push([rect.size.x, rect.size.y, frame.view.shader_mode() as f32, frame.proj_param]);
+        inputs.push([rect.width, rect.height, frame.view.shader_mode() as f32, frame.proj_param]);
         inputs.push(frame.proj_rot);
         inputs.push([frame.center_lon, frame.horizon, 0.0, 0.0]);
         let eye = frame.eye_dir.normalize();

@@ -356,6 +356,7 @@ impl FacesLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sphere::primitives::to_point;
     use crate::{
         map::{Area, Edge, EdgeId, Map, MapBuilder, Vertex, VertexId},
         sphere::primitives::lat_lon_to_unit,
@@ -363,7 +364,14 @@ mod tests {
     use glam::DVec3;
 
     fn verts(positions: &[DVec3]) -> Vec<Vertex> {
-        positions.iter().enumerate().map(|(i, &pos)| Vertex { pos, tag: i as u64 }).collect()
+        positions
+            .iter()
+            .enumerate()
+            .map(|(i, &pos)| Vertex {
+                pos: to_point(pos),
+                tag: i as u64,
+            })
+            .collect()
     }
 
     fn edge(v0: u32, v1: u32, tag: u64) -> Edge {
@@ -476,7 +484,7 @@ mod tests {
         );
         let grid = FillGrid::build(&m, 1e-7);
         assert_eq!((grid.edges[6][3], grid.edges[7][3]), (0, 0), "the spur has its area on both sides");
-        assert_eq!(m.area_at(lat_lon_to_unit(0.0, 0.0), 1e-7), None);
+        assert_eq!(m.area_at(to_point(lat_lon_to_unit(0.0, 0.0)), 1e-7), None);
         assert_eq!(grid.area_at(lat_lon_to_unit(0.0, 0.0)), None, "in the triangle");
         for lat in [0.01, -0.01] {
             assert_eq!(grid.area_at(lat_lon_to_unit(lat, 0.3)), Some(0), "lat {lat}, beside the spur");

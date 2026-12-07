@@ -4,10 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 #bruhl's GPU-free model: the Map, its .bruhl file and sphere math. its own crate so bruhl_macros can build maps at compile time while bruhl re-exports the macro
+[features]
+glam = [] #From conversions between Point and ScreenPos and glam's DVec3 and Vec2. they follow the glam bruhl_map uses, so a glam upgrade can break them in a minor release
+
 [dependencies]
 base64 = "0.22.1" #a text .bruhl's background images, which RON would write a number per byte; the version globe_tiler already uses
 bytemuck = { version = "1.25.0", features = ["derive"] } #the baked blob: the Map's tables cast to and from bytes, with no copy when embedded
-glam = { version = "0.33.0", features = ["bytemuck", "serde"] }
+glam = { version = "0.33.0", features = ["bytemuck", "serde"] } #the vector math inside Point and the map; kept out of the public API, as its 0.x releases break it
 kiddo = "5.3.1"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] } #the binary .bruhl encoding: compact, quick to load, with a frozen wire format
 ron = "0.12.1" #the text .bruhl encoding: readable, diffable; the version globe_tiler saves its projects with

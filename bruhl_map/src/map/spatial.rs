@@ -19,8 +19,11 @@ pub(super) struct SpatialIndex {
 
 impl SpatialIndex {
     pub(super) fn build(vertices: &[Vertex], edges: &[Edge]) -> Self {
-        let vertex_points: Vec<[f64; 3]> = vertices.iter().map(|v| v.pos.to_array()).collect();
-        let arcs = edges.iter().map(|e| (vertices[e.v0.index()].pos, vertices[e.v1.index()].pos)).collect();
+        let vertex_points: Vec<[f64; 3]> = vertices.iter().map(|v| v.pos.0.to_array()).collect();
+        let arcs = edges
+            .iter()
+            .map(|e| (vertices[e.v0.index()].pos.0, vertices[e.v1.index()].pos.0))
+            .collect();
         Self {
             vertices: ImmutableKdTree::new_from_slice(&vertex_points),
             edges: ArcIndex::build(arcs),
@@ -32,7 +35,7 @@ impl SpatialIndex {
             return None;
         }
         let nearest = self.vertices.nearest_one::<SquaredEuclidean>(&p.to_array()).item as u32;
-        let dist = spherical_distance(p, vertices[nearest as usize].pos);
+        let dist = spherical_distance(p, vertices[nearest as usize].pos.0);
         (dist <= radius).then_some((VertexId(nearest), dist))
     }
 

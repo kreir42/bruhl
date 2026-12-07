@@ -1,15 +1,12 @@
 //Demo::NuclearExchange: NATO and the Warsaw Pact trade their 1985 arsenals on a hand-traced world map (nuclear_exchange/). every silo and submarine fires its missiles one by one at enemy cities in its range, the larger ones more likely, and each warhead that lands kills a share of the city it hits. the main view is interactive and the other two are fixed: a Mercator minimap of the whole world and a north-polar map, where the ICBMs fly over. the map is named by zoom: the alliances' names painted over their members (bloc labels) when zoomed out, giving way to the countries' (group labels) as the view zooms in, while the polar map always shows the countries' and the minimap no names (MapView::set_names_shown), and the cities' names, the largest first, once there is room for them
-use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
+use super::hud::{Switch, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
 use super::{ICON_SIDE, Rng, icon_image, in_polygon};
 use bruhl::{
     AreaLabel, AreaLabelStyle, BorderClass, Bruhl, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle,
     Map, MapFile, MapMode, MapView, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId,
-    PickOptions, Projection, Rect, View, Viewport,
-    geo::{slerp, spherical_distance},
-    pixel_radius_to_rad,
+    PickOptions, Point, Projection, Rect, ScreenPos, View, Viewport, pixel_radius_to_rad,
 };
 use eframe::egui;
-use glam::{DVec3, Vec2};
 use std::{collections::HashMap, f64::consts::PI, sync::Arc};
 
 fn file() -> &'static MapFile {
@@ -125,7 +122,7 @@ impl Missile {
 struct City {
     names: [&'static str; 2], //English, Russian
     country: &'static str,
-    pos: DVec3,
+    pos: Point,
     color: Color,
     start: f64, //its population before the war
     population: f64,
@@ -145,7 +142,7 @@ struct Launcher {
     sub: bool,
     country: &'static str,
     side: Side,
-    pos: DVec3,
+    pos: Point,
     missile: usize,
     total: u32,
     left: u32,
@@ -156,8 +153,8 @@ struct Launcher {
 }
 
 struct Flight {
-    from: DVec3,
-    to: DVec3,
+    from: Point,
+    to: Point,
     length: f64, //radians
     launched: f64,
     side: Side,
@@ -272,7 +269,7 @@ pub(super) struct NuclearExchange {
     cities: Vec<City>,
     launchers: Vec<Launcher>,
     flights: Vec<Flight>,
-    flashes: Vec<(DVec3, f64)>, //where and when a missile landed, while its flash lasts
+    flashes: Vec<(Point, f64)>, //where and when a missile landed, while its flash lasts
     sim: f64,                   //seconds of war so far
     paused: bool,
     launched: u32,
@@ -421,7 +418,7 @@ impl NuclearExchange {
                 let targets: Vec<u32> = (0..cities.len() as u32)
                     .filter(|&c| {
                         let city = &cities[c as usize];
-                        sides.get(city.country).is_some_and(|&s| s != side) && spherical_distance(pos, city.pos) <= reach
+                        sides.get(city.country).is_some_and(|&s| s != side) && pos.distance(city.pos) <= reach
                     })
                     .collect();
                 let next = if targets.is_empty() {
@@ -623,7 +620,7 @@ impl NuclearExchange {
                 self.flights.push(Flight {
                     from: l.pos,
                     to,
-                    length: spherical_distance(l.pos, to),
+                    length: l.pos.distance(to),
                     launched: l.next,
                     side: l.side,
                     target,
@@ -688,7 +685,7 @@ impl NuclearExchange {
         let names = &mut labels[self.names];
         let city_set = &sets[self.first_set];
         let least = CITY_NAMES_PEOPLE * (self.main.angular_span() / CITY_NAMES_SPAN).powi(2);
-        let center = main.min + main.size * 0.5;
+        let center = main.center();
         let rad_per_px = pixel_radius_to_rad(center, main, &self.main, 1.0).unwrap_or(self.named_at);
         let regap = (rad_per_px / self.named_at - 1.0).abs() > CITY_NAME_REGAP;
         if regap {
@@ -741,7 +738,7 @@ impl NuclearExchange {
     }
 
     //the city or launcher under the cursor in the panel it is over, picked through that panel's view, and a hovered launcher's range drawn as a circle path, its dashes running on round it, tessellated once rather than every frame
-    pub(super) fn hover(&mut self, under_cursor: Option<(usize, Vec2, Rect)>, views: &[MapView], mode: &MapMode, sets: &mut [Markers]) {
+    pub(super) fn hover(&mut self, under_cursor: Option<(usize, ScreenPos, Rect)>, views: &[MapView], mode: &MapMode, sets: &mut [Markers]) {
         let shown = self.shown();
         let picked = under_cursor.and_then(|(panel, cursor, rect)| {
             let panel_sets: Vec<&Markers> = shown[panel].iter().map(|&i| &sets[i]).collect();
@@ -783,9 +780,9 @@ impl NuclearExchange {
     pub(super) fn overlays(&self, main: egui::Rect, arcs: &mut [Vec<OverlayArc>], points: &mut [Vec<OverlayPoint>]) {
         for f in &self.flights {
             let t = ((self.sim - f.launched) * MISSILE_SPEED / f.length).clamp(0.0, 1.0);
-            let pos = slerp(f.from, f.to, t);
+            let pos = f.from.slerp(f.to, t);
             let color = mix(f.side.forces(), Color::WHITE, 0.5).with_alpha(1.0);
-            if (pos - f.from).length() > 1e-6 {
+            if pos.distance(f.from) > 1e-6 {
                 let trail = OverlayArc {
                     a: f.from,
                     b: pos,
@@ -812,7 +809,7 @@ impl NuclearExchange {
                 });
             }
         }
-        polyline(&view_frame(&self.main, bruhl_rect(main)), FRAME, &mut arcs[1]);
+        polyline(&view_frame(&self.main, main), FRAME, &mut arcs[1]);
     }
 
     //what the cursor rests on, for the tooltip

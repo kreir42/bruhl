@@ -4,7 +4,7 @@
 //faces.wgsl's grid_cell, edge_crossed and area_at mirror cube_cell, crossed and FillGrid::area_at here
 use crate::{
     map::{EdgeId, Map},
-    sphere::primitives::{nearest_point_on_arc, slerp, spherical_distance},
+    sphere::primitives::{dvec, nearest_point_on_arc, slerp, spherical_distance, to_point},
 };
 use glam::DVec3;
 use std::collections::VecDeque;
@@ -94,7 +94,7 @@ fn grid_side(map: &Map) -> u32 {
     let uniform = (((edge_count as f64 * CELLS_PER_EDGE) / 6.0).sqrt().ceil() as u32).clamp(1, MAX_SIDE);
     let mut held = vec![false; 6 * (uniform * uniform) as usize];
     for edge in map.edges() {
-        let mid = map.vertices()[edge.v0.index()].pos + map.vertices()[edge.v1.index()].pos;
+        let mid = dvec(map.vertices()[edge.v0.index()].pos) + dvec(map.vertices()[edge.v1.index()].pos);
         if mid.length_squared() > 0.0 {
             held[cube_cell(mid.normalize(), uniform)] = true;
         }
@@ -112,7 +112,7 @@ impl FillGrid {
         let side = grid_side(map);
         let pos = |e: EdgeId| {
             let edge = &map.edges()[e.index()];
-            (map.vertices()[edge.v0.index()].pos, map.vertices()[edge.v1.index()].pos)
+            (dvec(map.vertices()[edge.v0.index()].pos), dvec(map.vertices()[edge.v1.index()].pos))
         };
         let sides: Vec<(u32, u32)> = (0..edge_count)
             .map(|e| {
@@ -204,7 +204,7 @@ impl FillGrid {
             })
             .collect();
         //the anchors' areas: one looked up per cube face, the rest walked to from a neighbor across the edges between, both cells' lists holding every edge the arc between their anchors can cross
-        let look_up = |q: DVec3| map.area_at(q, offset).map_or(NO_AREA, |a| a.0);
+        let look_up = |q: DVec3| map.area_at(to_point(q), offset).map_or(NO_AREA, |a| a.0);
         let mut area = vec![None::<u32>; cell_count];
         for f in 0..6 {
             let seed = cell_index(f, side / 2, side / 2, side);
@@ -345,6 +345,7 @@ fn walk(from: DVec3, to: DVec3, start: u32, edges: impl Iterator<Item = ((DVec3,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sphere::primitives::{dvec, to_point};
     use crate::{
         map::{Area, AreaId, Edge, EdgeId, MapBuilder, Vertex, VertexId},
         sphere::primitives::lat_lon_to_unit,
@@ -373,7 +374,7 @@ mod tests {
         for r in 0..=rows {
             for c in 0..cols {
                 vertices.push(Vertex {
-                    pos: lat_lon_to_unit(lat(r), lon(c)),
+                    pos: to_point(lat_lon_to_unit(lat(r), lon(c))),
                     tag: vertices.len() as u64,
                 });
             }
@@ -457,10 +458,14 @@ mod tests {
         let point = |w: [u32; 4]| DVec3::new(f32::from_bits(w[0]) as f64, f32::from_bits(w[1]) as f64, f32::from_bits(w[2]) as f64);
         for c in 0..grid.cells.len() / 2 {
             let q = point(grid.cells[2 * c + 1]).normalize();
-            assert_eq!(grid.cells[2 * c][2], map.area_at(q, 1e-7).map_or(NO_AREA, |a| a.0), "cell {c}'s anchor");
+            assert_eq!(
+                grid.cells[2 * c][2],
+                map.area_at(to_point(q), 1e-7).map_or(NO_AREA, |a| a.0),
+                "cell {c}'s anchor"
+            );
         }
         for (e, edge) in map.edges().iter().enumerate() {
-            let (a, b) = (map.vertices()[edge.v0.index()].pos, map.vertices()[edge.v1.index()].pos);
+            let (a, b) = (dvec(map.vertices()[edge.v0.index()].pos), dvec(map.vertices()[edge.v1.index()].pos));
             for k in 0..=100 {
                 let [start, count, ..] = grid.cells[2 * cube_cell(slerp(a, b, k as f64 / 100.0), grid.side)];
                 assert!(
@@ -478,8 +483,8 @@ mod tests {
         };
         for _ in 0..20_000 {
             let p = lat_lon_to_unit((next() * 2.0 - 1.0).asin(), (next() * 2.0 - 1.0) * std::f64::consts::PI);
-            let want = map.area_at(p, 1e-7).map(|a: AreaId| a.0);
-            if map.nearest_edge(p, 1e-6).is_some() {
+            let want = map.area_at(to_point(p), 1e-7).map(|a: AreaId| a.0);
+            if map.nearest_edge(to_point(p), 1e-6).is_some() {
                 continue; //on a border, where either side will do
             }
             assert_eq!(grid.area_at(p), want, "at {p:?}");

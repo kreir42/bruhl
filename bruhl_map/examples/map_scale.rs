@@ -1,8 +1,7 @@
 //how loading a .bruhl, or a baked map as include_map! embeds it, and the Map's lazy indexes scale with map size: time and heap per phase, and the cost of the per-call lookups, on lat/lon grids of growing size whose borders are split into `detail` edges each
 //cargo run --release -p bruhl_map --example map_scale [max areas]
 use bruhl_map::{
-    __private::MapData, Area, AreaId, Color, Edge, EdgeId, Encoding, Group, GroupLayer, Map, MapBuilder, MapFile, Vertex, VertexId,
-    geo::lat_lon_to_unit,
+    __private::MapData, Area, AreaId, Color, Edge, EdgeId, Encoding, Group, GroupLayer, Map, MapBuilder, MapFile, Point, Vertex, VertexId,
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -85,7 +84,7 @@ fn grid(rows: u32, detail: u32) -> MapData {
     let mut b = MapBuilder::default();
     let vertex = |b: &mut MapBuilder, lat: f64, lon: f64| {
         b.vertices.push(Vertex {
-            pos: lat_lon_to_unit(lat.to_radians(), lon.to_radians()),
+            pos: Point::from_lat_lon(lat.to_radians(), lon.to_radians()),
             tag: b.vertices.len() as u64,
         });
         VertexId(b.vertices.len() as u32 - 1)
@@ -202,7 +201,7 @@ fn queries(map: &Map, base: usize) -> Queries {
     let areas = map.area_count();
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let points: Vec<_> = (0..10_000)
-        .map(|_| lat_lon_to_unit((rng.unit() * 2.0 - 1.0).asin(), (rng.unit() * 2.0 - 1.0) * std::f64::consts::PI))
+        .map(|_| Point::from_lat_lon((rng.unit() * 2.0 - 1.0).asin(), (rng.unit() * 2.0 - 1.0) * std::f64::consts::PI))
         .collect();
     let (area_index, _) = time(1, || map.area_at(points[0], 1e-6));
     let (spatial, _) = time(1, || map.nearest_edge(points[0], 1e-3));
