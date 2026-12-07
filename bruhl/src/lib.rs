@@ -35,7 +35,7 @@ pub use labels::{
 };
 pub use markers::{Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, PathId, Rotation};
 pub use mode::MapMode;
-pub use pick::{Hit, HitTarget, PickOptions, cursor_to_surface, pixel_radius_to_rad};
+pub use pick::{Hit, HitTarget, PickOptions, cursor_to_surface, pixel_radius_to_rad, surface_to_screen};
 pub use style::{AreaPattern, Dash, FontId, IconId, LineStyle, OverlayArc, OverlayPoint, Overlays, Pattern};
 pub use viewport::Viewport;
 

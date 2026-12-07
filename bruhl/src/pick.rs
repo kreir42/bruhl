@@ -676,6 +676,12 @@ pub fn cursor_to_surface(cursor: ScreenPos, rect: Rect, viewport: &Viewport) -> 
     surface_hit(vec2(cursor).as_dvec2(), rect, viewport).map(to_point)
 }
 
+//where the sphere point p draws in this viewport drawn in rect, in logical pixels (the cursor's coordinates, y down): cursor_to_surface's inverse, as the shaders project. None behind the globe's horizon or off the flat map (past a cylindrical map's top or bottom edge, or the azimuthal disk's rim). a point drawn outside rect is still returned, for the caller to clip; on a cylindrical map, which repeats in longitude, it is the copy nearest the rect's center
+pub fn surface_to_screen(p: Point, rect: Rect, viewport: &Viewport) -> Option<ScreenPos> {
+    let screen = Screen::new(vec2(rect.center()), rect, viewport)?;
+    screen.project_on_map(dvec(p)).map(|s| ScreenPos::new(s.x as f32, s.y as f32))
+}
+
 //cursor_to_surface on an f64 cursor, so a point that is already f64 keeps its precision. like drawing, it sees the viewport kept in range at the rect's aspect
 pub fn surface_hit(cursor_in_rect: DVec2, rect: Rect, viewport: &Viewport) -> Option<DVec3> {
     if rect.width <= 0.0 || rect.height <= 0.0 {
@@ -1076,6 +1082,40 @@ mod tests {
                 assert!(spherical_distance(back, p) < 1e-5, "{:?}: {p:?} came back as {back:?}", viewport.view);
             }
         }
+    }
+
+    //surface_to_screen undoes cursor_to_surface in every view, and finds nothing behind the globe, past Mercator's edge or past the azimuthal rim
+    #[test]
+    fn surface_to_screen_inverts_cursor_to_surface() {
+        let viewports = [
+            Viewport::globe(Camera {
+                yaw: 0.4,
+                pitch: -0.3,
+                ..Camera::default()
+            }),
+            flat(0.2, PI - 0.1, 1.5, Projection::Equirectangular),
+            flat(0.6, -2.0, 0.8, Projection::Mercator),
+            azimuthal(-30.0, 170.0, -60.0, PI, 1.5),
+        ];
+        for viewport in &viewports {
+            for (x, y) in [(210.0, 220.0), (160.0, 280.0), (270.0, 180.0)] {
+                let cursor = ScreenPos::new(x, y);
+                let p = cursor_to_surface(cursor, rect_400(), viewport).expect("on the surface");
+                let back = surface_to_screen(p, rect_400(), viewport).expect("drawn");
+                assert!(
+                    (vec2(back) - vec2(cursor)).length() < 1e-3,
+                    "{:?}: {cursor:?} came back as {back:?}",
+                    viewport.view
+                );
+            }
+        }
+        let (lat, lon) = viewports[0].center_lat_lon();
+        let far_side = -lat_lon_to_unit(lat, lon);
+        assert!(surface_to_screen(to_point(far_side), rect_400(), &viewports[0]).is_none());
+        assert!(surface_to_screen(Point::from_lat_lon(89.5_f64.to_radians(), 0.0), rect_400(), &viewports[2]).is_none());
+        let rim = azimuthal(0.0, 0.0, 0.0, 1.0, 3.0);
+        assert!(surface_to_screen(Point::from_lat_lon(0.0, 0.5), rect_400(), &rim).is_some());
+        assert!(surface_to_screen(Point::from_lat_lon(0.0, 1.5), rect_400(), &rim).is_none());
     }
 
     //a cap is reported off the azimuthal view only where none of it is drawn in the rect: every sampled point of the cap drawn within the rect has its cap reported as maybe reaching it

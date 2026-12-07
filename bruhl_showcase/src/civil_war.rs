@@ -1,10 +1,10 @@
-//Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
-use super::hud::{Switch, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
+//Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen), following a marching army. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
+use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, rows, view_frame};
 use bruhl::{
     AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId, HitTarget, IconId,
     Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle,
     Markers, NamesShown, OverlayArc, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection, Rect, Rotation, ScreenPos, View, Viewport,
-    pixel_radius_to_rad,
+    pixel_radius_to_rad, surface_to_screen,
 };
 use bruhl_wgpu::MapView;
 use eframe::egui;
@@ -511,6 +511,7 @@ pub(super) struct CivilWar {
     named_at: f64, //radians of surface a logical pixel at the main view's center when the state capitals' names were last moved round their stars
     lit: Vec<(usize, PathId, LineStyle)>, //the hovered line's paths (the stretches of a river or railroad, or an army's road), as (marker set, path, its own style)
     hovered: Option<Hovered>,
+    pinned: Option<(usize, Point)>, //the hovered marker's panel and position, which its tooltip is pinned beside (surface_to_screen) rather than following the cursor
     date: Option<LabelId>,
     dated: i64, //the day the date label was last written for
     pub(super) main: Viewport,
@@ -891,6 +892,7 @@ impl CivilWar {
             named_at: 0.0,
             lit: Vec::new(),
             hovered: None,
+            pinned: None,
             date: None,
             dated: -1,
             main,
@@ -1432,6 +1434,7 @@ impl CivilWar {
         seconds: f64,
     ) {
         let shown = self.shown();
+        let mut pinned = None;
         let picked = under_cursor.and_then(|(panel, cursor, rect)| {
             let panel_sets: Vec<&Markers> = shown[panel].iter().map(|&i| &sets[i]).collect();
             let options = PickOptions {
@@ -1440,12 +1443,14 @@ impl CivilWar {
             };
             Some(match views[panel].pick(cursor, rect, &self.map, mode, &panel_sets, options)?.target {
                 HitTarget::Marker { set, id } => {
-                    let tag = panel_sets[set].get(id)?.tag as usize;
+                    let marker = panel_sets[set].get(id)?;
+                    let tag = marker.tag as usize;
                     let hovered = match shown[panel][set] - self.first_set {
                         1 => Hovered::Battle(tag),
                         2 => Hovered::City(tag),
                         _ => Hovered::Army(tag),
                     };
+                    pinned = Some((panel, marker.pos));
                     (hovered, None)
                 }
                 HitTarget::Path { set, id } => match shown[panel][set] - self.first_set {
@@ -1458,6 +1463,7 @@ impl CivilWar {
             })
         });
         self.hovered = picked.map(|(h, _)| h);
+        self.pinned = pinned;
         self.light_line(sets);
         let area = picked.and_then(|(_, a)| a);
         if area != self.highlight.as_ref().map(|h| h.area) {
@@ -1656,8 +1662,13 @@ impl CivilWar {
             );
         }
         draw_readout(painter, main, self.readout());
-        if let (Some(text), Some(cursor)) = (tooltip, cursor) {
-            draw_tooltip(painter, cursor, text);
+        //a marker's tooltip sits beside the marker where its panel draws it, so a marching army's follows the army; anything else's beside the cursor
+        let pin = self.pinned.and_then(|(panel, pos)| {
+            let at = surface_to_screen(pos, bruhl_rect(panels[panel]), &self.viewports()[panel])?;
+            Some(egui::pos2(at.x, at.y)).filter(|&at| panels[panel].contains(at))
+        });
+        if let (Some(text), Some(at)) = (tooltip, pin.or(cursor)) {
+            draw_tooltip(painter, at, text);
         }
     }
 
