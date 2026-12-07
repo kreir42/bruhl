@@ -118,7 +118,7 @@ pub struct ViewContent<'a> {
     pub mode: &'a MapMode,
     pub markers: &'a [&'a Markers],
     pub labels: &'a [&'a Labels],
-    pub arcs: &'a [OverlayArc],
+    pub lines: &'a [OverlayLine],
     pub points: &'a [OverlayPoint],
 }
 
@@ -129,17 +129,16 @@ impl<'a> ViewContent<'a> {
             mode,
             markers: &[],
             labels: &[],
-            arcs: &[],
+            lines: &[],
             points: &[],
         }
     }
 }
 
-//one great-circle arc overlay in world space; the renderer tessellates and projects it for the active view each frame
-#[derive(Clone, Copy, Debug)]
-pub struct OverlayArc {
-    pub a: Point,
-    pub b: Point,
+//one polyline overlay in world space, great-circle arcs through its points in one style, its dash running on unbroken across them as a path's does (see Markers::add_path); the renderer tessellates and projects it for the active view each frame. fewer than two points draw nothing, and two consecutive points with no arc between them (the same point, or opposite ones) are skipped
+#[derive(Clone, Debug)]
+pub struct OverlayLine {
+    pub points: Vec<Point>,
     pub style: LineStyle,
 }
 

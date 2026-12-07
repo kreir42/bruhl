@@ -7,7 +7,7 @@ use crate::{
 
 use crate::{
     AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Collision, Color, Dash, DecodedImage, FontId, LABEL_Z, Label,
-    LabelStyle, Labels, LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayArc, OverlayPoint,
+    LabelStyle, Labels, LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayLine, OverlayPoint,
     Pattern, Projection, Rotation, View, ViewContent, Viewport,
     map::{Area, AreaId, Background, BorderClass, DEFAULT_EPSILON, Edge, EdgeId, ImagePlacement, ImageProjection, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
@@ -47,7 +47,7 @@ fn gpu(test: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
 //one frame's overlays, which a draw hands its view
 #[derive(Clone, Copy, Default)]
 struct Overlays<'a> {
-    arcs: &'a [OverlayArc],
+    lines: &'a [OverlayLine],
     points: &'a [OverlayPoint],
 }
 
@@ -132,7 +132,7 @@ impl Rig {
         let content = ViewContent {
             markers: &sets,
             labels: &labels,
-            arcs: overlays.arcs,
+            lines: overlays.lines,
             points: overlays.points,
             ..ViewContent::new(mode.unwrap_or(&self.mode))
         };
@@ -1584,9 +1584,9 @@ fn overlays_draw_without_touching_the_map() {
     let Some(mut rig) = Rig::new("overlays_draw_without_touching_the_map", Map::default()) else {
         return;
     };
-    let arcs = [OverlayArc {
-        a: Point::from_lat_lon(-0.2, 0.0),
-        b: Point::from_lat_lon(0.2, 0.0),
+    let north = Point::from_lat_lon(0.2, 0.0);
+    let lines = [OverlayLine {
+        points: vec![Point::from_lat_lon(-0.2, 0.0), north, north, Point::from_lat_lon(-0.2, PI)], //a repeated point and a jump to the opposite one, skipped
         style: LineStyle::solid(FILL, 3.0),
     }];
     let points = [OverlayPoint {
@@ -1596,11 +1596,11 @@ fn overlays_draw_without_touching_the_map() {
     }];
     for (i, view) in VIEWS.into_iter().enumerate() {
         let overlays = Overlays {
-            arcs: &arcs,
+            lines: &lines,
             points: &points,
         };
         let frame = rig.draw(&format!("overlays_{i}"), view, overlays);
-        assert!(frame.count(FILL) > 10, "{view:?}: the arc overlay");
+        assert!(frame.count(FILL) > 10, "{view:?}: the line overlay");
         assert!(frame.count(OTHER_FILL) > 10, "{view:?}: the point overlay");
         assert_ne!(frame.at(SIZE / 2, SIZE - 2), CLEAR, "{view:?}: the surface covers the frame");
     }
@@ -1694,15 +1694,14 @@ fn a_seam_crossing_line_does_not_streak() {
     let Some(mut rig) = Rig::new("a_seam_crossing_line_does_not_streak", Map::default()) else {
         return;
     };
-    let arcs = [OverlayArc {
-        a: Point::from_lat_lon(0.0, PI - 0.2),
-        b: Point::from_lat_lon(0.0, -(PI - 0.2)),
+    let lines = [OverlayLine {
+        points: vec![Point::from_lat_lon(0.0, PI - 0.2), Point::from_lat_lon(0.0, -(PI - 0.2))],
         style: LineStyle::solid(FILL, 4.0),
     }];
     for proj in [Projection::Equirectangular, Projection::Mercator] {
         let mut viewport = Viewport::flat(Camera2D::default(), proj);
         viewport.set_anchor(0.0, PI, SPAN);
-        let overlays = Overlays { arcs: &arcs, points: &[] };
+        let overlays = Overlays { lines: &lines, points: &[] };
         let frame = rig.draw_at(&format!("seam_{proj:?}"), viewport, overlays);
         assert!(frame.is(SIZE / 2, SIZE / 2, FILL), "{proj:?}: the line crosses the middle");
         assert!(

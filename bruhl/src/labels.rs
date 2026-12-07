@@ -2,7 +2,7 @@ use crate::{Color, Point};
 use crate::{
     label_trace::{LINE_POINTS, LabelLine, Stretch},
     markers::MarkerRef,
-    sphere::primitives::{arc_is_well_defined, dvec, dvecs, nearest_point_on_arc, slerp, spherical_distance, to_point},
+    sphere::primitives::{dvec, dvecs, nearest_point_on_arc, polyline_cleaned, slerp, spherical_distance, to_point},
     style::{FontId, ScaleRange},
 };
 use glam::{DVec2, DVec3};
@@ -162,16 +162,13 @@ impl Label {
         }
     }
 
-    //a path label along at least two points, its anchor halfway along it, as Label::new. the path may be as dense as the line it names: each view walks it thinned to what its text needs at the view's zoom
+    //a path label along at least two distinct points, its anchor halfway along it, as Label::new. the path may be as dense as the line it names: each view walks it thinned to what its text needs at the view's zoom, each point with no arc from the one before it (the same point, or the opposite one) left out
     pub fn along(path: impl Into<Arc<[Point]>>, text: impl Into<String>, style: LabelStyle) -> Self {
         let path = path.into();
-        debug_assert!(
-            path_is_valid(&path),
-            "Label::along: the path needs two or more points joined by well-defined arcs"
-        );
+        debug_assert!(path_is_valid(&path), "Label::along: the path needs two or more distinct points");
         Self {
             path: Some(path.clone()),
-            ..Self::new(to_point(path_midpoint(dvecs(&path))), text, style)
+            ..Self::new(to_point(path_midpoint(&polyline_cleaned(dvecs(&path)))), text, style)
         }
     }
 }
@@ -203,7 +200,7 @@ pub fn nearest_on_path(path: &[DVec3], p: DVec3) -> (usize, DVec3) {
 }
 
 fn path_is_valid(path: &[Point]) -> bool {
-    path.len() >= 2 && dvecs(path).windows(2).all(|w| arc_is_well_defined(w[0], w[1]))
+    polyline_cleaned(dvecs(path)).len() >= 2
 }
 
 //how an area or group label (MapMode::set_area_label / set_group_label / set_bloc_label) draws. a flat one (the default) is fitted to the room its area has on screen: each view finds where the area (or the group's areas) lies within it, nothing behind the globe or off the map, and writes the name in the largest box of its text's shape (with a little room at either end) that fits there, hidden below min_px and clamped to max_px, or with hide_above_max hidden past it, so a country's name gives way to its provinces' as the view zooms in. a curved label is written along a line bent to the room's long axis instead, as large as the room around the line holds it (hidden or clamped as above), its letters spaced out along the line's length and each turned to it, the text read left to right; where no line fits, it takes the largest circle that fits, its text's box's diagonal across it. a name has fallback places, taken in turn where a label placed before it covers its own: a straight one first slides within its box, at its own size where the box has room to spare and then a little smaller, and then takes the next largest boxes in its room, each clear of the ones before it; a curved one takes the stretches of its line either side of the middle, smaller. a view finds these again as its camera moves or the areas change, all in that frame or, under a name budget (MapView::set_name_budget), a few each frame, the rest keeping their last place on the map meanwhile. a warped label (AreaLabelStyle::warped) is lettering painted on the map instead: fitted once to the whole area on the surface (the largest box of its text's shape, east and north there, or a curved one's line along the area's long axis, traced on the sphere), the same in every view and cut off at the view's edge as the map is, and projected with the map like warped point labels (TextSize::Warped), a curved one reading with its top toward north whatever the view, its fallback places found once on the surface too and taken only where a label covers its own, so it hides rather than moves where its own place leaves the view; it is never clamped, only hidden while its em draws smaller than min_px or, with hide_above_max, larger than max_px. a label of this priority, collision, z and map scales (see ScaleRange; tested at where it shows, whatever its size there) then takes part in the view's placement with the point labels (see Label)
@@ -453,7 +450,7 @@ impl Labels {
     pub fn set_path(&mut self, id: LabelId, path: Option<Arc<[Point]>>) {
         debug_assert!(
             path.as_deref().is_none_or(path_is_valid),
-            "Labels::set_path: the path needs two or more points joined by well-defined arcs"
+            "Labels::set_path: the path needs two or more distinct points"
         );
         self.update(id, |l| &mut l.path, path);
     }
@@ -524,7 +521,7 @@ impl Labels {
     pub fn add_sized(&mut self, label: Label, sizing: Sizing) -> LabelId {
         debug_assert!(
             label.path.as_deref().is_none_or(path_is_valid),
-            "Labels::add: the path needs two or more points joined by well-defined arcs"
+            "Labels::add: the path needs two or more distinct points"
         );
         let stamp = self.bump();
         self.layout = stamp;

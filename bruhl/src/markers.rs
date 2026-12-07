@@ -2,7 +2,7 @@ use crate::{Color, Point};
 use crate::{
     flat::FLAT_RENDER_MAX_DEV,
     labels::{Collision, MARKER_Z, WARPED_MIN_PX},
-    sphere::primitives::{arc_is_well_defined, dvec, dvecs, local_east, to_point},
+    sphere::primitives::{dvec, dvecs, local_east, to_point},
     style::{IconId, LineStyle, ScaleRange},
 };
 use glam::DVec3;
@@ -271,9 +271,8 @@ impl Markers {
         (self.marker_layout, self.path_layout) = (stamp, stamp);
     }
 
-    //a polyline of great-circle arcs through points (a route, a front line), drawn by the line pass in style at MARKER_Z (see set_path_z), under the sprites of its z. its dash pattern runs on unbroken across the points. fewer than two points draw nothing. a path takes no part in placement
+    //a polyline of great-circle arcs through points (a route, a front line), drawn by the line pass in style at MARKER_Z (see set_path_z), under the sprites of its z. its dash pattern runs on unbroken across the points. fewer than two points draw nothing, and two consecutive points with no arc between them (the same point, or opposite ones) are skipped, drawn and picked as a gap. a path takes no part in placement
     pub fn add_path(&mut self, points: Vec<Point>, style: LineStyle) -> PathId {
-        debug_assert_path(&points);
         let stamp = self.bump();
         self.path_layout = stamp;
         self.paths.insert(PathSlot {
@@ -308,7 +307,6 @@ impl Markers {
 
     //replace a path's points; each view re-tessellates the path and re-uploads the set's paths
     pub fn set_path_points(&mut self, id: PathId, points: Vec<Point>) {
-        debug_assert_path(&points);
         if self.paths.get(id).is_some_and(|slot| slot.points != points) {
             let stamp = self.bump();
             let slot = &mut self.paths[id];
@@ -417,13 +415,6 @@ fn small_circle(center: DVec3, radius: f64, max_dev: f64) -> Vec<Point> {
             to_point((center * radius.cos() + (east * a.cos() + north * a.sin()) * radius.sin()).normalize())
         })
         .collect()
-}
-
-fn debug_assert_path(points: &[Point]) {
-    debug_assert!(
-        dvecs(points).windows(2).all(|w| arc_is_well_defined(w[0], w[1])),
-        "Markers: two consecutive path points are coincident or antipodal"
-    );
 }
 
 #[cfg(test)]

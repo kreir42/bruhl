@@ -7,6 +7,7 @@ use crate::render::{
     markers::{MarkerId, Markers, PathId},
     sprites::{HIDDEN, SpriteInstance, SpriteRun, sprite_runs},
 };
+use crate::sphere::primitives::polyline_arcs;
 use slotmap::SecondaryMap;
 use std::{collections::HashSet, ops::Range};
 
@@ -199,8 +200,8 @@ impl PathLines {
                     _ => {
                         let mut lines = Vec::new();
                         let mut s = 0.0;
-                        for w in points.windows(2) {
-                            s = push_arc(&mut lines, w[0], w[1], s, own, view, params);
+                        for [a, b] in polyline_arcs(points) {
+                            s = push_arc(&mut lines, a, b, s, own, view, params);
                         }
                         lines
                     }
@@ -452,7 +453,7 @@ mod tests {
         assert!(order.slot.get(a).is_none());
     }
 
-    //a path's dash phase runs on across its points; a restyle rewrites only its own range, and a new view re-tessellates
+    //a path's dash phase runs on across its points, a repeated point or a jump to the opposite one skipped; a restyle rewrites only its own range, and a new view re-tessellates
     #[test]
     fn paths_tessellate_continuously_and_restyle_in_place() {
         let mut set = Markers::new();
@@ -461,12 +462,15 @@ mod tests {
             vec![
                 Point::from_lat_lon(0.0, 0.0),
                 Point::from_lat_lon(0.0, 0.2),
+                Point::from_lat_lon(0.0, 0.2),
                 Point::from_lat_lon(0.2, 0.2),
             ],
             style,
         );
         let other = set.add_path(vec![Point::from_lat_lon(-0.3, 0.0), Point::from_lat_lon(-0.3, 0.2)], style);
         let empty = set.add_path(vec![Point::from_lat_lon(0.5, 0.5)], style);
+        let p = Point::from_lat_lon(0.0, 0.0);
+        let degenerate = set.add_path(vec![p, p, Point::from_lat_lon(0.0, std::f64::consts::PI)], style);
         let mut paths = PathLines::default();
         let params = ProjectionParams::default();
         assert_eq!(paths.sync(&set, None, View::Globe, params, &PathOverrides::default()), Upload::Whole);
@@ -477,6 +481,7 @@ mod tests {
         }
         assert!((lines.last().unwrap().s1 - 0.4).abs() < 1e-3);
         assert!(paths.ranges[empty].is_empty(), "a single point draws nothing");
+        assert!(paths.ranges[degenerate].is_empty(), "nor a repeated point or a jump to the opposite one");
         let seen = set.stamp();
         set.set_path_style(other, LineStyle::solid(Color::rgba(0.5, 0.5, 0.5, 0.5), 3.0));
         let o = paths.ranges[other].start as usize..paths.ranges[other].end as usize;

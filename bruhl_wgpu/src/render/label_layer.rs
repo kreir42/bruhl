@@ -18,7 +18,7 @@ use crate::{
         markers::{MarkerId, MarkerRef, Markers},
         text::{GlyphInstance, HIDDEN, SIZE_FIT, TURNED, WARPED},
     },
-    sphere::primitives::{dvec, dvecs, exp_map, local_east, slerp, spherical_distance, to_point},
+    sphere::primitives::{dvec, dvecs, exp_map, local_east, polyline_cleaned, slerp, spherical_distance, to_point},
 };
 use bytemuck::Zeroable;
 use glam::{DVec2, DVec3, Vec2};
@@ -395,13 +395,17 @@ impl LabelGlyphs {
         self.dirty.clear();
     }
 
-    //a path label's path cut up for the walk on screen, its point nearest the anchor among the pieces
+    //a path label's path cut up for the walk on screen, its point nearest the anchor among the pieces, each point with no arc from the one before it left out. one left with a single point has nowhere to go and isn't placed
     fn sync_path(&mut self, s: &SlotView) {
-        let Some(path) = s.label.path.as_deref().map(dvecs) else {
-            self.paths.remove(s.id);
-            return;
-        };
-        self.paths.insert(s.id, PathPoints::new(path, dvec(s.label.anchor)));
+        let path = s.label.path.as_deref().map(|path| polyline_cleaned(dvecs(path)));
+        match path {
+            Some(path) if path.len() >= 2 => {
+                self.paths.insert(s.id, PathPoints::new(&path, dvec(s.label.anchor)));
+            }
+            _ => {
+                self.paths.remove(s.id);
+            }
+        }
     }
 
     #[cfg(test)]

@@ -466,7 +466,7 @@ impl Canvas {
         let frame = ViewFrame {
             markers,
             labels: vec![POINT_LABELS],
-            arcs: arc_overlay,
+            lines: arc_overlay,
             points: vertex_overlay,
             ..ViewFrame::new(VIEW, MODE)
         };

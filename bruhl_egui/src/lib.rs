@@ -1,5 +1,5 @@
 //bruhl's maps in egui. a Scene holds what the GPU draws from: the Bruhl core, the modes, the views and the marker and label sets. it lives in egui_wgpu's callback resources, where the paint callbacks reach it, and the app reaches it through its MapScene handle. each frame the app writes what changed into the scene (with), then queues each view's callback (paint) with what that view draws this frame
-use bruhl::{Labels, MapMode, Markers, OverlayArc, OverlayPoint, ViewContent};
+use bruhl::{Labels, MapMode, Markers, OverlayLine, OverlayPoint, ViewContent};
 use bruhl_wgpu::{Bruhl, MapView};
 use egui_wgpu::{CallbackResources, CallbackTrait, RenderState, ScreenDescriptor, wgpu};
 
@@ -28,7 +28,7 @@ pub struct ViewFrame {
     pub mode: usize,
     pub markers: Vec<usize>,
     pub labels: Vec<usize>,
-    pub arcs: Vec<OverlayArc>,
+    pub lines: Vec<OverlayLine>,
     pub points: Vec<OverlayPoint>,
 }
 
@@ -158,7 +158,7 @@ impl CallbackTrait for ViewCallback {
             mode: &modes[frame.mode],
             markers: &sets,
             labels: &label_sets,
-            arcs: &frame.arcs,
+            lines: &frame.lines,
             points: &frame.points,
         };
         view.prepare(core, device, queue, [px.width_px as u32, px.height_px as u32], content);

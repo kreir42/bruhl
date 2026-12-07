@@ -1,4 +1,4 @@
-use bruhl::{IconId, Map, MapMode, OverlayArc, OverlayPoint, Viewport};
+use bruhl::{IconId, Map, MapMode, OverlayLine, OverlayPoint, Viewport};
 use bruhl_egui::{MapScene, Scene, ViewFrame};
 use bruhl_wgpu::{Bruhl, DecodedImage};
 use eframe::{egui, egui_wgpu, wgpu};
@@ -559,10 +559,10 @@ impl eframe::App for ShowcaseApp {
                 Some((panel, hud::screen_pos(cursor), hud::bruhl_rect(sub_rects[panel])))
             });
             let mut tooltip = None;
-            //what each panel draws this frame: the marker and label sets, in draw order, and the overlay arcs and points
+            //what each panel draws this frame: the marker and label sets, in draw order, and the overlay lines and points
             let mut shown: [Vec<usize>; PANEL_COUNT] = Default::default();
             let mut shown_labels: [Vec<usize>; PANEL_COUNT] = Default::default();
-            let mut arcs: [Vec<OverlayArc>; PANEL_COUNT] = Default::default();
+            let mut lines: [Vec<OverlayLine>; PANEL_COUNT] = Default::default();
             let mut points: [Vec<OverlayPoint>; PANEL_COUNT] = Default::default();
             //write the retained draw state before queuing the callbacks. the map and what to show of it in what styles live on the showcase's own mode, written only where its state changed; only the per-view camera differs across panels
             self.scene.with(|scene| {
@@ -590,7 +590,7 @@ impl eframe::App for ShowcaseApp {
                         self.nuclear.update_names(mode, labels);
                         self.civil_war.unlight(views); //the views are shared, and their overrides would light the same indices on this map
                         self.nuclear.hover(under_cursor, views, markers);
-                        self.nuclear.overlays(sub_rects[0], &mut arcs, &mut points);
+                        self.nuclear.overlays(sub_rects[0], &mut lines, &mut points);
                         tooltip = self.nuclear.tooltip(); //drawn by its draw_hud, with its readout, clear of the minimap
                     }
                     Demo::CivilWar => {
@@ -600,7 +600,7 @@ impl eframe::App for ShowcaseApp {
                         self.civil_war.update_names(mode);
                         self.civil_war
                             .hover(under_cursor, views, markers, labels, self.start.elapsed().as_secs_f64());
-                        self.civil_war.overlays(sub_rects[0], &mut arcs, &mut points);
+                        self.civil_war.overlays(sub_rects[0], &mut lines, &mut points);
                         tooltip = self.civil_war.tooltip();
                     }
                 }
@@ -617,7 +617,7 @@ impl eframe::App for ShowcaseApp {
                 let frame = ViewFrame {
                     markers: std::mem::take(&mut shown[i]),
                     labels: std::mem::take(&mut shown_labels[i]),
-                    arcs: std::mem::take(&mut arcs[i]),
+                    lines: std::mem::take(&mut lines[i]),
                     points: std::mem::take(&mut points[i]),
                     ..ViewFrame::new(i, self.current.index()) //a different mode than last frame's re-syncs the view to it
                 };

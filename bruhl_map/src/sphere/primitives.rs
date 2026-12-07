@@ -16,6 +16,22 @@ pub fn arc_is_well_defined(a: DVec3, b: DVec3) -> bool {
     a.cross(b).length_squared() > f64::EPSILON * f64::EPSILON
 }
 
+//a polyline's arcs, each pair of consecutive points but those with no well-defined arc between them (coincident or antipodal), which are skipped: a repeated point draws nothing, and a jump to the opposite point leaves a gap
+pub fn polyline_arcs(points: &[DVec3]) -> impl Iterator<Item = [DVec3; 2]> + '_ {
+    points.windows(2).map(|w| [w[0], w[1]]).filter(|&[a, b]| arc_is_well_defined(a, b))
+}
+
+//a polyline with each point that has no well-defined arc from the one kept before it dropped, so every consecutive pair is an arc
+pub fn polyline_cleaned(points: &[DVec3]) -> Vec<DVec3> {
+    let mut kept: Vec<DVec3> = Vec::with_capacity(points.len());
+    for &p in points {
+        if kept.last().is_none_or(|&last| arc_is_well_defined(last, p)) {
+            kept.push(p);
+        }
+    }
+    kept
+}
+
 //convert (latitude, longitude) in radians to a unit vector on the sphere
 pub fn lat_lon_to_unit(lat_rad: f64, lon_rad: f64) -> DVec3 {
     let (sin_lat, cos_lat) = lat_rad.sin_cos();
@@ -1159,6 +1175,16 @@ mod tests {
         let a = lat_lon_to_unit(0.2, 0.3);
         assert!(point_on_arc(lat_lon_to_unit(0.2, 0.3005), a, a, 1e-3));
         assert!(!point_on_arc(lat_lon_to_unit(0.2, 0.31), a, a, 1e-3));
+    }
+
+    //a repeated point and a jump to the opposite one: the arcs skip both pairs, the cleaned polyline drops both points
+    #[test]
+    fn polylines_skip_pairs_with_no_arc() {
+        let (a, b, c) = (lat_lon_to_unit(0.0, 0.0), lat_lon_to_unit(0.0, 0.3), lat_lon_to_unit(0.3, 0.3));
+        let points = [a, a, b, -b, c];
+        assert_eq!(polyline_arcs(&points).collect::<Vec<_>>(), [[a, b], [-b, c]]);
+        assert_eq!(polyline_cleaned(&points), [a, b, c]);
+        assert_eq!(polyline_arcs(&[a]).count(), 0);
     }
 
     #[cfg(debug_assertions)]

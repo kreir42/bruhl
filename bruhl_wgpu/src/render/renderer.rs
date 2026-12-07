@@ -20,7 +20,7 @@ use crate::{
         sprites::{SpriteInstance, SpriteRun},
         text::TextProgram,
     },
-    sphere::primitives::{arc_is_well_defined, dvec},
+    sphere::primitives::{dvec, dvecs, polyline_arcs},
 };
 use glam::{DVec2, Mat4, Vec2, Vec3};
 use std::{
@@ -453,13 +453,13 @@ impl MapView {
         self.map.as_ref()
     }
 
-    //upload this view's retained state for what it draws this frame: the content's mode and its map, its marker and label sets (in draw order: by z first, then a later set over an earlier one; see Label) and its ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. bakes the fill grid of a map no view has drawn lately (see Bruhl::prepare) and re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colors, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space arcs/points; the view tessellates them for its active view. the view keeps the map, which edges the mode draws and the marker sets' order for its picks (see pick)
+    //upload this view's retained state for what it draws this frame: the content's mode and its map, its marker and label sets (in draw order: by z first, then a later set over an earlier one; see Label) and its ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. bakes the fill grid of a map no view has drawn lately (see Bruhl::prepare) and re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colors, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space polylines and points; the view tessellates them for its active view. the view keeps the map, which edges the mode draws and the marker sets' order for its picks (see pick)
     pub fn prepare(&mut self, core: &mut Bruhl, device: &wgpu::Device, queue: &wgpu::Queue, viewport_px: [u32; 2], content: ViewContent) {
         let ViewContent {
             mode,
             markers,
             labels,
-            arcs,
+            lines,
             points,
         } = content;
         let viewport_px = Vec2::new(viewport_px[0] as f32, viewport_px[1] as f32);
@@ -542,10 +542,11 @@ impl MapView {
         let mut arc_lines = Vec::new();
         let px_height = self.viewport.clamped(aspect).flat.height / viewport_px.y.max(1.0) as f64; //map-plane units per physical pixel, on a flat view
         let overlay_dev = (OVERLAY_MAX_DEV_PX * px_height).max(FLAT_RENDER_MAX_DEV);
-        for o in arcs {
-            let (a, b) = (dvec(o.a), dvec(o.b));
-            debug_assert!(arc_is_well_defined(a, b), "overlay arc has coincident or antipodal endpoints");
-            push_arc_within(&mut arc_lines, a, b, 0.0, &o.style, view, params, Some(overlay_dev));
+        for line in lines {
+            let mut s = 0.0;
+            for [a, b] in polyline_arcs(dvecs(&line.points)) {
+                s = push_arc_within(&mut arc_lines, a, b, s, &line.style, view, params, Some(overlay_dev));
+            }
         }
         let sprites: Vec<SpriteInstance> = points.iter().map(|o| SpriteInstance::disk(dvec(o.pos), o.color, o.radius_px)).collect();
         self.overlay_line_count = self.lines.prepare(device, queue, &cam, &arc_lines);
@@ -767,7 +768,7 @@ impl MapView {
         self.edge_runs = join_runs(shown, lines::RUN_GAP);
     }
 
-    //draw order: shaded globe, background image, face fills, graticule, edges, every warped label (the mode's area and group labels first, then each label set's in the order prepare was handed them), the mode's flat area and group labels, then each marker set's paths and sprites in that order (a set's flat sprites and decals together in its draw order), then each label set's flat labels in that order, then the overlay arcs and points. draws with the shared core's pipelines + face geometry and this view's own camera/buffers, as staged by the last prepare. a label layer laid out before another view's labels repacked the glyph atlas this frame names moved glyphs, so it sits this frame out
+    //draw order: shaded globe, background image, face fills, graticule, edges, every warped label (the mode's area and group labels first, then each label set's in the order prepare was handed them), the mode's flat area and group labels, then each marker set's paths and sprites in that order (a set's flat sprites and decals together in its draw order), then each label set's flat labels in that order, then the overlay lines and points. draws with the shared core's pipelines + face geometry and this view's own camera/buffers, as staged by the last prepare. a label layer laid out before another view's labels repacked the glyph atlas this frame names moved glyphs, so it sits this frame out
     pub fn paint(&self, core: &Bruhl, render_pass: &mut wgpu::RenderPass<'static>) {
         let view = self.viewport.view;
         self.globe.paint(render_pass, &core.globe);

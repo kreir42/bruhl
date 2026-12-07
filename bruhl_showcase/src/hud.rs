@@ -1,5 +1,5 @@
 //what the organic showcases (Demo::NuclearExchange, Demo::CivilWar) share: their csv tables, an interactive main view with an inset that recenters it, the switches at the top of the main view, the readout and the tooltip
-use bruhl::{Color, OverlayArc, Point, Rect, ScreenPos, Viewport, cursor_to_surface};
+use bruhl::{Color, Rect, ScreenPos, Viewport, cursor_to_surface};
 use eframe::egui;
 use std::sync::Arc;
 
@@ -50,16 +50,6 @@ pub(super) fn bruhl_rect(r: egui::Rect) -> Rect {
 //egui's positions are bruhl's logical pixels too
 pub(super) fn screen_pos(p: egui::Pos2) -> ScreenPos {
     ScreenPos::new(p.x, p.y)
-}
-
-//arcs joining consecutive points, skipping any two too close (or opposite) for an arc
-pub(super) fn polyline(points: &[Point], style: bruhl::LineStyle, out: &mut Vec<OverlayArc>) {
-    out.extend(
-        points
-            .windows(2)
-            .filter(|w| (1e-9..std::f64::consts::PI - 1e-9).contains(&w[0].distance(w[1])))
-            .map(|w| OverlayArc { a: w[0], b: w[1], style }),
-    );
 }
 
 //a drag or scroll that starts in the main view (in_main) moves or zooms it, and a click or drag on the inset centers the main view on that point, keeping its zoom

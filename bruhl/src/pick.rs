@@ -3,7 +3,7 @@ use crate::{
     Viewport,
     flat::azimuthal_stretch,
     map::{AreaId, EdgeId, Map, Point, Rect, ScreenPos},
-    sphere::primitives::{dvec, exp_map, local_east, nearest_point_on_arc, spherical_distance, to_point, unit_to_lat_lon},
+    sphere::primitives::{dvec, exp_map, local_east, nearest_point_on_arc, polyline_arcs, spherical_distance, to_point, unit_to_lat_lon},
 };
 use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, Vec2};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -170,12 +170,12 @@ fn pick_path(
             if !path_style(set, id).unwrap_or(*own).shows() {
                 continue;
             }
-            for w in points.windows(2) {
-                let q = nearest_point_on_arc(p, w[0], w[1]);
+            for [a, b] in polyline_arcs(points) {
+                let q = nearest_point_on_arc(p, a, b);
                 if spherical_distance(p, q) > reach {
                     continue;
                 }
-                if let Some(d) = screen.arc_distance(q, w[0], w[1])
+                if let Some(d) = screen.arc_distance(q, a, b)
                     && d <= tolerance
                     && best.is_none_or(|(b, _)| d <= b)
                 {

@@ -2,7 +2,7 @@ use crate::{
     convert::{Purpose, to_builder},
     topo::graph::{EdgeId, Graph, VertexId, VertexKind},
 };
-use bruhl::{Color, Dash, LineStyle, Map, Marker, MarkerStyle, OverlayArc, OverlayPoint};
+use bruhl::{Color, Dash, LineStyle, Map, Marker, MarkerStyle, OverlayLine, OverlayPoint};
 use glam::DVec3;
 
 //editor styles (sRGB; widths and sprite radii in logical pixels). hover/ghost are drawn in the per-frame overlay on top of the static map
@@ -57,23 +57,21 @@ pub mod arcs {
     use super::*;
 
     //return the transient overlay: the hovered edge highlighted plus the ghost arcs a click/release would create. bruhl tessellates and projects these for the active view
-    pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[(DVec3, DVec3, bool)]) -> Vec<OverlayArc> {
+    pub fn build_overlay(graph: &Graph, hovered_edge: Option<EdgeId>, ghost_arcs: &[(DVec3, DVec3, bool)]) -> Vec<OverlayLine> {
         let mut out = Vec::new();
         if let Some(e) = hovered_edge
             && graph.edges.contains_key(e)
         {
             let (v0, v1) = graph.edge_vertices(e);
-            out.push(OverlayArc {
-                a: graph.vertex_position(v0).into(),
-                b: graph.vertex_position(v1).into(),
+            out.push(OverlayLine {
+                points: vec![graph.vertex_position(v0).into(), graph.vertex_position(v1).into()],
                 style: EDGE_HOVER_STYLE,
             });
         }
         for &(a, b, valid) in ghost_arcs {
             let style = if valid { GHOST_ARC_STYLE } else { GHOST_ARC_INVALID_STYLE };
-            out.push(OverlayArc {
-                a: a.into(),
-                b: b.into(),
+            out.push(OverlayLine {
+                points: vec![a.into(), b.into()],
                 style,
             });
         }

@@ -1,9 +1,9 @@
 //Demo::NuclearExchange: NATO and the Warsaw Pact trade their 1985 arsenals on a hand-traced world map (nuclear_exchange/). every silo and submarine fires its missiles one by one at enemy cities in its range, the larger ones more likely, and each warhead that lands kills a share of the city it hits. the main view is interactive and the other two are fixed: a Mercator minimap of the whole world and a north-polar map, where the ICBMs fly over. the map is named by zoom: the alliances' names painted over their members (bloc labels) when zoomed out, giving way to the countries' (group labels) as the view zooms in, while the polar map always shows the countries' and the minimap no names (MapView::set_names_shown), and the cities' names, the largest first, once there is room for them
-use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, push, rows};
+use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, push, rows};
 use super::{ICON_SIDE, Rng, icon_image, in_polygon};
 use bruhl::{
     AreaLabel, AreaLabelStyle, BorderClass, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle,
-    MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId, PickOptions,
+    MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayLine, OverlayPoint, PathId, PickOptions,
     Point, Projection, Rect, ScaleRange, ScreenPos, View, Viewport,
 };
 use bruhl_wgpu::{Bruhl, MapView};
@@ -733,20 +733,17 @@ impl NuclearExchange {
     }
 
     //each panel's overlays this frame: the missiles and their flashes everywhere, their trails on the main and polar views, and the main view's frame on the minimap
-    pub(super) fn overlays(&self, main: egui::Rect, arcs: &mut [Vec<OverlayArc>], points: &mut [Vec<OverlayPoint>]) {
+    pub(super) fn overlays(&self, main: egui::Rect, lines: &mut [Vec<OverlayLine>], points: &mut [Vec<OverlayPoint>]) {
         for f in &self.flights {
             let t = ((self.sim - f.launched) * MISSILE_SPEED / f.length).clamp(0.0, 1.0);
             let pos = f.from.slerp(f.to, t);
             let color = mix(f.side.forces(), Color::WHITE, 0.5).with_alpha(1.0);
-            if pos.distance(f.from) > 1e-6 {
-                let trail = OverlayArc {
-                    a: f.from,
-                    b: pos,
-                    style: LineStyle::dashed(color.with_alpha(TRAIL_ALPHA), 1.0, TRAIL_DASH),
-                };
-                arcs[0].push(trail);
-                arcs[2].push(trail);
-            }
+            let trail = OverlayLine {
+                points: vec![f.from, pos],
+                style: LineStyle::dashed(color.with_alpha(TRAIL_ALPHA), 1.0, TRAIL_DASH),
+            };
+            lines[0].push(trail.clone());
+            lines[2].push(trail);
             for (panel, radius) in [(0, MISSILE_RADIUS), (1, MISSILE_RADIUS * 0.75), (2, MISSILE_RADIUS)] {
                 points[panel].push(OverlayPoint {
                     pos,
@@ -765,7 +762,10 @@ impl NuclearExchange {
                 });
             }
         }
-        polyline(&self.main.outline(bruhl_rect(main)), FRAME, &mut arcs[1]);
+        lines[1].push(OverlayLine {
+            points: self.main.outline(bruhl_rect(main)),
+            style: FRAME,
+        });
     }
 
     //what the cursor rests on, for the tooltip

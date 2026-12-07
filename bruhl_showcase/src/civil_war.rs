@@ -1,9 +1,9 @@
 //Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest on the view it is hovered in alone, as a hovered county is with its neighbors, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen), following a marching army. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
-use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, polyline, push, rows};
+use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, push, rows};
 use bruhl::{
     AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, Background, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId,
     HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, Marker, MarkerId, MarkerRef,
-    MarkerSize, MarkerStyle, Markers, NamesShown, OverlayArc, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection, Rect, Rotation,
+    MarkerSize, MarkerStyle, Markers, NamesShown, OverlayLine, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection, Rect, Rotation,
     ScaleRange, ScreenPos, View, Viewport, surface_to_screen,
 };
 use bruhl_wgpu::MapView;
@@ -407,14 +407,12 @@ fn date_text(day: f64) -> String {
 
 fn deg_points(field: &str) -> Vec<Point> {
     let numbers: Vec<f64> = field.split(' ').map(|n| n.parse().expect("a coordinate")).collect();
-    let mut points: Vec<Point> = numbers
+    numbers
         .as_chunks::<2>()
         .0
         .iter()
         .map(|&[lat, lon]| Point::from_lat_lon(lat.to_radians(), lon.to_radians()))
-        .collect();
-    points.dedup_by(|a, b| a.distance(*b) < 1e-9);
-    points
+        .collect()
 }
 
 fn length(points: &[Point]) -> f64 {
@@ -1249,8 +1247,7 @@ impl CivilWar {
             let passed = army.waypoints.iter().take_while(|&&(d, _)| d <= self.day).count();
             if passed != army.passed {
                 army.passed = passed;
-                let mut road: Vec<Point> = army.waypoints[..passed].iter().map(|&(_, p)| p).collect();
-                road.dedup_by(|a, b| a.distance(*b) < 1e-9);
+                let road: Vec<Point> = army.waypoints[..passed].iter().map(|&(_, p)| p).collect();
                 if road.len() >= 2 {
                     let style = LineStyle::dashed(army.side.forces().with_alpha(0.55), 2.0, ROAD_DASH);
                     match army.road {
@@ -1495,7 +1492,7 @@ impl CivilWar {
     }
 
     //each panel's overlays this frame: the battles being fought flash, and the main view's frame on the overview
-    pub(super) fn overlays(&self, main: egui::Rect, arcs: &mut [Vec<OverlayArc>], points: &mut [Vec<OverlayPoint>]) {
+    pub(super) fn overlays(&self, main: egui::Rect, lines: &mut [Vec<OverlayLine>], points: &mut [Vec<OverlayPoint>]) {
         for b in &self.battles {
             if self.day < b.start || self.day > b.end + 1.0 + FLASH_DAYS {
                 continue;
@@ -1511,11 +1508,10 @@ impl CivilWar {
                 });
             }
         }
-        polyline(
-            &self.main.outline(bruhl_rect(main)),
-            LineStyle::solid(Color::WHITE.with_alpha(0.85), 1.5),
-            &mut arcs[1],
-        );
+        lines[1].push(OverlayLine {
+            points: self.main.outline(bruhl_rect(main)),
+            style: LineStyle::solid(Color::WHITE.with_alpha(0.85), 1.5),
+        });
     }
 
     pub(super) fn tooltip(&self) -> Option<String> {
