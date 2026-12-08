@@ -1,6 +1,6 @@
-//Demo::NuclearExchange: NATO and the Warsaw Pact trade their 1985 arsenals on a hand-traced world map (nuclear_exchange/). every silo and submarine fires its missiles one by one at enemy cities in its range, the larger ones more likely, and each warhead that lands kills a share of the city it hits. the main view is interactive and the other two are fixed: a Mercator minimap of the whole world and a north-polar map, where the ICBMs fly over. the map is named by zoom: the alliances' names painted over their members (bloc labels) when zoomed out, giving way to the countries' (group labels) as the view zooms in, while the polar map always shows the countries' and the minimap no names (MapView::set_names_shown), and the cities' names, the largest first, once there is room for them
+//the nuclear exchange showcase: NATO and the Warsaw Pact trade their 1985 arsenals on a hand-traced world map (nuclear_exchange/). every silo and submarine fires its missiles one by one at enemy cities in its range, the larger ones more likely, and each warhead that lands kills a share of the city it hits. the main view is interactive and the other two are fixed: a Mercator minimap of the whole world and a north-polar map, where the ICBMs fly over. the map is named by zoom: the alliances' names painted over their members (bloc labels) when zoomed out, giving way to the countries' (group labels) as the view zooms in, while the polar map always shows the countries' and the minimap no names (MapView::set_names_shown), and the cities' names, the largest first, once there is room for them
 use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, push, rows};
-use super::{Rng, add_icon};
+use super::{Panel, Showcase, add_icon};
 use bruhl::{
     AreaLabel, AreaLabelStyle, BorderClass, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle,
     MapFile, MapMode, Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayLine, OverlayPoint, PathId, PickOptions,
@@ -9,6 +9,7 @@ use bruhl::{
 use bruhl_wgpu::{Bruhl, MapView};
 use eframe::egui;
 use std::{collections::HashMap, f64::consts::PI, sync::Arc};
+use web_time::{SystemTime, UNIX_EPOCH}; //std's panics on wasm32
 
 pub(super) fn file() -> &'static MapFile {
     bruhl::include_map!("../nuclear_exchange/nuclear_war_exchange.bruhl")
@@ -219,6 +220,31 @@ fn launcher_style(icons: LauncherIcons, side: Side, sub: bool, spent: bool, scal
     })
 }
 
+pub(super) struct Rng(u64); //a tiny xorshift64 PRNG, seeded from the wall clock. avoids pulling in the rand crate
+impl Rng {
+    pub(super) fn from_time() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e3779b97f4a7c15);
+        Self(nanos | 1) //a non-zero state
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    //return a float in [0, 1)
+    fn unit(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32 //24 bits: all an f32 holds exactly, so the quotient stays under 1
+    }
+}
+
 //a time drawn from the exponential distribution of the given rate
 fn exponential(rng: &mut Rng, rate: f64) -> f64 {
     -(1.0 - rng.unit() as f64).ln() / rate
@@ -252,6 +278,7 @@ pub(super) struct NuclearExchange {
     paused: bool,
     launched: u32,
     pub(super) main: Viewport,
+    rng: Rng,
     hovered: Option<Hovered>,
     range: Option<(usize, PathId)>, //the launcher whose range is drawn, and its path
 }
@@ -265,7 +292,7 @@ impl NuclearExchange {
         icons: LauncherIcons,
         font: FontId,
         anchor: (f64, f64, f64),
-        rng: &mut Rng,
+        mut rng: Rng,
     ) -> Self {
         let file = file();
         let map = file.map.clone();
@@ -407,7 +434,7 @@ impl NuclearExchange {
                 let next = if targets.is_empty() {
                     f64::INFINITY
                 } else {
-                    exponential(rng, total as f64 * LAUNCH_RATE)
+                    exponential(&mut rng, total as f64 * LAUNCH_RATE)
                 };
                 let marker = launcher_set.add(Marker {
                     tag: i as u64,
@@ -465,52 +492,11 @@ impl NuclearExchange {
             paused: false,
             launched: 0,
             main,
+            rng,
             hovered: None,
             range: None,
         }
     }
-
-    //the panels: the main view over the whole rect, the Mercator minimap in its bottom right corner and the polar map in its top right, both over it
-    pub(super) fn layout(rect: egui::Rect) -> [egui::Rect; 3] {
-        let margin = 8.0;
-        let aspect = (std::f64::consts::TAU / (2.0 * MINIMAP_MAX_LAT.tan().asinh())) as f32;
-        let mut width = (rect.width() * 0.24).clamp(160.0, 460.0);
-        let polar_of = |width: f32| width * 0.7;
-        //both insets fit the height, with a margin round each
-        let tall = |width: f32| width / aspect + polar_of(width) + 3.0 * margin;
-        if tall(width) > rect.height() {
-            width *= rect.height() / tall(width);
-        }
-        let minimap = egui::Rect::from_min_size(
-            rect.max - egui::vec2(width + margin, width / aspect + margin),
-            egui::vec2(width, width / aspect),
-        );
-        let side = polar_of(width);
-        let polar = egui::Rect::from_min_size(egui::pos2(rect.max.x - side - margin, rect.min.y + margin), egui::vec2(side, side));
-        [rect, minimap, polar]
-    }
-
-    //the panel at p: the polar map's disk, the minimap, then the main view under them
-    pub(super) fn panel_at(panels: &[egui::Rect; 3], p: egui::Pos2) -> Option<usize> {
-        let [main, minimap, polar] = *panels;
-        if p.distance(polar.center()) <= polar.width() / 2.0 {
-            Some(2)
-        } else if minimap.contains(p) {
-            Some(1)
-        } else {
-            main.contains(p).then_some(0)
-        }
-    }
-
-    //which of the mode's names each panel draws (MapView::set_names_shown): all of them on the main view, none on the minimap, too small for them, and on the polar map the countries' whatever the main view's zoom, without the alliances' that would cover them
-    pub(super) const NAMES_SHOWN: [NamesShown; 3] = [
-        NamesShown::ALL,
-        NamesShown::NONE,
-        NamesShown {
-            blocs: false,
-            ..NamesShown::ALL
-        },
-    ];
 
     //each panel's camera: the main view's own, the minimap's whole world, and the polar map's disk round the north pole, lon 0 down
     pub(super) fn viewports(&self) -> [Viewport; 3] {
@@ -557,9 +543,168 @@ impl NuclearExchange {
         self.main.set_view(view);
     }
 
+    //write the names in the current language when it changes: every country's, by a group label, the alliances', each a bloc label shown at ALLIANCE_SCALE or coarser, and the cities'
+    fn update_names(&mut self, mode: &mut MapMode, labels: &mut [Labels]) {
+        let language = self.language;
+        if self.named_in == Some(language) {
+            return;
+        }
+        let painted = |names, style| AreaLabel::new(language.of(names).to_uppercase(), style);
+        for &(group, names) in &self.countries {
+            mode.set_group_label(group, Some(painted(names, self.country_style)));
+        }
+        let alliance_style = self.alliance_style.with_scales(ScaleRange::coarser_than(ALLIANCE_SCALE));
+        for (b, &(ref members, names)) in self.alliances.iter().enumerate() {
+            mode.set_bloc_label(b as u32, members, Some(painted(names, alliance_style)));
+        }
+        let names = &mut labels[self.sets.city_names];
+        for c in &self.cities {
+            names.set_text(c.label, language.of(c.names));
+        }
+        self.named_in = Some(language);
+    }
+
+    //each panel's overlays this frame: the missiles and their flashes everywhere, their trails on the main and polar views, and the main view's frame on the minimap
+    fn overlays(&self, main: egui::Rect, panels: &mut [Panel]) {
+        for f in &self.flights {
+            let t = ((self.sim - f.launched) * MISSILE_SPEED / f.length).clamp(0.0, 1.0);
+            let pos = f.from.slerp(f.to, t);
+            let color = mix(f.side.forces(), Color::WHITE, 0.5).with_alpha(1.0);
+            let trail = OverlayLine {
+                points: vec![f.from, pos],
+                style: LineStyle::dashed(color.with_alpha(TRAIL_ALPHA), 1.0, TRAIL_DASH),
+            };
+            panels[0].frame.lines.push(trail.clone());
+            panels[2].frame.lines.push(trail);
+            for (panel, radius) in [(0, MISSILE_RADIUS), (1, MISSILE_RADIUS * 0.75), (2, MISSILE_RADIUS)] {
+                panels[panel].frame.points.push(OverlayPoint {
+                    pos,
+                    color,
+                    radius_px: radius,
+                });
+            }
+        }
+        for &(pos, at) in &self.flashes {
+            let age = ((self.sim - at) / FLASH_SECONDS) as f32;
+            for (panel, size) in [(0, 14.0), (1, 6.0), (2, 9.0)] {
+                panels[panel].frame.points.push(OverlayPoint {
+                    pos,
+                    color: Color::rgba(1.0, 0.85, 0.5, 0.9 * (1.0 - age)),
+                    radius_px: 2.0 + size * age,
+                });
+            }
+        }
+        panels[1].frame.lines.push(OverlayLine {
+            points: self.main.outline(bruhl_rect(main)),
+            style: FRAME,
+        });
+    }
+
+    //what the cursor rests on, for the tooltip
+    fn tooltip(&self) -> Option<String> {
+        Some(match self.hovered? {
+            Hovered::City(c) => {
+                let c = &self.cities[c];
+                let lost = 1.0 - c.population / c.start;
+                let mut text = format!("{}, {}\nPopulation {}", c.names[0], display_name(c.country), grouped(c.population));
+                if lost > 0.0 {
+                    text += &format!(" of {} ({:.0}% killed)", grouped(c.start), lost * 100.0);
+                }
+                text
+            }
+            Hovered::Launcher(l) => {
+                let l = &self.launchers[l];
+                let m = &self.missiles[l.missile];
+                let what = if l.sub {
+                    format!("{} submarine", display_name(l.country))
+                } else {
+                    format!(
+                        "{} silo at {}",
+                        display_name(l.country),
+                        display_name(l.id.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_'))
+                    )
+                };
+                let warheads = if m.warheads > 1 { format!("{} × ", m.warheads) } else { String::new() };
+                let mut text = format!(
+                    "{what}\n{}: {} of {} missiles left\nRange {} km, {warheads}{} kt",
+                    m.name,
+                    l.left,
+                    l.total,
+                    grouped(m.range_km),
+                    grouped(m.yield_kt)
+                );
+                if l.targets.is_empty() {
+                    text += "\nNo enemy city in range";
+                }
+                text
+            }
+        })
+    }
+
+    fn readout(&self) -> String {
+        let total: u32 = self.launchers.iter().map(|l| l.total).sum();
+        let (now, start) = self.cities.iter().fold((0.0, 0.0), |(n, s), c| (n + c.population, s + c.start));
+        let seconds = self.sim as u32;
+        format!(
+            "T+{}:{:02}   Launched {}/{total}   In flight {}   Alive {:.0}M/{:.0}M\nSpace: pause   V: globe/flat   L: English/Russian   Drag, scroll or click the minimap to look around",
+            seconds / 60,
+            seconds % 60,
+            self.launched,
+            self.flights.len(),
+            now / 1e6,
+            start / 1e6
+        )
+    }
+}
+
+//the panel at p: the polar map's disk, the minimap, then the main view under them
+fn panel_at(panels: &[egui::Rect], p: egui::Pos2) -> Option<usize> {
+    let &[main, minimap, polar] = panels else { return None };
+    if p.distance(polar.center()) <= polar.width() / 2.0 {
+        Some(2)
+    } else if minimap.contains(p) {
+        Some(1)
+    } else {
+        main.contains(p).then_some(0)
+    }
+}
+
+impl Showcase for NuclearExchange {
+    fn name(&self) -> &'static str {
+        "Nuclear exchange"
+    }
+
+    fn main_view(&mut self) -> &mut Viewport {
+        &mut self.main
+    }
+
+    //the main view over the whole rect, the Mercator minimap in its bottom right corner and the polar map in its top right, both over it
+    fn layout(&self, rect: egui::Rect) -> Vec<egui::Rect> {
+        let margin = 8.0;
+        let aspect = (std::f64::consts::TAU / (2.0 * MINIMAP_MAX_LAT.tan().asinh())) as f32;
+        let mut width = (rect.width() * 0.24).clamp(160.0, 460.0);
+        let polar_of = |width: f32| width * 0.7;
+        //both insets fit the height, with a margin round each
+        let tall = |width: f32| width / aspect + polar_of(width) + 3.0 * margin;
+        if tall(width) > rect.height() {
+            width *= rect.height() / tall(width);
+        }
+        let minimap = egui::Rect::from_min_size(
+            rect.max - egui::vec2(width + margin, width / aspect + margin),
+            egui::vec2(width, width / aspect),
+        );
+        let side = polar_of(width);
+        let polar = egui::Rect::from_min_size(egui::pos2(rect.max.x - side - margin, rect.min.y + margin), egui::vec2(side, side));
+        vec![rect, minimap, polar]
+    }
+
+    fn panel_at(&self, panels: &[egui::Rect], p: egui::Pos2) -> Option<usize> {
+        panel_at(panels, p)
+    }
+
     //space pauses, V or its switch toggles the main view between globe and equirectangular, L or its switch the names between English and Russian; a drag or scroll in the main view moves or zooms it, and a click or drag on the minimap centers the main view on that point
-    pub(super) fn input(&mut self, ui: &egui::Ui, response: &egui::Response, panels: &[egui::Rect; 3]) {
-        let [main, minimap, _] = *panels;
+    fn input(&mut self, ui: &egui::Ui, response: &egui::Response, panels: &[egui::Rect], _mode: &mut MapMode) {
+        let (main, minimap) = (panels[0], panels[1]);
         let (space, v, l) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::V), i.key_pressed(egui::Key::L)));
         if space {
             self.paused = !self.paused;
@@ -573,15 +718,17 @@ impl NuclearExchange {
         }
         let [_, minimap_view, _] = self.viewports();
         navigate(ui, response, &mut self.main, main, (&minimap_view, minimap), |p| {
-            Self::panel_at(panels, p) == Some(0)
+            panel_at(panels, p) == Some(0)
         });
     }
 
-    //advance the war by dt seconds unless paused: launchers whose time has come fire, flights move on, and those arriving strike their city
-    pub(super) fn step(&mut self, dt: f64, sets: &mut [Markers], rng: &mut Rng) {
+    //advance the war by dt seconds unless paused: launchers whose time has come fire, flights move on, and those arriving strike their city; then the names, in the language chosen
+    fn step(&mut self, dt: f64, mode: &mut MapMode, sets: &mut [Markers], labels: &mut [Labels]) {
+        self.update_names(mode, labels);
         if self.paused {
             return;
         }
+        let rng = &mut self.rng;
         self.sim += dt.min(MAX_STEP);
         let Sets {
             cities, launchers, polar, ..
@@ -637,46 +784,39 @@ impl NuclearExchange {
         flashes.retain(|&(_, at)| sim - at < FLASH_SECONDS);
     }
 
-    //which sets each panel draws, the range under the launchers: everything on the main view, the cities on the minimap, the launchers with missiles left on the polar map
-    pub(super) fn shown(&self) -> [Vec<usize>; 3] {
+    //each panel's camera (see viewports), names, marker sets (the range under the launchers) and overlays. the main view draws every name, every set and the cities' names, whose zoom picks them; the minimap no names, too small for them, and the cities; the polar map the countries' names whatever the main view's zoom, without the alliances' that would cover them, and the launchers with missiles left, its disk alone over the main view
+    fn panels(&self, rects: &[egui::Rect]) -> Vec<Panel> {
         let Sets {
             cities,
             launchers,
             polar,
             range,
-            ..
+            city_names,
         } = self.sets;
-        [vec![cities, range, launchers], vec![cities, range], vec![range, polar]]
-    }
-
-    //which label sets each panel draws: the cities' names on the main view alone, whose zoom picks them
-    pub(super) fn shown_labels(&self) -> [Vec<usize>; 3] {
-        [vec![self.sets.city_names], Vec::new(), Vec::new()]
-    }
-
-    //write the names in the current language when it changes: every country's, by a group label, the alliances', each a bloc label shown at ALLIANCE_SCALE or coarser, and the cities'
-    pub(super) fn update_names(&mut self, mode: &mut MapMode, labels: &mut [Labels]) {
-        let language = self.language;
-        if self.named_in == Some(language) {
-            return;
-        }
-        let painted = |names, style| AreaLabel::new(language.of(names).to_uppercase(), style);
-        for &(group, names) in &self.countries {
-            mode.set_group_label(group, Some(painted(names, self.country_style)));
-        }
-        let alliance_style = self.alliance_style.with_scales(ScaleRange::coarser_than(ALLIANCE_SCALE));
-        for (b, &(ref members, names)) in self.alliances.iter().enumerate() {
-            mode.set_bloc_label(b as u32, members, Some(painted(names, alliance_style)));
-        }
-        let names = &mut labels[self.sets.city_names];
-        for c in &self.cities {
-            names.set_text(c.label, language.of(c.names));
-        }
-        self.named_in = Some(language);
+        let [main_view, minimap_view, polar_view] = self.viewports();
+        let fill = Some(BACKGROUND);
+        let countries = NamesShown {
+            blocs: false,
+            ..NamesShown::ALL
+        };
+        let mut panels = vec![
+            Panel::new(main_view, NamesShown::ALL, fill, vec![cities, range, launchers], vec![city_names]),
+            Panel::new(minimap_view, NamesShown::NONE, fill, vec![cities, range], Vec::new()),
+            Panel::new(polar_view, countries, None, vec![range, polar], Vec::new()),
+        ];
+        self.overlays(rects[0], &mut panels);
+        panels
     }
 
     //the city (or its name) or launcher under the cursor in the panel it is over, picked through that panel's view, and a hovered launcher's range drawn as a circle path, its dashes running on round it, tessellated once rather than every frame
-    pub(super) fn hover(&mut self, under_cursor: Option<(usize, ScreenPos, Rect)>, views: &[MapView], sets: &mut [Markers]) {
+    fn hover(
+        &mut self,
+        under_cursor: Option<(usize, ScreenPos, Rect)>,
+        views: &mut [MapView],
+        sets: &mut [Markers],
+        _labels: &[Labels],
+        _seconds: f64,
+    ) {
         let picked = under_cursor.and_then(|(panel, cursor, rect)| {
             let options = PickOptions {
                 paths: false,
@@ -712,96 +852,18 @@ impl NuclearExchange {
         }
     }
 
-    //each panel's overlays this frame: the missiles and their flashes everywhere, their trails on the main and polar views, and the main view's frame on the minimap
-    pub(super) fn overlays(&self, main: egui::Rect, lines: &mut [Vec<OverlayLine>], points: &mut [Vec<OverlayPoint>]) {
-        for f in &self.flights {
-            let t = ((self.sim - f.launched) * MISSILE_SPEED / f.length).clamp(0.0, 1.0);
-            let pos = f.from.slerp(f.to, t);
-            let color = mix(f.side.forces(), Color::WHITE, 0.5).with_alpha(1.0);
-            let trail = OverlayLine {
-                points: vec![f.from, pos],
-                style: LineStyle::dashed(color.with_alpha(TRAIL_ALPHA), 1.0, TRAIL_DASH),
-            };
-            lines[0].push(trail.clone());
-            lines[2].push(trail);
-            for (panel, radius) in [(0, MISSILE_RADIUS), (1, MISSILE_RADIUS * 0.75), (2, MISSILE_RADIUS)] {
-                points[panel].push(OverlayPoint {
-                    pos,
-                    color,
-                    radius_px: radius,
-                });
-            }
-        }
-        for &(pos, at) in &self.flashes {
-            let age = ((self.sim - at) / FLASH_SECONDS) as f32;
-            for (panel, size) in [(0, 14.0), (1, 6.0), (2, 9.0)] {
-                points[panel].push(OverlayPoint {
-                    pos,
-                    color: Color::rgba(1.0, 0.85, 0.5, 0.9 * (1.0 - age)),
-                    radius_px: 2.0 + size * age,
-                });
-            }
-        }
-        lines[1].push(OverlayLine {
-            points: self.main.outline(bruhl_rect(main)),
-            style: FRAME,
-        });
-    }
-
-    //what the cursor rests on, for the tooltip
-    pub(super) fn tooltip(&self) -> Option<String> {
-        Some(match self.hovered? {
-            Hovered::City(c) => {
-                let c = &self.cities[c];
-                let lost = 1.0 - c.population / c.start;
-                let mut text = format!("{}, {}\nPopulation {}", c.names[0], display_name(c.country), grouped(c.population));
-                if lost > 0.0 {
-                    text += &format!(" of {} ({:.0}% killed)", grouped(c.start), lost * 100.0);
-                }
-                text
-            }
-            Hovered::Launcher(l) => {
-                let l = &self.launchers[l];
-                let m = &self.missiles[l.missile];
-                let what = if l.sub {
-                    format!("{} submarine", display_name(l.country))
-                } else {
-                    format!(
-                        "{} silo at {}",
-                        display_name(l.country),
-                        display_name(l.id.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_'))
-                    )
-                };
-                let warheads = if m.warheads > 1 { format!("{} × ", m.warheads) } else { String::new() };
-                let mut text = format!(
-                    "{what}\n{}: {} of {} missiles left\nRange {} km, {warheads}{} kt",
-                    m.name,
-                    l.left,
-                    l.total,
-                    grouped(m.range_km),
-                    grouped(m.yield_kt)
-                );
-                if l.targets.is_empty() {
-                    text += "\nNo enemy city in range";
-                }
-                text
-            }
-        })
-    }
-
-    //the main view's switch, the insets' frames and the polar map's name, the pause sign, the readout and the tooltip at the cursor
-    pub(super) fn draw_hud(&self, painter: &egui::Painter, panels: &[egui::Rect; 3], cursor: Option<egui::Pos2>, tooltip: Option<&str>) {
-        let [main, minimap, polar] = *panels;
+    //the main view's switches, the insets' frames and names, the pause sign, the readout and the tooltip at the cursor
+    fn draw_hud(&self, painter: &egui::Painter, panels: &[egui::Rect], cursor: Option<egui::Pos2>) {
+        let &[main, minimap, polar] = panels else { return };
         let frame = egui::Stroke::new(1.0_f32, egui::Color32::from_gray(140));
         painter.rect_stroke(minimap, 0.0, frame, egui::StrokeKind::Outside);
         painter.circle_stroke(polar.center(), polar.width() / 2.0 + 0.5, frame);
-        painter.text(
-            polar.center_bottom() + egui::vec2(0.0, 6.0),
-            egui::Align2::CENTER_TOP,
-            "North pole",
-            egui::FontId::proportional(14.0),
-            egui::Color32::from_white_alpha(200),
-        );
+        for (text, at, align) in [
+            ("Mercator", minimap.center_top() + egui::vec2(0.0, 8.0), egui::Align2::CENTER_TOP),
+            ("North pole", polar.center_bottom() + egui::vec2(0.0, 6.0), egui::Align2::CENTER_TOP),
+        ] {
+            painter.text(at, align, text, egui::FontId::proportional(14.0), egui::Color32::from_white_alpha(200));
+        }
         let switches = self.switches(painter, main);
         for switch in &switches {
             switch.draw(painter, cursor);
@@ -816,24 +878,9 @@ impl NuclearExchange {
             );
         }
         draw_readout(painter, main, self.readout());
-        if let (Some(text), Some(cursor)) = (tooltip, cursor) {
-            draw_tooltip(painter, cursor, text);
+        if let (Some(text), Some(cursor)) = (self.tooltip(), cursor) {
+            draw_tooltip(painter, cursor, &text);
         }
-    }
-
-    fn readout(&self) -> String {
-        let total: u32 = self.launchers.iter().map(|l| l.total).sum();
-        let (now, start) = self.cities.iter().fold((0.0, 0.0), |(n, s), c| (n + c.population, s + c.start));
-        let seconds = self.sim as u32;
-        format!(
-            "T+{}:{:02}   Launched {}/{total}   In flight {}   Alive {:.0}M/{:.0}M\nSpace: pause   V: globe/flat   L: English/Russian   Drag, scroll or click the minimap to look around",
-            seconds / 60,
-            seconds % 60,
-            self.launched,
-            self.flights.len(),
-            now / 1e6,
-            start / 1e6
-        )
     }
 }
 
@@ -859,7 +906,6 @@ mod tests {
         let countries = file.layer("countries").unwrap();
         assert_eq!(sides.len(), countries.groups.len());
         assert!(countries.groups.iter().all(|g| sides.contains(&g.id.as_str())));
-        let mut rng = Rng(1);
         let war = NuclearExchange::new(
             &mut MapMode::new(super::file().map.clone()),
             &mut Vec::new(),
@@ -867,7 +913,7 @@ mod tests {
             LauncherIcons::default(),
             FontId::default(),
             (0.0, 0.0, 2.0),
-            &mut rng,
+            Rng(1),
         );
         let idle: Vec<&str> = war.launchers.iter().filter(|l| l.targets.is_empty()).map(|l| l.id).collect();
         assert!(idle.is_empty(), "launchers with nothing in range: {idle:?}");
@@ -876,20 +922,19 @@ mod tests {
     //with nothing in the way, 95% of the missiles are away after five minutes, give or take
     #[test]
     fn most_missiles_are_away_in_five_minutes() {
-        let mut rng = Rng(7);
-        let mut sets = Vec::new();
+        let (mut sets, mut labels, mut mode) = (Vec::new(), Vec::new(), MapMode::new(super::file().map.clone()));
         let mut war = NuclearExchange::new(
-            &mut MapMode::new(super::file().map.clone()),
+            &mut mode,
             &mut sets,
-            &mut Vec::new(),
+            &mut labels,
             LauncherIcons::default(),
             FontId::default(),
             (0.0, 0.0, 2.0),
-            &mut rng,
+            Rng(7),
         );
         let total: u32 = war.launchers.iter().map(|l| l.total).sum();
         for _ in 0..3000 {
-            war.step(MAX_STEP, &mut sets, &mut rng);
+            war.step(MAX_STEP, &mut mode, &mut sets, &mut labels);
         }
         let away = war.launched as f64 / total as f64;
         assert!((0.93..0.97).contains(&away), "{away} launched after 300 s");

@@ -1,4 +1,4 @@
-//what the organic showcases (Demo::NuclearExchange, Demo::CivilWar) share: their csv tables, an interactive main view with an inset that recenters it, the switches at the top of the main view, the readout and the tooltip
+//what the organic showcases (NuclearExchange, CivilWar) share: their csv tables, an interactive main view with an inset that recenters it, the switches at the top of the main view, the readout and the tooltip
 use bruhl::{Color, Rect, ScreenPos, Viewport, cursor_to_surface};
 use eframe::egui;
 use std::sync::Arc;

@@ -1,5 +1,6 @@
-//Demo::CivilWar: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest on the view it is hovered in alone, as a hovered county is with its neighbors, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen), following a marching army. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
+//the Civil War showcase: the American Civil War from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every DAYS_PER_SECOND-th of a second, on every county of 1861 (civil_war/: civil_war.bruhl, generated from the Newberry Library's historical counties and edited in bruhl_editor, and CSV tables keyed by its ids for what a .bruhl doesn't hold). the states take their sides on their dates: the upper South secedes after Fort Sumter, Kentucky is neutral until September 1861 and West Virginia's counties leave Virginia's group in June 1863. each battle of the CWSAC's list flashes on its days, keeps its crossed swords in its result's color after and, won, hands its winner the counties within its reach (farther along the rivers and railroads of 1861), or, drawn, leaves them contested a while; the surrenders of 1865 hand the Union what is left, and the war pauses at its end until Space starts it again. counties are filled by their state's side, striped in their holder's color where occupied, crosshatched while contested, the blockaded coast hatched and neutral Kentucky dotted; state borders thick, county borders thin, the front between the sides dashed. the armies move between the battles their commanders fought, named by their commander, with their road so far behind them. rivers and railroads are drawn and named along them, a hovered one (or an army's road) lit over the rest on the view it is hovered in alone, as a hovered county is with its neighbors, the Mason-Dixon line along the border's own edges (Map::edge_chains), the cities by size as the view zooms in (the two capitals always; the state capitals' stars painted on the map, their names moving out as the stars grow), the counties as the view zooms in, the states painted on the map and the Union's and the Confederacy's names over their states zoomed out. M switches the fills between the sides and the relief under translucent sides, the patterns over both. a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen), following a marching army. the main view is interactive, and an equirectangular overview of the country in its corner recenters it
 use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, push, rows};
+use super::{Panel, Showcase};
 use bruhl::{
     AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, Background, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId,
     HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, Marker, MarkerId, MarkerRef,
@@ -1150,55 +1151,6 @@ impl CivilWar {
         self.day >= day_of(END) + 1.0
     }
 
-    //advance the war by dt seconds unless paused: what happened by the new day, the armies on the march, the date written, then the counties painted. it pauses at its end, and unpaused there starts again
-    pub(super) fn step(&mut self, dt: f64, mode: &mut MapMode, sets: &mut [Markers], labels: &mut [Labels]) {
-        if !self.paused {
-            if self.ended() {
-                self.restart(mode, sets, labels);
-            }
-            self.day = (self.day + dt.min(MAX_STEP) * DAYS_PER_SECOND).min(day_of(END) + 1.0);
-            while let Some(&(at, event)) = self.events.get(self.next_event)
-                && at <= self.day
-            {
-                self.next_event += 1;
-                self.happen(event, mode, sets, labels);
-            }
-            let day = self.day;
-            let (contested, counties, dirty) = (&mut self.contested, &self.counties, &mut self.dirty);
-            contested.retain(|&c| {
-                let over = counties[c as usize].contested_until <= day;
-                if over {
-                    dirty.push(c);
-                }
-                !over
-            });
-            //a raid's ground goes back to the Union, unless a later battle has taken it since
-            for c in std::mem::take(&mut self.raided) {
-                let county = &self.counties[c as usize];
-                if county.raided_until > day {
-                    self.raided.push(c);
-                } else if county.holder == Some(Side::Confederacy) && county.raided_until > 0.0 {
-                    self.counties[c as usize].raided_until = 0.0;
-                    self.set_holder(c, Some(Side::Union));
-                }
-            }
-            self.march(sets, labels);
-            let today = self.day.floor() as i64;
-            if today != self.dated
-                && let Some(date) = self.date
-            {
-                labels[self.sets.live].set_text(date, &date_text(self.day)); //rewritten in place, its glyphs all cached
-                self.dated = today;
-            }
-            self.paused = self.ended();
-        }
-        if !self.dirty.is_empty() {
-            self.dirty.sort_unstable();
-            self.dirty.dedup();
-            self.flush(mode);
-        }
-    }
-
     //each army in command on the day at its place between its battles, turned toward the next, named by its commander (the name, attached, follows it), its road drawn to the last battle it reached
     fn march(&mut self, sets: &mut [Markers], labels: &mut [Labels]) {
         let army_set = &mut sets[self.sets.armies];
@@ -1264,7 +1216,7 @@ impl CivilWar {
     }
 
     //name the two nations over their states, each a bloc label over the groups of the states on its side that day, shown at NATIONS_SCALE or coarser
-    pub(super) fn update_names(&mut self, mode: &mut MapMode) {
+    fn update_names(&mut self, mode: &mut MapMode) {
         let style = AreaLabelStyle::new(self.font, NATION_INK, 0.0, 0.0)
             .with_halo(PAINT_SHADOW, 0.08)
             .curved()
@@ -1282,48 +1234,11 @@ impl CivilWar {
         }
     }
 
-    //the panels: the main view over the whole rect and the overview in its bottom right corner; the third panel isn't drawn
-    pub(super) fn layout(rect: egui::Rect) -> [egui::Rect; 3] {
-        let margin = 8.0;
-        let width = (rect.width() * 0.26).clamp(180.0, 520.0).min((rect.height() * 0.4) * OVERVIEW_ASPECT);
-        let overview = egui::Rect::from_min_size(
-            rect.max - egui::vec2(width + margin, width / OVERVIEW_ASPECT + margin),
-            egui::vec2(width, width / OVERVIEW_ASPECT),
-        );
-        [rect, overview, egui::Rect::NOTHING]
-    }
-
-    pub(super) fn panel_at(panels: &[egui::Rect; 3], p: egui::Pos2) -> Option<usize> {
-        if panels[1].contains(p) {
-            Some(1)
-        } else {
-            panels[0].contains(p).then_some(0)
-        }
-    }
-
-    //every name on the main view, none on the overview
-    pub(super) const NAMES_SHOWN: [NamesShown; 3] = [NamesShown::ALL, NamesShown::NONE, NamesShown::NONE];
-
-    pub(super) fn viewports(&self) -> [Viewport; 3] {
+    //each panel's camera: the main view's own and the overview's whole country
+    fn viewports(&self) -> [Viewport; 2] {
         let mut overview = Viewport::flat(Camera2D::default(), Projection::Equirectangular);
         overview.set_anchor(OVERVIEW.0, OVERVIEW.1, OVERVIEW.2);
-        [self.main, overview, overview]
-    }
-
-    //which marker sets each panel draws: everything on the main view, the battles and armies on the overview
-    pub(super) fn shown(&self) -> [Vec<usize>; 3] {
-        let Sets {
-            lines,
-            battles,
-            cities,
-            armies,
-            ..
-        } = self.sets;
-        [vec![lines, battles, cities, armies], vec![battles, armies], Vec::new()]
-    }
-
-    pub(super) fn shown_labels(&self) -> [Vec<usize>; 3] {
-        [vec![self.sets.names, self.sets.live], Vec::new(), Vec::new()]
+        [self.main, overview]
     }
 
     fn switches(&self, painter: &egui::Painter, main: egui::Rect) -> [Switch; 2] {
@@ -1342,94 +1257,6 @@ impl CivilWar {
             egui::Align2::LEFT_TOP,
         );
         [view, look]
-    }
-
-    //space pauses, V or its switch toggles the main view between globe and Mercator, M or its switch steps the look; a drag or scroll in the main view moves or zooms it, and a click or drag on the overview centers the main view there
-    pub(super) fn input(&mut self, ui: &egui::Ui, response: &egui::Response, panels: &[egui::Rect; 3], mode: &mut MapMode) {
-        let [main, overview, _] = *panels;
-        let (space, v, m) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::V), i.key_pressed(egui::Key::M)));
-        if space {
-            self.paused = !self.paused;
-        }
-        let [view, look] = self.switches(ui.painter(), main);
-        if v || view.clicked(response) {
-            let next = match self.main.view {
-                View::Globe => View::Flat(Projection::Mercator),
-                View::Flat(_) => View::Globe,
-            };
-            self.main.set_view(next);
-        }
-        if m || look.clicked(response) {
-            let at = Look::ALL.iter().position(|&l| l == self.look).unwrap_or(0);
-            self.look = Look::ALL[(at + 1) % Look::ALL.len()];
-            self.restyle(mode);
-        }
-        let [_, overview_view, _] = self.viewports();
-        navigate(ui, response, &mut self.main, main, (&overview_view, overview), |p| {
-            Self::panel_at(panels, p) == Some(0)
-        });
-    }
-
-    //what the cursor rests on in the panel it is over, picked through that panel's view: a marker or its name, a river or railroad or its name, or a county, and what it lights on that view alone (see light), a county piece's borders swelling and shrinking each second
-    pub(super) fn hover(
-        &mut self,
-        under_cursor: Option<(usize, ScreenPos, Rect)>,
-        views: &mut [MapView],
-        sets: &[Markers],
-        labels: &[Labels],
-        seconds: f64,
-    ) {
-        let mut pinned = None;
-        let picked = under_cursor.and_then(|(panel, cursor, rect)| {
-            let options = PickOptions {
-                edges: false,
-                ..PickOptions::default()
-            };
-            let s = self.sets;
-            let ours = [s.lines, s.battles, s.cities, s.armies].map(|i| &sets[i]);
-            let target = match views[panel].pick(cursor, rect, ours, options)?.target {
-                HitTarget::Label { attached: Some(m), .. } => HitTarget::Marker { set: m.set, id: m.id }, //a name attached to a marker hovers the marker
-                target => target,
-            };
-            let (hovered, area) = match target {
-                HitTarget::Marker { set, id } => {
-                    let named = [s.battles, s.cities, s.armies].into_iter().find(|&i| sets[i].id() == set)?;
-                    let marker = sets[named].get(id)?;
-                    let tag = marker.tag as usize;
-                    let hovered = if named == s.battles {
-                        Hovered::Battle(tag)
-                    } else if named == s.cities {
-                        Hovered::City(tag)
-                    } else {
-                        Hovered::Army(tag)
-                    };
-                    pinned = Some((panel, marker.pos));
-                    (hovered, None)
-                }
-                HitTarget::Path { set, id } if set == sets[s.lines].id() => (Hovered::Line(*self.line_of.get(&id)?), None),
-                HitTarget::Path { set, id } if set == sets[s.armies].id() => {
-                    (Hovered::Army(self.armies.iter().position(|a| a.road == Some(id))?), None) //its road so far
-                }
-                HitTarget::Path { .. } => return None,
-                HitTarget::Area(a) => (Hovered::County(self.county_of.get(a.index()).copied().flatten()?), Some(a)),
-                HitTarget::Label { set, id, .. } if set == labels[s.names].id() => (Hovered::Line(labels[s.names].get(id)?.tag as usize), None), //the rivers' and railroads' names, tagged with their lines
-                HitTarget::Label { .. } => return None,
-                HitTarget::Edge(_) => return None,
-            };
-            Some((panel, hovered, area))
-        });
-        self.hovered = picked.map(|(_, h, _)| h);
-        self.pinned = pinned;
-        self.light(picked, views, sets);
-        if let Some((panel, ..)) = self.lit {
-            let style = LineStyle {
-                width_px: HOVER_BORDER.width_px + HOVER_PULSE * (seconds * std::f64::consts::TAU).sin() as f32,
-                ..HOVER_BORDER
-            };
-            for &e in &self.pulsing {
-                views[panel].set_edge_override(e, Some(style)); //a handful of edges restyled every frame, each rewriting its own instances on that view
-            }
-        }
     }
 
     //light what is hovered on the view of the panel it is hovered in, and no other: a county piece and its neighbors filled and the borders it shares picked out, or a line's paths raised over the others (see lit_paths). they are that view's overrides over the mode and the sets, so the war goes on writing the counties' fills and the front under them, and dropping them puts nothing back
@@ -1460,13 +1287,6 @@ impl CivilWar {
         }
     }
 
-    //drop what is lit, once the views draw another showcase
-    pub(super) fn unlight(&mut self, views: &mut [MapView]) {
-        self.hovered = None;
-        self.pinned = None;
-        self.light(None, views, &[]);
-    }
-
     //the hovered line's paths in their lit style, as (marker set, path, style): every stretch of a river or railroad of its name, or an army's road, widened in HOVER_BORDER's color
     fn lit_paths(&self, sets: &[Markers]) -> Vec<(usize, PathId, LineStyle)> {
         let (lines, roads) = (self.sets.lines, self.sets.armies);
@@ -1492,7 +1312,7 @@ impl CivilWar {
     }
 
     //each panel's overlays this frame: the battles being fought flash, and the main view's frame on the overview
-    pub(super) fn overlays(&self, main: egui::Rect, lines: &mut [Vec<OverlayLine>], points: &mut [Vec<OverlayPoint>]) {
+    fn overlays(&self, main: egui::Rect, panels: &mut [Panel]) {
         for b in &self.battles {
             if self.day < b.start || self.day > b.end + 1.0 + FLASH_DAYS {
                 continue;
@@ -1501,20 +1321,20 @@ impl CivilWar {
             let fading = (1.0 - ((self.day - b.end - 1.0).max(0.0) / FLASH_DAYS) as f32).clamp(0.0, 1.0);
             let size = [22.0, 16.0, 11.0, 8.0][b.significance];
             for (panel, scale) in [(0, 1.0), (1, 0.45)] {
-                points[panel].push(OverlayPoint {
+                panels[panel].frame.points.push(OverlayPoint {
                     pos: b.pos,
                     color: Color::rgba(1.0, 0.85, 0.5, 0.85 * (1.0 - age) * fading),
                     radius_px: (2.0 + size * age) * scale,
                 });
             }
         }
-        lines[1].push(OverlayLine {
+        panels[1].frame.lines.push(OverlayLine {
             points: self.main.outline(bruhl_rect(main)),
             style: LineStyle::solid(Color::WHITE.with_alpha(0.85), 1.5),
         });
     }
 
-    pub(super) fn tooltip(&self) -> Option<String> {
+    fn tooltip(&self) -> Option<String> {
         Some(match self.hovered? {
             Hovered::County(c) => {
                 let county = &self.counties[c as usize];
@@ -1592,9 +1412,227 @@ impl CivilWar {
         })
     }
 
+    fn readout(&self) -> String {
+        let (mut union, mut confederacy, mut contested) = (0, 0, 0);
+        for c in self.counties.iter().filter(|c| !c.lake) {
+            match c.holder {
+                Some(Side::Union) => union += 1,
+                Some(Side::Confederacy) => confederacy += 1,
+                None => {}
+            }
+            contested += usize::from(c.contested_until > self.day);
+        }
+        let fought = self.battles.iter().filter(|b| b.start <= self.day).count();
+        format!(
+            "{}   {}\nBattles {fought}/{}   Counties held by the Union {union}, by the Confederacy {confederacy}, contested {contested}\nSpace: pause   V: globe/Mercator   M: sides/terrain   Drag, scroll or click the overview to look around",
+            date_text(self.day),
+            self.news,
+            self.battles.len()
+        )
+    }
+}
+
+//the panel at p: the overview, then the main view under it
+fn panel_at(panels: &[egui::Rect], p: egui::Pos2) -> Option<usize> {
+    if panels[1].contains(p) {
+        Some(1)
+    } else {
+        panels[0].contains(p).then_some(0)
+    }
+}
+
+impl Showcase for CivilWar {
+    fn name(&self) -> &'static str {
+        "Civil War"
+    }
+
+    fn main_view(&mut self) -> &mut Viewport {
+        &mut self.main
+    }
+
+    //advance the war by dt seconds unless paused: what happened by the new day, the armies on the march, the date written, then the counties painted and the nations named. it pauses at its end, and unpaused there starts again
+    fn step(&mut self, dt: f64, mode: &mut MapMode, sets: &mut [Markers], labels: &mut [Labels]) {
+        if !self.paused {
+            if self.ended() {
+                self.restart(mode, sets, labels);
+            }
+            self.day = (self.day + dt.min(MAX_STEP) * DAYS_PER_SECOND).min(day_of(END) + 1.0);
+            while let Some(&(at, event)) = self.events.get(self.next_event)
+                && at <= self.day
+            {
+                self.next_event += 1;
+                self.happen(event, mode, sets, labels);
+            }
+            let day = self.day;
+            let (contested, counties, dirty) = (&mut self.contested, &self.counties, &mut self.dirty);
+            contested.retain(|&c| {
+                let over = counties[c as usize].contested_until <= day;
+                if over {
+                    dirty.push(c);
+                }
+                !over
+            });
+            //a raid's ground goes back to the Union, unless a later battle has taken it since
+            for c in std::mem::take(&mut self.raided) {
+                let county = &self.counties[c as usize];
+                if county.raided_until > day {
+                    self.raided.push(c);
+                } else if county.holder == Some(Side::Confederacy) && county.raided_until > 0.0 {
+                    self.counties[c as usize].raided_until = 0.0;
+                    self.set_holder(c, Some(Side::Union));
+                }
+            }
+            self.march(sets, labels);
+            let today = self.day.floor() as i64;
+            if today != self.dated
+                && let Some(date) = self.date
+            {
+                labels[self.sets.live].set_text(date, &date_text(self.day)); //rewritten in place, its glyphs all cached
+                self.dated = today;
+            }
+            self.paused = self.ended();
+        }
+        if !self.dirty.is_empty() {
+            self.dirty.sort_unstable();
+            self.dirty.dedup();
+            self.flush(mode);
+        }
+        self.update_names(mode);
+    }
+
+    //the main view over the whole rect and the overview in its bottom right corner
+    fn layout(&self, rect: egui::Rect) -> Vec<egui::Rect> {
+        let margin = 8.0;
+        let width = (rect.width() * 0.26).clamp(180.0, 520.0).min((rect.height() * 0.4) * OVERVIEW_ASPECT);
+        let overview = egui::Rect::from_min_size(
+            rect.max - egui::vec2(width + margin, width / OVERVIEW_ASPECT + margin),
+            egui::vec2(width, width / OVERVIEW_ASPECT),
+        );
+        vec![rect, overview]
+    }
+
+    fn panel_at(&self, panels: &[egui::Rect], p: egui::Pos2) -> Option<usize> {
+        panel_at(panels, p)
+    }
+
+    //every name, marker set and label set on the main view; no names on the overview, and only the battles and armies
+    fn panels(&self, rects: &[egui::Rect]) -> Vec<Panel> {
+        let Sets {
+            lines,
+            battles,
+            cities,
+            armies,
+            names,
+            live,
+        } = self.sets;
+        let [main_view, overview] = self.viewports();
+        let fill = Some(BACKGROUND);
+        let mut panels = vec![
+            Panel::new(main_view, NamesShown::ALL, fill, vec![lines, battles, cities, armies], vec![names, live]),
+            Panel::new(overview, NamesShown::NONE, fill, vec![battles, armies], Vec::new()),
+        ];
+        self.overlays(rects[0], &mut panels);
+        panels
+    }
+
+    //space pauses, V or its switch toggles the main view between globe and Mercator, M or its switch steps the look; a drag or scroll in the main view moves or zooms it, and a click or drag on the overview centers the main view there
+    fn input(&mut self, ui: &egui::Ui, response: &egui::Response, panels: &[egui::Rect], mode: &mut MapMode) {
+        let (main, overview) = (panels[0], panels[1]);
+        let (space, v, m) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::V), i.key_pressed(egui::Key::M)));
+        if space {
+            self.paused = !self.paused;
+        }
+        let [view, look] = self.switches(ui.painter(), main);
+        if v || view.clicked(response) {
+            let next = match self.main.view {
+                View::Globe => View::Flat(Projection::Mercator),
+                View::Flat(_) => View::Globe,
+            };
+            self.main.set_view(next);
+        }
+        if m || look.clicked(response) {
+            let at = Look::ALL.iter().position(|&l| l == self.look).unwrap_or(0);
+            self.look = Look::ALL[(at + 1) % Look::ALL.len()];
+            self.restyle(mode);
+        }
+        let [_, overview_view] = self.viewports();
+        navigate(ui, response, &mut self.main, main, (&overview_view, overview), |p| {
+            panel_at(panels, p) == Some(0)
+        });
+    }
+
+    //what the cursor rests on in the panel it is over, picked through that panel's view: a marker or its name, a river or railroad or its name, or a county, and what it lights on that view alone (see light), a county piece's borders swelling and shrinking each second
+    fn hover(
+        &mut self,
+        under_cursor: Option<(usize, ScreenPos, Rect)>,
+        views: &mut [MapView],
+        sets: &mut [Markers],
+        labels: &[Labels],
+        seconds: f64,
+    ) {
+        let mut pinned = None;
+        let picked = under_cursor.and_then(|(panel, cursor, rect)| {
+            let options = PickOptions {
+                edges: false,
+                ..PickOptions::default()
+            };
+            let s = self.sets;
+            let ours = [s.lines, s.battles, s.cities, s.armies].map(|i| &sets[i]);
+            let target = match views[panel].pick(cursor, rect, ours, options)?.target {
+                HitTarget::Label { attached: Some(m), .. } => HitTarget::Marker { set: m.set, id: m.id }, //a name attached to a marker hovers the marker
+                target => target,
+            };
+            let (hovered, area) = match target {
+                HitTarget::Marker { set, id } => {
+                    let named = [s.battles, s.cities, s.armies].into_iter().find(|&i| sets[i].id() == set)?;
+                    let marker = sets[named].get(id)?;
+                    let tag = marker.tag as usize;
+                    let hovered = if named == s.battles {
+                        Hovered::Battle(tag)
+                    } else if named == s.cities {
+                        Hovered::City(tag)
+                    } else {
+                        Hovered::Army(tag)
+                    };
+                    pinned = Some((panel, marker.pos));
+                    (hovered, None)
+                }
+                HitTarget::Path { set, id } if set == sets[s.lines].id() => (Hovered::Line(*self.line_of.get(&id)?), None),
+                HitTarget::Path { set, id } if set == sets[s.armies].id() => {
+                    (Hovered::Army(self.armies.iter().position(|a| a.road == Some(id))?), None) //its road so far
+                }
+                HitTarget::Path { .. } => return None,
+                HitTarget::Area(a) => (Hovered::County(self.county_of.get(a.index()).copied().flatten()?), Some(a)),
+                HitTarget::Label { set, id, .. } if set == labels[s.names].id() => (Hovered::Line(labels[s.names].get(id)?.tag as usize), None), //the rivers' and railroads' names, tagged with their lines
+                HitTarget::Label { .. } => return None,
+                HitTarget::Edge(_) => return None,
+            };
+            Some((panel, hovered, area))
+        });
+        self.hovered = picked.map(|(_, h, _)| h);
+        self.pinned = pinned;
+        self.light(picked, views, sets);
+        if let Some((panel, ..)) = self.lit {
+            let style = LineStyle {
+                width_px: HOVER_BORDER.width_px + HOVER_PULSE * (seconds * std::f64::consts::TAU).sin() as f32,
+                ..HOVER_BORDER
+            };
+            for &e in &self.pulsing {
+                views[panel].set_edge_override(e, Some(style)); //a handful of edges restyled every frame, each rewriting its own instances on that view
+            }
+        }
+    }
+
+    //drop what is lit, once the views draw another showcase
+    fn leave(&mut self, views: &mut [MapView]) {
+        self.hovered = None;
+        self.pinned = None;
+        self.light(None, views, &[]);
+    }
+
     //the switches, the overview's frame, the pause sign, the readout and the tooltip
-    pub(super) fn draw_hud(&self, painter: &egui::Painter, panels: &[egui::Rect; 3], cursor: Option<egui::Pos2>, tooltip: Option<&str>) {
-        let [main, overview, _] = *panels;
+    fn draw_hud(&self, painter: &egui::Painter, panels: &[egui::Rect], cursor: Option<egui::Pos2>) {
+        let (main, overview) = (panels[0], panels[1]);
         painter.rect_stroke(
             overview,
             0.0,
@@ -1624,28 +1662,9 @@ impl CivilWar {
             let at = surface_to_screen(pos, bruhl_rect(panels[panel]), &self.viewports()[panel])?;
             Some(egui::pos2(at.x, at.y)).filter(|&at| panels[panel].contains(at))
         });
-        if let (Some(text), Some(at)) = (tooltip, pin.or(cursor)) {
-            draw_tooltip(painter, at, text);
+        if let (Some(text), Some(at)) = (self.tooltip(), pin.or(cursor)) {
+            draw_tooltip(painter, at, &text);
         }
-    }
-
-    fn readout(&self) -> String {
-        let (mut union, mut confederacy, mut contested) = (0, 0, 0);
-        for c in self.counties.iter().filter(|c| !c.lake) {
-            match c.holder {
-                Some(Side::Union) => union += 1,
-                Some(Side::Confederacy) => confederacy += 1,
-                None => {}
-            }
-            contested += usize::from(c.contested_until > self.day);
-        }
-        let fought = self.battles.iter().filter(|b| b.start <= self.day).count();
-        format!(
-            "{}   {}\nBattles {fought}/{}   Counties held by the Union {union}, by the Confederacy {confederacy}, contested {contested}\nSpace: pause   V: globe/Mercator   M: sides/terrain   Drag, scroll or click the overview to look around",
-            date_text(self.day),
-            self.news,
-            self.battles.len()
-        )
     }
 }
 
