@@ -9,3 +9,7 @@ bruhl = { path = "../bruhl" } #the modes, markers, labels and overlays a scene h
 bruhl_wgpu = { path = "../bruhl_wgpu" } #the renderer the paint callback drives
 egui = "0.34.3"
 egui-wgpu = { version = "0.34.3", default-features = false } #the paint callback. without its defaults, which compile in wgpu's WebGL backend the browser builds never use
+
+[dev-dependencies]
+eframe = { version = "0.34.2", default-features = false, features = ["default_fonts", "wayland", "wgpu", "x11"] } #the example's app; the features the showcase and the editors build it with
+epaint_default_fonts = "0.34.3" #the example's label font (Ubuntu Light), as the showcase's

@@ -312,8 +312,10 @@ version = "0.1.0"
 dependencies = [
  "bruhl",
  "bruhl_wgpu",
+ "eframe",
  "egui",
  "egui-wgpu",
+ "epaint_default_fonts",
 ]
 
 [[package]]
@@ -368,6 +370,7 @@ dependencies = [
  "ttf-parser",
  "web-time",
  "wgpu",
+ "winit",
 ]
 
 [[package]]

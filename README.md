@@ -22,6 +22,8 @@ cargo run --release -p bruhl_showcase   # the engine demo
 cargo run --release -p bruhl_showcase -- --bench 8   # every showcase uncapped for 8 s, then frame-time statistics
 cargo run --release -p globe_tiler      # the editor
 cargo run --release -p bruhl_editor     # .bruhl maps: import GeoJSON/TopoJSON, edit geometry, ids, groups, colors, places and background images
+cargo run --release -p bruhl_wgpu --example winit_map   # the least app drawing a map: a window, a mode, a view, a marker and a label
+cargo run --release -p bruhl_egui --example eframe_map   # the same in egui, through a MapScene
 cargo test
 ```
 
