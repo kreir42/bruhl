@@ -417,7 +417,7 @@ impl eframe::App for ShowcaseApp {
                 .with(|scene| showcases[current].input(ui, &response, &rects, &mut scene.modes[current]));
             let under_cursor = response.hover_pos().and_then(|cursor| {
                 let panel = showcases[current].panel_at(&rects, cursor)?;
-                Some((panel, hud::screen_pos(cursor), hud::bruhl_rect(rects[panel])))
+                Some((panel, bruhl_egui::screen_pos(cursor), bruhl_egui::rect(rects[panel])))
             });
             //write the retained draw state before queuing the callbacks. the map and what to show of it in what styles live on the showcase's own mode, written only where its state changed; only the per-view camera differs across panels
             let panels = self.scene.with(|scene| {

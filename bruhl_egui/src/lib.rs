@@ -2,9 +2,11 @@
 //!
 //!A [`Scene`] holds what the maps are drawn from: the [`Bruhl`] core, the [`MapMode`]s, [`MapView`]s, [`Markers`] and [`Labels`]. It lives in egui_wgpu's callback resources, where the paint callbacks reach it, and the app reaches it through its [`MapScene`] handle. Each frame the app writes what changed into the scene ([`MapScene::with`]), then queues each view's paint callback ([`MapScene::paint`]) with what that view draws this frame.
 //!
+//![`Navigation`] moves a view's [`Viewport`] from egui's pointer and keys, and [`screen_pos`], [`rect`] and [`pos2`] convert between egui's positions and bruhl's, both in logical pixels.
+//!
 //!`examples/eframe_map.rs` is the least app drawing a map this way.
 
-use bruhl::{Labels, MapMode, Markers, OverlayLine, OverlayPoint, ViewContent};
+use bruhl::{Labels, MapMode, Markers, OverlayLine, OverlayPoint, Rect, ScreenPos, ViewContent, Viewport};
 use bruhl_wgpu::{Bruhl, MapView};
 use egui_wgpu::{CallbackResources, CallbackTrait, RenderState, ScreenDescriptor, wgpu};
 
@@ -120,6 +122,85 @@ impl Drop for MapScene {
             *scene = None;
         }
     }
+}
+
+///How a map view's gestures move its viewport, and how fast. Navigation::default() turns them all on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Navigation {
+    ///Whether a primary-button drag that starts over the view moves the map under the cursor: it orbits the globe, pans a cylindrical map and rolls the azimuthal one.
+    pub drag: bool,
+    ///How far a logical pixel of scroll zooms about the cursor, as a power of e: the span shrinks by e^this a pixel of scroll up. Zero turns scrolling off.
+    pub zoom_per_point: f64,
+    ///How far a held arrow key moves the map, in view heights per second, so alike on screen at any zoom. Zero turns the arrows off.
+    ///
+    ///Held arrows move every view navigated with them on, whatever the pointer is over, so an app with several navigable views turns them off on all but one.
+    pub arrow_pan: f32,
+}
+
+impl Default for Navigation {
+    fn default() -> Self {
+        Navigation {
+            drag: true,
+            zoom_per_point: 0.003,
+            arrow_pan: 0.6,
+        }
+    }
+}
+
+const MAX_ARROW_DT: f32 = 0.1; //seconds: the longest step one frame of a held arrow key takes, so a slow frame doesn't jump
+
+impl Navigation {
+    ///Move the viewport of the view drawn over rect by this frame's input to response, the widget the view's pointer input goes to. It may cover more than rect, as for a view with insets: only gestures over rect move it.
+    ///
+    ///Drags and scrolls follow the pointer over rect. Held arrows move it unless an egui widget has the keyboard (a text field, or one Tab reached), and ask for the next frame, as a held key sends no input between its repeats.
+    pub fn apply(&self, ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, viewport: &mut Viewport) {
+        let view_rect = self::rect(rect);
+        let origin = ui.input(|i| i.pointer.press_origin());
+        if self.drag
+            && response.dragged_by(egui::PointerButton::Primary)
+            && origin.is_some_and(|p| rect.contains(p))
+            && let Some(to) = response.interact_pointer_pos()
+        {
+            viewport.drag(screen_pos(to - response.drag_delta()), screen_pos(to), view_rect);
+        }
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y) as f64;
+        if self.zoom_per_point != 0.0
+            && scroll != 0.0
+            && let Some(at) = response.hover_pos().or(response.interact_pointer_pos()).filter(|&p| rect.contains(p))
+        {
+            viewport.zoom((-scroll * self.zoom_per_point).exp(), Some(screen_pos(at)), view_rect);
+        }
+        if self.arrow_pan != 0.0 && !ui.ctx().egui_wants_keyboard_input() {
+            let step = ui.input(|i| {
+                let axis = |back, ahead| i.key_down(ahead) as i32 as f32 - i.key_down(back) as i32 as f32;
+                let heading = egui::vec2(
+                    axis(egui::Key::ArrowLeft, egui::Key::ArrowRight),
+                    axis(egui::Key::ArrowUp, egui::Key::ArrowDown),
+                );
+                heading * self.arrow_pan * rect.height() * i.stable_dt.min(MAX_ARROW_DT)
+            });
+            if step != egui::Vec2::ZERO {
+                let middle = rect.center();
+                viewport.drag(screen_pos(middle), screen_pos(middle - step), view_rect); //as a drag from the middle would, the view heading the arrow's way
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+///An egui position as bruhl's: both are logical pixels.
+pub fn screen_pos(p: egui::Pos2) -> ScreenPos {
+    ScreenPos::new(p.x, p.y)
+}
+
+///An egui rect as bruhl's, both in logical pixels.
+pub fn rect(r: egui::Rect) -> Rect {
+    Rect::new(screen_pos(r.min), r.width(), r.height())
+}
+
+///A bruhl position as egui's, such as where surface_to_screen puts a point, to pin a widget there.
+pub fn pos2(p: ScreenPos) -> egui::Pos2 {
+    egui::pos2(p.x, p.y)
 }
 
 fn scene_mut(resources: &mut CallbackResources, slot: usize) -> Option<&mut Scene> {

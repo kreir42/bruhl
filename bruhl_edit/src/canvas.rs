@@ -9,14 +9,12 @@ use bruhl::{
     Labels, MARKER_Z, Map, MapMode, Marker, MarkerId, MarkerRef, MarkerStyle, Markers, PickOptions, Projection, ProjectionParams, View, Viewport,
     cursor_to_surface, pixel_radius_to_rad,
 };
-use bruhl_egui::{MapScene, Scene, ViewFrame};
+use bruhl_egui::{MapScene, Navigation, Scene, ViewFrame, screen_pos};
 use bruhl_wgpu::Bruhl;
 use glam::DVec3;
 use std::{ops::RangeInclusive, sync::Arc};
 
-const ZOOM_SENSITIVITY: f64 = 0.0015;
-const ARROW_PAN: f32 = 0.6; //how far a held arrow key moves the map, in canvas heights per second, so alike on screen at any zoom
-const MAX_ARROW_DT: f32 = 0.1; //seconds: the longest step one frame of a held arrow key takes, so a slow frame doesn't jump
+const ZOOM_PER_POINT: f64 = 0.0015; //half the default, for finer steps while editing
 const BACKDROP: egui::Color32 = egui::Color32::from_rgb(8, 10, 16); //behind the globe and off the flat map
 const MIN_BAND_DEG: f64 = 0.1; //a background image's top latitude stays this far above its bottom, so its band never closes up
 const POINT_Z: i32 = MARKER_Z + 10; //an app's points draw over the vertex sprites
@@ -283,7 +281,7 @@ impl Canvas {
         let rect = response.rect;
         painter.rect_filled(rect, 0.0, BACKDROP);
         let cursor = response.hover_pos();
-        let brect = bruhl::Rect::new(screen_pos(rect.min), rect.width(), rect.height());
+        let brect = bruhl_egui::rect(rect);
         self.last_hit = cursor
             .and_then(|p| cursor_to_surface(screen_pos(p), brect, &self.viewport))
             .map(DVec3::from);
@@ -334,38 +332,13 @@ impl Canvas {
                 self.place_point(marker, hit);
             }
         }
-        //left-drag moves the map under the cursor: orbits the globe, pans a cylindrical map, rolls the azimuthal one
-        if self.drag == DragKind::Orbit
-            && response.dragged_by(egui::PointerButton::Primary)
-            && let Some(to) = response.interact_pointer_pos()
-        {
-            self.viewport.drag(screen_pos(to - response.drag_delta()), screen_pos(to), brect);
-        }
-        //held arrow keys move the map as a drag from its middle would, the view heading the arrow's way, unless a widget has the keyboard (a text field, or one Tab reached, which arrows move the focus from)
-        let arrows = (!ui.ctx().egui_wants_keyboard_input()).then(|| {
-            ui.input(|i| {
-                let axis = |back, ahead| i.key_down(ahead) as i32 as f32 - i.key_down(back) as i32 as f32;
-                let heading = egui::vec2(
-                    axis(egui::Key::ArrowLeft, egui::Key::ArrowRight),
-                    axis(egui::Key::ArrowUp, egui::Key::ArrowDown),
-                );
-                heading * ARROW_PAN * rect.height() * i.stable_dt.min(MAX_ARROW_DT)
-            })
-        });
-        if let Some(step) = arrows
-            && step != egui::Vec2::ZERO
-        {
-            let middle = rect.center();
-            self.viewport.drag(screen_pos(middle), screen_pos(middle - step), brect);
-            ui.ctx().request_repaint(); //the apps repaint on input only, and a held key sends none between its repeats
-        }
-        //scroll zooms about the view's middle, including mid-drag so the user can zoom while moving a vertex
-        if response.hovered() || self.drag != DragKind::None {
-            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y) as f64;
-            if scroll_y != 0.0 {
-                self.viewport.zoom((-scroll_y * ZOOM_SENSITIVITY).exp(), None, brect);
-            }
-        }
+        //a left drag that grabbed neither a vertex nor a point moves the map under the cursor, scroll zooms about the cursor (also mid-drag, to zoom while moving a vertex), and held arrow keys move the map
+        let navigation = Navigation {
+            drag: self.drag == DragKind::Orbit,
+            zoom_per_point: ZOOM_PER_POINT,
+            ..Navigation::default()
+        };
+        navigation.apply(ui, &response, rect, &mut self.viewport);
         //resolve what the cursor is snapped to this frame, per tool and gesture phase
         let mut snap = self.frame_snap(editor, ctrl, snap_radius, cursor, brect);
         //a clean left-click drives click-based tools (Move acts on drags, so its on_click is a no-op); re-resolve afterwards so hover/preview reflect any edit
@@ -683,9 +656,4 @@ pub fn placement_panel(ui: &mut egui::Ui, placement: &mut ImagePlacement) -> boo
         "Longitude offset °",
     );
     changed
-}
-
-//egui's positions are bruhl's logical pixels too
-fn screen_pos(p: egui::Pos2) -> bruhl::ScreenPos {
-    bruhl::ScreenPos::new(p.x, p.y)
 }

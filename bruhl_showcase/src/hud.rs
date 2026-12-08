@@ -1,9 +1,9 @@
 //what the organic showcases (NuclearExchange, CivilWar) share: their csv tables, an interactive main view with an inset that recenters it, the switches at the top of the main view, the readout and the tooltip
-use bruhl::{Color, Rect, ScreenPos, Viewport, cursor_to_surface};
+use bruhl::{Color, Viewport, cursor_to_surface};
+use bruhl_egui::{Navigation, rect, screen_pos};
 use eframe::egui;
 use std::sync::Arc;
 
-pub(super) const ZOOM_PER_SCROLL: f32 = 0.003; //the main view's zoom per logical pixel of scroll, as a power of e
 const FONT_PX: f32 = 14.0;
 const SWITCH_PAD: f32 = 12.0;
 const SWITCH_GAP: f32 = 8.0;
@@ -43,16 +43,7 @@ pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
     Color::rgba(r, g, b, a)
 }
 
-pub(super) fn bruhl_rect(r: egui::Rect) -> Rect {
-    Rect::new(screen_pos(r.min), r.width(), r.height())
-}
-
-//egui's positions are bruhl's logical pixels too
-pub(super) fn screen_pos(p: egui::Pos2) -> ScreenPos {
-    ScreenPos::new(p.x, p.y)
-}
-
-//a drag or scroll that starts in the main view (in_main) moves or zooms it, and a click or drag on the inset centers the main view on that point, keeping its zoom
+//a click or drag on the inset centers the main view on that point, keeping its zoom, and a drag or scroll that starts over the main view (in_main: not over the inset) moves or zooms it. the arrow keys step between the showcases instead
 pub(super) fn navigate(
     ui: &egui::Ui,
     response: &egui::Response,
@@ -62,28 +53,24 @@ pub(super) fn navigate(
     in_main: impl Fn(egui::Pos2) -> bool,
 ) {
     let (inset_view, inset_rect) = inset;
-    let (scroll, origin) = ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.press_origin()));
-    let rect = bruhl_rect(main_rect);
-    if let (Some(origin), Some(pos)) = (origin.or(response.interact_pointer_pos()), response.interact_pointer_pos())
+    let origin = ui.input(|i| i.pointer.press_origin());
+    if let Some(pos) = response.interact_pointer_pos()
         && (response.dragged() || response.clicked())
+        && inset_rect.contains(origin.unwrap_or(pos))
     {
-        if inset_rect.contains(origin) {
-            let cursor = pos.clamp(inset_rect.min, inset_rect.max - egui::vec2(0.01, 0.01));
-            if let Some(hit) = cursor_to_surface(screen_pos(cursor), bruhl_rect(inset_rect), inset_view) {
-                let (lat, lon) = hit.lat_lon();
-                let span = main.angular_span();
-                main.set_anchor(lat, lon, span);
-            }
-        } else if in_main(origin) && response.dragged() {
-            let delta = response.drag_delta();
-            main.drag(screen_pos(pos - delta), screen_pos(pos), rect);
+        let cursor = pos.clamp(inset_rect.min, inset_rect.max - egui::vec2(0.01, 0.01));
+        if let Some(hit) = cursor_to_surface(screen_pos(cursor), rect(inset_rect), inset_view) {
+            let (lat, lon) = hit.lat_lon();
+            let span = main.angular_span();
+            main.set_anchor(lat, lon, span);
         }
     }
-    if scroll != 0.0
-        && let Some(hover) = response.hover_pos()
-        && in_main(hover)
-    {
-        main.zoom((-scroll * ZOOM_PER_SCROLL).exp() as f64, Some(screen_pos(hover)), rect);
+    if origin.or(response.hover_pos()).is_some_and(in_main) {
+        let navigation = Navigation {
+            arrow_pan: 0.0,
+            ..Navigation::default()
+        };
+        navigation.apply(ui, response, main_rect, main);
     }
 }
 

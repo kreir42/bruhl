@@ -1,10 +1,10 @@
-//the least eframe app drawing a bruhl map through bruhl_egui: a .bruhl file's world filling the window, with one marker and its label. drag to move the map, scroll to zoom, V to switch between the globe and the flat maps
+//the least eframe app drawing a bruhl map through bruhl_egui: a .bruhl file's world filling the window, with one marker and its label. drag or the arrow keys to move the map, scroll to zoom, V to switch between the globe and the flat maps
 //cargo run --release -p bruhl_egui --example eframe_map
 use bruhl::{
-    Color, Label, LabelPlace, LabelStyle, Labels, LineStyle, MapFile, MapMode, Marker, MarkerRef, MarkerStyle, Markers, Projection, Rect, ScreenPos,
-    View, Viewport, deepest_span,
+    Color, Label, LabelPlace, LabelStyle, Labels, LineStyle, MapFile, MapMode, Marker, MarkerRef, MarkerStyle, Markers, Projection, View, Viewport,
+    deepest_span,
 };
-use bruhl_egui::{MapScene, ViewFrame};
+use bruhl_egui::{MapScene, Navigation, ViewFrame};
 use eframe::egui;
 
 //world.bruhl beside this file: the nuclear exchange showcase's hand-traced world, cut down to the land_sea layer and one place (Berlin), built and baked at compile time
@@ -14,7 +14,6 @@ fn map_file() -> &'static MapFile {
 
 const LAND: Color = Color::rgb(0.35, 0.36, 0.33);
 const SEA: Color = Color::rgb(0.11, 0.2, 0.33);
-const ZOOM_PER_POINT: f64 = 0.003; //the span shrinks by e^this a logical pixel of scroll up
 
 struct App {
     scene: MapScene,    //owns the scene in egui's renderer: the core, the mode (index 0), the view (0) and the marker and label sets (0)
@@ -73,29 +72,13 @@ fn next_view(view: View) -> View {
     }
 }
 
-//egui's points are bruhl's logical pixels
-fn screen_pos(p: egui::Pos2) -> ScreenPos {
-    ScreenPos::new(p.x, p.y)
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
             let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::drag());
             let rect = response.rect;
-            let map_rect = Rect::new(screen_pos(rect.min), rect.width(), rect.height());
             //move the camera, then hand it to the view and queue the view's paint over the rect
-            if response.dragged()
-                && let Some(pos) = response.interact_pointer_pos()
-            {
-                self.viewport.drag(screen_pos(pos - response.drag_delta()), screen_pos(pos), map_rect);
-            }
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y) as f64;
-            if scroll != 0.0
-                && let Some(hover) = response.hover_pos()
-            {
-                self.viewport.zoom((-scroll * ZOOM_PER_POINT).exp(), Some(screen_pos(hover)), map_rect);
-            }
+            Navigation::default().apply(ui, &response, rect, &mut self.viewport);
             if ui.input(|i| i.key_pressed(egui::Key::V)) {
                 self.viewport.set_view(next_view(self.viewport.view));
             }

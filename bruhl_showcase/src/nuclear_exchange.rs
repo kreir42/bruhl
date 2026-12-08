@@ -1,5 +1,5 @@
 //the nuclear exchange showcase: NATO and the Warsaw Pact trade their 1985 arsenals on a hand-traced world map (nuclear_exchange/). every silo and submarine fires its missiles one by one at enemy cities in its range, the larger ones more likely, and each warhead that lands kills a share of the city it hits. the main view is interactive and the other two are fixed: a Mercator minimap of the whole world and a north-polar map, where the ICBMs fly over. the map is named by zoom: the alliances' names painted over their members (bloc labels) when zoomed out, giving way to the countries' (group labels) as the view zooms in, while the polar map always shows the countries' and the minimap no names (MapView::set_names_shown), and the cities' names, the largest first, once there is room for them
-use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, push, rows};
+use super::hud::{Switch, draw_readout, draw_tooltip, grouped, mix, navigate, push, rows};
 use super::{Panel, Showcase, add_icon};
 use bruhl::{
     AreaLabel, AreaLabelStyle, BorderClass, Color, Dash, FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle,
@@ -595,7 +595,7 @@ impl NuclearExchange {
             }
         }
         panels[1].frame.lines.push(OverlayLine {
-            points: self.main.outline(bruhl_rect(main)),
+            points: self.main.outline(bruhl_egui::rect(main)),
             style: FRAME,
         });
     }

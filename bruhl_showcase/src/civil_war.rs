@@ -1,5 +1,5 @@
 //the Civil War showcase: the war from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every 1/DAYS_PER_SECOND seconds, on every county of 1861 (civil_war/: civil_war.bruhl and CSV tables keyed by its ids). the states take their sides on their dates. each battle of the CWSAC's list flashes on its days and hands its winner the counties within its reach (farther along rivers and railroads), or leaves them contested; the surrenders of 1865 hand the Union the rest. counties are filled by their state's side and patterned where occupied, contested, blockaded or neutral. the armies move between their commanders' battles, their road behind them. rivers, railroads, cities, counties and states are named by zoom; a hovered river, railroad, road or county is lit on its own view alone, and a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen). M switches the fills between the sides and the relief. the main view is interactive, and an equirectangular overview in its corner recenters it
-use super::hud::{Switch, bruhl_rect, draw_readout, draw_tooltip, grouped, mix, navigate, push, rows};
+use super::hud::{Switch, draw_readout, draw_tooltip, grouped, mix, navigate, push, rows};
 use super::{Panel, Showcase};
 use bruhl::{
     AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, Background, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId,
@@ -1329,7 +1329,7 @@ impl CivilWar {
             }
         }
         panels[1].frame.lines.push(OverlayLine {
-            points: self.main.outline(bruhl_rect(main)),
+            points: self.main.outline(bruhl_egui::rect(main)),
             style: LineStyle::solid(Color::WHITE.with_alpha(0.85), 1.5),
         });
     }
@@ -1659,8 +1659,8 @@ impl Showcase for CivilWar {
         draw_readout(painter, main, self.readout());
         //a marker's tooltip sits beside the marker where its panel draws it, so a marching army's follows the army; anything else's beside the cursor
         let pin = self.pinned.and_then(|(panel, pos)| {
-            let at = surface_to_screen(pos, bruhl_rect(panels[panel]), &self.viewports()[panel])?;
-            Some(egui::pos2(at.x, at.y)).filter(|&at| panels[panel].contains(at))
+            let at = surface_to_screen(pos, bruhl_egui::rect(panels[panel]), &self.viewports()[panel])?;
+            Some(bruhl_egui::pos2(at)).filter(|&at| panels[panel].contains(at))
         });
         if let (Some(text), Some(at)) = (self.tooltip(), pin.or(cursor)) {
             draw_tooltip(painter, at, &text);
