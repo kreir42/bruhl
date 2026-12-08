@@ -34,3 +34,7 @@ Positions on the sphere are `Point`s (unit vectors in f64, built with `Point::fr
 For an exact import into bruhl_editor, export TopoJSON from globe_tiler with "Keep spherical winding" on, and without densifying or quantizing. GeoJSON is read on a best-effort basis.
 
 globe_tiler and the showcase also build for the browser with [Trunk](https://trunkrs.dev): `rustup target add wasm32-unknown-unknown`, then `trunk serve --release` inside `globe_tiler/` or `bruhl_showcase/` serves it on localhost. In the browser the showcase's benchmark is `?bench=8` (or `?bench=8&showcase=5`), and it only runs uncapped with the browser's frame pacing off (Firefox: `layout.frame_rate` = 0; Chrome: `--disable-frame-rate-limit --disable-gpu-vsync`). Pushes to `master` publish both to GitHub Pages (`.github/workflows/pages.yml`), globe_tiler at the root and the showcase under `showcase/`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

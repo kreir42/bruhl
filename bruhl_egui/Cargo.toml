@@ -2,6 +2,7 @@
 name = "bruhl_egui"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 #bruhl's maps in egui: a scene of bruhl_wgpu's core, modes, views, markers and labels kept in egui_wgpu's callback resources, and the paint callback that draws one of its views into a rect
 [dependencies]

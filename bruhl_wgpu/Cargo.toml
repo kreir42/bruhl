@@ -2,6 +2,7 @@
 name = "bruhl_wgpu"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 #bruhl's renderer on wgpu: Bruhl and MapView draw bruhl's maps, modes, markers and labels. its own crate so a wgpu major release is a release of this crate alone, not of bruhl
 [dependencies]

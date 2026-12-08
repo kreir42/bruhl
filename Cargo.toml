@@ -1,3 +1,6 @@
 [workspace]
 resolver = "2"
 members = ["bruhl", "bruhl_edit", "bruhl_egui", "bruhl_editor", "bruhl_macros", "bruhl_map", "bruhl_showcase", "bruhl_wgpu", "globe_tiler"]
+
+[workspace.package]
+license = "MIT"

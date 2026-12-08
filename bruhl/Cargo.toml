@@ -2,6 +2,7 @@
 name = "bruhl"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 #the GPU-free engine: the model, map modes, markers, labels, viewports and picking. bruhl_wgpu draws them
 [features]

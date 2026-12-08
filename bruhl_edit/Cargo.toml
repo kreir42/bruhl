@@ -2,6 +2,7 @@
 name = "bruhl_edit"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 bruhl = { path = "../bruhl", features = ["glam"] } #glam: its own geometry is glam vectors, converted to and from bruhl's Point and ScreenPos

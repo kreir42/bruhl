@@ -2,6 +2,7 @@
 name = "bruhl_map"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 #bruhl's GPU-free model: the Map, its .bruhl file and sphere math. its own crate so bruhl_macros can build maps at compile time while bruhl re-exports the macro
 [features]

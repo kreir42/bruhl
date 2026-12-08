@@ -2,6 +2,7 @@
 name = "bruhl_macros"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 #bruhl's include_map!, re-exported by bruhl: a proc macro so it can build and validate the map at compile time
 [lib]
