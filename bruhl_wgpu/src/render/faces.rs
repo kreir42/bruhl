@@ -55,7 +55,7 @@ struct Uniforms {
     inv_view_proj: [[f32; 4]; 4],
     eye: [f32; 3],      //camera world position
     area_count: u32,    //areas in the map; a pixel resolving to none of them draws nothing
-    counts: [u32; 4],   //.0 = view mode (View::shader_mode); .1 = bitcast f32 center longitude (flat mode); .2 = the fill grid's side
+    counts: [u32; 4], //.0 = view mode (View::shader_mode); .1 = bitcast f32 center longitude (flat mode); .2 = the fill grid's side; .3 = bitcast f32 opacity of the layer, 0 to 1
     params: [f32; 4], //.0 = flat-mode projection tunable (see projection.wgsl flat_half_height); .1 = pattern period in physical pixels; .2-.3 = viewport size in physical pixels
     proj_rot: [f32; 4], //the azimuthal map's rotation (see projection.wgsl)
 }
@@ -195,7 +195,7 @@ impl FacesProgram {
     }
 }
 
-//one view's faces-pass state: its camera uniform, one color and one pattern per area under the view's MapMode, and the group-0 bind group over the three. the fill grid of its mode's map lives shared in the Bruhl
+//one view's faces-pass state for one of its layers: its camera uniform, one color and one pattern per area under the layer's MapMode, and the group-0 bind group over the three. the fill grid of its mode's map lives shared in the Bruhl
 pub(crate) struct FacesLayer {
     uniform_buffer: wgpu::Buffer,
     color_buffer: GrowableBuffer, //one RGBA per area, in AreaId order; replaced on a map or mode change, patched per changed range otherwise
@@ -206,6 +206,7 @@ pub(crate) struct FacesLayer {
     patterned: Vec<bool>, //per AreaId, whether it has a pattern whose color has any alpha
     shown: usize,         //areas filled or patterned; with none the pass draws nothing
     vertex_count: u32,    //the proxy's vertices in the last prepare's view: the globe's silhouette fan, or the flat map's quad
+    opacity: f32,         //the layer's, as the last prepare drew it; at 0 the pass draws nothing
 }
 
 impl FacesLayer {
@@ -236,6 +237,7 @@ impl FacesLayer {
             patterned: Vec::new(),
             shown: 0,
             vertex_count: LIMB_VERTEX_COUNT,
+            opacity: 1.0,
         }
     }
 
@@ -280,6 +282,11 @@ impl FacesLayer {
         self.filled.get(a).copied().unwrap_or(false) || self.patterned.get(a).copied().unwrap_or(false)
     }
 
+    //whether area a draws: filled or patterned, at an opacity above 0
+    pub(crate) fn draws(&self, a: usize) -> bool {
+        self.opacity > 0.0 && self.is_shown(a)
+    }
+
     //an area shows when its fill or its pattern does. a full sync uploads the colors before the patterns, so the two can differ in length in between
     fn recount(&mut self) {
         self.shown = (0..self.filled.len().max(self.patterned.len())).filter(|&a| self.is_shown(a)).count();
@@ -296,8 +303,17 @@ impl FacesLayer {
         }
     }
 
-    //write the per-frame camera uniform. grid is the fill grid of the map drawn, pattern_period_px the mode's, in logical pixels
-    pub(crate) fn prepare(&mut self, queue: &wgpu::Queue, cam: &CameraFrame, grid: &GridBuffers, area_count: usize, pattern_period_px: f32) {
+    //write the per-frame camera uniform. grid is the fill grid of the map drawn, pattern_period_px the mode's, in logical pixels, and opacity the layer's
+    pub(crate) fn prepare(
+        &mut self,
+        queue: &wgpu::Queue,
+        cam: &CameraFrame,
+        grid: &GridBuffers,
+        area_count: usize,
+        pattern_period_px: f32,
+        opacity: f32,
+    ) {
+        self.opacity = opacity.clamp(0.0, 1.0);
         self.vertex_count = match cam.view {
             View::Globe => LIMB_VERTEX_COUNT,
             View::Flat(_) => 6,
@@ -307,7 +323,7 @@ impl FacesLayer {
             inv_view_proj: cam.inv_view_proj.to_cols_array_2d(),
             eye: cam.eye.into(),
             area_count: area_count.min(self.filled.len()).min(self.patterned.len()) as u32,
-            counts: [cam.view.shader_mode(), cam.center_lon.to_bits(), grid.side, 0],
+            counts: [cam.view.shader_mode(), cam.center_lon.to_bits(), grid.side, self.opacity.to_bits()],
             params: [cam.proj_param, pattern_period_px * cam.px_scale, cam.viewport.x, cam.viewport.y],
             proj_rot: cam.proj_rot,
         };
@@ -316,7 +332,7 @@ impl FacesLayer {
 
     //one draw over the view's whole footprint, with the fill grid of the map its colors were sized for
     pub(crate) fn paint(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &FacesProgram, grid: &GridBuffers) {
-        if self.shown == 0 {
+        if self.shown == 0 || self.opacity <= 0.0 {
             return;
         }
         render_pass.set_pipeline(&program.pipeline);

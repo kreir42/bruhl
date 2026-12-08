@@ -142,12 +142,11 @@ impl LineProgram {
     }
 }
 
-//one view's line-pass state: its camera uniform + bind group plus the view-dependent line buffers: the graticule and the map's edges (retained, re-uploaded only on a change) and the per-frame overlay. the marker sets' path buffers live in the view's marker layers and draw through draw. lines are densified per projection, so each view holds its own tessellation
+//one view's line-pass state: its camera uniform + bind group plus the view-dependent line buffers: the graticule (retained, re-uploaded only on a change) and the per-frame overlay. the edges of each of the view's layers and the marker sets' path buffers live in those layers and draw through draw_runs. lines are densified per projection, so each view holds its own tessellation
 pub(crate) struct LineLayer {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     graticule_buffer: GrowableBuffer, //rebuilt when the view, its params or the graticule style change
-    static_buffer: GrowableBuffer,    //all edges; edits-only, sized to an exact fit
     dynamic_buffer: GrowableBuffer,   //per-frame hover/ghost overlay; grows with DYNAMIC_BUFFER_GROWTH_FACTOR headroom
 }
 
@@ -172,7 +171,6 @@ impl LineLayer {
             uniform_buffer,
             bind_group,
             graticule_buffer: GrowableBuffer::new(device, usage, 1.0, "lines.graticule"),
-            static_buffer: GrowableBuffer::new(device, usage, 1.0, "lines.static"),
             dynamic_buffer: GrowableBuffer::new(device, usage, DYNAMIC_BUFFER_GROWTH_FACTOR, "lines.dynamic"),
         }
     }
@@ -180,16 +178,6 @@ impl LineLayer {
     //replace the graticule lines; returns their instance count
     pub(crate) fn upload_graticule(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lines: &[LineInstance]) -> u32 {
         self.graticule_buffer.upload(device, queue, lines)
-    }
-
-    //replace the retained edge geometry. the owning MapView calls this when it re-tessellates or restyles every edge
-    pub(crate) fn upload_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lines: &[LineInstance]) {
-        self.static_buffer.upload(device, queue, lines);
-    }
-
-    //overwrite the retained edge instances from start on, after a restyle of some edges
-    pub(crate) fn write_static(&self, queue: &wgpu::Queue, start: usize, lines: &[LineInstance]) {
-        self.static_buffer.write(queue, start, lines);
     }
 
     //write the camera uniforms and upload the ephemeral overlay; returns the ephemeral instance count to draw
@@ -215,17 +203,9 @@ impl LineLayer {
         self.dynamic_buffer.upload(device, queue, ephemeral)
     }
 
-    //the graticule from the instance count last uploaded, then the map's edges over the instance ranges given, which skip the runs of hidden ones
-    pub(crate) fn paint_map(
-        &self,
-        render_pass: &mut wgpu::RenderPass<'static>,
-        program: &LineProgram,
-        view: View,
-        graticule: u32,
-        edges: &[Range<u32>],
-    ) {
-        self.draw(render_pass, program, view, &self.graticule_buffer, graticule);
-        self.draw_runs(render_pass, program, view, &self.static_buffer, edges.iter().cloned());
+    //the graticule, from the instance count last uploaded
+    pub(crate) fn paint_graticule(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &LineProgram, view: View, count: u32) {
+        self.draw(render_pass, program, view, &self.graticule_buffer, count);
     }
 
     pub(crate) fn paint_overlay(&self, render_pass: &mut wgpu::RenderPass<'static>, program: &LineProgram, view: View, count: u32) {
@@ -249,8 +229,8 @@ impl LineLayer {
         self.draw_runs(render_pass, program, view, buffer, std::iter::once(range));
     }
 
-    //one draw per instance range of buffer. a repeating flat view draws every instance twice, the copy one period over (see lines.wgsl)
-    fn draw_runs(
+    //one draw per instance range of buffer, such as a layer's edges over the ranges that skip the runs of hidden ones. a repeating flat view draws every instance twice, the copy one period over (see lines.wgsl)
+    pub(crate) fn draw_runs(
         &self,
         render_pass: &mut wgpu::RenderPass<'static>,
         program: &LineProgram,

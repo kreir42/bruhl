@@ -1,12 +1,13 @@
-//the Civil War showcase: the war from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every 1/DAYS_PER_SECOND seconds, on every county of 1861 (civil_war/: civil_war.bruhl and CSV tables keyed by its ids). the states take their sides on their dates. each battle of the CWSAC's list flashes on its days and hands its winner the counties within its reach (farther along rivers and railroads), or leaves them contested; the surrenders of 1865 hand the Union the rest. counties are filled by their state's side and patterned where occupied, contested, blockaded or neutral. the armies move between their commanders' battles, their road behind them. rivers, railroads, cities, counties and states are named by zoom; a hovered river, railroad, road or county is lit on its own view alone, and a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen). M switches the fills between the sides and the relief. the main view is interactive, and an equirectangular overview in its corner recenters it
+//the Civil War showcase: the war from Fort Sumter (April 12, 1861) to the last surrender (May 26, 1865), a day every 1/DAYS_PER_SECOND seconds, on every county of 1861 (civil_war/: civil_war.bruhl and CSV tables keyed by its ids). the states take their sides on their dates. each battle of the CWSAC's list flashes on its days and hands its winner the counties within its reach (farther along rivers and railroads), or leaves them contested; the surrenders of 1865 hand the Union the rest. counties are filled by their state's side and patterned where occupied, contested, blockaded or neutral. the armies move between their commanders' battles, their road behind them. rivers, railroads, cities, counties and states are named by zoom; a hovered river, railroad, road or county is lit on its own view alone, and a hovered battle's, city's or army's tooltip is pinned beside it (surface_to_screen). M switches the fills between the sides and the relief. T fades in the theaters of war over the counties: a second layer over a map of its own (theaters.csv), whose borders cross the counties' freely, dotted and tinted over the counties' borders (ViewContent::edges_per_layer), and named; a hovered county names its theater too (MapView::areas_at). the main view is interactive, and an equirectangular overview in its corner recenters it
 use super::hud::{Switch, draw_readout, draw_tooltip, grouped, mix, navigate, push, rows};
 use super::{Panel, Showcase};
 use bruhl::{
-    AREA_NAME_Z, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, Background, BorderClass, Camera2D, Collision, Color, Dash, EdgeId, FontId,
-    HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapFile, MapMode, Marker, MarkerId, MarkerRef,
-    MarkerSize, MarkerStyle, Markers, NamesShown, OverlayLine, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection, Rect, Rotation,
-    ScaleRange, ScreenPos, View, Viewport, surface_to_screen,
+    AREA_NAME_Z, Area, AreaId, AreaLabel, AreaLabelStyle, AreaPattern, Background, BorderClass, Camera2D, Collision, Color, Dash, Edge, EdgeId,
+    FontId, HitTarget, IconId, Label, LabelId, LabelPlace, LabelStyle, Labels, LineStyle, MARKER_Z, Map, MapBuilder, MapFile, MapMode, Marker,
+    MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, NamesShown, OverlayLine, OverlayPoint, PathId, Pattern, PickOptions, Point, Projection,
+    Rect, Rotation, ScaleRange, ScreenPos, Vertex, VertexId, View, Viewport, surface_to_screen,
 };
+use bruhl_egui::LayerFrame;
 use bruhl_wgpu::MapView;
 use eframe::egui;
 use std::{
@@ -26,8 +27,21 @@ const BATTLES_CSV: &str = include_str!("../civil_war/battles.csv"); //id, name, 
 const ARMIES_CSV: &str = include_str!("../civil_war/armies.csv"); //id, side, name, commander, short, from, to: an army under one commander
 const RIVERS_CSV: &str = include_str!("../civil_war/rivers.csv"); //id, name, points ("lat lon" pairs, degrees): the steamboat rivers of 1861
 const RAILROADS_CSV: &str = include_str!("../civil_war/railroads.csv"); //id, name, points: the railroads running by 1861
+const THEATERS_CSV: &str = include_str!("../civil_war/theaters.csv"); //left, right, points: the chains bounding the theaters of war, each with the theater on its left and on its right looking along it (blank for none), traced roughly along the Appalachians and offshore, and along the Mississippi as rivers.csv has it (written by civil_war_sources/gen/theaters.py)
 
 const TERRAIN: &str = "terrain"; //the file's relief, under the Terrain look
+//the theaters of war, a second layer over the counties: id, name and ink, their dots' color and, at THEATER_TINT, their fill's
+const THEATERS: [(&str, &str, Color); 3] = [
+    ("eastern", "Eastern Theater", Color::rgb(0.98, 0.62, 0.22)),
+    ("western", "Western Theater", Color::rgb(0.45, 0.88, 0.45)),
+    ("trans_mississippi", "Trans-Mississippi Theater", Color::rgb(0.8, 0.55, 0.98)),
+];
+const THEATER_TINT: f32 = 0.14;
+const THEATER_DOTS: f32 = 0.6; //the dots' alpha
+const THEATER_PERIOD_PX: f32 = 16.0; //their dots' spacing, apart from the counties' stripes
+const THEATER_BORDER: LineStyle = LineStyle::dashed(Color::rgba(1.0, 0.95, 0.82, 0.85), 2.0, Dash { on_px: 10.0, off_px: 6.0 });
+const THEATER_NAME_PX: (f32, f32) = (6.0, 110.0);
+const THEATER_FADE_SECONDS: f64 = 0.35; //how long the theaters' fills take to fade in or out
 const START: (i64, i64, i64) = (1861, 4, 12); //Fort Sumter
 const HOVERED_COLOR: Color = Color::rgba(1.0, 0.8, 0.25, 0.9);
 const NEIGHBOR_COLOR: Color = Color::rgba(0.3, 0.7, 0.9, 0.6);
@@ -213,6 +227,72 @@ enum Look {
 impl Look {
     const ALL: [Look; 2] = [Look::Sides, Look::Terrain];
     const NAMES: [&'static str; 2] = ["Sides", "Terrain"];
+}
+
+//the theaters of war as a map of their own: the sphere cut along THEATERS_CSV's chains, which meet where they share an end, at the counties' minimum feature size. the rest of the world is area 0, then THEATERS' areas in order, each one cycle of its chains, those with it on their left run forward and those with it on their right backward
+fn theaters_map(epsilon: f64) -> Map {
+    let area = |id: &str| match id {
+        "" => 0,
+        id => 1 + THEATERS.iter().position(|t| t.0 == id).unwrap_or_else(|| panic!("a theater: {id}")),
+    };
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut sides: Vec<[usize; 2]> = Vec::new(); //per edge, the areas on its left and right
+    for r in rows(THEATERS_CSV, 3) {
+        let chain: Vec<u32> = deg_points(r[2])
+            .into_iter()
+            .map(|pos| match vertices.iter().position(|v| v.pos == pos) {
+                Some(v) => v as u32,
+                None => {
+                    vertices.push(Vertex {
+                        pos,
+                        tag: vertices.len() as u64,
+                    });
+                    vertices.len() as u32 - 1
+                }
+            })
+            .collect();
+        for w in chain.windows(2) {
+            edges.push(Edge {
+                v0: VertexId(w[0]),
+                v1: VertexId(w[1]),
+                tag: edges.len() as u64,
+            });
+            sides.push([area(r[0]), area(r[1])]);
+        }
+    }
+    let areas = (0..=THEATERS.len())
+        .map(|a| {
+            let oriented = |(e, reversed): (usize, bool)| {
+                let edge = &edges[e];
+                let (from, to) = if reversed { (edge.v1, edge.v0) } else { (edge.v0, edge.v1) };
+                ((EdgeId(e as u32), reversed), from, to)
+            };
+            let mine: Vec<_> = (0..edges.len())
+                .flat_map(|e| [(e, false), (e, true)])
+                .filter(|&(e, reversed)| sides[e][reversed as usize] == a)
+                .map(oriented)
+                .collect();
+            let mut cycle = vec![mine[0]];
+            while cycle.len() < mine.len() {
+                let end = cycle[cycle.len() - 1].2;
+                cycle.push(*mine.iter().find(|m| m.1 == end).expect("each area's chains close"));
+            }
+            assert_eq!(cycle[cycle.len() - 1].2, cycle[0].1, "area {a}'s chains make one cycle");
+            Area {
+                cycles: vec![cycle.into_iter().map(|(e, ..)| e).collect()],
+                tag: a as u64,
+                id: a.checked_sub(1).map(|t| THEATERS[t].0.to_owned()),
+            }
+        })
+        .collect();
+    MapBuilder {
+        epsilon,
+        vertices,
+        edges,
+        areas,
+    }
+    .build()
 }
 
 struct State {
@@ -460,6 +540,11 @@ struct Sets {
 
 pub(super) struct CivilWar {
     pub(super) map: Arc<Map>,
+    theaters: Arc<Map>,
+    pub(super) theaters_mode: usize, //the theaters' mode (theaters_mode) by its index in the scene, which the app sets as it adds it
+    theaters_shown: bool,            //switched by T
+    theaters_opacity: f32,           //their fills', fading toward 1 while shown and toward 0 while hidden, when they leave the views
+    theater: Option<usize>,          //the hovered county's theater, by THEATERS index, while the theaters show
     sets: Sets,
     font: FontId,
     army_icon: IconId,
@@ -846,7 +931,12 @@ impl CivilWar {
         };
         main.set_anchor(ANCHOR.0, ANCHOR.1, ANCHOR.2);
         let mut war = Self {
+            theaters: Arc::new(theaters_map(map.epsilon())),
             map,
+            theaters_mode: 0,
+            theaters_shown: false,
+            theaters_opacity: 0.0,
+            theater: None,
             sets: named,
             font,
             army_icon,
@@ -1234,6 +1324,39 @@ impl CivilWar {
         }
     }
 
+    //the theaters' styling: each a faint tint of its ink under its dots, dashed borders, and its name painted across it while zoomed out to a few states
+    pub(super) fn theaters_mode(&self) -> MapMode {
+        let mut mode = MapMode::new(self.theaters.clone());
+        for (t, &(_, name, ink)) in THEATERS.iter().enumerate() {
+            let id = AreaId(t as u32 + 1);
+            mode.set_area_color(id, ink.with_alpha(THEATER_TINT));
+            mode.set_area_pattern(id, Some(AreaPattern::new(Pattern::Dots, ink.with_alpha(THEATER_DOTS))));
+            let style = AreaLabelStyle::new(self.font, ink.with_alpha(0.75), THEATER_NAME_PX.0, THEATER_NAME_PX.1)
+                .with_halo(PAINT_SHADOW, 0.08)
+                .curved()
+                .warped()
+                .hiding_above_max()
+                .with_priority(1);
+            mode.set_area_label(id, Some(AreaLabel::new(name.to_uppercase(), style)));
+        }
+        for class in BorderClass::ALL {
+            mode.set_border_style(class, Some(THEATER_BORDER));
+        }
+        mode.set_pattern_period(THEATER_PERIOD_PX);
+        mode
+    }
+
+    //the theaters' layer over the counties, while it shows or fades
+    fn theater_layers(&self) -> Vec<LayerFrame> {
+        (self.theaters_opacity > 0.0)
+            .then_some(LayerFrame {
+                mode: self.theaters_mode,
+                opacity: self.theaters_opacity,
+            })
+            .into_iter()
+            .collect()
+    }
+
     //each panel's camera: the main view's own and the overview's whole country
     fn viewports(&self) -> [Viewport; 2] {
         let mut overview = Viewport::flat(Camera2D::default(), Projection::Equirectangular);
@@ -1241,7 +1364,7 @@ impl CivilWar {
         [self.main, overview]
     }
 
-    fn switches(&self, painter: &egui::Painter, main: egui::Rect) -> [Switch; 2] {
+    fn switches(&self, painter: &egui::Painter, main: egui::Rect) -> [Switch; 3] {
         let view = Switch::new(
             painter,
             &["Globe", "Mercator"],
@@ -1256,7 +1379,14 @@ impl CivilWar {
             view.rect.right_top() + egui::vec2(8.0, 0.0),
             egui::Align2::LEFT_TOP,
         );
-        [view, look]
+        let theaters = Switch::new(
+            painter,
+            &["No theaters", "Theaters"],
+            usize::from(self.theaters_shown),
+            view.rect.left_top() - egui::vec2(8.0, 0.0),
+            egui::Align2::RIGHT_TOP,
+        );
+        [view, look, theaters]
     }
 
     //light what is hovered on the view of the panel it is hovered in, and no other: a county piece and its neighbors filled and the borders it shares picked out, or a line's paths raised over the others (see lit_paths). they are that view's overrides over the mode and the sets, so the war goes on writing the counties' fills and the front under them, and dropping them puts nothing back
@@ -1277,7 +1407,7 @@ impl CivilWar {
             let (areas, edges) = county_highlight(&self.map, a);
             for (x, color) in areas {
                 if self.county_of[x.index()].is_some() {
-                    view.set_area_override(x, Some(color)); //the sea isn't a county, so isn't lit as a neighbor
+                    view.set_area_override(0, x, Some(color)); //on the counties' layer; the sea isn't a county, so isn't lit as a neighbor
                 }
             }
             self.pulsing = edges;
@@ -1356,6 +1486,9 @@ impl CivilWar {
                         text += "\nOn a river or railroad";
                     }
                 }
+                if let Some(t) = self.theater {
+                    text += &format!("\nIn the {}", THEATERS[t].1);
+                }
                 text
             }
             Hovered::Battle(b) => {
@@ -1424,7 +1557,7 @@ impl CivilWar {
         }
         let fought = self.battles.iter().filter(|b| b.start <= self.day).count();
         format!(
-            "{}   {}\nBattles {fought}/{}   Counties held by the Union {union}, by the Confederacy {confederacy}, contested {contested}\nSpace: pause   V: globe/Mercator   M: sides/terrain   Drag, scroll or click the overview to look around",
+            "{}   {}\nBattles {fought}/{}   Counties held by the Union {union}, by the Confederacy {confederacy}, contested {contested}\nSpace: pause   V: globe/Mercator   M: sides/terrain   T: theaters of war   Drag, scroll or click the overview to look around",
             date_text(self.day),
             self.news,
             self.battles.len()
@@ -1492,6 +1625,12 @@ impl Showcase for CivilWar {
             }
             self.paused = self.ended();
         }
+        let fade = (dt / THEATER_FADE_SECONDS) as f32;
+        self.theaters_opacity = if self.theaters_shown {
+            (self.theaters_opacity + fade).min(1.0)
+        } else {
+            (self.theaters_opacity - fade).max(0.0)
+        };
         if !self.dirty.is_empty() {
             self.dirty.sort_unstable();
             self.dirty.dedup();
@@ -1515,7 +1654,7 @@ impl Showcase for CivilWar {
         panel_at(panels, p)
     }
 
-    //every name, marker set and label set on the main view; no names on the overview, and only the battles and armies
+    //every name, marker set and label set on the main view; no names on the overview, and only the battles and armies; on both the theaters over the counties and their borders while they show
     fn panels(&self, rects: &[egui::Rect]) -> Vec<Panel> {
         let Sets {
             lines,
@@ -1531,18 +1670,25 @@ impl Showcase for CivilWar {
             Panel::new(main_view, NamesShown::ALL, fill, vec![lines, battles, cities, armies], vec![names, live]),
             Panel::new(overview, NamesShown::NONE, fill, vec![battles, armies], Vec::new()),
         ];
+        for panel in &mut panels {
+            panel.frame.layers = self.theater_layers();
+            panel.frame.edges_per_layer = true; //the counties' borders under the theaters' fills
+        }
         self.overlays(rects[0], &mut panels);
         panels
     }
 
-    //space pauses, V or its switch toggles the main view between globe and Mercator, M or its switch steps the look; a drag or scroll in the main view moves or zooms it, and a click or drag on the overview centers the main view there
+    //space pauses, V or its switch toggles the main view between globe and Mercator, M or its switch steps the look, T or its switch shows or hides the theaters; a drag or scroll in the main view moves or zooms it, and a click or drag on the overview centers the main view there
     fn input(&mut self, ui: &egui::Ui, response: &egui::Response, panels: &[egui::Rect], mode: &mut MapMode) {
         let (main, overview) = (panels[0], panels[1]);
-        let (space, v, m) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::V), i.key_pressed(egui::Key::M)));
+        let (space, v, m, t) = ui.input(|i| {
+            let key = |k| i.key_pressed(k);
+            (key(egui::Key::Space), key(egui::Key::V), key(egui::Key::M), key(egui::Key::T))
+        });
         if space {
             self.paused = !self.paused;
         }
-        let [view, look] = self.switches(ui.painter(), main);
+        let [view, look, theaters] = self.switches(ui.painter(), main);
         if v || view.clicked(response) {
             let next = match self.main.view {
                 View::Globe => View::Flat(Projection::Mercator),
@@ -1555,13 +1701,16 @@ impl Showcase for CivilWar {
             self.look = Look::ALL[(at + 1) % Look::ALL.len()];
             self.restyle(mode);
         }
+        if t || theaters.clicked(response) {
+            self.theaters_shown = !self.theaters_shown;
+        }
         let [_, overview_view] = self.viewports();
         navigate(ui, response, &mut self.main, main, (&overview_view, overview), |p| {
             panel_at(panels, p) == Some(0)
         });
     }
 
-    //what the cursor rests on in the panel it is over, picked through that panel's view: a marker or its name, a river or railroad or its name, or a county, and what it lights on that view alone (see light), a county piece's borders swelling and shrinking each second
+    //what the cursor rests on in the panel it is over, picked through that panel's view: a marker or its name, a river or railroad or its name, or a county (in the counties' layer, under the theaters if they show, whose theater it notes), and what it lights on that view alone (see light), a county piece's borders swelling and shrinking each second
     fn hover(
         &mut self,
         under_cursor: Option<(usize, ScreenPos, Rect)>,
@@ -1571,6 +1720,7 @@ impl Showcase for CivilWar {
         seconds: f64,
     ) {
         let mut pinned = None;
+        let mut theater = None;
         let picked = under_cursor.and_then(|(panel, cursor, rect)| {
             let options = PickOptions {
                 edges: false,
@@ -1578,7 +1728,8 @@ impl Showcase for CivilWar {
             };
             let s = self.sets;
             let ours = [s.lines, s.battles, s.cities, s.armies].map(|i| &sets[i]);
-            let target = match views[panel].pick(cursor, rect, ours, options)?.target {
+            let hit = views[panel].pick(cursor, rect, ours, options)?;
+            let target = match hit.target {
                 HitTarget::Label { attached: Some(m), .. } => HitTarget::Marker { set: m.set, id: m.id }, //a name attached to a marker hovers the marker
                 target => target,
             };
@@ -1602,15 +1753,21 @@ impl Showcase for CivilWar {
                     (Hovered::Army(self.armies.iter().position(|a| a.road == Some(id))?), None) //its road so far
                 }
                 HitTarget::Path { .. } => return None,
-                HitTarget::Area(a) => (Hovered::County(self.county_of.get(a.index()).copied().flatten()?), Some(a)),
+                HitTarget::Area { .. } => {
+                    let under = views[panel].areas_at(hit.point?); //the county, and the theater over it while they show
+                    theater = under.get(1).copied().flatten().and_then(|t| t.index().checked_sub(1));
+                    let a = under[0]?;
+                    (Hovered::County(self.county_of.get(a.index()).copied().flatten()?), Some(a))
+                }
                 HitTarget::Label { set, id, .. } if set == labels[s.names].id() => (Hovered::Line(labels[s.names].get(id)?.tag as usize), None), //the rivers' and railroads' names, tagged with their lines
                 HitTarget::Label { .. } => return None,
-                HitTarget::Edge(_) => return None,
+                HitTarget::Edge { .. } => return None,
             };
             Some((panel, hovered, area))
         });
         self.hovered = picked.map(|(_, h, _)| h);
         self.pinned = pinned;
+        self.theater = theater;
         self.light(picked, views, sets);
         if let Some((panel, ..)) = self.lit {
             let style = LineStyle {
@@ -1618,7 +1775,7 @@ impl Showcase for CivilWar {
                 ..HOVER_BORDER
             };
             for &e in &self.pulsing {
-                views[panel].set_edge_override(e, Some(style)); //a handful of edges restyled every frame, each rewriting its own instances on that view
+                views[panel].set_edge_override(0, e, Some(style)); //a handful of edges restyled every frame, each rewriting its own instances on that view
             }
         }
     }
@@ -1703,6 +1860,33 @@ mod tests {
         }
         war.hovered = None;
         assert!(war.lit_paths(&sets).is_empty());
+    }
+
+    //the theaters' chains cut the sphere into the three theaters and the rest of the world, each place of the war in its theater
+    #[test]
+    fn the_theaters_partition_the_war() {
+        let map = theaters_map(file().map.epsilon());
+        assert_eq!(map.area_count(), THEATERS.len() + 1);
+        let theater = |lat: f64, lon: f64| {
+            let a = map.area_at(Point::from_lat_lon(lat.to_radians(), lon.to_radians()), map.epsilon())?;
+            map.area_id(a)
+        };
+        for (place, lat, lon, id) in [
+            ("Gettysburg", 39.83, -77.23, Some("eastern")),
+            ("Richmond", 37.54, -77.43, Some("eastern")),
+            ("Wilmington", 34.23, -77.94, Some("eastern")),
+            ("Nashville", 36.16, -86.78, Some("western")),
+            ("Atlanta", 33.75, -84.39, Some("western")),
+            ("Charleston", 32.78, -79.93, Some("western")),
+            ("Vicksburg", 32.35, -90.85, Some("western")),
+            ("Little Rock", 34.75, -92.29, Some("trans_mississippi")),
+            ("Glorieta", 35.58, -105.77, Some("trans_mississippi")),
+            ("Galveston", 29.3, -94.8, Some("trans_mississippi")),
+            ("Chicago", 41.88, -87.63, None),
+            ("London", 51.5, -0.13, None),
+        ] {
+            assert_eq!(theater(lat, lon), id, "{place}");
+        }
     }
 
     #[test]

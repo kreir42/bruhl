@@ -1,5 +1,5 @@
 //per-fragment face fill: shade the real sphere surface, tinting each pixel by the color of the area it lies in, and drawing that area's pattern, if any, over the color
-//one draw per view over the globe's or the map's whole footprint (the globe and background passes' proxy), each pixel resolving its own area on the fill grid (fill_grid.rs) once: the area of its cell's anchor, XORed with both sides' areas of each edge the arc from the anchor to the pixel crosses, the edges exact great-circle arcs between the raw boundary vertices. an area is in at the pixel when it has crossed an odd count of its own edges since the anchor (counting the anchor's own), and faces partition the sphere, so exactly one area is, and every other id XORed in cancels. its cost follows the edges in its cell, not the length of any area's boundary nor how many areas' bounds overlap at the pixel
+//one draw per view and layer over the globe's or the map's whole footprint (the globe and background passes' proxy), each pixel resolving its own area on the fill grid (fill_grid.rs) once: the area of its cell's anchor, XORed with both sides' areas of each edge the arc from the anchor to the pixel crosses, the edges exact great-circle arcs between the raw boundary vertices. an area is in at the pixel when it has crossed an odd count of its own edges since the anchor (counting the anchor's own), and faces partition the sphere, so exactly one area is, and every other id XORed in cancels. its cost follows the edges in its cell, not the length of any area's boundary nor how many areas' bounds overlap at the pixel
 //pattern ids, matching Pattern::shader_id in faces.rs; 0 is a plain fill
 const STRIPES: u32 = 1u;
 const BACK_STRIPES: u32 = 2u;
@@ -13,7 +13,7 @@ struct Uniforms {
     inv_view_proj: mat4x4<f32>, //normalized device coordinates back to world, for rebuilding a pixel's surface point from its position on screen
     eye: vec3<f32>, //camera world position
     area_count: u32, //areas in the map; a pixel resolving to no area (NO_AREA) or past them draws nothing
-    counts: vec4<u32>, //.x = view mode (View::shader_mode); .y = bitcast f32 center longitude (flat mode); .z = the fill grid's cells along a cube face's side
+    counts: vec4<u32>, //.x = view mode (View::shader_mode); .y = bitcast f32 center longitude (flat mode); .z = the fill grid's cells along a cube face's side; .w = bitcast f32 opacity of the layer, scaling everything it draws
     params: vec4<f32>, //.x = flat-mode projection tunable (see projection.wgsl flat_half_height); .y = pattern period in physical pixels; .zw = viewport size in physical pixels
     proj_rot: vec4<f32>, //the azimuthal map's rotation (see projection.wgsl)
 };
@@ -24,7 +24,7 @@ struct AreaPattern {
     id: u32,
 };
 
-//the per-view camera uniform and the view's mode's colors and patterns per area, in AreaId order, owned by each view's FacesLayer
+//the per-view camera uniform and the layer's mode's colors and patterns per area, in AreaId order, owned by each view's FacesLayer for that layer
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> colors: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> patterns: array<AreaPattern>;
@@ -159,10 +159,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         default: {}
     }
-    //premultiplied, so where the fill is transparent a mark's antialiased edge fades in its own color
+    //premultiplied, so where the fill is transparent a mark's antialiased edge fades in its own color, and the layer's opacity scales it all over the layers below
     let fill = vec4<f32>(target_rgb(color.rgb) * color.a, color.a);
     let mark = vec4<f32>(target_rgb(pattern.color.rgb) * pattern.color.a, pattern.color.a);
-    return mix(fill, mark, cover);
+    return mix(fill, mark, cover) * bitcast<f32>(u.counts.w);
 }
 
 //the world point under the pixel at framebuffer position frag (a pixel center), given its interpolated normalized device coordinates ndc: on the map plane in the flat view, on the far plane on the globe, so the view ray from the eye through it is well conditioned. the viewport's origin in the framebuffer is a whole pixel, which ndc pins down despite its rounding, so the pixel's own coordinates, and with them the result, are exact

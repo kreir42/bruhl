@@ -59,8 +59,16 @@ pub enum HitTarget {
         set: u64,
         id: PathId,
     },
-    Edge(EdgeId),
-    Area(AreaId),
+    ///An edge of the map of the view's layer of that index (ViewContent::layers).
+    Edge {
+        layer: usize,
+        id: EdgeId,
+    },
+    ///As Edge.
+    Area {
+        layer: usize,
+        id: AreaId,
+    },
 }
 
 ///What MapView::pick found under the cursor.
@@ -79,14 +87,15 @@ pub struct LabelHit {
     pub target: HitTarget,
 }
 
-//what lies under the cursor in this viewport, in priority order: the topmost of the view's label hit and the topmost marker, by draw order (a higher z, else a flat label over a marker over warped text); else the nearest path within line_tolerance_px, a later one winning a tie; else the nearest edge the view draws (edge_shown) within line_tolerance_px; else the area under the cursor. a marker is hit where its drawn disk plus marker_margin_px covers the cursor (a decal's on the surface), skipping those the view's placement hides (hidden), unpickable, transparent or zero-sized ones and those behind the globe. paths are hit in the style the view draws them in (path_style), and paths and edges only with the cursor on the surface
+//what lies under the cursor in this viewport, in priority order: the topmost of the view's label hit and the topmost marker, by draw order (a higher z, else a flat label over a marker over warped text); else the nearest path within line_tolerance_px, a later one winning a tie; else the nearest edge the view draws (edge_shown) within line_tolerance_px, of any of its layers' maps (maps, bottom to top), an upper layer's winning a tie; else the area under the cursor of the topmost layer that draws it (area_shown), or the bottom layer's when none does. a marker is hit where its drawn disk plus marker_margin_px covers the cursor (a decal's on the surface), skipping those the view's placement hides (hidden), unpickable, transparent or zero-sized ones and those behind the globe. paths are hit in the style the view draws them in (path_style), and paths and edges only with the cursor on the surface
 #[allow(clippy::too_many_arguments)]
 pub fn pick(
     cursor: Vec2,
     rect: Rect,
     viewport: &Viewport,
-    map: &Map,
-    edge_shown: impl Fn(EdgeId) -> bool,
+    maps: &[&Map],
+    edge_shown: impl Fn(usize, EdgeId) -> bool,
+    area_shown: impl Fn(usize, AreaId) -> bool,
     markers: &[&Markers],
     hidden: impl Fn(usize, MarkerId) -> bool,
     path_style: impl Fn(usize, PathId) -> Option<LineStyle>,
@@ -123,15 +132,22 @@ pub fn pick(
             return hit(target);
         }
         if options.edges
-            && let Some(target) = pick_edge(&screen, p, reach, tolerance, map, &edge_shown)
+            && let Some(target) = pick_edge(&screen, p, reach, tolerance, maps, &edge_shown)
         {
             return hit(target);
         }
     }
     if options.areas {
-        return hit(HitTarget::Area(map.area_at(to_point(p), map.epsilon() * 0.25)?)); //nudged off a boundary edge by a quarter of the map's feature size, as the face pass is
+        let areas: Vec<(usize, AreaId)> = areas_at(maps, to_point(p)).filter_map(|(l, a)| Some((l, a?))).collect();
+        let (layer, id) = areas.iter().rev().find(|&&(l, a)| area_shown(l, a)).or(areas.first()).copied()?;
+        return hit(HitTarget::Area { layer, id });
     }
     None
+}
+
+//each map's area at p, in order, with the map's index: nudged off a boundary edge by a quarter of its map's feature size, as the face pass is
+pub fn areas_at<'a>(maps: &'a [&Map], p: Point) -> impl Iterator<Item = (usize, Option<AreaId>)> + 'a {
+    maps.iter().enumerate().map(move |(l, map)| (l, map.area_at(p, map.epsilon() * 0.25)))
 }
 
 //point is the surface point under the cursor, which a decal is hit by
@@ -202,22 +218,25 @@ fn pick_path(
     best.map(|(_, target)| target)
 }
 
-fn pick_edge(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, map: &Map, edge_shown: &impl Fn(EdgeId) -> bool) -> Option<HitTarget> {
-    let mut best: Option<(f64, EdgeId)> = None;
-    for (e, q) in map.edges_within(to_point(p), reach) {
-        if !edge_shown(e) {
-            continue;
-        }
-        let edge = &map.edges()[e.index()];
-        let (a, b) = (dvec(map.vertices()[edge.v0.index()].pos), dvec(map.vertices()[edge.v1.index()].pos));
-        if let Some(d) = screen.arc_distance(dvec(q), a, b)
-            && d <= tolerance
-            && best.is_none_or(|(b, best_e)| d < b || (d == b && e < best_e))
-        {
-            best = Some((d, e));
+//the nearest edge shown within tolerance of the maps', an upper map's winning a tie, then a lower id
+fn pick_edge(screen: &Screen, p: DVec3, reach: f64, tolerance: f64, maps: &[&Map], edge_shown: &impl Fn(usize, EdgeId) -> bool) -> Option<HitTarget> {
+    let mut best: Option<(f64, usize, EdgeId)> = None;
+    for (layer, map) in maps.iter().enumerate().rev() {
+        for (e, q) in map.edges_within(to_point(p), reach) {
+            if !edge_shown(layer, e) {
+                continue;
+            }
+            let edge = &map.edges()[e.index()];
+            let (a, b) = (dvec(map.vertices()[edge.v0.index()].pos), dvec(map.vertices()[edge.v1.index()].pos));
+            if let Some(d) = screen.arc_distance(dvec(q), a, b)
+                && d <= tolerance
+                && best.is_none_or(|(b, best_layer, best_e)| d < b || (d == b && layer == best_layer && e < best_e))
+            {
+                best = Some((d, layer, e));
+            }
         }
     }
-    best.map(|(_, e)| HitTarget::Edge(e))
+    best.map(|(_, layer, id)| HitTarget::Edge { layer, id })
 }
 
 //places sphere points on screen as the view's shaders do, in the cursor's logical points. the flat view draws everything once per period, so a point lands on its copy nearest the cursor
@@ -1077,9 +1096,14 @@ mod tests {
 
     //the sphere cut in two along the equator: north is AreaId(0), south AreaId(1), and EdgeId(0) runs east from lon 0 to lon 120
     fn hemispheres() -> Map {
+        hemispheres_turned(|p| p)
+    }
+
+    //hemispheres with every vertex moved by turn, a rotation
+    fn hemispheres_turned(turn: impl Fn(DVec3) -> DVec3) -> Map {
         let vertices = [(0.0, 0), (120.0, 1), (-120.0, 2)]
             .map(|(lon, tag)| Vertex {
-                pos: to_point(deg(0.0, lon)),
+                pos: to_point(turn(deg(0.0, lon))),
                 tag,
             })
             .to_vec();
@@ -1123,8 +1147,9 @@ mod tests {
             cursor,
             rect_400(),
             viewport,
-            map,
-            edge_shown,
+            &[map],
+            |_, e| edge_shown(e),
+            |_, _| false,
             markers,
             |_, _| false,
             |_, _| None,
@@ -1148,8 +1173,9 @@ mod tests {
                 center,
                 rect_400(),
                 &view,
-                map,
-                |e| mode.edge_shown(e),
+                &[map],
+                |_, e| mode.edge_shown(e),
+                |_, _| false,
                 markers,
                 |_, _| false,
                 |_, _| None,
@@ -1175,7 +1201,10 @@ mod tests {
         assert_eq!(pick_with(at(MARKER_Z - 1, false), &[&set], all), Some(marker));
         assert_eq!(pick_with(at(MARKER_Z - 1, false), &[], all), Some(label), "no marker hit");
         let no_labels = PickOptions { labels: false, ..all };
-        assert_eq!(pick_with(at(LABEL_Z, false), &[], no_labels), Some(HitTarget::Area(AreaId(0))));
+        assert_eq!(
+            pick_with(at(LABEL_Z, false), &[], no_labels),
+            Some(HitTarget::Area { layer: 0, id: AreaId(0) })
+        );
     }
 
     fn flat(center_lat: f64, center_lon: f64, height: f64, proj: Projection) -> Viewport {
@@ -1328,13 +1357,18 @@ mod tests {
         let hit = pick_at(at + Vec2::new(reach - 0.5, 0.0), &view, &map, &mode, &[&set]);
         assert_eq!(hit, Some(HitTarget::Marker { set: set.id(), id }));
         let miss = pick_at(at + Vec2::new(reach + 0.5, 0.0), &view, &map, &mode, &[&set]);
-        assert_eq!(miss, Some(HitTarget::Area(AreaId(0))), "past the disk the pick falls through to the area");
+        assert_eq!(
+            miss,
+            Some(HitTarget::Area { layer: 0, id: AreaId(0) }),
+            "past the disk the pick falls through to the area"
+        );
         let full = pick(
             at,
             rect_400(),
             &view,
-            &map,
-            |e| mode.edge_shown(e),
+            &[&map],
+            |_, e| mode.edge_shown(e),
+            |_, _| false,
             &[&set],
             |_, _| false,
             |_, _| None,
@@ -1398,7 +1432,7 @@ mod tests {
         }
         assert_eq!(
             pick_at(at, &view, &map, &mode, &[&lower, &upper]),
-            Some(HitTarget::Area(AreaId(0))),
+            Some(HitTarget::Area { layer: 0, id: AreaId(0) }),
             "a transparent marker is not drawn"
         );
     }
@@ -1540,7 +1574,7 @@ mod tests {
         set.add(Marker::new(to_point(-front), style(6.0))); //straight behind front, on the line of sight
         assert_eq!(
             pick_at(screen_of(front, &view), &view, &map, &mode, &[&set]),
-            Some(HitTarget::Area(AreaId(0)))
+            Some(HitTarget::Area { layer: 0, id: AreaId(0) })
         );
     }
 
@@ -1551,11 +1585,17 @@ mod tests {
         let on_edge = screen_of(deg(0.0, 20.0), &view);
         let tolerance = PickOptions::default().line_tolerance_px;
         let north = |px: f32| on_edge - Vec2::new(0.0, px);
-        assert_eq!(pick_at(north(tolerance - 0.5), &view, &map, &mode, &[]), Some(HitTarget::Edge(EdgeId(0))));
-        assert_eq!(pick_at(north(tolerance + 0.5), &view, &map, &mode, &[]), Some(HitTarget::Area(AreaId(0))));
+        assert_eq!(
+            pick_at(north(tolerance - 0.5), &view, &map, &mode, &[]),
+            Some(HitTarget::Edge { layer: 0, id: EdgeId(0) })
+        );
+        assert_eq!(
+            pick_at(north(tolerance + 0.5), &view, &map, &mode, &[]),
+            Some(HitTarget::Area { layer: 0, id: AreaId(0) })
+        );
         assert_eq!(
             pick_at(on_edge + Vec2::new(0.0, tolerance + 0.5), &view, &map, &mode, &[]),
-            Some(HitTarget::Area(AreaId(1)))
+            Some(HitTarget::Area { layer: 0, id: AreaId(1) })
         );
         let areas_only = PickOptions {
             edges: false,
@@ -1565,8 +1605,9 @@ mod tests {
             north(1.0),
             rect_400(),
             &view,
-            &map,
-            |e| mode.edge_shown(e),
+            &[&map],
+            |_, e| mode.edge_shown(e),
+            |_, _| false,
             &[],
             |_, _| false,
             |_, _| None,
@@ -1574,19 +1615,19 @@ mod tests {
             areas_only,
         )
         .map(|hit| hit.target);
-        assert_eq!(hit, Some(HitTarget::Area(AreaId(0))));
+        assert_eq!(hit, Some(HitTarget::Area { layer: 0, id: AreaId(0) }));
         for class in crate::BorderClass::ALL {
             mode.set_border_style(class, None);
         }
         assert_eq!(
             pick_at(north(1.0), &view, &map, &mode, &[]),
-            Some(HitTarget::Area(AreaId(0))),
+            Some(HitTarget::Area { layer: 0, id: AreaId(0) }),
             "a hidden edge is not hit"
         );
         mode.set_edge_style(EdgeId(0), Some(crate::LineStyle::solid(Color::WHITE, 2.0)));
         assert_eq!(
             pick_at(north(1.0), &view, &map, &mode, &[]),
-            Some(HitTarget::Edge(EdgeId(0))),
+            Some(HitTarget::Edge { layer: 0, id: EdgeId(0) }),
             "its own style shows it"
         );
     }
@@ -1613,7 +1654,7 @@ mod tests {
         set.set_path_style(route, crate::LineStyle::solid(Color::rgba(1.0, 1.0, 1.0, 0.0), 2.0));
         assert_eq!(
             pick_at(at, &view, &map, &mode, &[&set]),
-            Some(HitTarget::Edge(EdgeId(0))),
+            Some(HitTarget::Edge { layer: 0, id: EdgeId(0) }),
             "a transparent path is not drawn"
         );
     }
@@ -1663,7 +1704,7 @@ mod tests {
         let tolerance = PickOptions::default().line_tolerance_px;
         assert_eq!(
             pick_at(on_edge + Vec2::new(tolerance - 0.5, 0.0), &view, &map, &mode, &[]),
-            Some(HitTarget::Edge(EdgeId(0)))
+            Some(HitTarget::Edge { layer: 0, id: EdgeId(0) })
         );
         assert_eq!(pick_at(on_edge + Vec2::new(tolerance + 0.5, 0.0), &view, &map, &mode, &[]), None);
     }
@@ -1807,5 +1848,50 @@ mod tests {
             equirectangular.project_on_map(deg(89.9, 0.0)).is_some(),
             "the whole sphere is on an equirectangular map"
         );
+    }
+
+    //hemispheres turned a quarter about +X, its equator onto the meridian of lon 0 and 180: its area 0 the western half, its area 1 the eastern
+    fn meridian_halves() -> Map {
+        hemispheres_turned(|p| DVec3::new(p.x, -p.z, p.y))
+    }
+
+    //over two layers, an area is picked in the topmost layer drawing it, else in the bottom one, and an edge in whichever layer's is nearest, the upper one's on a tie; areas_at finds each layer's
+    #[test]
+    fn layers_pick_their_topmost_drawn_area_and_their_nearest_edge() {
+        let view = Viewport::globe(Camera::default());
+        let (lower, upper) = (hemispheres(), meridian_halves());
+        let maps = [&lower, &upper];
+        let at = |p: DVec3, area_shown: &dyn Fn(usize, AreaId) -> bool| {
+            pick(
+                screen_of(p, &view),
+                rect_400(),
+                &view,
+                &maps,
+                |_, _| true,
+                area_shown,
+                &[],
+                |_, _| false,
+                |_, _| None,
+                None,
+                PickOptions::default(),
+            )
+            .map(|hit| hit.target)
+        };
+        let inside = deg(20.0, 10.0); //north of the lower layer's equator, east of the upper layer's meridian
+        let area = |layer, a| Some(HitTarget::Area { layer, id: AreaId(a) });
+        assert_eq!(at(inside, &|_, _| false), area(0, 0), "neither drawn: the bottom layer's");
+        assert_eq!(at(inside, &|l, _| l == 0), area(0, 0));
+        assert_eq!(at(inside, &|_, _| true), area(1, 1), "the topmost drawn");
+        assert_eq!(
+            at(inside, &|l, a| l == 1 && a == AreaId(0)),
+            area(0, 0),
+            "the upper layer's other area is drawn, not this one"
+        );
+        let edge = |layer| Some(HitTarget::Edge { layer, id: EdgeId(0) });
+        assert_eq!(at(deg(0.3, 20.0), &|_, _| true), edge(0), "the lower layer's equator");
+        assert_eq!(at(deg(20.0, -0.3), &|_, _| true), edge(1), "the upper layer's meridian");
+        assert_eq!(at(deg(0.0, 0.0), &|_, _| true), edge(1), "where they cross, the upper layer's");
+        let found: Vec<_> = areas_at(&maps, to_point(inside)).collect();
+        assert_eq!(found, [(0, Some(AreaId(0))), (1, Some(AreaId(1)))]);
     }
 }

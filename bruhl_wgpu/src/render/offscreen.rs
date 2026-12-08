@@ -7,8 +7,8 @@ use crate::{
 
 use crate::{
     AreaLabel, AreaLabelStyle, AreaPattern, BackgroundFrame, Bruhl, Camera2D, Collision, Color, Dash, DecodedImage, FontId, LABEL_Z, Label,
-    LabelStyle, Labels, LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerRef, MarkerSize, MarkerStyle, Markers, OverlayLine, OverlayPoint,
-    Pattern, Projection, Rotation, View, ViewContent, Viewport,
+    LabelStyle, Labels, LineStyle, MARKER_Z, MapMode, MapView, Marker, MarkerRef, MarkerSize, MarkerStyle, Markers, ModeLayer, OverlayLine,
+    OverlayPoint, Pattern, Projection, Rotation, View, ViewContent, Viewport,
     map::{Area, AreaId, Background, BorderClass, DEFAULT_EPSILON, Edge, EdgeId, ImagePlacement, ImageProjection, Map, MapBuilder, Vertex, VertexId},
     render::flat::MERCATOR_Y_MAX,
     sphere::primitives::lat_lon_to_unit,
@@ -122,21 +122,23 @@ impl Rig {
     }
 
     //prepare the first or second MapView, under mode, or the rig's own one if None
-    fn prepare(&mut self, which: usize, mut viewport: Viewport, overlays: Overlays, mode: Option<&MapMode>) {
-        viewport.clamp(1.0);
-        let view = &mut self.views[which];
-        view.set_viewport(viewport);
-        self.core.prepare(&self.device, &self.queue);
-        let sets: Vec<&Markers> = self.shown[which].iter().map(|&i| &self.markers[i]).collect();
-        let labels: Vec<&Labels> = self.labels.iter().collect();
-        let content = ViewContent {
-            markers: &sets,
-            labels: &labels,
-            lines: overlays.lines,
-            points: overlays.points,
-            ..ViewContent::new(mode.unwrap_or(&self.mode))
-        };
-        view.prepare(&mut self.core, &self.device, &self.queue, [SIZE; 2], content);
+    fn prepare(&mut self, which: usize, viewport: Viewport, overlays: Overlays, mode: Option<&MapMode>) {
+        let mode = mode.unwrap_or(&self.mode);
+        let layers = [ModeLayer::new(mode)];
+        prepare_view(
+            &mut self.core,
+            &self.device,
+            &self.queue,
+            &mut self.views[which],
+            viewport,
+            ViewContent {
+                markers: &self.shown[which].iter().map(|&i| &self.markers[i]).collect::<Vec<_>>(),
+                labels: &self.labels.iter().collect::<Vec<_>>(),
+                lines: overlays.lines,
+                points: overlays.points,
+                ..ViewContent::new(&layers)
+            },
+        );
     }
 
     //paint what the first or second MapView last prepared, and read it back
@@ -211,6 +213,14 @@ impl Rig {
         }
         Frame { pixels }
     }
+}
+
+//prepare view through viewport, clamped to the frame's square aspect, with content
+fn prepare_view(core: &mut Bruhl, device: &wgpu::Device, queue: &wgpu::Queue, view: &mut MapView, mut viewport: Viewport, content: ViewContent) {
+    viewport.clamp(1.0);
+    view.set_viewport(viewport);
+    core.prepare(device, queue);
+    view.prepare(core, device, queue, [SIZE; 2], content);
 }
 
 struct Frame {
@@ -536,6 +546,147 @@ fn a_filled_partition_covers_the_whole_globe() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+//the rig's square (lon -8 to 8) under a second layer's square over its eastern half and on east (lon 0 to 16), each filled in its square alone, with the given styles and opacity, prepared on the first view and drawn
+fn draw_two_layers(rig: &mut Rig, upper: &MapMode, opacity: f32, edges_per_layer: bool, view: View, name: &str) -> (Frame, Viewport) {
+    let mut viewport = Viewport { view, ..Viewport::default() };
+    viewport.set_anchor(0.0, 0.0, SPAN);
+    viewport.clamp(1.0);
+    let layers = [ModeLayer::new(&rig.mode), ModeLayer { mode: upper, opacity }];
+    let content = ViewContent {
+        edges_per_layer,
+        ..ViewContent::new(&layers)
+    };
+    prepare_view(&mut rig.core, &rig.device, &rig.queue, &mut rig.views[0], viewport, content);
+    (rig.paint(0, name), viewport)
+}
+
+//where (0, lon_deg) draws
+fn on_equator(lon_deg: f64, viewport: &Viewport) -> ScreenPos {
+    crate::surface_to_screen(Point::from_lat_lon(0.0, lon_deg.to_radians()), FRAME_RECT, viewport).expect("in view")
+}
+
+fn pixel(frame: &Frame, at: ScreenPos) -> [u8; 4] {
+    frame.at(at.x as u32, at.y as u32)
+}
+
+//an upper layer's translucent fill blends over the lower layer's in every view, scaled by its opacity and gone at 0, while where it has no fill the lower layer shows as drawn alone; the surface under them is the bottom mode's, whatever the upper mode's background color
+#[test]
+fn an_upper_layer_blends_over_the_lower_in_every_view() {
+    let Some(mut rig) = Rig::new("an_upper_layer_blends_over_the_lower_in_every_view", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    let mut upper = MapMode::new(Arc::new(square_around_lon(8.0, 8.0)));
+    style_all_edges(&mut rig.mode, None);
+    style_all_edges(&mut upper, None);
+    rig.mode.set_area_color(AreaId(0), FILL);
+    upper.set_area_color(AreaId(0), Color::rgba(1.0, 0.0, 0.0, 0.5));
+    upper.set_background_color(OTHER_FILL);
+    for view in VIEWS {
+        let alone = rig.draw(&format!("layers_alone_{view:?}"), view, Overlays::default());
+        let (both, viewport) = draw_two_layers(&mut rig, &upper, 1.0, false, view, &format!("layers_both_{view:?}"));
+        let (overlap, lower_only, outside) = (on_equator(4.0, &viewport), on_equator(-4.0, &viewport), on_equator(-20.0, &viewport));
+        let near = |have: [u8; 4], want: [i32; 4]| have.iter().zip(want).all(|(&h, w)| (h as i32 - w).abs() <= 2);
+        assert!(
+            near(pixel(&both, overlap), [128, 128, 0, 255]),
+            "{view:?}: {:?} where both fill",
+            pixel(&both, overlap)
+        );
+        assert_eq!(pixel(&both, lower_only), FILL.to_rgba8(), "{view:?}: the lower layer alone");
+        assert_eq!(pixel(&both, outside), pixel(&alone, outside), "{view:?}: the bottom mode's surface");
+        let (faded, _) = draw_two_layers(&mut rig, &upper, 0.5, false, view, &format!("layers_faded_{view:?}"));
+        assert!(
+            near(pixel(&faded, overlap), [64, 191, 0, 255]),
+            "{view:?}: {:?} at half opacity",
+            pixel(&faded, overlap)
+        );
+        let (gone, _) = draw_two_layers(&mut rig, &upper, 0.0, false, view, &format!("layers_gone_{view:?}"));
+        assert_eq!(pixel(&gone, overlap), FILL.to_rgba8(), "{view:?}: at no opacity");
+    }
+}
+
+//the lower layer's edges draw over every layer's fills by default, and under the upper layer's fills when each layer's edges draw with its own
+#[test]
+fn edges_draw_over_all_fills_or_with_their_own_layer() {
+    let Some(mut rig) = Rig::new("edges_draw_over_all_fills_or_with_their_own_layer", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    const EDGE: Color = Color::rgb(0.0, 0.0, 1.0);
+    let mut upper = MapMode::new(Arc::new(square_around_lon(8.0, 8.0)));
+    style_all_edges(&mut rig.mode, Some(LineStyle::solid(EDGE, 3.0)));
+    style_all_edges(&mut upper, None);
+    upper.set_area_color(AreaId(0), OTHER_FILL);
+    let (over, _) = draw_two_layers(&mut rig, &upper, 1.0, false, View::Globe, "edges_over_fills");
+    assert!(side_shows(&over, 1, EDGE), "the lower layer's east edge, over the upper fill");
+    let (under, _) = draw_two_layers(&mut rig, &upper, 1.0, true, View::Globe, "edges_per_layer");
+    assert!(!side_shows(&under, 1, EDGE), "the lower layer's east edge, under the upper fill");
+    assert!(side_shows(&under, 3, EDGE), "its west edge, which no upper fill covers");
+}
+
+//a pick names the layer of its area or edge: the topmost layer drawing an area there, else the bottom one, and the nearest edge of any layer; areas_at names every layer's area; an override lands on its own layer alone; and a layer left out is neither drawn nor picked, and draws again as it was when handed back
+#[test]
+fn layers_pick_and_override_on_their_own() {
+    let Some(mut rig) = Rig::new("layers_pick_and_override_on_their_own", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    let mut upper = MapMode::new(Arc::new(square_around_lon(8.0, 8.0)));
+    style_all_edges(&mut rig.mode, None);
+    style_all_edges(&mut upper, None);
+    rig.mode.set_area_color(AreaId(0), FILL);
+    upper.set_area_color(AreaId(0), Color::rgba(1.0, 0.0, 0.0, 0.5));
+    let (_, viewport) = draw_two_layers(&mut rig, &upper, 1.0, false, View::Globe, "layers_pick");
+    let (overlap, lower_only) = (on_equator(4.0, &viewport), on_equator(-4.0, &viewport));
+    let target = |rig: &Rig, at| {
+        rig.views[0]
+            .pick(at, FRAME_RECT, &rig.markers, crate::PickOptions::default())
+            .map(|h| h.target)
+    };
+    let area = |layer, a| Some(crate::HitTarget::Area { layer, id: AreaId(a) });
+    assert_eq!(target(&rig, overlap), area(1, 0), "the upper layer's fill");
+    assert_eq!(target(&rig, lower_only), area(0, 0), "the upper layer's area there is unfilled");
+    let point = |lon: f64| Point::from_lat_lon(0.0, lon.to_radians());
+    assert_eq!(rig.views[0].areas_at(point(4.0)), [Some(AreaId(0)), Some(AreaId(0))]);
+    assert_eq!(rig.views[0].areas_at(point(-4.0)), [Some(AreaId(0)), Some(AreaId(1))]);
+    assert_eq!(rig.views[0].map(1).map(|m| m.id()), Some(upper.map().id()));
+    //the upper layer's west edge (lon 0) is picked as its own, and the lower layer's east one (lon 8) as the lower's
+    upper.set_edge_style(EdgeId(3), Some(LineStyle::solid(Color::WHITE, 2.0)));
+    rig.mode.set_edge_style(EdgeId(1), Some(LineStyle::solid(Color::WHITE, 2.0)));
+    let (_, viewport) = draw_two_layers(&mut rig, &upper, 1.0, false, View::Globe, "layers_pick_edges");
+    let edge = |layer, e| Some(crate::HitTarget::Edge { layer, id: EdgeId(e) });
+    assert_eq!(target(&rig, on_equator(0.3, &viewport)), edge(1, 3));
+    assert_eq!(target(&rig, on_equator(7.7, &viewport)), edge(0, 1));
+    //an override on the upper layer, set before it is drawn again, lands there alone
+    rig.views[0].set_area_override(1, AreaId(0), Some(OTHER_FILL));
+    let (lit, _) = draw_two_layers(&mut rig, &upper, 1.0, false, View::Globe, "layers_override");
+    assert_eq!(pixel(&lit, overlap), OTHER_FILL.to_rgba8());
+    assert_eq!(pixel(&lit, lower_only), FILL.to_rgba8(), "the lower layer's area 0 isn't lit");
+    //the upper layer left out, then handed back
+    let alone = rig.draw("layers_left_out", View::Globe, Overlays::default());
+    assert_eq!(pixel(&alone, overlap), FILL.to_rgba8());
+    assert_eq!(target(&rig, overlap), area(0, 0));
+    assert_eq!(rig.views[0].areas_at(point(4.0)), [Some(AreaId(0))]);
+    assert!(rig.views[0].map(1).is_none());
+    let (back, _) = draw_two_layers(&mut rig, &upper, 1.0, false, View::Globe, "layers_back");
+    assert_eq!(pixel(&back, overlap), OTHER_FILL.to_rgba8(), "with its override");
+}
+
+//two layers styling one map share its fill grid
+#[test]
+fn two_layers_of_one_map_share_its_grid() {
+    let Some(mut rig) = Rig::new("two_layers_of_one_map_share_its_grid", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    let mut upper = MapMode::new(rig.mode.map().clone());
+    style_all_edges(&mut upper, None);
+    upper.set_area_pattern(AreaId(0), Some(AreaPattern::new(Pattern::Stripes, OTHER_FILL)));
+    rig.mode.set_area_color(AreaId(0), FILL);
+    let (frame, _) = draw_two_layers(&mut rig, &upper, 1.0, false, View::Globe, "layers_one_map");
+    assert_eq!(rig.core.baked_grid_count(), 1);
+    assert!(
+        frame.count(FILL) > 200 && frame.count(OTHER_FILL) > 200,
+        "the fill under the other layer's stripes"
+    );
+}
+
 //two views draw two modes of two maps in the same frame, both prepared before either paints: each draws its own map's fill grid. the grid of a map no longer drawn is dropped once the map is
 #[test]
 fn two_maps_draw_in_one_frame() {
@@ -754,8 +905,8 @@ fn overrides_draw_on_their_own_view_alone() {
     for which in 0..2 {
         rig.draw_on(which, "overrides_before", View::Globe, Overlays::default());
     }
-    rig.views[0].set_area_override(AreaId(0), Some(OTHER_FILL));
-    rig.views[0].set_edge_override(EdgeId(1), Some(LineStyle::solid(THIRD, 3.0)));
+    rig.views[0].set_area_override(0, AreaId(0), Some(OTHER_FILL));
+    rig.views[0].set_edge_override(0, EdgeId(1), Some(LineStyle::solid(THIRD, 3.0)));
     let lit = rig.draw_on(0, "overrides_lit", View::Globe, Overlays::default());
     let other = rig.draw_on(1, "overrides_other_view", View::Globe, Overlays::default());
     assert_eq!(lit.center(), OTHER_FILL.to_rgba8(), "the area's override");
@@ -770,27 +921,35 @@ fn overrides_draw_on_their_own_view_alone() {
         let hit = rig.views[which].pick(east, FRAME_RECT, &rig.markers, crate::PickOptions::default());
         hit.map(|h| h.target)
     };
-    assert_eq!(target(&rig, 0), Some(crate::HitTarget::Edge(EdgeId(1))), "the edge its override shows");
-    assert_eq!(target(&rig, 1), Some(crate::HitTarget::Area(AreaId(0))), "hidden on the other view");
+    assert_eq!(
+        target(&rig, 0),
+        Some(crate::HitTarget::Edge { layer: 0, id: EdgeId(1) }),
+        "the edge its override shows"
+    );
+    assert_eq!(
+        target(&rig, 1),
+        Some(crate::HitTarget::Area { layer: 0, id: AreaId(0) }),
+        "hidden on the other view"
+    );
     rig.mode.set_area_color(AreaId(0), FOURTH);
     rig.mode.set_area_color(AreaId(1), FILL);
     let lit = rig.draw_on(0, "overrides_mode_written", View::Globe, Overlays::default());
     assert_eq!(lit.center(), OTHER_FILL.to_rgba8(), "the override holds over the mode's write");
     assert!(lit.count(FILL) > 400, "the rest takes the mode's write");
-    rig.views[0].set_area_override(AreaId(0), None);
+    rig.views[0].set_area_override(0, AreaId(0), None);
     let dropped = rig.draw_on(0, "overrides_area_dropped", View::Globe, Overlays::default());
     assert_eq!(dropped.center(), FOURTH.to_rgba8(), "the mode's color as written meanwhile");
     assert!(side_shows(&dropped, 1, THIRD));
-    rig.views[0].set_area_override(AreaId(1), Some(OTHER_FILL));
+    rig.views[0].set_area_override(0, AreaId(1), Some(OTHER_FILL));
     rig.views[0].clear_overrides();
     let cleared = rig.draw_on(0, "overrides_cleared", View::Globe, Overlays::default());
     assert!(
         !side_shows(&cleared, 1, THIRD) && cleared.count(OTHER_FILL) == 0,
         "every override dropped"
     );
-    assert_eq!(target(&rig, 0), Some(crate::HitTarget::Area(AreaId(0))));
+    assert_eq!(target(&rig, 0), Some(crate::HitTarget::Area { layer: 0, id: AreaId(0) }));
     //kept by index across a new map, as the mode's own state
-    rig.views[0].set_area_override(AreaId(0), Some(OTHER_FILL));
+    rig.views[0].set_area_override(0, AreaId(0), Some(OTHER_FILL));
     rig.mode.set_map(Arc::new(square_on_a_sphere(4.0)));
     assert_eq!(
         rig.draw_on(0, "overrides_new_map", View::Globe, Overlays::default()).center(),
@@ -1158,7 +1317,7 @@ fn a_view_picks_what_it_last_drew() {
         }
     };
     assert_eq!(marker(&rig, &[drawn, other]), None, "nothing before the first prepare");
-    assert!(rig.views[0].map().is_none());
+    assert!(rig.views[0].map(0).is_none());
     style_all_edges(&mut rig.mode, Some(LineStyle::solid(FILL, 2.0)));
     rig.draw("pick_one_set", View::Globe, Overlays::default());
     let (drawn_id, other_id) = (rig.markers[drawn].id(), rig.markers[other].id());
@@ -1182,18 +1341,30 @@ fn a_view_picks_what_it_last_drew() {
             .pick(east, FRAME_RECT, &rig.markers, crate::PickOptions::default())
             .map(|h| h.target)
     };
-    assert_eq!(target(&rig), Some(crate::HitTarget::Edge(EdgeId(1))));
+    assert_eq!(target(&rig), Some(crate::HitTarget::Edge { layer: 0, id: EdgeId(1) }));
     style_all_edges(&mut rig.mode, None);
-    assert_eq!(target(&rig), Some(crate::HitTarget::Edge(EdgeId(1))), "the mode's edges as last drawn");
+    assert_eq!(
+        target(&rig),
+        Some(crate::HitTarget::Edge { layer: 0, id: EdgeId(1) }),
+        "the mode's edges as last drawn"
+    );
     rig.draw("pick_hidden_edges", View::Globe, Overlays::default());
-    assert_eq!(target(&rig), Some(crate::HitTarget::Area(AreaId(0))), "a hidden edge isn't picked");
+    assert_eq!(
+        target(&rig),
+        Some(crate::HitTarget::Area { layer: 0, id: AreaId(0) }),
+        "a hidden edge isn't picked"
+    );
     let old = rig.mode.map().id();
     rig.mode.set_map(Arc::new(square_on_a_sphere(4.0)));
-    assert_eq!(rig.views[0].map().map(|m| m.id()), Some(old), "the map as last drawn");
-    assert_eq!(target(&rig), Some(crate::HitTarget::Area(AreaId(0))));
+    assert_eq!(rig.views[0].map(0).map(|m| m.id()), Some(old), "the map as last drawn");
+    assert_eq!(target(&rig), Some(crate::HitTarget::Area { layer: 0, id: AreaId(0) }));
     rig.draw("pick_new_map", View::Globe, Overlays::default());
-    assert_eq!(rig.views[0].map().map(|m| m.id()), Some(rig.mode.map().id()));
-    assert_eq!(target(&rig), Some(crate::HitTarget::Area(AreaId(1))), "outside the smaller square");
+    assert_eq!(rig.views[0].map(0).map(|m| m.id()), Some(rig.mode.map().id()));
+    assert_eq!(
+        target(&rig),
+        Some(crate::HitTarget::Area { layer: 0, id: AreaId(1) }),
+        "outside the smaller square"
+    );
 }
 
 //a view picks a label where it last showed it, by draw order against a marker under it, wherever the rect it draws into sits; with the marker it is attached to, and not once unpickable
@@ -1234,7 +1405,7 @@ fn a_view_picks_the_labels_it_showed() {
         "the same in a rect moved across the window"
     );
     let beside = ScreenPos::new(center.x + 40.0, center.y); //past the text's end
-    assert!(matches!(target(&rig, beside, FRAME_RECT), Some(crate::HitTarget::Area(_))));
+    assert!(matches!(target(&rig, beside, FRAME_RECT), Some(crate::HitTarget::Area { .. })));
     let no_labels = crate::PickOptions {
         labels: false,
         ..crate::PickOptions::default()

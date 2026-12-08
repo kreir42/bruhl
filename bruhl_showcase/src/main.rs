@@ -1,5 +1,5 @@
 use bruhl::{IconId, Labels, MapMode, Markers, NamesShown, Rect, ScreenPos, Viewport};
-use bruhl_egui::{MapScene, Scene, ViewFrame};
+use bruhl_egui::{LayerFrame, MapScene, Scene, ViewFrame};
 use bruhl_wgpu::{Bruhl, DecodedImage, MapView};
 use eframe::{egui, egui_wgpu, wgpu};
 use std::collections::VecDeque;
@@ -11,7 +11,7 @@ mod nuclear_exchange;
 use civil_war::CivilWar;
 use nuclear_exchange::{LauncherIcons, NuclearExchange, Rng};
 
-//a showcase: one MapMode of its map, drawn in its panels, a main view and its insets over it. each frame the app calls the current one's layout, input, step, panels (whose cameras the views take), hover and draw_hud, in that order
+//a showcase: one MapMode of its map, drawn in its panels under any layers they add, a main view and its insets over it. each frame the app calls the current one's layout, input, step, panels (whose cameras the views take), hover and draw_hud, in that order
 trait Showcase {
     fn name(&self) -> &'static str;
 
@@ -50,7 +50,7 @@ trait Showcase {
     fn draw_hud(&self, painter: &egui::Painter, panels: &[egui::Rect], cursor: Option<egui::Pos2>);
 }
 
-//one panel this frame: its camera, which of the mode's names it draws (MapView::set_names_shown), the color painted under it, and what it draws over the mode, its marker and label sets in draw order and its overlays (the app sets the frame's view and mode)
+//one panel this frame: its camera, which of the modes' names it draws (MapView::set_names_shown), the color painted under it, and what it draws: its layers over the showcase's mode (other modes of the scene), its marker and label sets in draw order and its overlays (the app sets the frame's view and puts the showcase's mode under its layers)
 struct Panel {
     viewport: Viewport,
     names: NamesShown,
@@ -111,7 +111,7 @@ fn add_icon(core: &mut Bruhl, png: &[u8], mask: Option<&[u8]>) -> IconId {
 }
 
 struct ShowcaseApp {
-    //the renderer for all panels: one shared Bruhl (pipelines, each map's baked fill grid, background pool, icons, font), one MapMode per showcase, holding its map, at the showcase's index (each styled once, then written as its state changes), one MapView per panel at its index (as many as the most panels a showcase has drawn), and the showcases' marker and label sets, each showcase's after the one's before it, named in its own Sets
+    //the renderer for all panels: one shared Bruhl (pipelines, each map's baked fill grid, background pool, icons, font), one MapMode per showcase, holding its map, at the showcase's index (each styled once, then written as its state changes), then the modes the showcases draw over their own (the Civil War's theaters), one MapView per panel at its index (as many as the most panels a showcase has drawn), and the showcases' marker and label sets, each showcase's after the one's before it, named in its own Sets
     scene: MapScene,
     showcases: Vec<Box<dyn Showcase>>, //in the order the controls step through them
     current: usize,                    //the showcase shown
@@ -328,7 +328,7 @@ impl ShowcaseApp {
             );
             modes.push(mode);
             let mut mode = MapMode::new(civil_war::file().map.clone());
-            let civil_war = CivilWar::new(
+            let mut civil_war = CivilWar::new(
                 |terrain| core.load_background(terrain).expect("the terrain decodes"),
                 &mut mode,
                 markers,
@@ -339,8 +339,11 @@ impl ShowcaseApp {
                 font,
             );
             modes.push(mode);
+            assert_eq!(modes.len(), 2, "each showcase's mode at its index");
+            //the modes the showcases draw over their own, after every showcase's own
+            civil_war.theaters_mode = modes.len();
+            modes.push(civil_war.theaters_mode());
             let showcases: Vec<Box<dyn Showcase>> = vec![Box::new(nuclear), Box::new(civil_war)];
-            assert_eq!(modes.len(), showcases.len(), "each showcase's mode at its index");
             showcases
         });
         let bench = Bench::from_args(cc, showcases.len());
@@ -442,11 +445,9 @@ impl eframe::App for ShowcaseApp {
                 if let Some(fill) = panel.fill {
                     painter.rect_filled(sub, 0.0, fill);
                 }
-                let frame = ViewFrame {
-                    view: i,
-                    mode: current, //a different mode than last frame's re-syncs the view to it
-                    ..panel.frame
-                };
+                let mut frame = panel.frame;
+                frame.view = i;
+                frame.layers.insert(0, LayerFrame::new(current)); //the showcase's mode under the panel's layers; a different mode than last frame's re-syncs the view's bottom layer to it
                 self.scene.paint(&painter, sub, frame);
             }
             showcases[current].draw_hud(&painter, &rects, response.hover_pos());

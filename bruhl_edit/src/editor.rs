@@ -335,7 +335,7 @@ impl<D: EditData> Editor<D> {
     pub fn snap_from_hit(&self, hit: Hit, vertices: &Markers) -> Option<SnapTarget> {
         match hit.target {
             HitTarget::Marker { id, .. } => Some(SnapTarget::Vertex(VertexId::from(KeyData::from_ffi(vertices.get(id)?.tag)))),
-            HitTarget::Edge(e) => {
+            HitTarget::Edge { id: e, .. } => {
                 let edge = &self.map.edges()[e.index()];
                 let (a, b) = (
                     self.map.vertices()[edge.v0.index()].pos.into(),
@@ -346,7 +346,7 @@ impl<D: EditData> Editor<D> {
                     point: nearest_point_on_arc(hit.point?.into(), a, b),
                 })
             }
-            HitTarget::Label { .. } | HitTarget::Path { .. } | HitTarget::Area(_) => None,
+            HitTarget::Label { .. } | HitTarget::Path { .. } | HitTarget::Area { .. } => None,
         }
     }
 
@@ -1855,12 +1855,18 @@ mod tests {
             };
             assert_eq!(ed.graph.vertex_position(v), ed.vertex_markers()[i].pos.into());
         }
-        let Some(SnapTarget::Edge { id, point }) = ed.snap_from_hit(at(HitTarget::Edge(bruhl::EdgeId(0))), &vertices) else {
+        let Some(SnapTarget::Edge { id, point }) = ed.snap_from_hit(
+            at(HitTarget::Edge {
+                layer: 0,
+                id: bruhl::EdgeId(0),
+            }),
+            &vertices,
+        ) else {
             panic!("an edge pick snaps to the edge");
         };
         assert!(ed.graph.edges.contains_key(id));
         assert!((point - lat_lon_to_unit(0.0, 0.1)).length() < 1e-9, "at its nearest point to the cursor");
-        assert_eq!(ed.snap_from_hit(at(HitTarget::Area(AreaId(0))), &vertices), None);
+        assert_eq!(ed.snap_from_hit(at(HitTarget::Area { layer: 0, id: AreaId(0) }), &vertices), None);
     }
 
     #[test]

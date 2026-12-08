@@ -243,7 +243,7 @@ impl Canvas {
     ) -> Option<R> {
         self.scene.with(|scene| {
             let view = &mut scene.views[VIEW];
-            if view.map()?.id() != editor.map().id() {
+            if view.map(0)?.id() != editor.map().id() {
                 return None;
             }
             view.set_viewport(self.viewport);
@@ -263,7 +263,7 @@ impl Canvas {
             ..PickOptions::default()
         };
         self.pick(editor, cursor, rect, options, VERTICES, |hit, _| match hit.target {
-            HitTarget::Area(area) => Some(area),
+            HitTarget::Area { id, .. } => Some(id),
             _ => None,
         })
     }

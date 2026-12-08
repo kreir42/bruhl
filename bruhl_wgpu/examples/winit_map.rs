@@ -1,8 +1,8 @@
 //the least app drawing a bruhl map with bruhl_wgpu on winit: a window on a .bruhl file's world, with one marker and its label. drag to move the map, scroll to zoom, V to switch between the globe and the flat maps
 //cargo run --release -p bruhl_wgpu --example winit_map
 use bruhl::{
-    Color, Label, LabelPlace, LabelStyle, Labels, LineStyle, MapFile, MapMode, Marker, MarkerRef, MarkerStyle, Markers, Projection, Rect, ScreenPos,
-    View, ViewContent, Viewport, deepest_span,
+    Color, Label, LabelPlace, LabelStyle, Labels, LineStyle, MapFile, MapMode, Marker, MarkerRef, MarkerStyle, Markers, ModeLayer, Projection, Rect,
+    ScreenPos, View, ViewContent, Viewport, deepest_span,
 };
 use bruhl_wgpu::{Bruhl, MapView};
 use std::sync::Arc;
@@ -82,10 +82,11 @@ impl Scene {
         self.core.prepare(device, queue);
         self.view.set_viewport(self.viewport);
         self.view.set_pixels_per_point(scale);
+        let layers = [ModeLayer::new(&self.mode)]; //the one mode, under no other
         let content = ViewContent {
             markers: &[&self.markers],
             labels: &[&self.labels],
-            ..ViewContent::new(&self.mode)
+            ..ViewContent::new(&layers)
         };
         self.view.prepare(&mut self.core, device, queue, size_px, content);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

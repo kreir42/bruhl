@@ -117,10 +117,30 @@ new_key_type! {
     pub struct FontId;
 }
 
+///One mode drawn in a view's stack of layers (ViewContent::layers), over the layers before it.
+///
+///Each layer draws its own map, so a view can show several independent partitions of the sphere together (countries under ice sheets, say), or one map in two stylings.
+#[derive(Clone, Copy)]
+pub struct ModeLayer<'a> {
+    pub mode: &'a MapMode,
+    ///How opaque the layer's fills and patterns draw, from 0 (not at all) to 1 (as the mode's colors say), to fade a layer in or out. Its edges and names keep their own styles.
+    pub opacity: f32,
+}
+
+impl<'a> ModeLayer<'a> {
+    ///The mode, fully opaque.
+    pub fn new(mode: &'a MapMode) -> Self {
+        Self { mode, opacity: 1.0 }
+    }
+}
+
 ///What one view draws this frame (bruhl_wgpu's MapView::prepare), and so what its pick sees.
 #[derive(Clone, Copy)]
 pub struct ViewContent<'a> {
-    pub mode: &'a MapMode,
+    ///The modes drawn, bottom to top. The bottom one's background color, background image and graticule are drawn under them all, and the others' are ignored. With none, only the sets and overlays draw.
+    pub layers: &'a [ModeLayer<'a>],
+    ///Whether each layer's edges draw right after its own fills, under the fills of the layers above it. By default (false) every layer's fills draw first, then every layer's edges in layer order, so an upper layer's translucent fill doesn't dim the borders below.
+    pub edges_per_layer: bool,
     ///In draw order within each z: a later set over an earlier one.
     pub markers: &'a [&'a Markers],
     ///As markers.
@@ -132,10 +152,11 @@ pub struct ViewContent<'a> {
 }
 
 impl<'a> ViewContent<'a> {
-    ///The mode alone, with no sets or overlays.
-    pub fn new(mode: &'a MapMode) -> Self {
+    ///These layers alone, with no sets or overlays.
+    pub fn new(layers: &'a [ModeLayer<'a>]) -> Self {
         Self {
-            mode,
+            layers,
+            edges_per_layer: false,
             markers: &[],
             labels: &[],
             lines: &[],

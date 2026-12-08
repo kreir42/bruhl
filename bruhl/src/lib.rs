@@ -8,7 +8,7 @@
 //!
 //!# What to draw
 //!
-//!A [`MapMode`] holds a map and styles it, so views of different modes can draw different maps side by side ([`MapMode::set_file_style`] styles it by one of the file's layers in one call). [`Markers`] and [`Labels`] hold markers, paths and labels, and a [`Viewport`] is a camera on the globe or a flat [`Projection`]. The `MapView` of bruhl_wgpu draws a mode with the marker and label sets it is handed ([`ViewContent`]).
+//!A [`MapMode`] holds a map and styles it, so views of different modes can draw different maps side by side ([`MapMode::set_file_style`] styles it by one of the file's layers in one call). [`Markers`] and [`Labels`] hold markers, paths and labels, and a [`Viewport`] is a camera on the globe or a flat [`Projection`]. The `MapView` of bruhl_wgpu draws a stack of modes, each over its own map ([`ModeLayer`]), with the marker and label sets it is handed ([`ViewContent`]).
 //!
 //!# Positions
 //!
@@ -52,7 +52,7 @@ pub use labels::{
 pub use markers::{Marker, MarkerId, MarkerRef, MarkerSize, MarkerStyle, Markers, PathId, Rotation};
 pub use mode::MapMode;
 pub use pick::{Hit, HitTarget, PickOptions, cursor_to_surface, pixel_radius_to_rad, surface_to_screen};
-pub use style::{AreaPattern, Dash, FontId, IconId, LineStyle, OverlayLine, OverlayPoint, Pattern, ScaleRange, ViewContent};
+pub use style::{AreaPattern, Dash, FontId, IconId, LineStyle, ModeLayer, OverlayLine, OverlayPoint, Pattern, ScaleRange, ViewContent};
 pub use viewport::Viewport;
 
 //what include_map!'s expansion, bruhl's own editors and its renderer (bruhl_wgpu) reach into, and nothing else should: outside the semver promise, as serde's __private, so bruhl_wgpu pins bruhl to one minor version. bruhl_map's, then the renderer's view of bruhl's internals, module by module

@@ -1,12 +1,12 @@
 //!Draws bruhl's maps in egui, through eframe's wgpu renderer.
 //!
-//!A [`Scene`] holds what the maps are drawn from: the [`Bruhl`] core, the [`MapMode`]s, [`MapView`]s, [`Markers`] and [`Labels`]. It lives in egui_wgpu's callback resources, where the paint callbacks reach it, and the app reaches it through its [`MapScene`] handle. Each frame the app writes what changed into the scene ([`MapScene::with`]), then queues each view's paint callback ([`MapScene::paint`]) with what that view draws this frame.
+//!A [`Scene`] holds what the maps are drawn from: the [`Bruhl`] core, the [`MapMode`]s, [`MapView`]s, [`Markers`] and [`Labels`]. It lives in egui_wgpu's callback resources, where the paint callbacks reach it, and the app reaches it through its [`MapScene`] handle. Each frame the app writes what changed into the scene ([`MapScene::with`]), then queues each view's paint callback ([`MapScene::paint`]) with what that view draws this frame ([`ViewFrame`]): its modes as layers, bottom to top, its sets and its overlays.
 //!
 //![`Navigation`] moves a view's [`Viewport`] from egui's pointer and keys, and [`screen_pos`], [`rect`] and [`pos2`] convert between egui's positions and bruhl's, both in logical pixels.
 //!
 //!`examples/eframe_map.rs` is the least app drawing a map this way.
 
-use bruhl::{Labels, MapMode, Markers, OverlayLine, OverlayPoint, Rect, ScreenPos, ViewContent, Viewport};
+use bruhl::{Labels, MapMode, Markers, ModeLayer, OverlayLine, OverlayPoint, Rect, ScreenPos, ViewContent, Viewport};
 use bruhl_wgpu::{Bruhl, MapView};
 use egui_wgpu::{CallbackResources, CallbackTrait, RenderState, ScreenDescriptor, wgpu};
 
@@ -32,7 +32,10 @@ impl Scene {
 #[derive(Default)]
 pub struct ViewFrame {
     pub view: usize,
-    pub mode: usize,
+    ///The modes drawn, bottom to top, as ViewContent::layers.
+    pub layers: Vec<LayerFrame>,
+    ///As ViewContent::edges_per_layer.
+    pub edges_per_layer: bool,
     ///In draw order within each z: a later set over an earlier one.
     pub markers: Vec<usize>,
     ///As markers.
@@ -46,9 +49,24 @@ impl ViewFrame {
     pub fn new(view: usize, mode: usize) -> Self {
         ViewFrame {
             view,
-            mode,
+            layers: vec![LayerFrame::new(mode)],
             ..ViewFrame::default()
         }
+    }
+}
+
+///One layer of a view's frame: a mode by its index in the scene's modes, as ModeLayer names it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerFrame {
+    pub mode: usize,
+    ///As ModeLayer::opacity.
+    pub opacity: f32,
+}
+
+impl LayerFrame {
+    ///The mode, fully opaque.
+    pub fn new(mode: usize) -> Self {
+        LayerFrame { mode, opacity: 1.0 }
     }
 }
 
@@ -242,8 +260,17 @@ impl CallbackTrait for ViewCallback {
         view.set_pixels_per_point(screen_descriptor.pixels_per_point);
         let sets: Vec<&Markers> = frame.markers.iter().map(|&i| &markers[i]).collect();
         let label_sets: Vec<&Labels> = frame.labels.iter().map(|&i| &labels[i]).collect();
+        let layers: Vec<ModeLayer> = frame
+            .layers
+            .iter()
+            .map(|l| ModeLayer {
+                mode: &modes[l.mode],
+                opacity: l.opacity,
+            })
+            .collect();
         let content = ViewContent {
-            mode: &modes[frame.mode],
+            layers: &layers,
+            edges_per_layer: frame.edges_per_layer,
             markers: &sets,
             labels: &label_sets,
             lines: &frame.lines,
