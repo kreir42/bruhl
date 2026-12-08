@@ -1,4 +1,3 @@
-//background images a .bruhl file carries for a game to draw under its map: each the original PNG or JPEG file, which bruhl's renderer decodes (Bruhl::load_background), and where it lies on the sphere
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -6,21 +5,26 @@ use serde::{
 };
 use std::{f64::consts::FRAC_PI_2, fmt, ops::Deref, sync::Arc};
 
-//how an image's rows map to latitude. its columns are always longitude, evenly spaced around the whole circle
+///How an image's rows map to latitude. Its columns are always longitude, evenly spaced around the whole circle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageProjection {
+    ///Rows evenly spaced in latitude.
     #[default]
-    Equirectangular, //rows evenly spaced in latitude
-    Mercator, //rows evenly spaced in Mercator y, so neither edge may be a pole
+    Equirectangular,
+    ///Rows evenly spaced in Mercator y, so neither edge may be a pole.
+    Mercator,
 }
 
-//where an image lies on the sphere
+///Where an image lies on the sphere.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImagePlacement {
     pub projection: ImageProjection,
-    pub top_lat: f64,    //radians: the latitude of the image's top row
-    pub bottom_lat: f64, //radians, below top_lat: the latitude of its bottom row
-    pub lon_offset: f64, //radians: the longitude of its center column, positive turning it east
+    ///The latitude of the image's top row, radians.
+    pub top_lat: f64,
+    ///The latitude of its bottom row, radians, below top_lat.
+    pub bottom_lat: f64,
+    ///The longitude of its center column, radians.
+    pub lon_offset: f64,
 }
 
 impl Default for ImagePlacement {
@@ -36,7 +40,7 @@ impl Default for ImagePlacement {
 }
 
 impl ImagePlacement {
-    //what is wrong with it, if anything: latitudes must be finite, top above bottom, within the poles, and short of them for Mercator
+    ///What is wrong with it, if anything: its latitudes must be finite, top above bottom, and within the poles (short of them on Mercator).
     pub fn problem(&self) -> Option<String> {
         let ImagePlacement {
             projection,
@@ -62,12 +66,14 @@ impl ImagePlacement {
     }
 }
 
-//a background image of a .bruhl file
+///A background image a .bruhl file carries for a game to draw under its map, kept as the original file (decoded by bruhl_wgpu's Bruhl::load_background).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Background {
-    pub id: String, //is_valid_id, unique among the file's backgrounds; MapMode::set_background names it
+    ///A valid id (is_valid_id), unique among the file's backgrounds, as MapMode::set_background names it.
+    pub id: String,
     pub placement: ImagePlacement,
-    pub image: ImageBytes, //a PNG or JPEG file
+    ///A PNG or JPEG file.
+    pub image: ImageBytes,
 }
 
 //the image format of a file's bytes, by its signature: what a .bruhl file's backgrounds may be
@@ -81,9 +87,10 @@ pub fn image_format(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-//an encoded image's bytes, never copied when cloned: borrowed from a baked map's blob, or shared, so an editor's undo snapshots of a file's backgrounds cost nothing
+///An encoded image's bytes, which a clone never copies.
 #[derive(Clone)]
 pub enum ImageBytes {
+    ///Borrowed from a baked map's blob.
     Baked(&'static [u8]),
     Shared(Arc<[u8]>),
 }
@@ -99,7 +106,7 @@ impl Deref for ImageBytes {
 }
 
 impl ImageBytes {
-    //the very same bytes in memory, which a clone is and an equal copy isn't: how an editor follows one image through renames and undo
+    ///Whether both are the very same bytes in memory, as a clone is and an equal copy isn't: how an editor follows one image through renames and undo.
     pub fn same(&self, other: &ImageBytes) -> bool {
         std::ptr::eq(self.as_ptr(), other.as_ptr()) && self.len() == other.len()
     }

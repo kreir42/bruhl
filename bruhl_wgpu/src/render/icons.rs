@@ -6,7 +6,8 @@ use crate::render::{
 use slotmap::SlotMap;
 
 const INITIAL_SIDE: u32 = 256; //the atlas starts this many texels square and doubles its side when an icon does not fit
-//add_icon's refusal: the icon does not fit even in an atlas of the device's largest texture size
+
+///Bruhl::add_icon's refusal: the icon does not fit even in an atlas of the device's largest texture size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtlasFull;
 

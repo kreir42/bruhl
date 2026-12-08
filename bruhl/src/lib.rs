@@ -1,3 +1,19 @@
+//!A map engine for interactable globes and flat world maps. This crate is its GPU-free half: it works headless and names no wgpu type, and bruhl_wgpu draws what it describes.
+//!
+//!# Maps
+//!
+//!A [`Map`] is the sphere cut into areas along great-circle edges. A `.bruhl` file holds one, with group layers over its area ids (countries, regions, climate zones) or over another layer's groups (alliances of countries), per-id colors ([`Color`]), places (points such as cities and silos, each with an id and a kind) and background images (PNG or JPEG, each with where it lies on the sphere). A `.bruhl` is binary (postcard) or text (RON, readable and diffable).
+//!
+//![`MapFile::from_bruhl`] loads one, and `bruhl::include_map!("world.bruhl")` embeds one in the binary ([`include_map!`]), validated and built at compile time, so a broken file fails the build and the first use borrows the built map with nothing to parse.
+//!
+//!# What to draw
+//!
+//!A [`MapMode`] holds a map and styles it, so views of different modes can draw different maps side by side ([`MapMode::set_file_style`] styles it by one of the file's layers in one call). [`Markers`] and [`Labels`] hold markers, paths and labels, and a [`Viewport`] is a camera on the globe or a flat [`Projection`]. The `MapView` of bruhl_wgpu draws a mode with the marker and label sets it is handed ([`ViewContent`]).
+//!
+//!# Positions
+//!
+//!Positions on the sphere are [`Point`]s (unit vectors in f64, from [`Point::from_lat_lon`] in radians) and positions on screen [`ScreenPos`] and [`Rect`] (logical pixels), so the API names no math library's types. [`cursor_to_surface`] and [`pixel_radius_to_rad`] go from the screen to the sphere, and [`surface_to_screen`] from the sphere back to the screen, to pin an app's own widgets to a point. The `glam` feature adds `From` conversions to and from glam's `DVec3` and `Vec2`, which follow the glam version bruhl uses inside.
+
 mod camera;
 mod flat;
 mod label_trace;
@@ -9,7 +25,7 @@ mod style;
 mod tracked;
 mod viewport;
 
-//the GPU-free model is the bruhl_map crate; bruhl names it through these two paths, where it lived before it moved
+//bruhl_map, under the paths the engine's modules name it by
 mod map {
     pub(crate) use bruhl_map::*;
 }

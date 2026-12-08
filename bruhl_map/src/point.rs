@@ -1,49 +1,51 @@
-//a point on the unit sphere, in f64: every position in the API and the file. +Y is the north pole, (lat 0, lon 0) is +X and 90° W is +Z; angles are radians. a unit vector, so it is the same everywhere on the sphere (no seam at the antimeridian, no singular pole) and a .bruhl stores it as its three coordinates
 use crate::sphere::primitives::{is_unit, lat_lon_to_unit, local_east, slerp, spherical_distance, unit_to_lat_lon};
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
-#[repr(transparent)] //a Vertex's position in a baked map's bytes, laid out as the [f64; 3] it was before Point
+///A point on the unit sphere, every position in the API and the file: a unit vector in f64, so it has no seam at the antimeridian and no singular pole. +Y is the north pole, (lat 0, lon 0) is +X and 90° W is +Z. A .bruhl stores it as its three coordinates.
+#[repr(transparent)] //laid out as [f64; 3] in a baked map's bytes
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Pod, Zeroable)]
 #[serde(transparent)]
 pub struct Point(pub(crate) DVec3);
 
 impl Point {
+    ///The north pole.
     pub const NORTH: Self = Self(DVec3::Y);
+    ///The south pole.
     pub const SOUTH: Self = Self(DVec3::NEG_Y);
 
-    //latitude and longitude in radians, north and east positive
+    ///Latitude and longitude in radians, north and east positive.
     pub fn from_lat_lon(lat: f64, lon: f64) -> Self {
         Self(lat_lon_to_unit(lat, lon))
     }
 
-    //(latitude, longitude) in radians, longitude in -π..=π and 0 at the poles
+    ///(latitude, longitude) in radians, longitude in -π..=π and 0 at the poles.
     pub fn lat_lon(self) -> (f64, f64) {
         unit_to_lat_lon(self.0)
     }
 
-    //the point in the direction of (x, y, z), which is normalized unless it already has unit length (so a point's own coordinates give it back exactly). the zero vector names no point
+    ///The point in the direction of (x, y, z), normalized unless it already has unit length, so a point's own coordinates give it back exactly. The zero vector names no point.
     pub fn from_xyz(x: f64, y: f64, z: f64) -> Self {
         Self::from_vector(DVec3::new(x, y, z))
     }
 
-    //[x, y, z], unit length
+    ///`[x, y, z]`, unit length.
     pub fn to_xyz(self) -> [f64; 3] {
         self.0.to_array()
     }
 
-    //great-circle distance in radians, in 0..=π
+    ///Great-circle distance in radians, in 0..=π.
     pub fn distance(self, to: Self) -> f64 {
         spherical_distance(self.0, to.0)
     }
 
-    //the point a fraction t of the way along the shorter great circle to `to` (t = 0 is self, 1 is `to`). the two must not be antipodal, where no great circle is the shorter
+    ///The point a fraction t of the way along the shorter great circle to `to` (t = 0 is self, 1 is `to`). The two must not be antipodal, where no great circle is the shorter.
     pub fn slerp(self, to: Self, t: f64) -> Self {
         Self(slerp(self.0, to.0, t))
     }
 
-    //the compass bearing in radians (0 north, clockwise, π/2 east) at self of the great circle toward `to`, in -π..=π. at a pole, where north names no direction, it is measured from the 180° meridian (at the south pole, the 0° one)
+    ///The compass bearing in radians (0 north, clockwise, π/2 east) at self of the great circle toward `to`, in -π..=π. At a pole, where north names no direction, it is measured from the 180° meridian (at the south pole, the 0° one).
     pub fn bearing_to(self, to: Self) -> f64 {
         let (p, q) = (self.0, to.0);
         let east = local_east(p);

@@ -212,7 +212,6 @@ pub fn arc_lat_extremes(a: DVec3, b: DVec3) -> (f64, f64) {
 //the "on arc p->r" test uses a cross-product comparison rather than a dot/short-arc test, so it stays correct when p is near the antipode of r; TODO? remove given previous line?
 //behavior is unspecified if p lies exactly on the boundary
 //the offset must be large enough that f64 noise can't flip the side, yet smaller than the thinnest feature so it can't wrap to another part of the boundary
-//f32 version in bruhl/src/render/faces.wgsl
 pub fn point_in_spherical_polygon_eps(p: DVec3, boundary: &[DVec3], offset: f64) -> bool {
     debug_assert!(
         boundary.iter().copied().all(is_unit),

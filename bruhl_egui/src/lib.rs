@@ -1,9 +1,14 @@
-//bruhl's maps in egui. a Scene holds what the GPU draws from: the Bruhl core, the modes, the views and the marker and label sets. it lives in egui_wgpu's callback resources, where the paint callbacks reach it, and the app reaches it through its MapScene handle. each frame the app writes what changed into the scene (with), then queues each view's callback (paint) with what that view draws this frame
+//!Draws bruhl's maps in egui, through eframe's wgpu renderer.
+//!
+//!A [`Scene`] holds what the maps are drawn from: the [`Bruhl`] core, the [`MapMode`]s, [`MapView`]s, [`Markers`] and [`Labels`]. It lives in egui_wgpu's callback resources, where the paint callbacks reach it, and the app reaches it through its [`MapScene`] handle. Each frame the app writes what changed into the scene ([`MapScene::with`]), then queues each view's paint callback ([`MapScene::paint`]) with what that view draws this frame.
+//!
+//!`examples/eframe_map.rs` is the least app drawing a map this way.
+
 use bruhl::{Labels, MapMode, Markers, OverlayLine, OverlayPoint, ViewContent};
 use bruhl_wgpu::{Bruhl, MapView};
 use egui_wgpu::{CallbackResources, CallbackTrait, RenderState, ScreenDescriptor, wgpu};
 
-//the retained state a scene's views draw. the app adds the modes and sets it needs and names them by their index here, in its ViewFrames
+///What a scene's views draw from. The app adds the modes and sets it needs, and names them by their index here in its ViewFrames.
 pub struct Scene {
     pub core: Bruhl,
     pub modes: Vec<MapMode>,
@@ -14,26 +19,28 @@ pub struct Scene {
 }
 
 impl Scene {
-    //a new view of the core, returning its index in views
+    ///A new view of the core, returning its index in views.
     pub fn add_view(&mut self) -> usize {
         self.views.push(MapView::new(&self.device, &self.core));
         self.views.len() - 1
     }
 }
 
-//what one view draws this frame: the mode, the marker and label sets (indices into the scene's, in draw order: see ViewContent) and the overlays. a set left out drops its GPU buffers in the view and uploads whole when it comes back, so leave one out for a while rather than every other frame
+///What one view draws this frame, by index into the scene's views, modes and sets, as ViewContent names them.
 #[derive(Default)]
 pub struct ViewFrame {
     pub view: usize,
     pub mode: usize,
+    ///In draw order within each z: a later set over an earlier one.
     pub markers: Vec<usize>,
+    ///As markers.
     pub labels: Vec<usize>,
     pub lines: Vec<OverlayLine>,
     pub points: Vec<OverlayPoint>,
 }
 
 impl ViewFrame {
-    //a view drawing a mode alone
+    ///A view drawing a mode alone.
     pub fn new(view: usize, mode: usize) -> Self {
         ViewFrame {
             view,
@@ -47,14 +54,14 @@ impl ViewFrame {
 #[derive(Default)]
 struct Scenes(Vec<Option<Scene>>);
 
-//the app's handle to its scene: owns it, and drops it with itself
+///The app's handle to its scene, which it owns: the scene is dropped with it. An app may hold several.
 pub struct MapScene {
     render_state: RenderState,
     slot: usize,
 }
 
 impl MapScene {
-    //an empty scene, with a new core on egui's device drawing to its target format
+    ///An empty scene, with a new core on egui's device drawing to its target format.
     pub fn new(render_state: &RenderState) -> Self {
         let scene = Scene {
             core: Bruhl::new(&render_state.device, render_state.target_format),
@@ -85,13 +92,13 @@ impl MapScene {
         }
     }
 
-    //the scene, to write what changed or to pick through a view. it holds egui's renderer locked, so don't call it again from inside f
+    ///The scene, to write what changed or to pick through a view. It holds egui's renderer locked, so don't call it again from inside f.
     pub fn with<R>(&self, f: impl FnOnce(&mut Scene) -> R) -> R {
         let mut renderer = self.render_state.renderer.write();
         f(scene_mut(&mut renderer.callback_resources, self.slot).expect("a MapScene's scene lives as long as it does"))
     }
 
-    //queue frame.view's paint callback over rect (logical points), within the painter's clip rect. it prepares the view at the callback's whole-pixel viewport and egui's pixels per point, then draws it. call once per view a frame, after writing the scene
+    ///Queue frame.view's paint callback over rect, within the painter's clip rect: it prepares the view at egui's pixels per point, then draws it. Call once per view a frame, after writing the scene.
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, frame: ViewFrame) {
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,

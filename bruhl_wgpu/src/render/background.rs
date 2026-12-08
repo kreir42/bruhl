@@ -14,18 +14,21 @@ fn mip_level_count(width: u32, height: u32) -> u32 {
     u32::BITS - width.max(height).max(1).leading_zeros()
 }
 
-//a decoded RGBA8 image (a background image, or an icon for Bruhl::add_icon), ready to upload. a background is shared (Arc) so the per-frame callback clones cheaply
+///A decoded image, ready to upload: a background image or an icon (Bruhl::add_icon).
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>, //row-major, 4 bytes per pixel, tightly packed
+    ///In sRGB with straight alpha, row-major, 4 bytes per pixel, tightly packed.
+    pub rgba: Vec<u8>,
 }
 
-//why an image file didn't decode
+///Why an image file didn't decode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageError {
-    TooLarge { width: u32, height: u32, max_side: u32 }, //over the GPU's texture size limit, found from the header before decoding
-    Decode(String),                                      //not a PNG or JPEG, or a damaged one
+    ///Over the GPU's texture size limit, found from the header before decoding.
+    TooLarge { width: u32, height: u32, max_side: u32 },
+    ///Not a PNG or JPEG, or a damaged one.
+    Decode(String),
 }
 
 impl fmt::Display for ImageError {
@@ -43,7 +46,7 @@ impl fmt::Display for ImageError {
 impl std::error::Error for ImageError {}
 
 impl DecodedImage {
-    //a PNG or JPEG file's pixels. one wider or taller than max_side (Bruhl::max_texture_side) is refused from its header, before decoding allocates
+    ///A PNG or JPEG file's pixels. One wider or taller than max_side (Bruhl::max_texture_side) is refused from its header, before decoding.
     pub fn decode(data: &[u8], max_side: u32) -> Result<Self, ImageError> {
         let failed = |e: image::ImageError| ImageError::Decode(e.to_string());
         let reader = || image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format();
@@ -345,7 +348,7 @@ impl BackgroundProgram {
     }
 }
 
-//a pooled background image and its placement, independent of the view's projection. the texture is re-uploaded only when the Arc pointer changes. the camera uniforms come from the shared CameraFrame
+///A background image and where it lies on the sphere, as Bruhl::set_background takes it.
 pub struct BackgroundFrame {
     pub image: Arc<DecodedImage>,
     pub placement: ImagePlacement,

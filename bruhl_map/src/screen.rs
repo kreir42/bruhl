@@ -1,5 +1,4 @@
-//positions on the screen, in logical pixels (egui's points, CSS pixels) from the window's top-left corner, y down: where a cursor is and the rect a view draws in
-
+///A position on screen, in logical pixels (egui's points, CSS pixels) from the window's top-left corner, y down.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScreenPos {
     pub x: f32,
@@ -12,7 +11,7 @@ impl ScreenPos {
     }
 }
 
-//a view's rectangle: its top-left corner and its size, in logical pixels
+///A rectangle on screen, as a view draws in: its top-left corner and its size, in logical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub min: ScreenPos,
@@ -25,7 +24,7 @@ impl Rect {
         Self { min, width, height }
     }
 
-    //the bottom-right corner
+    ///The bottom-right corner.
     pub fn max(&self) -> ScreenPos {
         ScreenPos::new(self.min.x + self.width, self.min.y + self.height)
     }

@@ -10,7 +10,7 @@ pub(crate) const SDF_SPREAD: f32 = 8.0; //texels of distance the field encodes o
 const INITIAL_SIDE: u32 = 512; //the glyph atlas starts this many texels square and doubles its side when a glyph does not fit
 const FLATTEN_TOLERANCE: f32 = 0.2; //texels a flattened outline curve may stray from the true curve
 
-//add_font's refusal: the bytes are not a TrueType or OpenType font ab_glyph can read
+///Bruhl::add_font's refusal: the bytes are not a TrueType or OpenType font ab_glyph can read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidFont;
 

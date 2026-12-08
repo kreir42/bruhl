@@ -10,13 +10,14 @@ use glam::{DVec2, Vec2};
 const GLOBE_DRAG_NEWTON_STEPS: usize = 4; //at most this many Newton steps fit a globe drag; one or two settle a frame's drag
 const GLOBE_DRAG_STEP_RAD: f64 = 1e-6; //the yaw or pitch step a globe drag's derivatives are taken over
 
-//the central viewport's camera state: the 3D orbit camera, the flat-map camera, and which view is active. one camera is live at a time, selected by "view"
+///A view's cameras: the globe's and a flat map's, of which view picks the one it draws through. A span or (lat, lon) here is the active camera's: the visible vertical span at the view's center (radians of latitude), and the sphere point there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     pub globe: Camera,
     pub flat: Camera2D,
     pub view: View,
-    pub min_span: f64, //the deepest either camera zooms, as the angular span it shows (radians, at least MIN_SPAN): deepest_span(map.epsilon()) for a map's, which the default is for DEFAULT_EPSILON
+    ///The deepest either camera zooms, as the span it shows (radians, at least MIN_SPAN): deepest_span(map.epsilon()) for a map's, and DEFAULT_EPSILON's by default.
+    pub min_span: f64,
 }
 
 impl Default for Viewport {
@@ -31,7 +32,7 @@ impl Default for Viewport {
 }
 
 impl Viewport {
-    //a globe view over the given orbit camera
+    ///A globe view over the given orbit camera.
     pub fn globe(globe: Camera) -> Self {
         Self {
             globe,
@@ -40,7 +41,7 @@ impl Viewport {
         }
     }
 
-    //a flat view over the given map camera, in the given projection
+    ///A flat view over the given map camera, in the given projection.
     pub fn flat(flat: Camera2D, proj: Projection) -> Self {
         Self {
             view: View::Flat(proj),
@@ -49,7 +50,7 @@ impl Viewport {
         }
     }
 
-    //the active camera's screen-center sphere point, as (lat, lon)
+    ///The sphere point at the view's center, as (lat, lon).
     pub fn center_lat_lon(&self) -> (f64, f64) {
         match self.view {
             View::Globe => self.globe.center_lat_lon(),
@@ -57,7 +58,7 @@ impl Viewport {
         }
     }
 
-    //the active camera's visible vertical span, in radians of latitude (the shared zoom metric)
+    ///The visible vertical span at the view's center, radians of latitude.
     pub fn angular_span(&self) -> f64 {
         match self.view {
             View::Globe => self.globe.angular_span(),
@@ -65,7 +66,7 @@ impl Viewport {
         }
     }
 
-    //center the active camera on (lat, lon) at the given vertical span (radians of latitude), no less than min_span
+    ///Center the view on (lat, lon), showing span (no less than min_span).
     pub fn set_anchor(&mut self, lat: f64, lon: f64, span: f64) {
         let span = span.max(self.min_span);
         match self.view {
@@ -74,7 +75,7 @@ impl Viewport {
         }
     }
 
-    //keep the active camera's zoom in range (no deeper than min_span), and the flat camera's pan center too, at the window's aspect (the projection comes from the active view). the gestures keep the stored camera in range, and drawing and picking use a copy clamped to their own rect (clamped), so an embedder never needs to call it, even after a resize
+    //keep the active camera's zoom (no deeper than min_span) and the flat camera's pan center in range at the window's aspect. the gestures keep the stored camera in range, and drawing and picking clamp a copy to their own rect, so apps needn't call it
     #[doc(hidden)]
     pub fn clamp(&mut self, aspect: f64) {
         let clamp_camera = |viewport: &mut Self| match viewport.view {
@@ -97,7 +98,7 @@ impl Viewport {
         viewport
     }
 
-    //move the map under the cursor: the sphere point drawn under the cursor position from is drawn under to afterwards (cursor positions as cursor_to_surface takes them, in rect). the cylindrical maps pan, wrapping in longitude, and the azimuthal map rolls like a trackball, so it turns too, both exactly; the globe orbits its north-up camera, the point following the cursor as closely as the orbit allows (it can't turn the globe about the view direction, nor tip past a pole); a drag starting off the map moves it as one starting at its middle would
+    ///Drag the map under the cursor, so the sphere point drawn at from (in rect, as cursor_to_surface takes it) is drawn at to. The cylindrical maps pan and the azimuthal map rolls like a trackball, both exactly; the globe orbits its north-up camera, the point following the cursor as closely as the orbit allows. A drag starting off the map moves it as one starting at its middle would.
     pub fn drag(&mut self, from: ScreenPos, to: ScreenPos, rect: Rect) {
         self.drag_px(vec2(from), vec2(to), rect);
     }
@@ -165,7 +166,7 @@ impl Viewport {
         self.globe = best;
     }
 
-    //zoom the view by factor, scaling its angular span (the shared zoom metric; above 1 zooms out), within its range. about the cursor position about the point drawn under it stays put, as a drag would hold it; without one, about the view's middle
+    ///Zoom by factor, scaling the span (above 1 zooms out) within its range, about the point drawn under the cursor at about, or else about the view's middle.
     pub fn zoom(&mut self, factor: f64, about: Option<ScreenPos>, rect: Rect) {
         let aspect = rect_aspect(rect);
         self.clamp(aspect);
@@ -182,12 +183,12 @@ impl Viewport {
         }
     }
 
-    //the outline of what this viewport shows drawn in rect, as a closed ring of sphere points (the first again last), clockwise round the rect from its top left corner, for tracing the view on another (a minimap's frame): the rect's border where the map reaches it, otherwise the globe's limb or the flat map's edge. empty for an empty rect
+    ///The outline of what this viewport shows drawn in rect, to trace it on another view (a minimap's frame): a closed ring of sphere points (the first again last), clockwise round the rect from its top left corner, along the rect's border where the map reaches it and the globe's limb or the flat map's edge elsewhere. Empty for an empty rect.
     pub fn outline(&self, rect: Rect) -> Vec<Point> {
         view_outline(rect, self).into_iter().map(to_point).collect()
     }
 
-    //switch the active view, carrying the screen-center point and zoom across so both views frame the same place
+    ///Switch to another view, framing the same center and span.
     pub fn set_view(&mut self, view: View) {
         if view == self.view {
             return;

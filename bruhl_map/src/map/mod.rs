@@ -37,13 +37,16 @@ use std::{
 
 static NEXT_MAP_ID: AtomicU64 = AtomicU64::new(0); //hands each Map a process-unique id
 
-pub const DEFAULT_EPSILON: f64 = 1e-3; //radians (6.4 km on the Earth): a map's minimum feature size unless it names its own
-pub const MIN_EPSILON: f64 = 1.4901161193847656e-8; //radians: f64::EPSILON.sqrt(), as a const; below it the sphere math can't tell features apart
-pub const MAX_EPSILON: f64 = 0.1; //radians: a coarser minimum would leave no room for a map
+///A map's minimum feature size unless it names its own (MapBuilder::epsilon), radians: 6.4 km on the Earth.
+pub const DEFAULT_EPSILON: f64 = 1e-3;
+///The least minimum feature size, radians: sqrt(f64::EPSILON), below which the sphere math can't tell features apart.
+pub const MIN_EPSILON: f64 = 1.4901161193847656e-8;
+///The greatest minimum feature size, radians.
+pub const MAX_EPSILON: f64 = 0.1;
 
-//dense element ids: indices in build order, so game state and cost tables can be plain Vecs indexed by id
 macro_rules! dense_id {
-    ($name:ident) => {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
         #[repr(transparent)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Pod, Zeroable)]
         pub struct $name(pub u32);
@@ -55,34 +58,48 @@ macro_rules! dense_id {
         }
     };
 }
-dense_id!(VertexId);
-dense_id!(EdgeId);
-dense_id!(AreaId);
+dense_id!(
+    ///A vertex's index in its map, in build order.
+    VertexId
+);
+dense_id!(
+    ///An edge's index in its map, in build order.
+    EdgeId
+);
+dense_id!(
+    ///An area's index in its map, in build order, so game state can be a Vec indexed by it.
+    AreaId
+);
 
-//a topology vertex. tag is the embedder's own id for it. repr(C) like every type a Map stores, so a baked map can borrow its tables straight from bytes
-#[repr(C)]
+///A map's vertex.
+#[repr(C)] //as every type a Map stores, so a baked map borrows its tables straight from bytes
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Pod, Zeroable)]
 pub struct Vertex {
     pub pos: Point,
+    ///The app's own id for it, unique among the map's vertices.
     pub tag: u64,
 }
 
-//a great-circle boundary edge between two vertices. tag is the embedder's own id for it
+///A map's edge: the shorter great-circle arc between two vertices.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Pod, Zeroable)]
 pub struct Edge {
     pub v0: VertexId,
     pub v1: VertexId,
+    ///The app's own id for it, unique among the map's edges.
     pub tag: u64,
 }
 
-//a connected region. each cycle is an oriented loop of (edge, reversed); reversed flips the edge's v0->v1 sense so the region's interior is on the left. cycles are unordered (no outer/hole split): a point is inside iff inside every cycle. tag is the embedder's own id for it. id is the game's stable name for what the area is a piece of: areas may share one (a province and its islands), and game data and display names are keyed by it
+///A map's area: a connected region of the sphere.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Area {
+    ///Its boundary's loops of (edge, reversed), reversed running the edge from v1 to v0, each with the interior on its left. A point is inside the area if it is inside every loop, so they are unordered, with no outer ring and holes.
     pub cycles: Vec<Vec<(EdgeId, bool)>>,
+    ///The app's own id for it, unique among the map's areas.
     pub tag: u64,
+    ///The stable name of what the area is a piece of, and the key of the game's data for it: areas may share one (a province and its islands). Always is_valid_id.
     #[serde(default)] //skipping None would misalign postcard, which isn't self-describing
-    pub id: Option<String>, //always is_valid_id
+    pub id: Option<String>,
 }
 
 //an edge as a cycle runs along it, packed in one u32: the edge's id, and in the top bit whether the cycle runs it against its v0->v1 sense. a map holds at most MAX_EDGES edges for it
@@ -108,24 +125,27 @@ impl DirectedEdge {
     }
 }
 
-//whether s can be an area id: non-empty ASCII letters, digits, '_' and '-', so it keys CSV, JSON, RON and code alike without quoting or escaping
+///Whether s can be an id: non-empty ASCII letters, digits, `_` and `-`, so it keys CSV, JSON, RON and code alike without quoting or escaping.
 pub fn is_valid_id(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-//the areas on either side of an edge, looking along v0->v1. None where no cycle traverses the edge in that direction; the same area on both sides marks a spur or a bridge
+///The areas on either side of an edge, looking from v0 to v1: None where no area's boundary runs that side of it. The same area on both sides marks a spur or a bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EdgeSides {
     pub left: Option<AreaId>,
     pub right: Option<AreaId>,
 }
 
-//what an edge separates, given a grouping of the areas (e.g. owner or country, one group standing for water)
+///What an edge separates, given a grouping of the areas (by owner or country, say, one group standing for water).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BorderClass {
-    BetweenGroups, //two areas in different groups, e.g. a country border
-    WithinGroup,   //two areas in the same group, e.g. a province border
-    OneSided, //the same area on both sides (a spur, a dangling chain) or no area on a side (the edge of a map that leaves part of the sphere uncovered)
+    ///Two areas in different groups: a country border.
+    BetweenGroups,
+    ///Two areas in the same group: a province border.
+    WithinGroup,
+    ///The same area on both sides (a spur, a dangling chain), or no area on a side (where a map leaves part of the sphere uncovered).
+    OneSided,
 }
 
 impl BorderClass {
@@ -133,7 +153,7 @@ impl BorderClass {
 }
 
 impl EdgeSides {
-    //this edge's class when each area belongs to group(area)
+    ///This edge's class when each area is in group(area).
     pub fn class(self, group: impl Fn(AreaId) -> u32) -> BorderClass {
         match (self.left, self.right) {
             (Some(a), Some(b)) if a != b => {
@@ -239,7 +259,7 @@ impl CycleMarks {
     }
 }
 
-//every area's boundary as contiguous vertex rings, so a membership test walks a slice and the faces pass narrows them for the GPU as they stand. a ring is a stored cycle: its points are the start vertices of the cycle's oriented edges, so points, filament and edges run in parallel
+//every area's boundary as contiguous vertex rings, so a membership test walks a slice. a ring is a stored cycle: its points are the start vertices of the cycle's oriented edges, so points, filament and edges run in parallel
 #[derive(Debug)]
 struct Rings {
     points: Table<DVec3>,
@@ -303,10 +323,11 @@ impl Rings {
     }
 }
 
-//the inputs of a Map. every point is a unit vector and every edge has non-coincident, non-antipodal endpoints; tags are unique per element kind. an area's cycles are closed chains of edges with the interior on the left. validate checks all of it. epsilon is the map's minimum feature size, the one tolerance its editing, picking and drawing derive theirs from: no two features of the map should come closer
+///The inputs of a Map. Every edge's ends are neither the same point nor antipodal, tags are unique per element kind, and an area's cycles are closed chains of edges with the interior on the left: validate checks all of it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MapBuilder {
-    pub epsilon: f64, //radians, in MIN_EPSILON..=MAX_EPSILON
+    ///The map's minimum feature size, radians in MIN_EPSILON..=MAX_EPSILON: no two of its features should come closer, and its editing, picking and drawing derive their tolerances from it.
+    pub epsilon: f64,
     pub vertices: Vec<Vertex>,
     pub edges: Vec<Edge>,
     pub areas: Vec<Area>,
@@ -326,7 +347,7 @@ impl Default for MapBuilder {
 const NO_AREA: u32 = u32::MAX; //an empty side in Map::sides
 
 impl MapBuilder {
-    //an invalid builder makes a wrong map rather than an error, so build checks only in debug builds: validate first what comes from outside, as from_bruhl does
+    ///An invalid builder makes a wrong map, checked only in debug builds: validate what comes from outside first, as from_bruhl does.
     pub fn build(self) -> Map {
         if cfg!(debug_assertions)
             && let Err(e) = self.validate()
@@ -390,7 +411,7 @@ impl MapBuilder {
 }
 
 impl MapBuilder {
-    //check everything build relies on, naming the first element that breaks it
+    ///Check everything build relies on, naming the first element that breaks it.
     pub fn validate(&self) -> Result<(), MapError> {
         let invalid = |msg: String| Err(MapError::Invalid(msg));
         if !(MIN_EPSILON..=MAX_EPSILON).contains(&self.epsilon) {
@@ -549,7 +570,7 @@ fn sorted_pair(a: AreaId, b: AreaId) -> (AreaId, AreaId) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-//the static map: topology plus everything derived from it once, with no GPU state. immutable and shared as Arc<Map>; an edit builds a new one. game logic can use it headless. every table is a flat array (runs of variable length through Offsets) and every lookup an index or a binary search, with nothing hashed
+///A built map: its vertices, edges and areas, and what is derived from them once (adjacency, borders, bounds, spatial indexes, label anchors). Immutable and shared as `Arc<Map>`, so an edit builds a new one, and usable headless for game logic.
 #[derive(Debug)]
 pub struct Map {
     id: u64,
@@ -706,12 +727,12 @@ impl Map {
 }
 
 impl Map {
-    //process-unique; a renderer keys what it baked from this map on it
+    ///Process-unique, as a renderer keys what it derives from the map.
     pub fn id(&self) -> u64 {
         self.id
     }
 
-    //radians: the map's minimum feature size (MapBuilder::epsilon), which editing, picking and drawing it derive their tolerances from
+    ///The map's minimum feature size (MapBuilder::epsilon), radians.
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
@@ -728,7 +749,7 @@ impl Map {
         self.area_tags.len()
     }
 
-    //an area's cycles, each an oriented loop of (edge, reversed) with the interior on the left, as Area::cycles. whole-filament cycles are dropped at build, so a stored cycle always encloses area
+    ///An area's cycles, as Area::cycles, but for those that run only along dangling chains and so enclose nothing.
     pub fn area_cycles(&self, a: AreaId) -> impl ExactSizeIterator<Item = impl ExactSizeIterator<Item = (EdgeId, bool)> + Clone> {
         let directed = |ring| self.rings.ring_edges(ring).iter().map(|d| (d.edge(), d.reversed()));
         self.rings.of_area(a.index()).map(directed)
@@ -762,7 +783,7 @@ impl Map {
         Some(&self.id_text[self.id_offsets.range(a.index())]).filter(|id| !id.is_empty())
     }
 
-    //the areas with this id, ascending: the pieces of what it names. empty when no area has it
+    ///The areas with this id, ascending: the pieces of what it names.
     pub fn areas_by_id(&self, id: &str) -> &[AreaId] {
         let hash = id_hash(id);
         let start = self.id_hashes.partition_point(|&h| h < hash);
@@ -784,7 +805,7 @@ impl Map {
         }
     }
 
-    //the areas sharing a border with a, ascending
+    ///The areas sharing a border with a, ascending.
     pub fn neighbors(&self, a: AreaId) -> &[AreaId] {
         &self.neighbors[self.neighbor_offsets.range(a.index())]
     }
@@ -799,12 +820,12 @@ impl Map {
         Some(self.neighbor_borders[run.start + i] as usize)
     }
 
-    //the shared border between two areas, ascending; empty if they are not adjacent. order-independent
+    ///The edges two areas share, ascending, in either order of the two.
     pub fn border_edges(&self, a: AreaId, b: AreaId) -> &[EdgeId] {
         self.border(a, b).map_or(&[], |i| &self.border_edges[self.border_offsets.range(i)])
     }
 
-    //total arc length (radians) of the shared border between two areas; 0.0 if not adjacent. order-independent
+    ///The length of the border two areas share, radians, in either order of the two.
     pub fn border_length(&self, a: AreaId, b: AreaId) -> f64 {
         self.border(a, b).map_or(0.0, |i| self.border_lengths[i])
     }
@@ -813,14 +834,14 @@ impl Map {
         &self.bounds[a.index()]
     }
 
-    //an area's boundary rings: the start vertex of each oriented edge of each cycle, in order
+    ///An area's boundary rings: the start vertex of each oriented edge of each cycle, in order.
     pub fn area_rings(&self, a: AreaId) -> impl Iterator<Item = &[Point]> {
         self.rings
             .of_area(a.index())
             .map(|ring| bytemuck::cast_slice(self.rings.ring_points(ring)))
     }
 
-    //the area containing p, or None if p lies on a boundary or in no area. a point is inside iff inside every stored cycle, so an area with no stored cycles (an edgeless map, or only dangling chains) contains every point, including those on the chains. offset is the embedder's probe nudge off a boundary edge. allocates nothing once the index is built
+    ///The area holding p, or None in no area. The offset (radians) is how far the test steps off an edge to tell its sides apart: more than f64's noise and less than the thinnest feature, as a quarter of epsilon is. A point on a boundary may land on either side. An area with no cycles (as on a map with no edges) holds every point.
     pub fn area_at(&self, p: Point, offset: f64) -> Option<AreaId> {
         let p = p.0;
         let index = self.area_index.get_or_init(|| AreaIndex::build(&self.bounds));
@@ -840,23 +861,23 @@ impl Map {
         self.rings.of_area(a.index()).all(|ring| self.rings.ring_contains(ring, p, offset))
     }
 
-    //the nearest vertex within radius of p, as (id, angular distance)
+    ///The nearest vertex within radius of p, as (id, angular distance).
     pub fn nearest_vertex(&self, p: Point, radius: f64) -> Option<(VertexId, f64)> {
         self.spatial().nearest_vertex(&self.vertices, p.0, radius)
     }
 
-    //the nearest edge within radius of p, as (id, exact nearest point on its arc)
+    ///The nearest edge within radius of p, as (id, exact nearest point on its arc).
     pub fn nearest_edge(&self, p: Point, radius: f64) -> Option<(EdgeId, Point)> {
         self.spatial().nearest_edge(p.0, radius).map(|(id, on_arc)| (id, Point(on_arc)))
     }
 
-    //every edge within radius of p, once each, as (id, exact nearest point on its arc), in no order
+    ///Every edge within radius of p, once each, as (id, exact nearest point on its arc), in no order.
     pub fn edges_within(&self, p: Point, radius: f64) -> Vec<(EdgeId, Point)> {
         let edges = self.spatial().edges_within(p.0, radius);
         edges.into_iter().map(|(id, on_arc, _)| (id, Point(on_arc))).collect()
     }
 
-    //the given edges as polylines through their vertices: each maximal chain of edges meeting two at a vertex, from end to end (or, closed, back to where it started, its first point repeated last), so a run of edges (a river, a border) can carry a label along it. chains start at the given edges' ends and junctions in the order the edges are given, and a repeated edge counts once
+    ///The given edges as polylines through their vertices, so a run of edges (a river, a border) can carry a label along it (Label::along): each longest chain of edges meeting two at a vertex, from end to end, or a closed one with its first point repeated last. A repeated edge counts once.
     pub fn edge_chains(&self, edges: &[EdgeId]) -> Vec<Vec<Point>> {
         let mut seen = HashSet::new();
         let order: Vec<EdgeId> = edges.iter().copied().filter(|&e| seen.insert(e)).collect();

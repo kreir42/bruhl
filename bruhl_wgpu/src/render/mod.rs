@@ -14,7 +14,7 @@ pub(crate) mod renderer;
 pub(crate) mod sprites;
 pub(crate) mod text;
 
-//the GPU-free halves the passes draw from, which live in bruhl: named here, where they lived before the split
+//the GPU-free halves the passes draw from, which live in bruhl
 pub(crate) use bruhl::__private::{flat, label_trace, labels, markers, style};
 pub(crate) use bruhl::{Camera, LineStyle, MapMode, Markers, Projection, ProjectionParams, View, Viewport};
 

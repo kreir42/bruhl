@@ -1,4 +1,5 @@
-//include_map!, re-exported by bruhl. a proc macro rather than macro_rules so the map is parsed, validated and built at compile time, and the binary embeds it built
+//!The [`include_map!`] macro, which bruhl re-exports: a proc macro, so the map is parsed, validated and built at compile time, and the binary embeds it built.
+
 use bruhl_map::MapFile;
 use proc_macro::{Delimiter, Span, TokenStream, TokenTree};
 use std::{
@@ -7,7 +8,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-//embed a .bruhl file (binary or text) in the binary: `let world: &'static MapFile = bruhl::include_map!("world.bruhl");`, the path relative to the calling file as include_bytes!'s is. the file is parsed, validated and built at compile time, so a damaged or invalid one fails the build, and the built map is embedded baked (MapFile::to_blob): its first use borrows the tables in place, with nothing parsed or built. bakes are cached by content, so recompiling the caller doesn't build an unchanged file's map again
+///Embed a .bruhl file (binary or text) in the binary: `let world: &'static MapFile = bruhl::include_map!("world.bruhl");`, the path relative to the calling file as include_bytes!'s is. The file is validated and built at compile time, so a broken one fails the build, and embedded baked (MapFile::to_blob), so its first use borrows the built map with nothing to parse. Bakes are cached by the file's content, so recompiling the caller doesn't build an unchanged map again.
 #[proc_macro]
 pub fn include_map(input: TokenStream) -> TokenStream {
     let code = expand(input).unwrap_or_else(|e| format!("::core::compile_error!({:?})", format!("include_map!: {e}")));

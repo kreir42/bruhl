@@ -6,18 +6,21 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 pub(super) const OUTER_PROBE_OFFSET: f64 = 1e-7; //reference nudge for the outer-face test: far above f64 noise, and thinner than any feature a map can sensibly hold (0.6 m on Earth)
 
-//an area's bounds, computed once at build. the cap covers its boundary, and so does the lon range while it is at most PI wide (a wider area is drawn over the whole period instead: FLAT_WIDE in faces.rs), and the interior stays inside them only when outer is false; the lat range covers the interior too
+///An area's bounds, found once at build, radians: a cap round its boundary, which holds its interior too unless outer, and a box of latitude and longitude. The latitudes cover the interior, the longitudes the boundary while they span at most PI.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::NoUninit, bytemuck::CheckedBitPattern)]
 pub struct AreaBounds {
     pub cap_center: Point,
-    pub cap_radius: f64, //angular radius, radians; PI where the boundary has no usable center
+    ///The cap's angular radius; PI where the boundary has no usable center.
+    pub cap_radius: f64,
     pub lon_min: f64,
-    pub lon_max: f64, //past PI when the box wraps through the antimeridian
+    ///Past PI where the box wraps through the antimeridian.
+    pub lon_max: f64,
     pub lat_min: f64,
     pub lat_max: f64,
-    pub outer: bool, //the interior reaches the antipode of the cap center, or the area has no boundary at all
-    pad: [u8; 7],    //spelled out, so the struct has no uninitialized bytes and a baked map can store it as bytes
+    ///The interior reaches the antipode of the cap center, or the area has no boundary at all.
+    pub outer: bool,
+    pad: [u8; 7], //spelled out, so the struct has no uninitialized bytes and a baked map can store it as bytes
 }
 
 //coordinate convention matches lat_lon_to_unit

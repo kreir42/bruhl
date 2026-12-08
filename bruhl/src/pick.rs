@@ -14,7 +14,7 @@ const SURFACE_STEP_RAD: f64 = 1e-3; //mirrors TANGENT_STEP in sprite_screen.wgsl
 const OUTLINE_SAMPLES: usize = 32; //points per side of the rect a view's outline is found along rays to
 const DECAL_BOX_SAMPLES: usize = 8; //points round a decal's rim its box on screen is taken over
 
-//what a pick looks for, and how close the cursor has to be. the default picks everything
+///What a pick looks for, and how close the cursor has to be. The default picks everything.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PickOptions {
     pub markers: bool,
@@ -22,8 +22,10 @@ pub struct PickOptions {
     pub paths: bool,
     pub edges: bool,
     pub areas: bool,
-    pub marker_margin_px: f32,  //how far past a marker's drawn radius it is still hit, in logical pixels
-    pub line_tolerance_px: f32, //how far from a path's or edge's center line it is hit, in logical pixels. measured from the center line, so at least half the widest line's width makes every drawn pixel of a line hit it
+    ///How far past a marker's drawn radius it is still hit, in logical pixels.
+    pub marker_margin_px: f32,
+    ///How far from a path's or edge's center line it is hit, in logical pixels: at least half the widest line's width hits every pixel a line draws.
+    pub line_tolerance_px: f32,
 }
 
 impl Default for PickOptions {
@@ -40,20 +42,33 @@ impl Default for PickOptions {
     }
 }
 
-//what a pick hit. a marker or path names its set by the set's id (Markers::id), as a MarkerRef does, and a label its set by its id (Labels::id), with the marker it is attached to (Label::attached) as its view last placed it
+///What a pick hit. Markers, paths and labels name their set by its id (Markers::id, Labels::id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitTarget {
-    Marker { set: u64, id: MarkerId },
-    Label { set: u64, id: LabelId, attached: Option<MarkerRef> },
-    Path { set: u64, id: PathId },
+    Marker {
+        set: u64,
+        id: MarkerId,
+    },
+    ///With the marker it was attached to (Label::attached) when its view last placed it.
+    Label {
+        set: u64,
+        id: LabelId,
+        attached: Option<MarkerRef>,
+    },
+    Path {
+        set: u64,
+        id: PathId,
+    },
     Edge(EdgeId),
     Area(AreaId),
 }
 
+///What MapView::pick found under the cursor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
     pub target: HitTarget,
-    pub point: Option<Point>, //the surface point under the cursor; None only for a marker hit where its disk overhangs the globe's limb or the map's top or bottom edge
+    ///The surface point under the cursor; None only for a marker hit where its disk overhangs the globe's limb or the map's top or bottom edge.
+    pub point: Option<Point>,
 }
 
 //the topmost label under the cursor, as the view's last placement showed it, which only the view that placed it can find: its z, whether it is warped text, and the hit. pick weighs it against the topmost marker by their draw order (see Label)
@@ -64,7 +79,7 @@ pub struct LabelHit {
     pub target: HitTarget,
 }
 
-//what lies under the cursor in this viewport, in priority order: the topmost of label (the view's, unless options leave labels out) and the topmost marker, by draw order (a higher z, else a flat label over a marker over warped text), the topmost marker being the one whose disk (its drawn radius plus marker_margin_px) covers the cursor, a decal's tested on the surface instead (the cursor's surface point within its radius, plus the margin at the local scale), topmost by the draw order (higher z, then a later set in markers over an earlier one, then order of addition), those the view's placement hides (hidden: the set's index in markers and the marker's id) skipped; else the nearest path within line_tolerance_px on screen, a later one winning a tie, each in the style the view draws it in (path_style: the view's override of it, by the set's index in markers and the path's id, else its own); else the nearest edge the view draws (edge_shown) within line_tolerance_px; else the area under the cursor. markers drawn transparent or with a zero radius, unpickable ones, and those behind the globe are skipped, as are fully transparent paths. paths and edges are hit only with the cursor on the surface
+//what lies under the cursor in this viewport, in priority order: the topmost of the view's label hit and the topmost marker, by draw order (a higher z, else a flat label over a marker over warped text); else the nearest path within line_tolerance_px, a later one winning a tie; else the nearest edge the view draws (edge_shown) within line_tolerance_px; else the area under the cursor. a marker is hit where its drawn disk plus marker_margin_px covers the cursor (a decal's on the surface), skipping those the view's placement hides (hidden), unpickable, transparent or zero-sized ones and those behind the globe. paths are hit in the style the view draws them in (path_style), and paths and edges only with the cursor on the surface
 #[allow(clippy::too_many_arguments)]
 pub fn pick(
     cursor: Vec2,
@@ -698,12 +713,12 @@ pub fn rect_size(rect: Rect) -> Vec2 {
     Vec2::new(rect.width, rect.height)
 }
 
-//the point on the unit sphere drawn under the cursor in this viewport, drawn in rect; None off the globe or the map
+///The sphere point drawn under the cursor by viewport drawn in rect, or None off the globe or the map.
 pub fn cursor_to_surface(cursor: ScreenPos, rect: Rect, viewport: &Viewport) -> Option<Point> {
     surface_hit(vec2(cursor).as_dvec2(), rect, viewport).map(to_point)
 }
 
-//where the sphere point p draws in this viewport drawn in rect, in logical pixels (the cursor's coordinates, y down): cursor_to_surface's inverse, as the shaders project. None behind the globe's horizon or off the flat map (past a cylindrical map's top or bottom edge, or the azimuthal disk's rim). a point drawn outside rect is still returned, for the caller to clip; on a cylindrical map, which repeats in longitude, it is the copy nearest the rect's center
+///Where viewport drawn in rect draws the sphere point p, in the cursor's logical pixels: cursor_to_surface's inverse. None behind the globe's horizon or off the flat map. A point outside rect is still returned, for the caller to clip; on a cylindrical map, which repeats in longitude, it is the copy nearest the rect's center.
 pub fn surface_to_screen(p: Point, rect: Rect, viewport: &Viewport) -> Option<ScreenPos> {
     let screen = Screen::new(vec2(rect.center()), rect, viewport)?;
     screen.project_on_map(dvec(p)).map(|s| ScreenPos::new(s.x as f32, s.y as f32))
@@ -845,8 +860,7 @@ pub fn view_outline(rect: Rect, viewport: &Viewport) -> Vec<DVec3> {
     }
 }
 
-//angular radius (radians on the sphere) subtended by a screen-space circle of "pixels" points around the cursor
-//returns None when the cursor isn't over the sphere. samples the four axis-aligned offsets and takes the largest angular displacement
+///The angular radius (radians) on the sphere of a circle of pixels logical pixels round the cursor, or None with the cursor off the globe or the map. The largest of the four axis-aligned offsets'.
 pub fn pixel_radius_to_rad(cursor: ScreenPos, rect: Rect, viewport: &Viewport, pixels: f64) -> Option<f64> {
     let at = |dx: f64, dy: f64| surface_hit(DVec2::new((cursor.x + dx as f32) as f64, (cursor.y + dy as f32) as f64), rect, viewport);
     let center = at(0.0, 0.0)?;

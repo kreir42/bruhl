@@ -11,10 +11,11 @@ use std::{
 const PRECISION: f64 = 5e-3; //the search stops once no cell can beat the best clearance found by more than this fraction of the area's reach
 const MAX_CELLS: usize = 2048; //and in any case after evaluating this many cells, so an area with a long boundary stays bounded
 
-//where a label sits in an area or a group of areas: the point farthest from the boundary (its pole of inaccessibility) and that distance, radians, the radius of the largest circle around it that stays inside
+///Where a label sits in an area or a group of areas: the point farthest from its boundary (its pole of inaccessibility).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaAnchor {
     pub pos: Point,
+    ///The distance from pos to the boundary, radians: the radius of the largest circle round it that stays inside.
     pub clearance: f64,
 }
 
@@ -162,7 +163,7 @@ impl Side {
 }
 
 impl Map {
-    //an area's label anchor: its pole of inaccessibility and clearance, computed on first use and kept
+    ///An area's label anchor, found on first use and kept.
     pub fn area_anchor(&self, a: AreaId) -> AreaAnchor {
         let anchors = self
             .anchors
@@ -170,7 +171,7 @@ impl Map {
         *anchors[a.index()].get_or_init(|| pole(&self.rings, a.index(), &self.bounds[a.index()]))
     }
 
-    //the label anchor of a group of areas (a country of provinces): of its areas' own anchors, the one farthest from the group's boundary, i.e. from every edge of a member without a member on its other side, with that distance as its clearance. a group covering the sphere has clearance π. candidates are tried deepest in the group first (by steps across member borders from that boundary), and each stops measuring once it is no farther than the best so far. None for no areas
+    ///The label anchor of a group of areas (a country of provinces): of its areas' own anchors, the one farthest from the group's boundary, with that distance as its clearance (π for a group covering the sphere). None for no areas.
     pub fn region_anchor(&self, areas: &[AreaId]) -> Option<AreaAnchor> {
         let member: HashSet<AreaId> = areas.iter().copied().collect();
         let mut boundary = Vec::new();

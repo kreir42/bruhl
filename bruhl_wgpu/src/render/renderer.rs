@@ -30,7 +30,9 @@ use std::{
 };
 use web_time::Instant; //std's panics on wasm32
 
-//the shared, view and mode-independent renderer state: the GPU programs (pipelines + view-independent buffers), the background image pool, the icon atlas, the fonts with their glyph atlas, and the fill grid of each map drawn lately. the maps themselves are the modes'
+///The GPU state every view shares: the pipelines, the background images, the icons and the fonts. Make one per device and render target format, and a MapView for each map view to draw.
+///
+///Each frame, call prepare once, then each view's MapView::prepare and MapView::paint.
 pub struct Bruhl {
     //shared GPU programs, one per pass
     globe: GlobeProgram,
@@ -56,7 +58,7 @@ struct BakedGrid {
 
 const GRID_IDLE: Duration = Duration::from_secs(10); //how long a map's fill grid outlives its last draw, so switching between maps doesn't bake their grids again each time while a map put away doesn't hold its grid for good
 
-//one view of a shared Bruhl under a given MapMode, drawing the Markers and Labels sets it is handed: its active view + cameras (a Viewport), the per-pass per-view GPU layers (camera uniforms + view-dependent line buffers + its area colors), one marker layer per marker set, one label layer per label set plus one for the mode's area and group labels, and the view-dependent edge tessellation. a MapView draws its mode's map in its own projection without disturbing any other view's GPU state, so two views can draw two maps in the same frame
+///One view of a map: its Viewport and its own GPU buffers, drawing the MapMode, Markers and Labels it is handed each frame (ViewContent). Views are independent of one another, so two can draw two maps, or one map in two projections, in the same frame.
 pub struct MapView {
     viewport: Viewport,    //this view's active view plus both cameras
     map: Option<Arc<Map>>, //the map the last prepare drew, which pick reads along with edge_shown and the marker layers' sets
@@ -222,6 +224,7 @@ impl CameraFrame {
 }
 
 impl Bruhl {
+    ///A core on device, drawing to target_format.
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let sprites = SpriteProgram::new(device, target_format);
         let glyphs = GlyphAtlas::new(device.limits().max_texture_dimension_2d);
@@ -257,7 +260,7 @@ impl Bruhl {
         self.grids.len()
     }
 
-    //add or replace a background image in the pool under id; a MapMode draws it by selecting that id. the GPU texture is (re)uploaded by prepare when the image's Arc changes, and shared by every mode/view that names the id. the image must fit max_texture_side
+    ///Add or replace the background image MapMode::set_background names by id, uploaded by the next prepare. The image must fit max_texture_side.
     pub fn set_background(&mut self, id: &str, background: BackgroundFrame) {
         match self.backgrounds.get_mut(id) {
             Some(pooled) => *pooled = background,
@@ -267,7 +270,7 @@ impl Bruhl {
         }
     }
 
-    //decode a .bruhl file's background image and pool it under the background's id, for a MapMode to draw with set_background. decoding a large image takes a while (tenths of a second for 4k×2k), so load only those a game shows
+    ///Decode a .bruhl file's background image and add it under its id, as set_background. Decoding a large image takes a while (tenths of a second for 4k×2k), so load only those a game shows.
     pub fn load_background(&mut self, background: &Background) -> Result<(), ImageError> {
         let image = DecodedImage::decode(&background.image, self.max_texture_side)?;
         self.set_background(
@@ -280,32 +283,32 @@ impl Bruhl {
         Ok(())
     }
 
-    //drop a background image from the pool; its GPU texture is released on the next prepare. a no-op if the id was never added
+    ///Drop a background image; the next prepare releases its texture.
     pub fn remove_background(&mut self, id: &str) {
         self.backgrounds.remove(id);
     }
 
-    //pixels across the widest image the device takes as a texture: DecodedImage::decode's max_side for a background
+    ///The widest and tallest image the device takes as a texture, pixels: DecodedImage::decode's max_side for a background.
     pub fn max_texture_side(&self) -> u32 {
         self.max_texture_side
     }
 
-    //add an icon for markers to draw (MarkerStyle::icon), packed into the shared atlas texture and uploaded by the next prepare. mask, an image of the icon's size, marks the part a marker's MarkerStyle::secondary recolors, weighted per texel by its red channel times its alpha; without one the whole icon tints by MarkerStyle::color. refused when it cannot fit even an atlas of the device's largest texture size. adding an icon that does not fit the atlas's free space repacks every icon, growing the atlas if need be, after which each view rebuilds its marker sprites once
+    ///Add an icon for markers to draw (MarkerStyle::icon), uploaded by the next prepare. The mask, an image of the icon's size, marks the part MarkerStyle::secondary recolors, by its red channel times its alpha; without one MarkerStyle::color tints the whole icon. An icon that doesn't fit the atlas's free space repacks it, growing it if need be, and each view then uploads its markers once.
     pub fn add_icon(&mut self, image: DecodedImage, mask: Option<DecodedImage>) -> Result<IconId, AtlasFull> {
         self.icons.add(image, mask)
     }
 
-    //drop an icon; markers still naming it draw as disks, and its atlas space is reclaimed at the next repack. returns whether the id was live
+    ///Drop an icon, so markers still naming it draw as disks. Returns whether the id was live.
     pub fn remove_icon(&mut self, id: IconId) -> bool {
         self.icons.remove(id)
     }
 
-    //add a TrueType or OpenType font for labels to draw in (LabelStyle::font, AreaLabelStyle::font). its glyphs are made as they are first laid out: one signed distance field per glyph, shared by every size and every view, so changing a label's text or size makes nothing new once its glyphs have been drawn
+    ///Add a TrueType or OpenType font for labels to draw in (LabelStyle::font, AreaLabelStyle::font). Each glyph is made once, as it is first laid out, for every size and view.
     pub fn add_font(&mut self, bytes: Vec<u8>) -> Result<FontId, InvalidFont> {
         self.glyphs.add_font(bytes)
     }
 
-    //bake the shared, view-independent state for this frame: the background texture pool (re-uploaded only when an image changes, dropped when removed), the icon atlas (uploading only the icons added since, or the whole atlas after a repack) and the glyph atlas (the same; each view also uploads the glyphs its own labels make). it also drops the fill grids of maps that are gone or no view drew within GRID_IDLE; a view bakes its map's grid as it first draws it. cheap and idempotent if nothing changed
+    ///Upload what changed in the shared state (background images, icons, glyphs) since the last frame, before the views' prepare. Cheap when nothing did.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let now = Instant::now();
         self.grids
@@ -317,6 +320,7 @@ impl Bruhl {
 }
 
 impl MapView {
+    ///A view on core's device, through the default Viewport.
     pub fn new(device: &wgpu::Device, core: &Bruhl) -> Self {
         let mode_labels = ModeLabels::default();
         Self {
@@ -351,44 +355,44 @@ impl MapView {
         }
     }
 
-    //set both cameras; drives this view's camera uniforms and flat-view tessellation params
+    ///The cameras this view draws and picks through.
     pub fn set_viewport(&mut self, viewport: Viewport) {
         self.viewport = viewport;
     }
 
-    //the host's display scale (e.g. egui's pixels_per_point), so line widths, dash lengths and marker radii are given in logical pixels; 1.0 by default. applied in the shaders, so a change re-tessellates nothing
+    ///Physical pixels per logical pixel (egui's pixels_per_point), by which every size given in logical pixels is drawn; 1.0 by default.
     pub fn set_pixels_per_point(&mut self, pixels_per_point: f32) {
         self.pixels_per_point = pixels_per_point;
     }
 
-    //how long each prepare may spend placing the mode's area and group names again after the camera or size changed: None (the default) places them all in the frame of the change, so they always fit the view; Some(budget) places them in order (never placed, then by priority, then the longest waiting) until the budget runs out, at least one a frame, the rest keeping their last place meanwhile, which bounds a frame's cost on maps with many names. each view has its own budget
+    ///How long each prepare may spend fitting the mode's names again after the camera or the view's size changed. None (the default) fits them all in the frame of the change; with a budget, a view fits them in turn (never placed, then by priority, then the longest waiting), at least one a frame, the rest keeping their last place meanwhile, which bounds a frame's cost on maps with many names.
     pub fn set_name_budget(&mut self, budget: Option<Duration>) {
         self.name_budget = budget;
     }
 
-    //which of the mode's names this view draws: its area, group and bloc labels, all by default. the others it neither places nor keeps, so they cost it nothing
+    ///Which of the mode's names this view draws, all by default. Those it leaves out cost it nothing.
     pub fn set_names_shown(&mut self, shown: NamesShown) {
         self.mode_labels.set_shown(shown);
     }
 
-    //this view's own fill for an area, over its mode's color for it, or None to draw the mode's again: a highlight on this view alone (a hover in an inset lights only the inset), which no other view of the mode sees and which survives the mode's writes, so nothing need put the mode's color back. kept by index across modes and maps, as a mode's own per-area state is. the next prepare uploads only the areas whose override changed
+    ///This view's own fill for an area over its mode's, or None to draw the mode's again: a hover highlight on one view alone, which no other view of the mode sees and which outlasts the mode's writes, so nothing need put the mode's color back. Kept by index across modes and maps, as a mode's per-area state is.
     pub fn set_area_override(&mut self, id: AreaId, color: Option<Color>) {
         let o = &mut self.overrides;
         set_override(&mut o.areas, &mut o.areas_changed, id.index(), color);
     }
 
-    //this view's own style for an edge, over the mode's per-edge and border-class styles, or None to draw the mode's again; like an area's override, on this view alone. a transparent style hides the edge here, and the view's picks see the edges as it draws them. the next prepare rewrites only the edges whose override changed
+    ///This view's own style for an edge over its mode's, or None to draw the mode's again, as set_area_override. A transparent style hides the edge on this view, and from its picks.
     pub fn set_edge_override(&mut self, id: EdgeId, style: Option<LineStyle>) {
         let o = &mut self.overrides;
         set_override(&mut o.edges, &mut o.edges_changed, id.index(), style);
     }
 
-    //this view's own style and z for a path of the Markers set whose id is set (Markers::id), over the path's own in the set: None keeps the set's, and both None drop the override. on this view alone, like an area's override: a lit route, raised over the others, in one inset. a style override rewrites only that path's instances at the next prepare, and a z override reorders the set's paths without re-tessellating them. the view's picks see the style it draws. an override of a path removed from its set is dropped
+    ///This view's own style and z for a path of the Markers set whose id is set (Markers::id), over the path's own, as set_area_override: a lit route raised over the others in one inset. None keeps the set's, and both None drop the override, as removing the path does.
     pub fn set_path_override(&mut self, set: u64, id: PathId, style: Option<LineStyle>, z: Option<i32>) {
         self.overrides.paths.entry(set).or_default().set(id, style, z);
     }
 
-    //drop every override this view holds, so it draws its mode and marker sets as they are again
+    ///Drop every override this view holds, so it draws its mode and marker sets as they are again.
     pub fn clear_overrides(&mut self) {
         let o = &mut self.overrides;
         o.areas_changed.extend(o.areas.drain().map(|(a, _)| a));
@@ -398,7 +402,9 @@ impl MapView {
         }
     }
 
-    //what lies under the cursor (logical points, like rect, the area this view draws into) through this view's viewport, as the view last drew: the topmost of the markers this view's placement shows and the pickable labels it showed (by draw order, see Label), else the nearest path, else the nearest edge the mode drew, else the area of the map it drew (see pick::pick), and None before its first prepare. a marker or path is looked for only in the sets among markers this view's last prepare was handed, in the draw order it was handed them in, so markers may hold every set an app has, or only those to pick from; a label is looked for in every Labels set the last prepare was handed, where that placement showed it. a hit names its set by its id (Markers::id, Labels::id). a set's markers are read as they are now, but its labels, the mode's edges and the map as the last prepare took them in, so a pick after a map change and before the view's next prepare finds the old map's ids (see map)
+    ///What lies under the cursor in this view drawn in rect (logical pixels), as it last drew: the topmost marker or label (by draw order, see Label), else the nearest path, else the nearest edge, else the area. None before the first prepare.
+    ///
+    ///Markers and paths are looked for in those of the given sets the last prepare was handed, so markers may hold every set an app has, or only those to pick from, and are read as they are now. Labels, edges and areas are found as the last prepare took them in, so between a map change and the next prepare a pick names the old map's ids (see map).
     pub fn pick<'a>(&self, cursor: ScreenPos, rect: Rect, markers: impl IntoIterator<Item = &'a Markers>, options: PickOptions) -> Option<Hit> {
         let map = self.map.as_deref()?;
         let handed: Vec<&Markers> = markers.into_iter().collect();
@@ -448,12 +454,16 @@ impl MapView {
         })
     }
 
-    //the map this view last prepared, whose ids its picks name; None before its first prepare
+    ///The map this view last prepared, whose ids its picks name; None before its first prepare.
     pub fn map(&self) -> Option<&Arc<Map>> {
         self.map.as_ref()
     }
 
-    //upload this view's retained state for what it draws this frame: the content's mode and its map, its marker and label sets (in draw order: by z first, then a later set over an earlier one; see Label) and its ephemeral overlays; call after the core's prepare and before this view's paint. takes the core mutably to lay out text, making the glyphs its labels need. bakes the fill grid of a map no view has drawn lately (see Bruhl::prepare) and re-tessellates the edges only when the map/view/params changed. under the same mode, uploads only the area colors, patterns and edge styles written since the last prepare, and reclassifies only the edges of areas whose group changed; a different mode, a new map or a border-class style change re-syncs everything. each marker set uploads only the markers moved or restyled and the paths restyled since this view last drew it (and its sprites whole once after an icon repack or removal); each label set the labels moved, restyled or given a new text, and every frame the labels and hiding markers the placement shows or hides (see Label, Collision); a set not handed in is dropped with its GPU buffers. the mode's area and group names are placed again in their areas' room on screen where their labels or the groups' areas changed, and all of them once the camera or size changes, within the view's name budget (see set_name_budget); a warped name is fitted to its whole area on the surface once, when it or its areas change, and never for a camera move. rebuilds the graticule only when its style or the view/params changed. viewport_px is this view's render-target size in physical pixels: the size of the viewport paint draws into, which sits at a whole-pixel origin in the framebuffer (as egui_wgpu's callback viewport does: pass its width_px and height_px), since the face fill rebuilds each pixel's place on the map from it. the overlays are world-space polylines and points; the view tessellates them for its active view. the view keeps the map, which edges the mode draws and the marker sets' order for its picks (see pick)
+    ///Upload what this view draws this frame, after the core's prepare and before this view's paint, and place its markers and labels.
+    ///
+    ///It uploads only what changed since this view last drew it: the mode's per-area and per-edge state written since, and in each marker and label set the elements changed since. A different mode or map uploads the mode whole, and a set left out of content drops its buffers, so leave one out for a while rather than every other frame. The mode's names are fitted again where they or their areas changed, and all of them once the camera or the view's size changes, within the view's name budget (set_name_budget).
+    ///
+    ///Pass as viewport_px the size, in physical pixels, of the viewport paint draws into, which must sit at a whole-pixel origin in the render target, as egui_wgpu's callback viewport does.
     pub fn prepare(&mut self, core: &mut Bruhl, device: &wgpu::Device, queue: &wgpu::Queue, viewport_px: [u32; 2], content: ViewContent) {
         let ViewContent {
             mode,
@@ -768,7 +778,7 @@ impl MapView {
         self.edge_runs = join_runs(shown, lines::RUN_GAP);
     }
 
-    //draw order: shaded globe, background image, face fills, graticule, edges, every warped label (the mode's area and group labels first, then each label set's in the order prepare was handed them), the mode's flat area and group labels, then each marker set's paths and sprites in that order (a set's flat sprites and decals together in its draw order), then each label set's flat labels in that order, then the overlay lines and points. draws with the shared core's pipelines + face geometry and this view's own camera/buffers, as staged by the last prepare. a label layer laid out before another view's labels repacked the glyph atlas this frame names moved glyphs, so it sits this frame out
+    ///Draw this view as its last prepare left it, into a render pass on the core's target format and the viewport prepare was given: the shaded globe or flat map, the background image, the area fills, the graticule and the edges, then the markers and labels by z (see Label), then the overlays.
     pub fn paint(&self, core: &Bruhl, render_pass: &mut wgpu::RenderPass<'static>) {
         let view = self.viewport.view;
         self.globe.paint(render_pass, &core.globe);
@@ -796,6 +806,7 @@ impl MapView {
             }
         }
         let label_layers = std::iter::once(&self.mode_label_layer).chain(&self.label_layers);
+        //a layer laid out before another view's labels repacked the glyph atlas this frame names moved glyphs, so it sits the frame out
         for (k, layer) in label_layers.enumerate().filter(|(_, layer)| layer.current(&core.glyphs)) {
             for warped in [true, false] {
                 let kind = if warped { 1 } else { 3 };

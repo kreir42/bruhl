@@ -1,4 +1,4 @@
-//the .bruhl file: a map, its group layers, per-id colors, places and background images, under a header naming its encoding and version. binary (postcard) is compact and quick to load; text (RON) is readable and diffs well. both encode the same serde structs, so they can't drift apart. a game embeds one with include_map! (baked at compile time: to_blob, from_blob), or loads its bytes with MapFile::from_bruhl
+//the .bruhl file, under a header naming its encoding and version. both encodings serialize the same serde structs, so they can't drift apart
 use super::{
     Map, MapBuilder,
     background::{Background, ImageBytes, ImagePlacement, image_format},
@@ -20,18 +20,25 @@ const VERSION: u32 = 5; //bump when the content's shape changes incompatibly; ot
 const BINARY_MAGIC: &[u8; 8] = b"BRUHLMAP"; //then the version as a little-endian u32, then postcard
 const TEXT_MAGIC: &[u8; 8] = b"//bruhl "; //then the version in decimal and a newline, then RON. a comment, so the rest stays plain RON
 
+///How a .bruhl file is written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Encoding {
+    ///Postcard: compact and quick to load.
     #[default]
     Binary,
+    ///RON: readable, and diffs well.
     Text,
 }
 
+///Why a .bruhl file or a baked map didn't load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapError {
-    Parse(String),   //not a .bruhl file, or a damaged one
-    Version(u32),    //a .bruhl file of a version this build doesn't read
-    Invalid(String), //well-formed, but not a valid map: names the first thing wrong
+    ///Not a .bruhl file, or a damaged one.
+    Parse(String),
+    ///A .bruhl file of a version this build doesn't read.
+    Version(u32),
+    ///Well-formed, but not a valid map: names the first thing wrong.
+    Invalid(String),
 }
 
 impl fmt::Display for MapError {
@@ -93,15 +100,17 @@ pub struct MapData {
     pub backgrounds: Vec<Background>,
 }
 
-//a loaded .bruhl file: the built map, the layers and colors to style it with (see area_style), the places on it, and the background images to draw under it (see Bruhl::load_background)
+///A loaded .bruhl file: the built map, the layers and colors to style it with (see area_style), the places on it and the background images to draw under it. A game embeds one with include_map!, or loads it with from_bruhl.
 #[derive(Clone, Debug)]
 pub struct MapFile {
     pub map: Arc<Map>,
     pub layers: Vec<GroupLayer>,
+    ///By area id, over its group's color.
     pub area_colors: BTreeMap<String, Color>,
     pub place_kinds: Vec<PlaceKind>,
     pub places: Vec<Place>,
-    pub backgrounds: Vec<Background>, //a baked file's images borrow from its blob
+    ///A baked file's images borrow from its blob.
+    pub backgrounds: Vec<Background>,
 }
 
 //the file's body. layers are a map from layer id to its groups, so the text puts one group per line, and the nested ones are named in over, from layer id to the layer it is over. place kinds are a map from id to color, and places a map from kind to its places, one per line
@@ -404,12 +413,12 @@ impl MapData {
 }
 
 impl MapFile {
-    //a map from a .bruhl file's bytes, e.g. include_bytes!("world.bruhl"); include_map! does this once for an embedded file
+    ///A file from a .bruhl file's bytes, validated and built.
     pub fn from_bruhl(data: &[u8]) -> Result<Self, MapError> {
         Ok(MapData::from_bruhl(data)?.build())
     }
 
-    //the file baked: its built map's tables as they lie in memory, then its layers, colors, places and background ids and placements (postcard), then each background's image. what include_map! embeds, read back with from_blob
+    ///The file baked, as include_map! Embeds it: its built map's tables as they lie in memory, then the rest, for from_blob to read back without building anything.
     pub fn to_blob(&self) -> Vec<u8> {
         let placed: Vec<(&str, ImagePlacement)> = self.backgrounds.iter().map(|b| (b.id.as_str(), b.placement)).collect();
         let extras = (&self.layers, &self.area_colors, &self.place_kinds, &self.places, placed);
@@ -423,7 +432,7 @@ impl MapFile {
         w.finish()
     }
 
-    //a file from to_blob's bytes, its map and images borrowing them with nothing parsed or built: only the layers, colors, places and placements are decoded. data must be aligned as Aligned aligns it
+    ///A file from to_blob's bytes on this machine, its map and images borrowing them with nothing built: only the layers, colors, places and placements are decoded. The bytes must be 8-byte aligned.
     pub fn from_blob(data: &'static [u8]) -> Result<Self, MapError> {
         let mut r = BlobReader::new(data)?;
         let map = Map::take_tables(&mut r)?;
@@ -454,13 +463,13 @@ impl MapFile {
         self.layers.iter().find(|l| l.id == id)
     }
 
-    //an area id's group in a layer, through the layers it is over (a province's alliance by its country)
+    ///An area id's group in a layer, through the layers it is over (a province's alliance by its country).
     pub fn area_group(&self, layer: &str, area_id: &str) -> Option<&Group> {
         let l = self.layers.iter().position(|l| l.id == layer)?;
         Some(&self.layers[l].groups[super::layers::area_group(&self.layers, l, area_id)?])
     }
 
-    //the border group number area_style gives a layer's group, for MapMode's set_group_label and set_area_group: its index in the layer + 1, as 0 is every area in none of the layer's groups. None if the file has no such layer or group
+    ///The group number area_style gives a layer's group, as MapMode::set_group_label takes it: its index in the layer + 1, as 0 is every area in none of the layer's groups.
     pub fn group_number(&self, layer: &str, group_id: &str) -> Option<u32> {
         self.layer(layer)?
             .groups
@@ -481,7 +490,7 @@ impl MapFile {
         self.backgrounds.iter().find(|b| b.id == id)
     }
 
-    //each area's fill and border group from a layer of this file (or none, through the layers it is over) and its per-id colors, as MapMode's set_area_colors and set_area_groups take them. an id's own color wins over its group's; an area with neither is transparent. a group's number is group_number's, and every area in no group shares group 0, MapMode's default
+    ///Each area's fill and group number (group_number) by a layer of this file, or none, as MapMode's set_area_colors and set_area_groups take them. An id's own color wins over its group's, and an area with neither is transparent.
     pub fn area_style(&self, layer: Option<&str>) -> (Vec<Color>, Vec<u32>) {
         let layer = layer.and_then(|id| self.layers.iter().position(|l| l.id == id));
         super::layers::area_style(&self.map, &self.layers, layer, &self.area_colors)

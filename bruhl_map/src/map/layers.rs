@@ -1,30 +1,36 @@
-//groups of areas, such as countries, and groups of those, such as alliances: a layer partitions area ids into groups, or, nested over an earlier layer, that layer's groups. a map can carry any number of layers (country, region, culture, alliance...). membership is by id, so all pieces of a province go together, and lives beside the Map, not in it, since a game changes it at runtime
 use super::{AreaId, Map};
 use crate::Color;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+///A group of areas, such as a country, or of an earlier layer's groups, such as an alliance.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Group {
-    pub id: String,           //is_valid_id, unique in its layer
-    pub color: Option<Color>, //its areas' fill, as MapMode takes it; None leaves them unfilled, as an area id without its own color is
-    pub members: Vec<String>, //area ids, or in a nested layer the group ids of the layer it is over; a member is in at most one group of a layer
+    ///A valid id (is_valid_id), unique in its layer.
+    pub id: String,
+    ///Its areas' fill, as MapMode takes it; None leaves them unfilled, as an area id without its own color is.
+    pub color: Option<Color>,
+    ///Area ids, or in a nested layer the group ids of the layer it is over; a member is in at most one group of a layer.
+    pub members: Vec<String>,
 }
 
+///One partition of a map's area ids into groups (countries, regions, cultures), or nested over an earlier layer, of that layer's groups (alliances). It groups by id, so every piece of a province goes together, and lives beside the Map, as a game changes it at runtime.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GroupLayer {
-    pub id: String,           //is_valid_id, unique among the map's layers
-    pub over: Option<String>, //the earlier layer whose groups this one's groups hold (alliances over countries); None: they hold area ids
+    ///A valid id (is_valid_id), unique among the map's layers.
+    pub id: String,
+    ///The earlier layer whose groups this one's groups hold, or None for area ids.
+    pub over: Option<String>,
     pub groups: Vec<Group>,
 }
 
 impl GroupLayer {
-    //the index of the group holding a member (an area id, or in a nested layer a group id of the layer it is over), if any
+    ///The index of the group holding a member (an area id, or in a nested layer a group id of the layer it is over), if any.
     pub fn group_of(&self, member: &str) -> Option<usize> {
         self.groups.iter().position(|g| g.members.iter().any(|m| m == member))
     }
 
-    //each member's group index
+    ///Each member's group index.
     pub fn group_index(&self) -> HashMap<&str, usize> {
         self.groups
             .iter()

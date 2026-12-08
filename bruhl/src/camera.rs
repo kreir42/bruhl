@@ -1,24 +1,33 @@
 use glam::dcamera::rh::{proj::directx, view};
 use glam::{DMat4, DVec3, Mat4, Vec3};
 
-pub const MIN_SPAN: f64 = 1e-3; //the deepest any view zooms, as the angular span it shows (radians, 6.4 km on the Earth): there a GPU unit vector's f32 rounding (6e-8) is under a tenth of a pixel at 1200 pixels tall
-const DEEPEST_SPAN_EPSILONS: f64 = 25.0; //a map's deepest zoom shows this many of its minimum feature size top to bottom: its smallest features about 50 pixels across at 1200 pixels tall, enough to read and edit them, and no deeper, where there is nothing left to see
+///The deepest any view zooms, as the angular span it shows (radians; 6.4 km on the Earth). There a GPU unit vector's f32 rounding (6e-8) is under a tenth of a pixel at 1200 pixels tall.
+pub const MIN_SPAN: f64 = 1e-3;
+const DEEPEST_SPAN_EPSILONS: f64 = 25.0; //a map's deepest zoom shows this many of its minimum feature size top to bottom: its smallest features about 50 pixels across at 1200 pixels tall, enough to read and edit them
 
-//the deepest zoom for a map of minimum feature size epsilon (radians), as Viewport::min_span takes it
+///The deepest zoom for a map of minimum feature size epsilon (radians, Map::epsilon), as Viewport::min_span takes it.
 pub fn deepest_span(epsilon: f64) -> f64 {
     (DEEPEST_SPAN_EPSILONS * epsilon).max(MIN_SPAN)
 }
-pub const MAX_DISTANCE: f64 = 5.0;
-pub const PITCH_LIMIT: f64 = std::f64::consts::FRAC_PI_2 - 0.01; //to avoid gimbal flip
 
+pub const MAX_DISTANCE: f64 = 5.0;
+pub const PITCH_LIMIT: f64 = std::f64::consts::FRAC_PI_2 - 0.01; //short of the poles, where the camera would flip
+
+///The globe's orbit camera, looking at the sphere's center from outside it. At yaw 0 and pitch 0 the eye sits over (lat 0, lon 0), so the view's center is at lat = pitch, lon = -yaw.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
+    ///Radians; a positive yaw turns the eye west, so the surface appears to turn east.
     pub yaw: f64,
+    ///Radians; a positive pitch raises the eye north.
     pub pitch: f64,
-    pub distance: f64, //from the sphere center
+    ///The eye's distance from the sphere's center, in sphere radii.
+    pub distance: f64,
+    ///Vertical field of view, radians.
     pub fov_y_rad: f64,
-    pub near: f64, //near clipping plane distance
-    pub far: f64,  //far clipping plane distance
+    ///Near clipping plane distance.
+    pub near: f64,
+    ///Far clipping plane distance.
+    pub far: f64,
 }
 
 impl Default for Camera {
@@ -29,16 +38,14 @@ impl Default for Camera {
             distance: 3.0,
             fov_y_rad: 45.0_f64.to_radians(),
             near: 0.1, //projection() brings it closer when the eye is nearer the surface than twice this
-            far: 7.0,  //MAX_DISTANCE + 1.0 = 6.0
+            far: 7.0,  //past the sphere's far side from MAX_DISTANCE
         }
     }
 }
 
-//at yaw = 0, pitch = 0 the eye sits on +X, so the initial view is centered on (lat = 0, lon = 0)
-//positive yaw rotates the eye toward +Z=90 deg west, so the visible surface appears to rotate eastward
-//positive pitch raises the eye toward +Y (above the equator)
+//at yaw = 0, pitch = 0 the eye sits on +X; positive yaw turns it toward +Z (90° W), positive pitch toward +Y
 impl Camera {
-    //returns camera position with respect to the sphere
+    //the eye's position
     #[doc(hidden)]
     pub fn eye(&self) -> DVec3 {
         let cp = self.pitch.cos();
@@ -61,20 +68,20 @@ impl Camera {
         directx::perspective(self.fov_y_rad, aspect, self.near.min(0.5 * (self.distance - 1.0)), self.far)
     }
 
-    //f32 version of view() for wgpu
+    //projection() * view() in f32, for the GPU
     #[doc(hidden)]
     pub fn view_proj_f32(&self, aspect: f64) -> Mat4 {
         let m = self.projection(aspect) * self.view();
         Mat4::from_cols_array(&m.to_cols_array().map(|v| v as f32))
     }
 
-    //f32 version of eye() for wgpu
+    //eye() in f32, for the GPU
     #[doc(hidden)]
     pub fn eye_f32(&self) -> Vec3 {
         self.eye().as_vec3()
     }
 
-    //return the sphere point under the screen center, as (lat, lon): eye().normalize() inverted through the coordinate convention gives lat = pitch, lon = -yaw
+    //the sphere point under the screen center, as (lat, lon)
     #[doc(hidden)]
     pub fn center_lat_lon(&self) -> (f64, f64) {
         (self.pitch, -self.yaw)

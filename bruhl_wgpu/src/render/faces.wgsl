@@ -106,7 +106,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var p: vec3<f32>;
     var on_sphere = true;
     if u.counts.x != 0u {
-        //flat map: rebuild the unit-sphere point drawn at the pixel's map-plane position, which the membership test runs on
+        //flat map: rebuild the unit-sphere point drawn at the pixel's map-plane position
         p = flat_to_unit(u.counts.x, world.xy, u.params.x, u.proj_rot);
         on_sphere = on_flat_map(u.counts.x, world.xy, u.params.x);
     } else {

@@ -1,4 +1,7 @@
-//bruhl's GPU-free model: the Map (areas, shared edges, adjacency, bounds, spatial queries, label anchors, area ids), its .bruhl file, group layers, background images, and the types every position and color in the API is given as. bruhl re-exports all of it; use it alone for headless game logic or tools
+//!The GPU-free model of bruhl: the [`Map`] (areas, shared edges, adjacency, bounds, spatial queries, label anchors, area ids), its `.bruhl` file ([`MapFile`]) with its group layers, places and background images, and the types every position and color in bruhl's API is given as ([`Point`], [`ScreenPos`], [`Rect`], [`Color`]). The bruhl crate re-exports all of it; use this crate alone for headless game logic or tools.
+//!
+//!The `glam` feature adds `From` conversions between [`Point`] and [`ScreenPos`] and glam's `DVec3` and `Vec2`. They follow the glam version this crate uses inside, so a glam upgrade can break them in a minor release.
+
 mod color;
 mod map;
 mod point;

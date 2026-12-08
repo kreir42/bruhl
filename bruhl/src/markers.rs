@@ -12,25 +12,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_MARKERS_ID: AtomicU64 = AtomicU64::new(0); //hands each Markers set a process-unique id
 
 new_key_type! {
-    //a marker's handle in its Markers set. generational, so the id of a removed marker never names a later one
+    ///A marker's handle in its Markers set. Generational, so the id of a removed marker never names a later one.
     pub struct MarkerId;
-    //a path's handle in its Markers set, generational like MarkerId
+    ///A path's handle in its Markers set, generational like MarkerId.
     pub struct PathId;
 }
 
-//how big a marker draws: its radius, a disk's or half an icon's longer side. Px and Surface are flat: a disk or icon upright on screen (or turned by its Rotation), sized in logical pixels (see MapView::set_pixels_per_point). Decal lies on the map instead: a disk or icon painted on the surface and projected with it, foreshortening toward the globe's limb and stretching toward the Mercator poles, a unit counter or a city's footprint
+///How big a marker draws, as its radius: a disk's, or half an icon's longer side. Px and Surface draw flat, upright on screen or turned by the marker's Rotation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MarkerSize {
-    //a constant size on screen at any zoom, in every view
+    ///A constant size on screen, logical pixels.
     Px(f32),
-    //a disk of radius_rad on the surface, converted at the view's local scale around the marker, so it grows as the view zooms in and with the projection's stretch (larger toward the Mercator poles), clamped to [min_px, max_px]. the local scale is the larger of the north-south and east-west ones, so the marker covers its surface disk's projection. a min_px of 0 lets the marker shrink to nothing when zoomed out
+    ///A disk of radius_rad on the surface, at the view's local scale round the marker (the larger of its north-south and east-west ones), clamped to [min_px, max_px] logical pixels: it grows as the view zooms in and toward the Mercator poles. A min_px of 0 lets it shrink to nothing.
     Surface { radius_rad: f64, min_px: f32, max_px: f32 },
-    //a disk of radius_rad on the surface (an icon's longer side spanning its diameter), laid on the map and projected with it, never clamped: tiny when zoomed out, huge when zoomed in, hidden while it draws smaller than min_px logical pixels across its radius (at the larger of the view's local scales at the marker). its Rotation turns it on the surface: ScreenUp draws it north up and Screen(a) as Bearing(a), as a decal has no screen to be upright on. picked where the cursor's surface point lies within radius_rad of the marker (plus the pick's margin at the local scale), exact under any projection
+    ///Painted on the map (a unit counter, a city's footprint): a disk of radius_rad on the surface projected with the map, so it foreshortens toward the globe's limb and stretches toward the Mercator poles. Never clamped, only hidden while its radius draws smaller than min_px logical pixels. Picked where the cursor's surface point lies within radius_rad of it.
     Decal { radius_rad: f64, min_px: f32 },
 }
 
 impl MarkerSize {
-    //a decal of radius_rad, hidden below 1.5 logical pixels
+    ///A decal of radius_rad, hidden below WARPED_MIN_PX.
     pub const fn decal(radius_rad: f64) -> Self {
         Self::Decal {
             radius_rad,
@@ -39,16 +39,20 @@ impl MarkerSize {
     }
 }
 
-//how a marker draws: with an icon, the icon's image multiplied by mix(color, secondary, mask), the mask being the one added with the icon (zero without one), so a white color keeps the art and secondary recolors only the masked part; the icon's longer side spans the size's diameter, keeping its aspect. without an icon, or once its icon is removed, a disk of the size in color. icons are sampled bilinearly without mipmaps, so they look best added at about the size they draw at
+///How a marker draws: an icon, or a disk without one (or once its icon is removed).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkerStyle {
+    ///A disk's color, or what an icon's image is multiplied by outside its mask: white keeps the art.
     pub color: Color,
+    ///What an icon's image is multiplied by inside its mask (Bruhl::add_icon's), to recolor only the masked part.
     pub secondary: Color,
     pub size: MarkerSize,
+    ///Drawn with its longer side across the size's diameter. Icons are sampled without mipmaps, so they look best added at about the size they draw at.
     pub icon: Option<IconId>,
 }
 
 impl MarkerStyle {
+    ///A disk radius_px logical pixels in radius.
     pub const fn disk(color: Color, radius_px: f32) -> Self {
         Self {
             color,
@@ -58,6 +62,7 @@ impl MarkerStyle {
         }
     }
 
+    ///An icon sized as a disk of radius_px logical pixels, multiplied by color.
     pub const fn icon(icon: IconId, color: Color, radius_px: f32) -> Self {
         Self {
             icon: Some(icon),
@@ -74,34 +79,40 @@ impl MarkerStyle {
     }
 }
 
-//which way up an icon draws; a disk ignores it. a decal (MarkerSize::Decal), lying on the surface, reads ScreenUp as north up and Screen(a) as Bearing(a), and at a pole takes -Z (the prime meridian's east) as its right
+///Which way up an icon draws; a disk ignores it. A decal (MarkerSize::Decal) has no screen to be upright on, so it reads ScreenUp as north up and Screen(a) as Bearing(a).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Rotation {
-    //the icon's top toward the top of the screen
+    ///The icon's top toward the top of the screen.
     #[default]
     ScreenUp,
-    //the icon's top along this bearing on the surface, in radians clockwise from local north, so a unit faces along its route in every view and projection. at a pole, where a bearing names no direction, it draws screen up
+    ///The icon's top along this bearing on the surface, radians clockwise from local north, so a unit faces along its route in every view. Screen up at a pole, where a bearing names no direction.
     Bearing(f64),
-    //the icon's top this many radians clockwise from the top of the screen, for markers that read as screen furniture
+    ///The icon's top this many radians clockwise from the screen's top.
     Screen(f64),
 }
 
-//one retained marker (a unit, a city): a unit-sphere position, its style, which way up its icon draws, its z (which placement it takes part in and its draw order across every marker and label set: higher on top, ties to the later set handed in, then in the order the markers were added; see Label), how it takes part in its z's placement and at what priority (see Collision: by default it always shows and the labels on its z keep clear of it; a hiding one is hidden, and not picked, where it would overlap one placed before it), the map scales it shows at (see ScaleRange), whether MapView::pick can hit it (an unpickable one, e.g. a decorative halo, lets the pick fall through to what lies under it) and the embedder's own tag
+///One retained marker (a unit, a city).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Marker {
     pub pos: Point,
     pub style: MarkerStyle,
+    ///Which way up its icon draws.
     pub rotation: Rotation,
+    ///Its placement and draw order across every marker and label set (see Label): higher on top, ties to the later set handed in, then to the later marker added.
     pub z: i32,
+    ///Block by default: always shown, with the labels on its z keeping clear of it. A Hide marker is hidden, and not picked, where it would overlap one placed before it.
     pub collision: Collision,
+    ///Higher places first.
     pub priority: i32,
     pub scales: ScaleRange,
+    ///Whether MapView::pick can hit it; an unpickable one (a decorative halo) lets the pick fall through to what lies under it.
     pub pickable: bool,
+    ///The app's own, which views draw nothing from.
     pub tag: u64,
 }
 
 impl Marker {
-    //a pickable, screen-up marker at MARKER_Z that blocks and never hides, at priority 0, at every scale, with tag 0; set the rest with struct update syntax
+    ///A pickable, screen-up marker at MARKER_Z that blocks, at priority 0 and every scale, with tag 0; set the rest with struct update syntax.
     pub fn new(pos: Point, style: MarkerStyle) -> Self {
         Self {
             pos,
@@ -117,7 +128,7 @@ impl Marker {
     }
 }
 
-//a marker named across sets: its set's id (Markers::id) and its id there, as a label attached to it holds it
+///A marker named across sets, by its set's id (Markers::id) and its id there, as Label::attached holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MarkerRef {
     pub set: u64,
@@ -144,7 +155,9 @@ struct PathSlot {
     shape: u64, //the set's stamp when its points were last set
 }
 
-//a set of retained markers and paths, owned by the embedder like a MapMode: no GPU state, so several can be held, and each view draws the sets it is handed (all units on the main view, one player's on a minimap). every change stamps the element with a fresh, increasing number, so any number of views catch up on what changed since they last looked: a moved, turned or restyled marker re-uploads one sprite instance, a restyled path rewrites its own line instances in place. adding or removing a marker or changing its z rebuilds each view's draw order for the set, and adding, removing or reshaping a path re-tessellates that path and re-uploads the set's paths
+///A set of retained markers and paths. It holds no GPU state, so an app can keep several, and each view draws the sets it is handed (all units on the main view, one player's on a minimap).
+///
+///Each view catches up on what changed since it last looked: a marker moved, turned or restyled re-uploads only its own sprite, and a path restyled rewrites only its own lines, so moving every unit each tick stays cheap. Adding or removing a marker or changing its z rebuilds the set's draw order in each view, and adding, removing or reshaping a path re-tessellates it and re-uploads the set's paths. The setters ignore stale ids and unchanged values, so an app can push its whole state every tick.
 pub struct Markers {
     id: u64,
     markers: SlotMap<MarkerId, MarkerSlot>,
@@ -169,13 +182,12 @@ impl Default for Markers {
     }
 }
 
-//every setter below is a no-op when the value is unchanged or the id is stale, so an embedder can re-push unchanged state every tick
 impl Markers {
     pub fn new() -> Self {
         Self::default()
     }
 
-    //process-unique; each view keeps one GPU buffer per set it is handed, keyed on this
+    ///Process-unique, naming the set in MarkerRef and pick hits.
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -206,7 +218,6 @@ impl Markers {
         self.update(id, |m| m.style = style);
     }
 
-    //turn a marker; like a move, it rewrites only that marker's instance, so turning every unit each tick stays cheap
     pub fn set_rotation(&mut self, id: MarkerId, rotation: Rotation) {
         self.update(id, |m| m.rotation = rotation);
     }
@@ -238,13 +249,13 @@ impl Markers {
 
     pub fn set_priority(&mut self, id: MarkerId, priority: i32) {
         if let Some(slot) = self.markers.get_mut(id) {
-            slot.marker.priority = priority; //as the collision
+            slot.marker.priority = priority; //as set_collision
         }
     }
 
     pub fn set_scales(&mut self, id: MarkerId, scales: ScaleRange) {
         if let Some(slot) = self.markers.get_mut(id) {
-            slot.marker.scales = scales; //as the collision
+            slot.marker.scales = scales; //as set_collision
         }
     }
 
@@ -260,7 +271,7 @@ impl Markers {
         self.markers.iter().map(|(id, slot)| (id, &slot.marker))
     }
 
-    //remove every marker and path; their ids all go stale
+    ///Remove every marker and path; their ids all go stale.
     pub fn clear(&mut self) {
         if self.markers.is_empty() && self.paths.is_empty() {
             return;
@@ -271,7 +282,7 @@ impl Markers {
         (self.marker_layout, self.path_layout) = (stamp, stamp);
     }
 
-    //a polyline of great-circle arcs through points (a route, a front line), drawn by the line pass in style at MARKER_Z (see set_path_z), under the sprites of its z. its dash pattern runs on unbroken across the points. fewer than two points draw nothing, and two consecutive points with no arc between them (the same point, or opposite ones) are skipped, drawn and picked as a gap. a path takes no part in placement
+    ///A polyline of great-circle arcs through points (a route, a front line), at MARKER_Z under the sprites of its z (see set_path_z), its dash running on unbroken across the points. Fewer than two points draw nothing, and two consecutive points with no arc between them (the same point, or opposite ones) leave a gap. A path takes no part in placement.
     pub fn add_path(&mut self, points: Vec<Point>, style: LineStyle) -> PathId {
         let stamp = self.bump();
         self.path_layout = stamp;
@@ -284,12 +295,12 @@ impl Markers {
         })
     }
 
-    //a small circle of radius radians (in (0, PI)) round center, a missile's range or a blast's reach, as a closed path drawn and picked like any other: path_points reads its points back and set_path_points reshapes it. it takes as many points as keep its great-circle chords within a flat map's line tolerance of the true circle, so on every view it reads as a circle down to the deepest zoom: about 1000 for one a quarter of the globe across, a few hundred for one of 600 km
+    ///A small circle of radius radians (in (0, PI)) round center (a missile's range, a blast's reach), as a closed path. It takes as many points as keep it a circle down to the deepest zoom: about 1000 for one a quarter of the globe across, a few hundred for one of 600 km.
     pub fn add_circle(&mut self, center: Point, radius: f64, style: LineStyle) -> PathId {
         self.add_path(small_circle(dvec(center), radius, FLAT_RENDER_MAX_DEV), style)
     }
 
-    //a path's draw order among every marker and label set's (see Marker); each view re-concatenates the set's paths
+    ///A path's draw order among every marker and label set's (see Marker::z).
     pub fn set_path_z(&mut self, id: PathId, z: i32) {
         if self.paths.get(id).is_some_and(|slot| slot.z != z) {
             self.paths[id].z = z;
@@ -305,7 +316,6 @@ impl Markers {
         removed
     }
 
-    //replace a path's points; each view re-tessellates the path and re-uploads the set's paths
     pub fn set_path_points(&mut self, id: PathId, points: Vec<Point>) {
         if self.paths.get(id).is_some_and(|slot| slot.points != points) {
             let stamp = self.bump();
@@ -316,7 +326,6 @@ impl Markers {
         }
     }
 
-    //restyle a path; each view rewrites only its instances
     pub fn set_path_style(&mut self, id: PathId, style: LineStyle) {
         if self.paths.get(id).is_some_and(|slot| slot.style != style) {
             let stamp = self.bump();

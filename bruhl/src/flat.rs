@@ -11,7 +11,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 pub const MAX_HEIGHT_2D: f64 = 4.0; //equirectangular: whole map visible with margin even at narrow aspects
 
-//Mercator clamps the poles (y->infinity) at a max latitude. y_max = PI gives a square [-PI, PI]^2 world, matching the equirectangular [-PI, PI] x [-PI/2, PI/2] convention; the whole map then fits at aspect <= 1 under the "cap visible width at one period" rule. MERCATOR_MAX_LAT ~= 85.05 deg.
+//the default Mercator map's edge in map y, at about 85.05°: a square [-PI, PI]^2 map, which fits whole at aspect <= 1 with the visible width capped at one period
 pub const MERCATOR_Y_MAX: f64 = PI;
 
 //the azimuthal map's deepest zoom-out shows its whole disk, this much wider than the disk on the window's shorter side
@@ -23,17 +23,19 @@ const AZIMUTHAL_RIM_BISECTIONS: u32 = 48; //halvings locating where a chord leav
 pub const FLAT_RENDER_MAX_DEV: f64 = 5e-6; //max chord deviation, in map-plane units, when tessellating a flat-view arc (see Projection::densify_for_map): a few pixels at the deepest zoom, which only long arcs (a graticule, a route) come near; TODO derive from others
 const FLAT_DENSIFY_MAX_DEPTH: u32 = 24; //cap the bisection depth so an arc through/near a pole can't recurse without bound
 
-//a 2D flat-map projection of the sphere; the projection math lives here as methods (mirrored by bruhl_wgpu's projection.wgsl on the GPU). also the source-image projection in BackgroundConfig
+///A flat map's projection of the sphere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Projection {
+    ///X is longitude and y latitude, scaled by the standard parallel (ProjectionParams::equirect_std_parallel).
     #[default]
     Equirectangular,
+    ///Cut off at ProjectionParams::mercator_max_lat.
     Mercator,
-    //azimuthal equidistant about any center, at any rotation (see ProjectionParams): a point's distance and direction from the center are true on the map. a view projection only: a background image's is an ImageProjection
+    ///Azimuthal equidistant about any center, at any rotation (see ProjectionParams): a point's distance and direction from the center are true on the map. A view projection only: a background image's is an ImageProjection.
     AzimuthalEquidistant,
 }
 
-//which view the central viewport uses: the 3D globe or a flat map in some projection
+///Which camera a Viewport draws through: the globe's or a flat map's in some projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum View {
     #[default]
@@ -48,7 +50,7 @@ impl View {
         matches!(self, View::Flat(proj) if proj.repeats())
     }
 
-    //the WGSL "mode" uniform consumed by projection.wgsl
+    //projection.wgsl's mode uniform
     #[doc(hidden)]
     pub fn shader_mode(self) -> u32 {
         match self {
@@ -60,19 +62,22 @@ impl View {
     }
 }
 
-//maximum latitude shown by the Mercator map (y = MERCATOR_Y_MAX) at the default setting. poles are at infinity
+//the default Mercator map's edge latitude (y = MERCATOR_Y_MAX)
 pub fn mercator_max_lat() -> f64 {
     MERCATOR_Y_MAX.sinh().atan()
 }
 
-//per-projection parameters the user can tune; held alongside the active projection so each projection keeps its own value across view switches
+///Each flat projection's parameters, kept across view switches.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjectionParams {
-    pub mercator_max_lat: f64,      //latitude of the Mercator map's top/bottom edge in radians
-    pub equirect_std_parallel: f64, //equirectangular standard parallel φ1, radians; 0 = Plate Carrée
+    ///The Mercator map's top and bottom edge, radians of latitude.
+    pub mercator_max_lat: f64,
+    ///Equirectangular standard parallel φ1, radians; 0 = Plate Carrée.
+    pub equirect_std_parallel: f64,
     #[doc(hidden)]
     pub azimuthal_rotation: DQuat, //turns the sphere into the azimuthal map's frame: its center to +Z, the map's up to +Y and its right to +X; set through set_azimuthal_frame
-    pub azimuthal_max_dist: f64, //the azimuthal map's radius, radians of great-circle distance from its center; PI shows the whole sphere
+    ///The azimuthal map's radius, radians of great-circle distance from its center; PI shows the whole sphere.
+    pub azimuthal_max_dist: f64,
 }
 
 impl Default for ProjectionParams {
@@ -163,7 +168,7 @@ impl ProjectionParams {
         self.azimuthal_rotation.inverse() * DVec3::Z
     }
 
-    //the azimuthal map's center and the compass bearing pointing up on it, as (lat, lon, bearing) in radians: azimuthal_rotation's inverse
+    ///The azimuthal map's center and the compass bearing pointing up on it, as (lat, lon, bearing) in radians: azimuthal_rotation's inverse.
     pub fn azimuthal_frame(self) -> (f64, f64, f64) {
         let to_sphere = self.azimuthal_rotation.inverse();
         let (center, up) = (to_sphere * DVec3::Z, to_sphere * DVec3::Y);
@@ -172,7 +177,7 @@ impl ProjectionParams {
         (lat, lon, up.dot(north.cross(center)).atan2(up.dot(north)))
     }
 
-    //center the azimuthal map on (lat, lon) with the compass bearing pointing up
+    ///Center the azimuthal map on (lat, lon) with the compass bearing pointing up.
     pub fn set_azimuthal_frame(&mut self, lat: f64, lon: f64, bearing: f64) {
         self.azimuthal_rotation = azimuthal_rotation(lat, lon, bearing);
     }
@@ -205,7 +210,7 @@ impl Projection {
         }
     }
 
-    //return the local vertical map scale d(map-y)/d(lat) at the given latitude: the equirectangular y-scale, or sec(lat) for Mercator. used to convert between a flat "height" and a geographic vertical span. the cylindrical maps only
+    //the map's vertical scale d(map y)/d(lat) at lat: the equirectangular y-scale, or sec(lat) on Mercator. the cylindrical maps only
     #[doc(hidden)]
     pub fn map_y_per_lat(self, lat: f64, params: ProjectionParams) -> f64 {
         match self {
@@ -357,13 +362,16 @@ impl Projection {
     }
 }
 
-//2D map camera: a pan center plus the visible vertical span, all in flat map space (x = lon, y = lat_to_y(lat)). the active projection is supplied per call by the owning Viewport (from its View), so the camera holds only the geometry, not which projection it is expressed in
+///A flat map's camera: a pan center and the visible vertical span in the map plane, whose projection its Viewport's View names. On the cylindrical maps x is longitude and y the projection's map y of latitude; the azimuthal map pans by turning (ProjectionParams::set_azimuthal_frame), so its center stays at the disk's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera2D {
-    pub center_lon: f64,          //radians
-    pub center_y: f64,            //map y (== latitude in equirectangular); see lat_to_y
-    pub height: f64,              //visible vertical span in map-y units
-    pub params: ProjectionParams, //per-projection tunables
+    ///The pan center's longitude, radians.
+    pub center_lon: f64,
+    ///The pan center's map y: lat / cos(standard parallel) on the equirectangular map, asinh(tan(lat)) on Mercator.
+    pub center_y: f64,
+    ///The visible vertical span, in map y.
+    pub height: f64,
+    pub params: ProjectionParams,
 }
 
 impl Default for Camera2D {
@@ -393,14 +401,14 @@ impl Camera2D {
         )
     }
 
-    //f32 version of view_proj() for wgpu
+    //view_proj() in f32, for the GPU
     #[doc(hidden)]
     pub fn view_proj_f32(&self, aspect: f64) -> Mat4 {
         let m = self.view_proj(aspect);
         Mat4::from_cols_array(&m.to_cols_array().map(|v| v as f32))
     }
 
-    //return the sphere point under the screen center, as (lat, lon)
+    //the sphere point under the screen center, as (lat, lon)
     #[doc(hidden)]
     pub fn center_lat_lon(&self, proj: Projection) -> (f64, f64) {
         match proj {
