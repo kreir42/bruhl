@@ -53,8 +53,9 @@ impl GlyphInstance {
     }
 }
 
-//shared GPU program for the text pass: the pipeline (camera uniform in group 0, the sprite pass's layout, so each view binds its sprite camera bind group) and the glyph atlas texture + sampler (group 1). glyphs blend premultiplied, like sprites
+//shared GPU program for the text pass: the pipelines (halos first, then fills, sharing the sprite pass's camera uniform in group 0) and the glyph atlas texture + sampler (group 1). glyphs blend premultiplied, like sprites
 pub(crate) struct TextProgram {
+    halo_pipeline: wgpu::RenderPipeline,
     pipeline: wgpu::RenderPipeline,
     atlas_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -106,43 +107,58 @@ impl TextProgram {
             bind_group_layouts: &[Some(camera_layout), Some(&atlas_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("text.pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: super::target_options(target_format),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<GlyphInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Uint16x4, 6 => Float32, 7 => Uint32,
-                        8 => Float32x3
-                    ],
-                }],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
+        let make_pipeline = |label, halo_pass: bool| {
+            let constants: &[(&str, f64)] = match (target_format.is_srgb(), halo_pass) {
+                (true, true) => &[("SRGB_TARGET", 1.0), ("HALO_PASS", 1.0)],
+                (false, true) => &[("HALO_PASS", 1.0)],
+                (true, false) => &[("SRGB_TARGET", 1.0)],
+                (false, false) => &[],
+            };
+            let options = wgpu::PipelineCompilationOptions {
+                constants,
                 ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: super::target_options(target_format),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: options.clone(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<GlyphInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Uint16x4, 6 => Float32, 7 => Uint32,
+                            8 => Float32x3
+                        ],
+                    }],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: options,
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let halo_pipeline = make_pipeline("text.halo_pipeline", true);
+        let pipeline = make_pipeline("text.pipeline", false);
         let texture = GlyphTexture::new(device, &atlas_layout, &sampler, side);
         Self {
+            halo_pipeline,
             pipeline,
             atlas_layout,
             sampler,
@@ -186,11 +202,13 @@ impl TextProgram {
         }
         let per_copy = if warped { GLYPH_CELLS * GLYPH_CELLS * 6 } else { 6 };
         let copies = if view.repeats() { 2 } else { 1 };
-        render_pass.set_pipeline(&self.pipeline);
         render_pass.set_bind_group(0, camera, &[]);
         render_pass.set_bind_group(1, &self.texture.bind_group, &[]);
         render_pass.set_vertex_buffer(0, buffer.buffer().slice(..));
-        render_pass.draw(0..per_copy * copies, range);
+        for pipeline in [&self.halo_pipeline, &self.pipeline] {
+            render_pass.set_pipeline(pipeline);
+            render_pass.draw(0..per_copy * copies, range.clone());
+        }
     }
 }
 

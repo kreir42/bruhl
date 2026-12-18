@@ -1942,6 +1942,29 @@ fn a_label_draws_its_text_over_its_halo_at_its_anchor() {
     }
 }
 
+//a halo wider than the gap between adjacent glyphs draws behind every glyph's fill, never obscuring the glyph before it
+#[test]
+fn a_thick_halo_does_not_obscure_the_preceding_glyph() {
+    let Some(mut rig) = Rig::new("a_thick_halo_does_not_obscure_the_preceding_glyph", Map::default()) else {
+        return;
+    };
+    let font = test_font(&mut rig);
+    let mut set = Labels::new();
+    let id = set.add(Label::new(to_point(DVec3::X), "HH", LabelStyle::new(font, 32.0, TEXT)));
+    rig.labels.push(set);
+    let plain = rig.draw("halo_overlap_plain", View::Globe, Overlays::default());
+    let plain_text = plain.count(TEXT);
+    assert!(plain_text > 50, "plain text draws");
+    rig.labels[0].set_style(id, LabelStyle::new(font, 32.0, TEXT).with_halo(HALO, 8.0));
+    let with_halo = rig.draw("halo_overlap_thick", View::Globe, Overlays::default());
+    assert!(with_halo.count(HALO) > 100, "the thick halo draws");
+    assert_eq!(
+        with_halo.count(TEXT),
+        plain_text,
+        "the next glyph's halo must not paint over the previous glyph"
+    );
+}
+
 //of two labels on one anchor only the higher priority draws; a new priority or text shows on the next frame, and a label behind the globe gives way
 #[test]
 fn overlapping_labels_draw_only_the_higher_priority() {

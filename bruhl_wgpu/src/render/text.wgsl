@@ -19,6 +19,7 @@ const GLYPH_CELLS: u32 = 4u; //a warped glyph's quad is cut into this many cells
 //the glyph atlas's distance fields, mirrored in fonts.rs
 const SDF_EM: f32 = 32.0;
 const SDF_SPREAD: f32 = 8.0;
+override HALO_PASS: bool = false; //each text run draws its halos first, then its fills over them, so a glyph's halo never obscures the glyph before it
 
 @group(0) @binding(0) var<uniform> u: Uniforms; //the sprite pass's camera uniform
 @group(1) @binding(0) var glyphs: texture_2d<f32>; //one signed distance field per glyph, 0.5 on the outline
@@ -80,7 +81,7 @@ fn vs_main(
         out.px_per_texel = -1.0;
         out.halo_px = min(halo_px * SDF_EM, SDF_SPREAD);
         out.surface = p;
-        if ((flags & HIDDEN) != 0u || anchor_size.w <= 0.0) {
+        if ((flags & HIDDEN) != 0u || anchor_size.w <= 0.0 || (HALO_PASS && (halo.a <= 0.0 || halo_px <= 0.0))) {
             out.clip_pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
         }
         return out;
@@ -112,13 +113,13 @@ fn vs_main(
     out.px_per_texel = em * u.px_scale / SDF_EM;
     out.halo_px = min(halo_px * u.px_scale, SDF_SPREAD * out.px_per_texel); //the field ends SDF_SPREAD texels past the outline
     let visibility = dot(unit, u.eye_dir) - u.horizon;
-    if ((flags & HIDDEN) != 0u || em <= 0.0 || visibility < 0.0) {
+    if ((flags & HIDDEN) != 0u || em <= 0.0 || visibility < 0.0 || (HALO_PASS && (halo.a <= 0.0 || halo_px <= 0.0))) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 0.0, 1.0); //culled, empty or behind the globe: collapse the quad so it rasterizes nothing
     }
     return out;
 }
 
-//the text over its halo, both cut from the one distance field with a pixel of coverage antialiasing; premultiplied output, blended with PREMULTIPLIED_ALPHA_BLENDING. a warped glyph's scale varies across it, foreshortened at the limb, so its pixels per texel come from the field's own rate of change on screen, and its fragments off the drawn map are cut
+//the halo or the text fill, cut from the one distance field with a pixel of coverage antialiasing; premultiplied output, blended with PREMULTIPLIED_ALPHA_BLENDING (halos are drawn in their own pass before fills, so neighbouring glyphs' halos never paint over earlier fills). a warped glyph's scale varies across it, foreshortened at the limb, so its pixels per texel come from the field's own rate of change on screen, and its fragments off the drawn map are cut
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let field = textureSample(glyphs, glyph_sampler, in.tex).r;
@@ -134,7 +135,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         halo_px = in.halo_px * px_per_texel;
     }
     let d = texels * px_per_texel; //physical pixels inside the outline
+    if (HALO_PASS) {
+        let halo_a = in.halo.a * clamp(d + halo_px + 0.5, 0.0, 1.0);
+        return vec4<f32>(in.halo.rgb * halo_a, halo_a);
+    }
     let text_a = in.color.a * clamp(d + 0.5, 0.0, 1.0);
-    let halo_a = in.halo.a * clamp(d + halo_px + 0.5, 0.0, 1.0) * (1.0 - text_a);
-    return vec4<f32>(in.color.rgb * text_a + in.halo.rgb * halo_a, text_a + halo_a);
+    return vec4<f32>(in.color.rgb * text_a, text_a);
 }
