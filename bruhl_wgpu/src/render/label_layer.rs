@@ -1524,8 +1524,11 @@ impl Grid {
         }
     }
 
-    //the columns and rows of the cells r covers
+    //the columns and rows of the cells r covers, empty where r lies wholly off the grid
     fn span(&self, r: [f64; 4]) -> (Range<usize>, Range<usize>) {
+        if r[2] < 0.0 || r[0] >= self.cols as f64 * CELL_PX || r[3] < 0.0 || r[1] >= self.rows as f64 * CELL_PX {
+            return (0..0, 0..0);
+        }
         let col = |x: f64| ((x / CELL_PX).floor().max(0.0) as usize).min(self.cols - 1);
         let row = |y: f64| ((y / CELL_PX).floor().max(0.0) as usize).min(self.rows - 1);
         (col(r[0])..col(r[2]) + 1, row(r[1])..row(r[3]) + 1)
@@ -1554,9 +1557,12 @@ impl Grid {
 
     fn insert(&mut self, rects: &[[f64; 4]], owner: Owner) {
         for &r in rects {
+            let (cols, rows) = self.span(r);
+            if cols.is_empty() || rows.is_empty() {
+                continue;
+            }
             let k = self.rects.len();
             self.rects.push((r, owner));
-            let (cols, rows) = self.span(r);
             for y in rows {
                 for c in &mut self.cells[y * self.cols + cols.start..y * self.cols + cols.end] {
                     c.push(k);
@@ -1576,17 +1582,22 @@ impl Grid {
     }
 }
 
-//one item of a view's placement: the ith slot of a label layer, or the ith sprite of a marker layer (with its marker's id)
+//whether a rect [left, top, right, bottom] (logical pixels) reaches the view
+fn rect_on_screen(r: [f64; 4], size: DVec2) -> bool {
+    r[2] >= 0.0 && r[0] <= size.x && r[3] >= 0.0 && r[1] <= size.y
+}
+
+//one item of a view's placement: the ith slot of a label layer, or the ith sprite of a marker layer (with its marker's id and screen box)
 #[derive(Clone, Copy)]
 enum Item {
     Label(usize, usize),
-    Marker(usize, usize, MarkerId),
+    Marker(usize, usize, MarkerId, [f64; 4]),
 }
 
 //the order the hiding items are placed in: higher priority first; ties to markers, then to the later set, then to the earlier added. a label attached to a hiding marker comes straight after it, by its own set and order
 type PlaceKey = (Reverse<i32>, u8, Reverse<usize>, u64, u8, Reverse<usize>, u64);
 
-//one view's placement for a frame, over every label and marker layer it draws, in the order they were handed in (see Collision). an item outside its map scales is hidden first, a label attached to a hidden marker with it; then each z is placed on its own, in a grid made only for a z some hiding item takes: the blocking items' rects first, then the hiding items by PlaceKey, each at the first of its places (candidates; a fitted point label also tries its slides, see Slide) where none of its rects overlaps one placed before it, else hidden. a label attached to a marker and that marker ignore each other's rects, and the label hides with the marker, anchored at its position when its set is handed in. a place other than last frame's is taken only once it clears the others by REVEAL_MARGIN_PX, so items don't flicker at the edge of an overlap. a hiding label whose own place is covered and that no slide clears is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that draws nothing (Screen::marker_box) is left shown. size is the view's size in logical pixels
+//one view's placement for a frame, over every label and marker layer it draws, in the order they were handed in (see Collision). an item outside its map scales is hidden first, a label attached to a hidden marker with it; then each z is placed on its own, in a grid made only for a z some hiding item takes: the blocking items' rects first, then the hiding items by PlaceKey, each at the first of its places (candidates; a fitted point label also tries its slides, see Slide) where none of its rects overlaps one placed before it, else hidden. a label attached to a marker and that marker ignore each other's rects, and the label hides with the marker, anchored at its position when its set is handed in. a place other than last frame's is taken only once it clears the others by REVEAL_MARGIN_PX, so items don't flicker at the edge of an overlap. a hiding label whose own place is covered and that no slide clears is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that draws nothing (Screen::marker_box) or lies off screen is left shown. size is the view's size in logical pixels
 pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(&mut SpriteOrder, &Markers)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
     let rad_per_px = screen.rad_per_px();
@@ -1602,22 +1613,27 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
     for (m, (sprites, set)) in markers.iter_mut().enumerate() {
         for (id, marker, (z, seq), _) in set.marker_slots() {
             let i = sprites.slot[id] as usize;
-            let item = Item::Marker(m, i, id);
             if !marker.scales.contains(rad_per_px) {
                 sprites.set_hidden(i, true);
                 hidden_markers.insert(MarkerRef { set: set.id(), id });
                 continue;
             }
             match marker.collision {
-                Collision::Hide => {
-                    contested.insert(z);
-                    let key = (Reverse(marker.priority), 0, Reverse(m), seq, 0, Reverse(0), 0);
-                    hiding_markers.insert(MarkerRef { set: set.id(), id }, key);
-                    order.push((key, z, item));
-                }
-                Collision::Block => {
-                    sprites.set_hidden(i, false);
-                    first.push((z, item));
+                Collision::Hide | Collision::Block => {
+                    let Some(rect) = screen.marker_box(marker, sprites.instances[i].icon).filter(|&r| rect_on_screen(r, size)) else {
+                        sprites.set_hidden(i, false);
+                        continue;
+                    };
+                    let item = Item::Marker(m, i, id, rect);
+                    if marker.collision == Collision::Hide {
+                        contested.insert(z);
+                        let key = (Reverse(marker.priority), 0, Reverse(m), seq, 0, Reverse(0), 0);
+                        hiding_markers.insert(MarkerRef { set: set.id(), id }, key);
+                        order.push((key, z, item));
+                    } else {
+                        sprites.set_hidden(i, false);
+                        first.push((z, item));
+                    }
                 }
                 Collision::Ignore => sprites.set_hidden(i, false),
             }
@@ -1657,17 +1673,11 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
             None
         };
         match item {
-            Item::Marker(m, i, id) => {
+            Item::Marker(m, i, id, rect) => {
                 let Some(grid) = grid else { continue };
                 let (sprites, set) = &mut markers[m];
-                let Some(marker) = set.get(id) else { continue };
                 let owner = Owner::Marker(MarkerRef { set: set.id(), id });
-                let rect = screen.marker_box(marker, sprites.instances[i].icon);
-                marker_boxes.insert(MarkerRef { set: set.id(), id }, rect);
-                let Some(rect) = rect else {
-                    sprites.set_hidden(i, false);
-                    continue;
-                };
+                marker_boxes.insert(MarkerRef { set: set.id(), id }, Some(rect));
                 let margin = if sprites.is_hidden(i) { REVEAL_MARGIN_PX } else { 0.0 };
                 let fits = !hides || grid.fits(&[rect], margin, owner);
                 if fits {
@@ -2580,6 +2590,37 @@ mod tests {
             grid.try_place(&[[10.0, 24.0, 50.0, 34.0]], REVEAL_MARGIN_PX, Owner::Label(None)),
             "4 px off, hidden before"
         );
+    }
+
+    //rects wholly outside the view never enter the grid's edge cells, and off-screen hiding markers are skipped by placement rather than piling into corners on a zoomed-in flat map
+    #[test]
+    fn off_screen_rects_and_markers_stay_out_of_the_grid() {
+        let mut grid = Grid::new(SIZE);
+        let far = [
+            [-500.0, -500.0, -490.0, -490.0],
+            [SIZE.x + 100.0, SIZE.y + 100.0, SIZE.x + 110.0, SIZE.y + 110.0],
+        ];
+        grid.insert(&far, Owner::Label(None));
+        assert!(grid.rects.is_empty(), "off-screen rects must not be stored");
+        assert!(grid.cells.iter().all(|c| c.is_empty()), "off-screen rects must not populate corner cells");
+        assert!(grid.fits(&far, 0.0, Owner::Label(None)));
+
+        let icons = crate::render::icons::IconAtlas::new(1024);
+        let viewport = centered(crate::View::Flat(Projection::Equirectangular), 0.05);
+        let s = screen(&viewport);
+        let mut markers = Markers::new();
+        let a = markers.add(crate::Marker {
+            collision: Collision::Hide,
+            ..crate::Marker::new(to_point(deg(40.0, 90.0)), crate::MarkerStyle::disk(Color::WHITE, 6.0))
+        });
+        let b = markers.add(crate::Marker {
+            collision: Collision::Hide,
+            ..crate::Marker::new(to_point(deg(40.0, 90.0)), crate::MarkerStyle::disk(Color::WHITE, 6.0))
+        });
+        let mut sprites = SpriteOrder::default();
+        sprites.sync(&markers, None, &icons);
+        place(&mut [], &mut [(&mut sprites, &markers)], &s, SIZE);
+        assert!(!sprites.hidden(a) && !sprites.hidden(b), "off-screen hiding markers are left shown");
     }
 
     //two overlapping labels on one z hide one another, by priority, while on different z both show; a blocking label always shows and hides one under it, an ignoring one shows and hides none
