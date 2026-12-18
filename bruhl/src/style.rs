@@ -5,7 +5,7 @@ pub const EDGE_STYLE: LineStyle = LineStyle::solid(Color::rgb(0.78, 0.84, 0.92),
 pub const HIDDEN: LineStyle = LineStyle::solid(Color::rgba(0.0, 0.0, 0.0, 0.0), 0.0); //an edge whose class is hidden: zero alpha, so the vertex shader collapses it
 pub const DEFAULT_PATTERN_PERIOD_PX: f32 = 10.0;
 
-///The map scales a marker or label shows at, in radians of surface per logical pixel where it shows: shown while min <= scale < max, so zoomed in is a smaller scale. Like a web map's zoom levels, it holds whatever the window's size. An item outside its range is hidden, and not picked, as one covered is.
+///The map scales a marker or label shows at, in radians of surface per logical pixel at the view's center: shown while min <= scale < max, so zoomed in is a smaller scale. Like a web map's zoom levels, it holds across the whole view whatever the window's size. An item outside its range is hidden, and not picked, as one covered is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScaleRange {
     pub min: f64,
@@ -34,11 +34,6 @@ impl ScaleRange {
 
     pub fn contains(&self, rad_per_px: f64) -> bool {
         self.min <= rad_per_px && rad_per_px < self.max
-    }
-
-    #[doc(hidden)]
-    pub fn is_all(&self) -> bool {
-        self.min <= 0.0 && self.max == f64::INFINITY
     }
 }
 

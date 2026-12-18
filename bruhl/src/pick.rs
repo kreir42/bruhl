@@ -550,6 +550,11 @@ impl Screen {
         radius_rad > 0.0 && radius_rad * px_per_rad >= min_px as f64 && spherical_distance(pos, p) <= radius_rad + margin / px_per_rad.max(1e-9)
     }
 
+    //radians of surface per logical pixel at the view's center (the zoom level): uniform across the view, as ScaleRange tests against
+    pub fn rad_per_px(&self) -> f64 {
+        self.viewport.angular_span() / self.rect.height as f64
+    }
+
     //logical pixels per radian of surface around the unit point p: the larger of the north-south and east-west scales. mirrors local_px_per_rad in sprite_screen.wgsl, which works in physical pixels
     pub fn local_px_per_rad(&self, p: DVec3) -> f64 {
         let (north, east) = self.local_scales(p);

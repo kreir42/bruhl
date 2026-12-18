@@ -1,4 +1,4 @@
-use crate::{Color, ScaleRange};
+use crate::Color;
 use crate::{
     map::{AreaId, Map},
     pick::Screen,
@@ -1589,6 +1589,7 @@ type PlaceKey = (Reverse<i32>, u8, Reverse<usize>, u64, u8, Reverse<usize>, u64)
 //one view's placement for a frame, over every label and marker layer it draws, in the order they were handed in (see Collision). an item outside its map scales is hidden first, a label attached to a hidden marker with it; then each z is placed on its own, in a grid made only for a z some hiding item takes: the blocking items' rects first, then the hiding items by PlaceKey, each at the first of its places (candidates; a fitted point label also tries its slides, see Slide) where none of its rects overlaps one placed before it, else hidden. a label attached to a marker and that marker ignore each other's rects, and the label hides with the marker, anchored at its position when its set is handed in. a place other than last frame's is taken only once it clears the others by REVEAL_MARGIN_PX, so items don't flicker at the edge of an overlap. a hiding label whose own place is covered and that no slide clears is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that draws nothing (Screen::marker_box) is left shown. size is the view's size in logical pixels
 pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(&mut SpriteOrder, &Markers)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
+    let rad_per_px = screen.rad_per_px();
     for (layer, _) in labels.iter_mut() {
         layer.shown.clear();
     }
@@ -1602,7 +1603,7 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
         for (id, marker, (z, seq), _) in set.marker_slots() {
             let i = sprites.slot[id] as usize;
             let item = Item::Marker(m, i, id);
-            if !in_scales(screen, marker.scales, dvec(marker.pos)) {
+            if !marker.scales.contains(rad_per_px) {
                 sprites.set_hidden(i, true);
                 hidden_markers.insert(MarkerRef { set: set.id(), id });
                 continue;
@@ -1706,7 +1707,7 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                 let mut blocked = false;
                 //the place it shows at, its footprint there and, a point label's, its anchor and fitted clearance
                 let mut placed = None;
-                if !s.label.attached.is_some_and(|a| hidden_markers.contains(&a)) && in_scales(screen, s.label.scales, s.anchor) {
+                if !s.label.attached.is_some_and(|a| hidden_markers.contains(&a)) && s.label.scales.contains(rad_per_px) {
                     let slides = if hides && slot.kind == Kind::Point && !slot.warped && fitting(s.sizing).is_some() {
                         SLIDES
                     } else {
@@ -1795,11 +1796,6 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
             }
         }
     }
-}
-
-//whether an item at p shows at the view's map scale there (see ScaleRange)
-fn in_scales(screen: &Screen, scales: ScaleRange, p: DVec3) -> bool {
-    scales.is_all() || scales.contains(1.0 / screen.local_px_per_rad(p))
 }
 
 //which groups' membership changed since a view last classified its edges, so their labels' anchors are found again
@@ -2313,7 +2309,7 @@ fn upsert(
 mod tests {
     use super::*;
     use crate::{
-        FontId, Projection, Viewport,
+        FontId, Projection, ScaleRange, Viewport,
         map::{Area, Edge, EdgeId, MapBuilder, Vertex, VertexId},
         render::{
             fonts::tests::{atlas_with_font, small_atlas_with_font},
@@ -2831,14 +2827,14 @@ mod tests {
         );
     }
 
-    //a marker or label shows only within its map scales at where it shows, a label attached to a marker hidden with it whatever the marker's collision, and a hidden marker is not picked; a mode's name carries its style's scales
+    //a marker or label shows only within its map scales at the view's center (uniform across the view, not by local distance from the camera), a label attached to a marker hidden with it whatever the marker's collision, and a hidden marker is not picked; a mode's name carries its style's scales
     #[test]
     fn items_show_within_their_map_scales() {
         let (mut atlas, font) = atlas_with_font();
         let icons = crate::render::icons::IconAtlas::new(1024);
         let viewport = centered(crate::View::Flat(Projection::Equirectangular), 1.0);
         let s = screen(&viewport);
-        let scale = 1.0 / s.local_px_per_rad(deg(0.0, 0.0)); //radians a logical pixel at the center
+        let scale = s.rad_per_px(); //radians a logical pixel at the center
         let disk = crate::render::markers::MarkerStyle::disk(Color::WHITE, 4.0);
         let mut markers = Markers::new();
         let town = markers.add(crate::render::markers::Marker::new(to_point(deg(0.0, 0.0)), disk));
@@ -2906,6 +2902,30 @@ mod tests {
                 glyphs.visible(id),
                 coarser,
                 "a mode's name shows within its style's scales (curved: {curved})"
+            );
+        }
+        //on the globe, items at the center and near the limb share the view's center scale instead of popping in around the camera center
+        let globe = centered(crate::View::Globe, 1.5);
+        let gs = screen(&globe);
+        let gscale = gs.rad_per_px();
+        let (center_pt, limb_pt) = (deg(0.0, 0.0), deg(0.0, 45.0));
+        assert!(
+            1.0 / gs.local_px_per_rad(limb_pt) > gscale * 1.1,
+            "the limb's local scale is coarser than the center's"
+        );
+        let mut gmarkers = Markers::new();
+        let at_center = gmarkers.add(crate::render::markers::Marker::new(to_point(center_pt), disk));
+        let at_limb = gmarkers.add(crate::render::markers::Marker::new(to_point(limb_pt), disk));
+        let mut gsprites = SpriteOrder::default();
+        for (cutoff, expect) in [(gscale * 1.05, true), (gscale * 0.95, false)] {
+            gmarkers.set_scales(at_center, ScaleRange::finer_than(cutoff));
+            gmarkers.set_scales(at_limb, ScaleRange::finer_than(cutoff));
+            gsprites.sync(&gmarkers, None, &icons);
+            place(&mut [], &mut [(&mut gsprites, &gmarkers)], &gs, SIZE);
+            assert_eq!(
+                (!gsprites.hidden(at_center), !gsprites.hidden(at_limb)),
+                (expect, expect),
+                "center and limb markers show and hide together at cutoff {cutoff}"
             );
         }
     }
