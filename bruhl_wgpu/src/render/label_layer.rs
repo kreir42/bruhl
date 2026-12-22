@@ -1589,10 +1589,10 @@ enum Item {
     Marker(usize, usize, MarkerId, [f64; 4]),
 }
 
-//the order the hiding items are placed in: higher priority first; ties to markers, then to the later set, then to the earlier added. a label attached to a hiding marker comes straight after it, by its own set and order
+//the order the hiding items are placed in: higher priority first; ties to markers, then to the later set, then to the earlier added. a label attached to a hiding marker, whatever its collision, comes straight after it, as only then is it known whether the marker shows: those that don't hide first, then by its own set and order
 type PlaceKey = (Reverse<i32>, u8, Reverse<usize>, u64, u8, Reverse<usize>, u64);
 
-//one view's placement for a frame, over every label and marker layer it draws, in the order they were handed in (see Collision). an item outside its map scales is hidden first, a label attached to a hidden marker with it; then each z is placed on its own, in a grid made only for a z some hiding item takes: the blocking items' rects first, then the hiding items by PlaceKey, each at the first of its places (candidates; a fitted point label also tries its slides, see Slide) where none of its rects overlaps one placed before it, else hidden. a label attached to a marker and that marker ignore each other's rects, and the label hides with the marker, anchored at its position when its set is handed in. a place other than last frame's is taken only once it clears the others by REVEAL_MARGIN_PX, so items don't flicker at the edge of an overlap. a hiding label whose own place is covered and that no slide clears is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that draws nothing (Screen::marker_box) or lies off screen is left shown. size is the view's size in logical pixels
+//one view's placement for a frame, over every label and marker layer it draws, in the order they were handed in (see Collision). an item outside its map scales is hidden first, a label attached to a hidden marker with it; then each z is placed on its own, in a grid made only for a z some hiding item takes: the blocking items' rects first, except those of labels attached to a hiding marker, which wait for it (so an item placed before that marker doesn't keep clear of them), then the hiding items by PlaceKey, each at the first of its places (candidates; a fitted point label also tries its slides, see Slide) where none of its rects overlaps one placed before it, else hidden. a label attached to a marker and that marker ignore each other's rects, and the label hides with the marker, anchored at its position when its set is handed in. a place other than last frame's is taken only once it clears the others by REVEAL_MARGIN_PX, so items don't flicker at the edge of an overlap. a hiding label whose own place is covered and that no slide clears is marked blocked, which asks an area's name for its fallback places (ModeLabels::place_names). a marker that draws nothing (Screen::marker_box) or lies off screen is left shown. size is the view's size in logical pixels
 pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(&mut SpriteOrder, &Markers)], screen: &Screen, size: DVec2) {
     let max_fit_px_per_rad = screen.max_fit_px_per_rad();
     let rad_per_px = screen.rad_per_px();
@@ -1601,7 +1601,7 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
     }
     let mut contested: HashSet<i32> = HashSet::new();
     let mut first: Vec<(i32, Item)> = Vec::new();
-    let mut order: Vec<(PlaceKey, i32, Item)> = Vec::new();
+    let mut order: Vec<(PlaceKey, i32, Item, bool)> = Vec::new(); //with whether the item hides
     let mut hiding_markers: HashMap<MarkerRef, PlaceKey> = HashMap::new();
     let mut hidden_markers: HashSet<MarkerRef> = HashSet::new(); //the markers hidden this frame, by their scales or, hiding, covered
     let mut marker_boxes: HashMap<MarkerRef, Option<[f64; 4]>> = HashMap::new(); //the boxes the markers draw in this frame (Screen::marker_box), found once for the marker and the labels attached to it
@@ -1624,7 +1624,7 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
                         contested.insert(z);
                         let key = (Reverse(marker.priority), 0, Reverse(m), seq, 0, Reverse(0), 0);
                         hiding_markers.insert(MarkerRef { set: set.id(), id }, key);
-                        order.push((key, z, item));
+                        order.push((key, z, item, true));
                     } else {
                         sprites.set_hidden(i, false);
                         first.push((z, item));
@@ -1641,16 +1641,14 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
             }
             let Some(s) = set.slot(slot.id) else { continue };
             let (z, item) = (s.label.z, Item::Label(l, i));
-            match s.label.collision {
-                Collision::Hide => {
-                    contested.insert(z);
-                    let key = match s.label.attached.and_then(|a| hiding_markers.get(&a)) {
-                        Some(&(p, kind, set, seq, ..)) => (p, kind, set, seq, 1, Reverse(l), s.seq),
-                        None => (Reverse(s.label.priority), 1, Reverse(l), s.seq, 0, Reverse(0), 0),
-                    };
-                    order.push((key, z, item));
-                }
-                Collision::Block | Collision::Ignore => first.push((z, item)),
+            let hides = s.label.collision == Collision::Hide;
+            if hides {
+                contested.insert(z);
+            }
+            match s.label.attached.and_then(|a| hiding_markers.get(&a)) {
+                Some(&(p, kind, set, seq, ..)) => order.push(((p, kind, set, seq, 1 + hides as u8, Reverse(l), s.seq), z, item, hides)),
+                None if hides => order.push(((Reverse(s.label.priority), 1, Reverse(l), s.seq, 0, Reverse(0), 0), z, item, true)),
+                None => first.push((z, item)),
             }
         }
     }
@@ -1660,7 +1658,7 @@ pub(crate) fn place(labels: &mut [(&mut LabelGlyphs, &Labels)], markers: &mut [(
     let ordered = first
         .into_iter()
         .map(|(z, item)| (z, item, false))
-        .chain(order.into_iter().map(|(_, z, item)| (z, item, true)));
+        .chain(order.into_iter().map(|(_, z, item, hides)| (z, item, hides)));
     for (z, item, hides) in ordered {
         let grid = if contested.contains(&z) {
             Some(grids.entry(z).or_insert_with(|| Grid::new(size)))
@@ -2721,6 +2719,49 @@ mod tests {
             "the marker first, then its own label straight after it"
         );
         assert!(!glyphs.visible(big), "before the label of lower priority than the marker");
+    }
+
+    //a label attached to a hiding marker hides with it whatever its own collision, on the marker's z or another, and shows with it by that collision
+    #[test]
+    fn an_attached_label_hides_with_its_covered_marker_whatever_its_collision() {
+        let (mut atlas, font) = atlas_with_font();
+        let icons = crate::render::icons::IconAtlas::new(1024);
+        let s = screen(&centered(crate::View::Flat(Projection::Equirectangular), 1.0));
+        let disk = crate::render::markers::MarkerStyle::disk(Color::WHITE, 10.0);
+        let mut markers = Markers::new();
+        let tower = markers.add(crate::render::markers::Marker {
+            collision: Collision::Hide,
+            ..crate::render::markers::Marker::new(to_point(deg(0.0, 0.0)), disk)
+        });
+        let mut names = Labels::new();
+        let town = names.add(Label {
+            attached: Some(MarkerRef::new(&markers, tower)),
+            ..label(font, deg(0.0, 0.0), "Town", 0)
+        });
+        let cover = names.add(Label {
+            z: MARKER_Z,
+            ..label(font, deg(0.0, 0.0), "Cover", 5)
+        });
+        let rival = names.add(label(font, deg(0.0, 0.0), "Rival", -5));
+        for z in [MARKER_Z, LABEL_Z] {
+            names.set_z(town, z);
+            names.set_z(rival, z);
+            for collision in [Collision::Hide, Collision::Block, Collision::Ignore] {
+                names.set_collision(town, collision);
+                for covered in [true, false] {
+                    names.set_priority(cover, if covered { 5 } else { -9 });
+                    let (mut glyphs, mut sprites) = (LabelGlyphs::default(), SpriteOrder::default());
+                    glyphs.sync(&names, &mut atlas);
+                    sprites.sync(&markers, None, &icons);
+                    place(&mut [(&mut glyphs, &names)], &mut [(&mut sprites, &markers)], &s, SIZE);
+                    assert_eq!(sprites.hidden(tower), covered);
+                    assert_eq!(glyphs.visible(town), !covered, "{collision:?} on z {z}, covered: {covered}");
+                    if !covered && z == LABEL_Z {
+                        assert_eq!(glyphs.visible(rival), collision == Collision::Ignore, "clear of a {collision:?} label");
+                    }
+                }
+            }
+        }
     }
 
     //a shown pickable label is hit by its boxes, the later of two over one another winning, with the marker it is attached to; a hidden or unpickable one is not
