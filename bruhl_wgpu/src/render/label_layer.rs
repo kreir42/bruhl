@@ -18,7 +18,7 @@ use crate::{
         markers::{MarkerId, MarkerRef, Markers},
         text::{GlyphInstance, HIDDEN, SIZE_FIT, TURNED, WARPED},
     },
-    sphere::primitives::{dvec, dvecs, exp_map, local_east, polyline_cleaned, slerp, spherical_distance, to_point},
+    sphere::primitives::{arc_is_well_defined, dvec, dvecs, exp_map, local_east, polyline_cleaned, slerp, spherical_distance, to_point},
 };
 use bytemuck::Zeroable;
 use glam::{DVec2, DVec3, Vec2};
@@ -118,7 +118,8 @@ impl PathPoints {
         let mut last = path.len();
         for &step in steps.iter().rev() {
             let thin = thin_path(path, step);
-            if thin.len() * 2 <= last {
+            let arcs = thin.windows(2).all(|w| arc_is_well_defined(w[0], w[1])); //a closed loop smaller than the step thins to its two ends, which coincide
+            if arcs && thin.len() * 2 <= last {
                 last = thin.len();
                 let (points, anchor) = cut_path(&thin, anchor);
                 thinned.push(ThinnedPath { step, points, anchor });
@@ -2369,6 +2370,24 @@ mod tests {
                     .fold(f64::MAX, f64::min);
                 assert!(off <= t.step * 1.001, "{off} past {}", t.step);
             }
+        }
+    }
+
+    //a dense closed loop smaller than the coarsest steps thins to its two ends there, which coincide: those steps are left out, and the finer ones still thin it
+    #[test]
+    fn a_small_closed_loop_skips_the_steps_that_collapse_it() {
+        let mut path: Vec<DVec3> = (0..400)
+            .map(|k| {
+                let (sin, cos) = (k as f64 / 400.0 * TAU).sin_cos();
+                deg(0.1 * sin, 0.1 * cos)
+            })
+            .collect();
+        path.push(path[0]);
+        let p = PathPoints::new(&path, path[100]);
+        assert!(!p.thinned.is_empty());
+        for t in &p.thinned {
+            assert!(t.step < PATH_STEP_RAD);
+            assert!(t.points.windows(2).all(|w| arc_is_well_defined(w[0], w[1])));
         }
     }
 
