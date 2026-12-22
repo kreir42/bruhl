@@ -16,6 +16,8 @@ use crate::{
 use glam::{DVec3, Vec2};
 use std::f64::consts::PI;
 use std::sync::{Arc, MutexGuard};
+use std::time::Duration;
+use web_time::Instant;
 
 const SIZE: u32 = 256;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -717,6 +719,30 @@ fn two_maps_draw_in_one_frame() {
     assert_eq!(rig.core.baked_grid_count(), 2, "the view held the large map until it drew another");
     rig.draw_on(1, "two_maps_one_left", View::Globe, Overlays::default());
     assert_eq!(rig.core.baked_grid_count(), 1, "the large map's grid went with the map");
+}
+
+//a pause between frames, however long, doesn't age the grids on screen: two views' maps both keep theirs through one, with the core prepared before each view as bruhl_egui does. a map put away while frames go on loses its grid
+#[test]
+fn a_pause_between_frames_keeps_the_grids_on_screen() {
+    let Some(mut rig) = Rig::new("a_pause_between_frames_keeps_the_grids_on_screen", square_on_a_sphere(8.0)) else {
+        return;
+    };
+    let other = MapMode::new(Arc::new(square_on_a_sphere(16.0)));
+    //the rig's own prepares run on the real clock, so each of these is a gap of about an hour
+    let pause = |rig: &mut Rig| rig.core.drop_idle_grids(Instant::now() + Duration::from_secs(3600));
+    rig.prepare(0, Viewport::default(), Overlays::default(), None);
+    rig.prepare(1, Viewport::default(), Overlays::default(), Some(&other));
+    pause(&mut rig);
+    assert_eq!(rig.core.baked_grid_count(), 2, "as the first view's frame begins");
+    rig.prepare(0, Viewport::default(), Overlays::default(), None);
+    assert_eq!(rig.core.baked_grid_count(), 2, "the second view's too, drawn after the first's");
+    rig.prepare(1, Viewport::default(), Overlays::default(), Some(&other));
+    for frame in 0..20 {
+        pause(&mut rig);
+        rig.prepare(0, Viewport::default(), Overlays::default(), None);
+        assert!(frame > 3 || rig.core.baked_grid_count() == 2, "put away for {frame} frames");
+    }
+    assert_eq!(rig.core.baked_grid_count(), 1, "the map put away for longer than GRID_IDLE");
 }
 
 //a new Map has a new id, so everything baked from the old one is replaced with no further prompting

@@ -43,20 +43,23 @@ pub struct Bruhl {
     text: TextProgram,
     //retained model
     grids: HashMap<u64, BakedGrid>, //the faces pass's fill grid per map id, baked when a view first draws the map; color-independent, so a recolor never re-bakes
+    clock: Duration, //the time spent drawing: what passed between prepares, each gap counted up to MAX_FRAME_GAP. idle grids are timed by it
+    prepared: Option<Instant>, //the last prepare
     backgrounds: HashMap<String, BackgroundFrame>, //background image pool keyed by id; a MapMode draws one by id, and several modes/views can share one upload
     max_texture_side: u32,                         //the device's largest 2D texture, which a background image must fit
     icons: IconAtlas,                              //the marker icons, packed into the sprite program's atlas texture
     glyphs: GlyphAtlas,                            //the fonts and every glyph laid out so far, packed into the text program's atlas texture
 }
 
-//one map's fill grid as uploaded, kept while the map lives and some view has drawn it within GRID_IDLE
+//one map's fill grid as uploaded, kept while the map lives and some view has drawn it within GRID_IDLE of the core's clock
 struct BakedGrid {
     map: Weak<Map>, //dead once no mode, view or app holds the map, which can't be drawn again then: an editor's every edit makes a new map
     buffers: GridBuffers,
-    drawn: Instant, //when a view last prepared to draw it
+    drawn: Duration, //the core's clock when a view last prepared to draw it
 }
 
-const GRID_IDLE: Duration = Duration::from_secs(10); //how long a map's fill grid outlives its last draw, so switching between maps doesn't bake their grids again each time while a map put away doesn't hold its grid for good
+const GRID_IDLE: Duration = Duration::from_secs(10); //how long, by the core's clock, a map's fill grid outlives its last draw, so switching between maps doesn't bake their grids again each time while a map put away doesn't hold its grid for good
+const MAX_FRAME_GAP: Duration = Duration::from_secs(1); //the most one gap between prepares adds to the core's clock: an app that repaints only on input may draw nothing for minutes, which must not age the grids of the maps still on screen. well under GRID_IDLE
 
 ///One view of the maps: its Viewport and its own GPU buffers, drawing the stack of MapModes and the Markers and Labels it is handed each frame (ViewContent). Views are independent of one another, so two can draw two maps, or one map in two projections, in the same frame.
 pub struct MapView {
@@ -85,7 +88,7 @@ pub struct MapView {
     background_id: Option<String>, //the background pool id this frame's prepare staged, or None if the bottom mode drew no image
 }
 
-const LAYER_IDLE: Duration = Duration::from_secs(10); //how long a view keeps the state of a layer it is no longer handed, as GRID_IDLE keeps a map's fill grid
+const LAYER_IDLE: Duration = Duration::from_secs(10); //how long a view keeps the state of a layer it is no longer handed
 
 //one layer of a view: the GPU state and retained styles of the mode it draws, caught up each prepare from the stamps it last saw
 struct LayerState {
@@ -242,6 +245,8 @@ impl Bruhl {
             text: TextProgram::new(device, target_format, sprites.camera_layout(), glyphs.side()),
             sprites,
             grids: HashMap::new(),
+            clock: Duration::ZERO,
+            prepared: None,
             backgrounds: HashMap::new(),
             max_texture_side: device.limits().max_texture_dimension_2d,
             icons: IconAtlas::new(device.limits().max_texture_dimension_2d),
@@ -249,16 +254,25 @@ impl Bruhl {
         }
     }
 
-    //map's fill grid, baked from its minimum feature size (Map::epsilon) and uploaded the first time a view draws it, and marked drawn at now
-    fn grid(&mut self, map: &Arc<Map>, device: &wgpu::Device, queue: &wgpu::Queue, now: Instant) -> &GridBuffers {
+    //map's fill grid, baked from its minimum feature size (Map::epsilon) and uploaded the first time a view draws it, and marked drawn now
+    fn grid(&mut self, map: &Arc<Map>, device: &wgpu::Device, queue: &wgpu::Queue) -> &GridBuffers {
         let faces = &self.faces;
         let baked = self.grids.entry(map.id()).or_insert_with(|| BakedGrid {
             map: Arc::downgrade(map),
             buffers: faces.upload_grid(device, queue, &FillGrid::build(map, map.epsilon() * 0.25)),
-            drawn: now,
+            drawn: self.clock,
         });
-        baked.drawn = now;
+        baked.drawn = self.clock;
         &baked.buffers
+    }
+
+    //advance the clock to now and drop the grids of the maps gone or idle. an app may prepare the core before each of its views rather than once a frame, so this can't tell a frame's grids by the prepare they were drawn after
+    pub(crate) fn drop_idle_grids(&mut self, now: Instant) {
+        let gap = self.prepared.map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        self.prepared = Some(now);
+        self.clock += gap.min(MAX_FRAME_GAP);
+        self.grids
+            .retain(|_, grid| grid.map.strong_count() > 0 && self.clock - grid.drawn < GRID_IDLE);
     }
 
     #[cfg(test)]
@@ -316,9 +330,7 @@ impl Bruhl {
 
     ///Upload what changed in the shared state (background images, icons, glyphs) since the last frame, before the views' prepare. Cheap when nothing did.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let now = Instant::now();
-        self.grids
-            .retain(|_, grid| grid.map.strong_count() > 0 && now.saturating_duration_since(grid.drawn) < GRID_IDLE);
+        self.drop_idle_grids(Instant::now());
         self.background.sync(device, queue, &self.backgrounds);
         self.sprites.sync_atlas(device, queue, &mut self.icons);
         self.text.sync_atlas(device, queue, &mut self.glyphs);
@@ -558,7 +570,7 @@ impl MapView {
             None => self.background_id = None,
         }
         for (state, layer) in self.layers.iter_mut().zip(layers) {
-            let grid = core.grid(&state.map, device, queue, now);
+            let grid = core.grid(&state.map, device, queue);
             state
                 .faces
                 .prepare(queue, &cam, grid, state.map.area_count(), layer.mode.pattern_period_px, layer.opacity);
