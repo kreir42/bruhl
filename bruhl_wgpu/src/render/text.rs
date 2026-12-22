@@ -62,7 +62,7 @@ pub(crate) struct TextProgram {
     texture: GlyphTexture,
 }
 
-//the GPU copy of the glyph atlas and its bind group; a repack that grows the atlas recreates both
+//the GPU copy of the glyph atlas and its bind group. a repack makes a new one rather than rewriting it: a view prepared before the repack this frame has its text laid out on the old one, whose bind group it holds (atlas_group) and still draws with
 struct GlyphTexture {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
@@ -70,7 +70,7 @@ struct GlyphTexture {
 }
 
 impl TextProgram {
-    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat, camera_layout: &wgpu::BindGroupLayout, side: u32) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat, camera_layout: &wgpu::BindGroupLayout, atlas: &GlyphAtlas) -> Self {
         let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("text.atlas_bgl"),
             entries: &[
@@ -156,7 +156,7 @@ impl TextProgram {
         };
         let halo_pipeline = make_pipeline("text.halo_pipeline", true);
         let pipeline = make_pipeline("text.pipeline", false);
-        let texture = GlyphTexture::new(device, &atlas_layout, &sampler, side);
+        let texture = GlyphTexture::new(device, &atlas_layout, &sampler, atlas);
         Self {
             halo_pipeline,
             pipeline,
@@ -166,17 +166,14 @@ impl TextProgram {
         }
     }
 
-    //bring the texture up to the atlas: upload the glyphs placed since, or after a repack every glyph, into a texture recreated at the atlas's size if that changed. called by Bruhl::prepare and by each view after it lays out text, so a glyph laid out mid-frame draws that frame
+    //bring the texture up to the atlas: upload the glyphs placed since, or after a repack every glyph, into a new texture. called by Bruhl::prepare and by each view after it lays out text, so a glyph laid out mid-frame draws that frame
     pub(crate) fn sync_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut GlyphAtlas) {
         let t = &mut self.texture;
-        if t.layout != atlas.layout() || t.texture.width() != atlas.side() {
-            if t.texture.width() != atlas.side() {
-                *t = GlyphTexture::new(device, &self.atlas_layout, &self.sampler, atlas.side());
-            }
+        if t.layout != atlas.layout() {
+            *t = GlyphTexture::new(device, &self.atlas_layout, &self.sampler, atlas);
             for (rect, field) in atlas.fields() {
                 write_slot(queue, &t.texture, rect, &padded(field, rect.w, rect.h, 1), 1);
             }
-            t.layout = atlas.layout();
         } else {
             for &key in &atlas.pending {
                 if let Some((rect, field)) = atlas.field(key) {
@@ -187,11 +184,18 @@ impl TextProgram {
         atlas.pending.clear();
     }
 
-    //draw the glyph instances in range from buffer under the camera bind group of a view's sprite layer, all warped or all flat: a flat glyph is one quad, a warped one its grid of cells. the flat view draws every instance twice, the copy one period over
+    //the atlas texture as last synced, for a view to draw the text it laid out on it with, whatever repacks follow
+    pub(crate) fn atlas_group(&self) -> wgpu::BindGroup {
+        self.texture.bind_group.clone()
+    }
+
+    //draw the glyph instances in range from buffer under the camera bind group of a view's sprite layer and the atlas_group they were laid out on, all warped or all flat: a flat glyph is one quad, a warped one its grid of cells. the flat view draws every instance twice, the copy one period over
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
         &self,
         render_pass: &mut wgpu::RenderPass<'static>,
         camera: &wgpu::BindGroup,
+        atlas: &wgpu::BindGroup,
         view: View,
         buffer: &GrowableBuffer,
         range: Range<u32>,
@@ -203,7 +207,7 @@ impl TextProgram {
         let per_copy = if warped { GLYPH_CELLS * GLYPH_CELLS * 6 } else { 6 };
         let copies = if view.repeats() { 2 } else { 1 };
         render_pass.set_bind_group(0, camera, &[]);
-        render_pass.set_bind_group(1, &self.texture.bind_group, &[]);
+        render_pass.set_bind_group(1, atlas, &[]);
         render_pass.set_vertex_buffer(0, buffer.buffer().slice(..));
         for pipeline in [&self.halo_pipeline, &self.pipeline] {
             render_pass.set_pipeline(pipeline);
@@ -213,9 +217,9 @@ impl TextProgram {
 }
 
 impl GlyphTexture {
-    //a zeroed texture, which reads as far outside every outline, so a glyph not uploaded yet draws nothing
-    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, side: u32) -> Self {
-        let texture = atlas_texture(device, "text.glyphs", wgpu::TextureFormat::R8Unorm, side);
+    //a zeroed texture for the atlas as laid out now, which reads as far outside every outline, so a glyph not uploaded yet draws nothing
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, atlas: &GlyphAtlas) -> Self {
+        let texture = atlas_texture(device, "text.glyphs", wgpu::TextureFormat::R8Unorm, atlas.side());
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("text.bind_group"),
@@ -234,7 +238,7 @@ impl GlyphTexture {
         Self {
             texture,
             bind_group,
-            layout: u64::MAX,
+            layout: atlas.layout(),
         }
     }
 }

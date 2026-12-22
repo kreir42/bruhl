@@ -77,9 +77,10 @@ pub struct MapView {
     path_overrides: HashMap<u64, PathOverrides>, //per Markers set id
     marker_layers: Vec<MarkerLayer>, //one per Markers set the last prepare was handed, in draw order
     label_layers: Vec<LabelLayer>, //one per Labels set the last prepare was handed, in draw order
-    names_shown: NamesShown,   //the kinds of the modes' names this view draws, in every layer
+    glyph_atlas: Option<wgpu::BindGroup>, //the glyph atlas texture the last prepare laid every label layer out on, held since a later view may repack the atlas before this one paints; None before the first prepare
+    names_shown: NamesShown,              //the kinds of the modes' names this view draws, in every layer
     names_view: Option<(Viewport, DVec2)>, //the camera and logical size the names were last placed for
-    name_budget: Option<Duration>, //per frame for placing names; None places them all at once
+    name_budget: Option<Duration>,        //per frame for placing names; None places them all at once
     graticule_built: Option<(View, ProjectionParams, LineStyle)>, //what the graticule lines were last built for; None when the bottom mode hides it
     graticule_count: u32,
     //per-frame transient counts carried from prepare to paint
@@ -242,7 +243,7 @@ impl Bruhl {
             background: BackgroundProgram::new(device, target_format),
             faces: FacesProgram::new(device, target_format),
             lines: LineProgram::new(device, target_format),
-            text: TextProgram::new(device, target_format, sprites.camera_layout(), glyphs.side()),
+            text: TextProgram::new(device, target_format, sprites.camera_layout(), &glyphs),
             sprites,
             grids: HashMap::new(),
             clock: Duration::ZERO,
@@ -278,6 +279,11 @@ impl Bruhl {
     #[cfg(test)]
     pub(crate) fn baked_grid_count(&self) -> usize {
         self.grids.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glyph_layout(&self) -> u64 {
+        self.glyphs.layout()
     }
 
     ///Add or replace the background image MapMode::set_background names by id, uploaded by the next prepare. The image must fit max_texture_side.
@@ -355,6 +361,7 @@ impl MapView {
             path_overrides: HashMap::new(),
             marker_layers: Vec::new(),
             label_layers: Vec::new(),
+            glyph_atlas: None,
             names_shown: NamesShown::ALL,
             names_view: None,
             name_budget: None,
@@ -633,6 +640,7 @@ impl MapView {
             }
         }
         core.text.sync_atlas(device, queue, &mut core.glyphs);
+        self.glyph_atlas = Some(core.text.atlas_group());
         if let Some(screen) = screen {
             let mut layers: Vec<(&mut LabelGlyphs, &Labels)> = names.iter_mut().map(|s| (&mut s.name_layer.glyphs, &s.names.store)).collect();
             layers.extend(self.label_layers.iter_mut().map(|l| &mut l.glyphs).zip(labels.iter().copied()));
@@ -728,8 +736,7 @@ impl MapView {
             }
         }
         let label_layers = layers.iter().map(|state| &state.name_layer).chain(&self.label_layers);
-        //a layer laid out before another view's labels repacked the glyph atlas this frame names moved glyphs, so it sits the frame out
-        for (k, layer) in label_layers.enumerate().filter(|(_, layer)| layer.current(&core.glyphs)) {
+        for (k, layer) in label_layers.enumerate() {
             for warped in [true, false] {
                 let kind = if warped { 1 } else { 3 };
                 steps.extend(
@@ -744,7 +751,12 @@ impl MapView {
             match step {
                 Step::Paths(layer, run) => self.lines.draw_range(render_pass, &core.lines, view, &layer.path_buffer, run),
                 Step::Sprites(layer, runs) => self.sprites.draw(render_pass, &core.sprites, view, &layer.sprite_buffer, runs),
-                Step::Text(layer, range, warped) => core.text.draw(render_pass, self.sprites.camera(), view, &layer.buffer, range, warped),
+                Step::Text(layer, range, warped) => {
+                    if let Some(atlas) = &self.glyph_atlas {
+                        core.text
+                            .draw(render_pass, self.sprites.camera(), atlas, view, &layer.buffer, range, warped);
+                    }
+                }
             }
         }
         self.lines.paint_overlay(render_pass, &core.lines, view, self.overlay_line_count);

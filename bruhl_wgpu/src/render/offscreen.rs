@@ -1968,6 +1968,48 @@ fn a_label_draws_its_text_over_its_halo_at_its_anchor() {
     }
 }
 
+//a view prepared before another one's new glyphs repack the atlas still draws its labels that frame, exactly as it would have without them
+#[test]
+fn labels_survive_another_views_atlas_repack() {
+    let Some(mut rig) = Rig::new("labels_survive_another_views_atlas_repack", Map::default()) else {
+        return;
+    };
+    let font = test_font(&mut rig);
+    let set_of = |text: String| {
+        let mut set = Labels::new();
+        set.add(Label::new(
+            to_point(DVec3::X),
+            text,
+            LabelStyle::new(font, 48.0, TEXT).with_halo(HALO, 3.0),
+        ));
+        vec![set]
+    };
+    let mut other = set_of("HH".into()); //swapped with rig.labels, so the first view keeps its set
+    let mut chars = (0x21..0x7f)
+        .chain(0xa1..0x180)
+        .chain(0x391..0x3ca)
+        .chain(0x410..0x450)
+        .filter_map(char::from_u32);
+    let mut repacks = 0;
+    loop {
+        let text: String = chars.by_ref().take(40).collect();
+        if text.is_empty() {
+            break;
+        }
+        std::mem::swap(&mut rig.labels, &mut other);
+        rig.prepare(0, Viewport::default(), Overlays::default(), None);
+        let alone = rig.paint(0, "repack_alone");
+        assert!(alone.count(TEXT) > 100, "the text draws");
+        let layout = rig.core.glyph_layout();
+        other = std::mem::replace(&mut rig.labels, set_of(text));
+        rig.prepare(1, Viewport::default(), Overlays::default(), None);
+        repacks += (rig.core.glyph_layout() != layout) as u32;
+        assert!(rig.paint(0, "repack_shared").pixels == alone.pixels, "after {repacks} repacks");
+        assert!(rig.paint(1, "repack_other").count(TEXT) > 100, "the other view's text draws");
+    }
+    assert!(repacks > 0, "the atlas repacked");
+}
+
 //a halo wider than the gap between adjacent glyphs draws behind every glyph's fill, never obscuring the glyph before it
 #[test]
 fn a_thick_halo_does_not_obscure_the_preceding_glyph() {

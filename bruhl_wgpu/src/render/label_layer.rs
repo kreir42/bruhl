@@ -250,11 +250,6 @@ impl LabelLayer {
         self.glyphs.sync(labels, atlas);
     }
 
-    //whether the glyphs were laid out against the atlas as it stands, so their rects name the right fields
-    pub(crate) fn current(&self, atlas: &GlyphAtlas) -> bool {
-        self.glyphs.atlas_layout == Some(atlas.layout())
-    }
-
     //upload this frame's changes
     pub(crate) fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         match self.glyphs.take_upload() {
